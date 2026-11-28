@@ -170,6 +170,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     let ov_blend = if accent_override.is_some() { 0.45 } else { 0.0 };
 
     let (g_top, g_mid, g_bot) = match design {
+        DesignId::Nightlight => (hex_to_linear(0x13101b), hex_to_linear(0x0e0c14), hex_to_linear(0x0a090f)),
         DesignId::Firefly => (hex_to_linear(0x1e1730), hex_to_linear(0x161123), hex_to_linear(0x100c1a)),
         DesignId::Midnight => (hex_to_linear(0x050e28), hex_to_linear(0x03081c), hex_to_linear(0x010412)),
         DesignId::Kiln => (hex_to_linear(0x150a08), hex_to_linear(0x0c0605), hex_to_linear(0x070303)),
@@ -186,6 +187,17 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     };
 
     let (tr_out, tr_in, tr_a, bl_out, bl_in, bl_a, zen_col, zen_a) = match design {
+        // Nightlight keeps the ground almost still: the live accent lives in the UI, not the sky.
+        DesignId::Nightlight => (
+            mix_lin(hex_to_linear(0x6d3f7a), accent, ov_blend * 0.5),
+            mix_lin(hex_to_linear(0xb8735f), accent_hi, ov_blend * 0.5),
+            0.07,
+            hex_to_linear(0x2b2a5c),
+            hex_to_linear(0x4f8f86),
+            0.05,
+            hex_to_linear(0x5b4677),
+            0.03,
+        ),
         DesignId::Firefly => (
             mix_lin(hex_to_linear(0xd874a4), accent, ov_blend),
             mix_lin(hex_to_linear(0xffc78e), accent_hi, ov_blend),
@@ -653,10 +665,11 @@ pub enum UiIcon {
     ChevronUp,
     Record,
     Stop,
+    PanelLeft,
 }
 
 impl UiIcon {
-    pub const ALL: [UiIcon; 27] = [
+    pub const ALL: [UiIcon; 28] = [
         UiIcon::Overview,
         UiIcon::Lighting,
         UiIcon::Studio,
@@ -684,6 +697,7 @@ impl UiIcon {
         UiIcon::ChevronUp,
         UiIcon::Record,
         UiIcon::Stop,
+        UiIcon::PanelLeft,
     ];
 }
 
@@ -1002,6 +1016,21 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                     iced::border::Radius::from(1.2 * k),
                 );
                 frame.fill(&pip, self.color);
+            }
+            UiIcon::PanelLeft => {
+                // Sidebar toggle: window outline with a filled left rail.
+                let outer = Path::rounded_rectangle(
+                    p(2.6, 3.6),
+                    Size::new(14.8 * k, 12.8 * k),
+                    iced::border::Radius::from(2.6 * k),
+                );
+                frame.stroke(&outer, st);
+                let rail = Path::rounded_rectangle(
+                    p(4.4, 5.4),
+                    Size::new(3.6 * k, 9.2 * k),
+                    iced::border::Radius::from(1.0 * k),
+                );
+                frame.fill(&rail, self.color);
             }
             UiIcon::Search => {
                 let lens = Path::circle(p(8.9, 8.9), 5.3 * k);

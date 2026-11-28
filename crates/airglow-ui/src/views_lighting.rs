@@ -550,7 +550,7 @@ pub fn view_lighting<'a>(
 
     let mut stage_header = row![
         icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 18.0),
-        text("Lighting Stage")
+        text("Stage")
             .size(18)
             .font(theme::display_semibold(t.design))
             .color(theme::rgb(p.ink)),
@@ -590,7 +590,7 @@ pub fn view_lighting<'a>(
         );
         if has_override {
             stage_header = stage_header.push(
-                button(text("Clear Override").size(11.5).font(font))
+                button(text("Clear override").size(11.5).font(font))
                     .padding([5, 11])
                     .style(theme::btn_danger(t))
                     .on_press(Message::ClearZoneOverride(zone_cfg.id.clone())),
@@ -621,7 +621,7 @@ pub fn view_lighting<'a>(
         button(
             row![
                 color_dot(app.snapshot.average_rgb, 8.5),
-                text("Whole Rig")
+                text("Whole rig")
                     .size(11.5)
                     .font(if whole_rig_active {
                         theme::ui_semibold(t.design)
@@ -744,7 +744,7 @@ pub fn view_lighting<'a>(
             .style(theme::segmented_pill_style(t, gallery_tab == 1))
             .on_press(Message::SetLightingGalleryTab(1)),
             button(
-                text("Studio Looks")
+                text("Studio looks")
                     .size(12)
                     .font(if gallery_tab == 2 {
                         theme::ui_semibold(t.design)
@@ -1020,7 +1020,7 @@ pub fn view_lighting<'a>(
             column![
                 row![
                     icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 15.0),
-                    text("Quick Profiles")
+                    text("Profiles")
                         .size(15)
                         .font(theme::display_semibold(t.design))
                         .color(theme::rgb(p.ink)),
@@ -1103,7 +1103,7 @@ pub fn view_lighting<'a>(
     let color_picker_block = row![
         color_wheel_el,
         column![
-            text("PRIMARY COLOUR")
+            text("Primary colour")
                 .size(10.5)
                 .font(theme::ui_semibold(t.design))
                 .color(theme::rgb(p.ink_3)),
@@ -1211,7 +1211,7 @@ pub fn view_lighting<'a>(
             format!("Zone · {}", truncate_str(&zone_cfg.name, 16))
         }
     } else {
-        "Whole Rig".to_string()
+        "Whole rig".to_string()
     };
 
     let inspector_header = column![
@@ -1726,10 +1726,10 @@ pub fn view_studio<'a>(
     .style(theme::panel_style(t));
 
     let mut layer_cards = column![
-        text("LAYERS (TOP DRAWS OVER BOTTOM)")
-            .size(11)
+        text("Layers")
+            .size(13.5)
             .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink_3)),
+            .color(theme::rgb(t.p.ink)),
     ]
     .spacing(6);
 
@@ -1828,10 +1828,10 @@ pub fn view_studio<'a>(
     let add_music = add_row(&[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass]);
 
     let mut library_col = column![
-        text("SAVED STUDIO EFFECTS")
-            .size(11)
+        text("Saved effects")
+            .size(13.5)
             .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink_3)),
+            .color(theme::rgb(t.p.ink)),
         row![
             text_input("Effect name", &app.studio_save_name)
                 .style(theme::text_input_style(t))
@@ -1877,14 +1877,14 @@ pub fn view_studio<'a>(
                     column![
                         layer_cards,
                         Space::new().height(4),
-                        text("ADD VISUAL LAYER")
+                        text("Add visual layer")
                             .size(10.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink_3)),
                         add_visual_1,
                         add_visual_2,
                         add_visual_3,
-                        text("ADD MUSIC LAYER")
+                        text("Add music layer")
                             .size(10.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(t.pink_rose)),
@@ -2034,10 +2034,10 @@ pub fn view_studio<'a>(
                 Some(p.brass_hi),
                 Message::SetStudioMasterSpeed,
             ),
-            text("ONE-CLICK COLOUR HARMONIES")
-                .size(10.5)
+            text("Colour harmonies")
+                .size(13.5)
                 .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.pink_rose)),
+                .color(theme::rgb(t.p.ink)),
             harmony_palette_grid(app, t, font, 2),
         ]
         .spacing(10)
@@ -2118,7 +2118,7 @@ pub fn view_studio<'a>(
         theme::styled_scrollable(
             container(
                 column![
-                    text(format!("LAYER · {}", layer.kind.label().to_uppercase()))
+                    text(format!("{} layer", layer.kind.label()))
                         .size(12)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.brass_hi)),

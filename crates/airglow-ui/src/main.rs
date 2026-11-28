@@ -10,7 +10,9 @@ mod canvas_curves;
 mod canvas_stage;
 mod canvas_widgets;
 mod dev_snapshot;
+mod live_accent;
 mod platform;
+mod shell;
 mod theme;
 mod tray;
 mod views;
@@ -40,9 +42,8 @@ use iced::{
     window,
 };
 
-use crate::canvas_ambient::{BackdropMotesCanvas, UiIcon, build_backdrop_handle, icon_canvas};
+use crate::canvas_ambient::{BackdropMotesCanvas, build_backdrop_handle};
 use crate::canvas_stage::StageMessage;
-use crate::canvas_widgets::{BrandMarkCanvas, HeaderGlowCanvas};
 use crate::platform::{GlobalHotkeyAction, GlobalHotkeyManager, SingleInstanceGuard, SingleInstanceResult};
 use crate::theme::DesignTokens;
 use crate::tray::{TrayAction, TrayController, TrayMenuState};
@@ -193,11 +194,11 @@ impl SettingsSection {
     pub fn label(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
-            Self::Updates => "Updates & About",
-            Self::General => "General & Telemetry",
-            Self::LightingCooling => "Lighting & Cooling",
-            Self::SensorsDevices => "Sensors & Devices",
-            Self::BackupDiagnostics => "Backup & Diagnostics",
+            Self::Updates => "Updates and about",
+            Self::General => "General",
+            Self::LightingCooling => "Lighting and cooling",
+            Self::SensorsDevices => "Sensors and devices",
+            Self::BackupDiagnostics => "Backup and diagnostics",
         }
     }
 
@@ -212,14 +213,26 @@ impl SettingsSection {
         }
     }
 
+    /// Compact label for the sidebar's nested section list.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Appearance",
+            Self::Updates => "Updates and about",
+            Self::General => "General",
+            Self::LightingCooling => "Lighting and cooling",
+            Self::SensorsDevices => "Sensors and devices",
+            Self::BackupDiagnostics => "Backup and diagnostics",
+        }
+    }
+
     pub fn subtitle(self) -> &'static str {
         match self {
-            Self::Appearance => "Designs, accents, looks & viewport",
-            Self::Updates => "Version, updates & shortcuts",
-            Self::General => "Units, tariff, startup & pulse",
-            Self::LightingCooling => "Sleep/lock, hysteresis & fans",
-            Self::SensorsDevices => "LHM, OpenRGB & conflict guard",
-            Self::BackupDiagnostics => "Rig backup, folder & reset",
+            Self::Appearance => "Design, accent colour, looks and interface size",
+            Self::Updates => "Version, updates and keyboard shortcuts",
+            Self::General => "Units, energy price, startup and history",
+            Self::LightingCooling => "Sleep and lock behaviour, fan safety",
+            Self::SensorsDevices => "LibreHardwareMonitor, OpenRGB and conflicts",
+            Self::BackupDiagnostics => "Back up your rig, open the data folder, reset",
         }
     }
 }
@@ -246,6 +259,10 @@ pub enum Message {
     AnimTick,
     HousekeepingTick,
     WindowOpened(window::Id),
+    ToggleSidebar,
+    ToggleProfileMenu,
+    CloseProfileMenu,
+    AccentTick,
     DevSnapshotDue(window::Id),
     DevSnapshotTaken(window::Screenshot),
     WindowClosed(window::Id),
@@ -568,6 +585,12 @@ pub struct AirglowApp {
     pub tab: Tab,
     pub pulse_span: PulseSpan,
 
+    // Navigation shell (sidebar / rail, profile switcher) and Nightlight's live accent
+    pub profile_menu_open: bool,
+    pub sidebar_peek: bool,
+    pub live_accent: live_accent::LiveAccent,
+    live_accent_last_step: Instant,
+
     // Live Viewport, Fullscreen, Auto-HiDPI Scale & Theater Rig
     pub window_size: Size,
     window_pos: Option<Point>,
@@ -854,6 +877,7 @@ impl AirglowApp {
         let moth_art = need_firefly.then(|| image::Handle::from_bytes(FIREFLY_MOTH_PNG));
         let dusk_art = need_firefly.then(|| image::Handle::from_bytes(FIREFLY_DUSK_PNG));
 
+        let snapshot_for_accent = snapshot.clone();
         let mut app = Self {
             engine,
             snapshot,
@@ -862,6 +886,20 @@ impl AirglowApp {
             main_window: None,
             tab: initial_tab,
             pulse_span,
+            profile_menu_open: launch.profile_menu,
+            sidebar_peek: launch.sidebar_peek,
+            live_accent: {
+                let mut la = live_accent::LiveAccent::new(
+                    snapshot_design_palette_brass(&snapshot_for_accent),
+                );
+                la.retarget(
+                    &snapshot_for_accent.effective_scene,
+                    snapshot_design_palette_brass(&snapshot_for_accent),
+                    true,
+                );
+                la
+            },
+            live_accent_last_step: Instant::now(),
             window_size: initial_window_size,
             window_pos,
             saved_window_size_phys,
@@ -976,7 +1014,7 @@ impl AirglowApp {
     fn theme(&self, _window: window::Id) -> Option<Theme> {
         Some(theme::iced_theme_with_accent(
             self.snapshot.config.settings.design,
-            self.snapshot.config.appearance.accent_override,
+            self.effective_accent(),
         ))
     }
 
@@ -1109,6 +1147,7 @@ impl AirglowApp {
                         keyboard::Key::Character(ref ch) if modifiers.command() => {
                             match ch.to_ascii_lowercase().as_str() {
                                 "k" => Some(Message::ToggleCommandPalette),
+                                "b" => Some(Message::ToggleSidebar),
                                 "m" => Some(Message::ToggleCompactMode),
                                 "/" => Some(Message::ToggleShortcuts),
                                 "+" | "=" => Some(Message::StepUiScale(1)),
@@ -1172,18 +1211,36 @@ impl AirglowApp {
         if housekeeping_active {
             subs.push(time::every(Duration::from_secs(1)).map(|_| Message::HousekeepingTick));
         }
+        if self.live_accent.animating() && self.main_window.is_some() {
+            subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AccentTick));
+        }
 
         Subscription::batch(subs)
     }
 
-    fn current_accent_hex(&self) -> u32 {
+    /// Accent handed to the theme: the user's manual override wins; Nightlight otherwise
+    /// follows the live lighting; every other design keeps its own accent.
+    pub fn effective_accent(&self) -> Option<[u8; 3]> {
+        let appr = &self.snapshot.config.appearance;
+        if appr.accent_override.is_some() {
+            return appr.accent_override;
+        }
+        if self.snapshot.config.settings.design == DesignId::Nightlight {
+            return self.live_accent.current();
+        }
+        None
+    }
+
+    pub fn tokens(&self) -> DesignTokens {
         DesignTokens::for_appearance(
             self.snapshot.config.settings.design,
-            self.snapshot.config.appearance.accent_override,
+            self.effective_accent(),
             self.snapshot.config.appearance.compact_density,
         )
-        .p
-        .brass_hi
+    }
+
+    fn current_accent_hex(&self) -> u32 {
+        self.tokens().p.brass_hi
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, accent: u32) {
@@ -1406,6 +1463,15 @@ impl AirglowApp {
         {
             self.sync_window_titlebar();
         }
+        let was_animating = self.live_accent.animating();
+        self.live_accent.retarget(
+            &self.snapshot.effective_scene,
+            self.snapshot.config.settings.design.palette().brass,
+            self.snapshot.config.settings.design != prev_design,
+        );
+        if self.live_accent.animating() && !was_animating {
+            self.live_accent_last_step = Instant::now();
+        }
         self.pulse_span = PulseSpan::from_mins(self.snapshot.config.appearance.pulse_window_mins);
         if self.sync_drafts_pending {
             self.lhm_url_draft = self.snapshot.config.settings.lhm_url.clone();
@@ -1438,6 +1504,16 @@ impl AirglowApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            message,
+            Message::SelectTab(_)
+                | Message::ApplyPreset(_)
+                | Message::SelectSettingsSection(_)
+                | Message::ToggleCommandPalette
+        ) {
+            self.profile_menu_open = false;
+            self.sidebar_peek = false;
+        }
         let task = self.update_inner(message);
         self.sync_ui_live_preview();
         self.sync_backdrop();
@@ -1621,6 +1697,33 @@ impl AirglowApp {
                     window::gain_focus(id)
                 };
                 Task::batch([opened, dev_snapshot])
+            }
+            Message::ToggleSidebar => {
+                self.profile_menu_open = false;
+                if shell::is_narrow(self) {
+                    self.sidebar_peek = !self.sidebar_peek;
+                } else {
+                    self.sidebar_peek = false;
+                    let mut appr = self.snapshot.config.appearance.clone();
+                    appr.sidebar_collapsed = !appr.sidebar_collapsed;
+                    self.send_appearance(appr);
+                }
+                Task::none()
+            }
+            Message::ToggleProfileMenu => {
+                self.profile_menu_open = !self.profile_menu_open;
+                Task::none()
+            }
+            Message::CloseProfileMenu => {
+                self.profile_menu_open = false;
+                Task::none()
+            }
+            Message::AccentTick => {
+                let now = Instant::now();
+                let dt = now.duration_since(self.live_accent_last_step).as_secs_f32();
+                self.live_accent_last_step = now;
+                self.live_accent.step(dt);
+                Task::none()
             }
             Message::DevSnapshotDue(id) => window::screenshot(id).map(Message::DevSnapshotTaken),
             Message::DevSnapshotTaken(shot) => {
@@ -2089,7 +2192,11 @@ impl AirglowApp {
                 Task::none()
             }
             Message::EscapePressed => {
-                if self.palette_open {
+                if self.profile_menu_open {
+                    self.profile_menu_open = false;
+                } else if self.sidebar_peek {
+                    self.sidebar_peek = false;
+                } else if self.palette_open {
                     self.palette_open = false;
                     self.palette_query.clear();
                     self.palette_selected = 0;
@@ -3339,7 +3446,8 @@ impl AirglowApp {
     fn view(&self, _window: window::Id) -> Element<'_, Message> {
         let design = self.snapshot.config.settings.design;
         let appr = &self.snapshot.config.appearance;
-        let t = DesignTokens::for_appearance(design, appr.accent_override, appr.compact_density);
+        theme::set_active_design(design);
+        let t = self.tokens();
         let p = t.p;
         let font = theme::ui_font(design);
 
@@ -3408,7 +3516,6 @@ impl AirglowApp {
             return stack(layers).width(Length::Fill).height(Length::Fill).into();
         }
 
-        let header = self.view_header(t, font);
         let body: Element<'_, Message> = match self.tab {
             Tab::Overview => views::view_overview(self, t, font),
             Tab::Lighting => views_lighting::view_lighting(self, t, font),
@@ -3520,8 +3627,18 @@ impl AirglowApp {
             stage_col.into()
         };
 
+        let rail = shell::rail_mode(self);
+        let nav: Element<'_, Message> = if rail {
+            shell::view_rail(self, t, font)
+        } else {
+            shell::view_sidebar(self, t, font)
+        };
+        let nav_edge = container(Space::new())
+            .width(Length::Fixed(1.0))
+            .height(Length::Fill)
+            .style(theme::rule_style(t));
         let base: Element<'_, Message> = container(
-            column![header, main_stage]
+            row![nav, nav_edge, main_stage]
                 .spacing(0)
                 .width(Length::Fill)
                 .height(Length::Fill),
@@ -3537,6 +3654,19 @@ impl AirglowApp {
         }
         layers.push(base);
 
+        let peeking = rail && self.sidebar_peek;
+        if peeking {
+            layers.push(shell::view_peek(self, t, font));
+        }
+        if self.profile_menu_open {
+            let (left, top) = if rail && !peeking {
+                (shell::RAIL_W + 8.0, 52.0)
+            } else {
+                (10.0, 104.0)
+            };
+            layers.push(shell::view_profile_menu(self, t, font, left, top));
+        }
+
         if let Some((msg, accent, _)) = &self.toast {
             layers.push(views_palette::view_toast_overlay(msg, *accent, t, font));
         }
@@ -3551,331 +3681,10 @@ impl AirglowApp {
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
+}
 
-    fn view_header(&self, t: DesignTokens, font: iced::Font) -> Element<'_, Message> {
-        let p = t.p;
-        let design = t.design;
-        let mono = theme::mono_font();
-        let appr = &self.snapshot.config.appearance;
-
-        let mark = container(
-            iced::widget::canvas(BrandMarkCanvas {
-                palette: p,
-                accent_override: t.accent_override,
-            })
-            .width(Length::Fixed(26.0))
-            .height(Length::Fixed(26.0)),
-        )
-        .padding(4)
-        .style(theme::brand_badge_style(t));
-
-        let active_profile = self
-            .snapshot
-            .config
-            .active_preset
-            .as_deref()
-            .and_then(|pid| self.snapshot.config.presets.iter().find(|pr| pr.id == pid));
-        let (prof_name, prof_dot) = if let Some(pr) = active_profile {
-            (
-                views::truncate_str(&pr.name, 12),
-                views::preset_dot_color(pr.effect, pr.params.color),
-            )
-        } else {
-            (
-                "Custom".to_string(),
-                theme::hex_to_rgb_arr(p.brass_hi),
-            )
-        };
-
-        let profile_pill = button(
-            row![
-                views::color_dot(prof_dot, 7.0),
-                text(prof_name)
-                    .size(11.5)
-                    .font(theme::ui_semibold(design))
-                    .color(theme::rgb(p.ink_2)),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([4, 10])
-        .style(theme::shortcut_badge_btn(t, false))
-        .on_press(Message::SelectTab(Tab::Lighting));
-
-        let narrow_header = self.window_size.width < 1360.0;
-        let ultra_narrow_header = self.window_size.width < 1160.0;
-
-        let mut brand = row![
-            mark,
-            text("Airglow")
-                .size(18)
-                .font(theme::ui_bold(design))
-                .color(theme::rgb(p.ink)),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center);
-        if !narrow_header {
-            brand = brand.push(profile_pill);
-        }
-
-        let mut dock_row = row![].spacing(if narrow_header { 2 } else { 3 }).align_y(Alignment::Center);
-        let update_available = matches!(
-            self.snapshot.update_status,
-            UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
-        );
-        for tab_item in Tab::ALL {
-            let active = self.tab == tab_item;
-            let icon = match tab_item {
-                Tab::Overview => UiIcon::Overview,
-                Tab::Lighting => UiIcon::Lighting,
-                Tab::Studio => UiIcon::Studio,
-                Tab::Fans => UiIcon::Fans,
-                Tab::Automations => UiIcon::Automations,
-                Tab::Devices => UiIcon::Devices,
-                Tab::Settings => UiIcon::Settings,
-            };
-            let icon_col = if active {
-                theme::rgb(if p.is_light { p.brass } else { p.brass_hi })
-            } else {
-                theme::rgb(p.ink_2)
-            };
-            let tab_font = if active {
-                theme::ui_semibold(design)
-            } else {
-                font
-            };
-            let show_dot = tab_item == Tab::Settings && update_available;
-
-            let mut tab_content = row![
-                icon_canvas(icon, icon_col, 15.0),
-                text(tab_item.label())
-                    .size(if narrow_header { 12.5 } else { 13.5 })
-                    .font(tab_font),
-            ]
-            .spacing(if narrow_header { 5 } else { 6 })
-            .align_y(Alignment::Center);
-
-            if show_dot {
-                tab_content = tab_content.push(views::status_dot(p.brass_hi, 6.0));
-            }
-
-            dock_row = dock_row.push(
-                button(tab_content)
-                    .padding(if narrow_header { [6, 8] } else { [6, 11] })
-                    .style(theme::nav_tab_style(t, active))
-                    .on_press(Message::SelectTab(tab_item)),
-            );
-        }
-
-        let nav_dock = container(dock_row)
-            .padding([3, 4])
-            .style(theme::nav_dock_style(t));
-
-        // Quick Command Palette search pill (`Ctrl+K`)
-        let cmd_pill = button(
-            row![
-                icon_canvas(UiIcon::Search, theme::rgb(p.brass_hi), 13.5),
-                text("Ctrl+K").size(11).font(mono),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .style(theme::shortcut_badge_btn(t, self.palette_open))
-        .on_press(Message::ToggleCommandPalette);
-
-        // Dynamic Pinned Sensors Pill
-        let unit = self.snapshot.config.settings.temp_unit;
-        let s = &self.snapshot.sensors;
-        let pill_muted = p.ink_3;
-        let mut pin_row = row![].spacing(5).align_y(Alignment::Center);
-        let mut pinned_count = 0usize;
-
-        for pin in &appr.header_pins {
-            if pinned_count > 0 {
-                pin_row = pin_row.push(
-                    text("·")
-                        .size(11)
-                        .font(font)
-                        .color(theme::rgba(p.ink_3, 0.55)),
-                );
-            }
-            match pin.as_str() {
-                "cpu_temp" => {
-                    let normal = if p.is_light { p.ink } else { t.data_primary };
-                    let col = views::thermal_temp_color(s.cpu_temp, t, normal);
-                    pin_row = pin_row
-                        .push(text("CPU").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                        .push(
-                            text(sensors::format_temp(s.cpu_temp, unit))
-                                .size(12)
-                                .font(mono)
-                                .color(theme::rgb(col)),
-                        );
-                    pinned_count += 1;
-                }
-                "gpu_temp" => {
-                    let normal = if p.is_light { p.ink_2 } else { t.data_secondary };
-                    let col = views::thermal_temp_color(s.gpu_temp, t, normal);
-                    pin_row = pin_row
-                        .push(text("GPU").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                        .push(
-                            text(sensors::format_temp(s.gpu_temp, unit))
-                                .size(12)
-                                .font(mono)
-                                .color(theme::rgb(col)),
-                        );
-                    pinned_count += 1;
-                }
-                "total_power" => {
-                    let w = s
-                        .total_power_w
-                        .map(|v| format!("{v:.0}W"))
-                        .unwrap_or_else(|| "—".to_string());
-                    pin_row = pin_row
-                        .push(text("PWR").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                        .push(text(w).size(12).font(mono).color(theme::rgb(p.brass_hi)));
-                    pinned_count += 1;
-                }
-                "fan_duty" => {
-                    pin_row = pin_row
-                        .push(text("FAN").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                        .push(
-                            text(format!("{}%", self.snapshot.fan_duty))
-                                .size(12)
-                                .font(mono)
-                                .color(theme::rgb(t.data_primary)),
-                        );
-                    pinned_count += 1;
-                }
-                "ram_load" => {
-                    pin_row = pin_row
-                        .push(text("RAM").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                        .push(
-                            text(format!("{:.0}%", s.ram_load))
-                                .size(12)
-                                .font(mono)
-                                .color(theme::rgb(t.pink_rose)),
-                        );
-                    pinned_count += 1;
-                }
-                _ => {}
-            }
-        }
-        if pinned_count == 0 {
-            pin_row = pin_row
-                .push(text("CPU").size(10.5).font(font).color(theme::rgb(pill_muted)))
-                .push(
-                    text(sensors::format_temp(s.cpu_temp, unit))
-                        .size(12)
-                        .font(mono)
-                        .color(theme::rgb(t.data_primary)),
-                );
-        }
-
-        let temp_pill = container(pin_row)
-            .padding([6, 11])
-            .style(theme::ambient_pill_style(t));
-
-        // UI Scale badge pill (click cycles Auto / 100% / 125%)
-        let scale_pct = (self.effective_scale_factor() * 100.0).round() as u16;
-        let scale_is_auto = appr.ui_scale_pct == 0;
-        let scale_label = if scale_is_auto {
-            format!("Auto {scale_pct}%")
-        } else {
-            format!("{scale_pct}%")
-        };
-        let scale_pill = button(
-            text(scale_label)
-                .size(11)
-                .font(mono)
-                .color(theme::rgb(if !scale_is_auto || scale_pct != 100 {
-                    p.brass_hi
-                } else {
-                    p.ink_2
-                })),
-        )
-        .padding([6, 10])
-        .style(theme::shortcut_badge_btn(t, !scale_is_auto))
-        .on_press(Message::CycleUiScale);
-
-        // Fullscreen toggle pill (`F11`)
-        let fullscreen_pill = button(icon_canvas(
-            UiIcon::Expand,
-            theme::rgb(if self.is_fullscreen { p.brass_hi } else { p.ink_2 }),
-            14.0,
-        ))
-        .padding([7, 8])
-        .style(theme::shortcut_badge_btn(t, self.is_fullscreen))
-        .on_press(Message::ToggleFullscreen);
-
-        // Compact Mini-Mode toggle pill (`Ctrl+M`)
-        let compact_pill = button(icon_canvas(
-            UiIcon::Minimize,
-            theme::rgb(p.ink_2),
-            14.0,
-        ))
-        .padding([7, 8])
-        .style(theme::shortcut_badge_btn(t, self.compact_window))
-        .on_press(Message::ToggleCompactMode);
-
-        let power_on = self.snapshot.effective_scene.on;
-        let power_btn = button(
-            container(icon_canvas(
-                UiIcon::Power,
-                theme::rgb(if power_on { t.primary_ink } else { p.ink_2 }),
-                16.0,
-            ))
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-        )
-        .width(Length::Fixed(36.0))
-        .height(Length::Fixed(36.0))
-        .padding(0)
-        .style(theme::power_circle_btn(t, power_on))
-        .on_press(Message::TogglePower);
-
-        let mut right_group = row![cmd_pill, temp_pill]
-            .spacing(if narrow_header { 5 } else { 7 })
-            .align_y(Alignment::Center);
-        if !ultra_narrow_header {
-            right_group = right_group.push(scale_pill);
-        }
-        right_group = right_group
-            .push(fullscreen_pill)
-            .push(compact_pill)
-            .push(power_btn);
-
-        let bar = container(
-            row![
-                brand,
-                Space::new().width(Length::Fill),
-                nav_dock,
-                Space::new().width(Length::Fill),
-                right_group,
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .padding([0, 22])
-        .width(Length::Fill)
-        .height(Length::Fixed(58.0))
-        .style(theme::appbar_style(t));
-
-        let glow_line = iced::widget::canvas(HeaderGlowCanvas {
-            palette: p,
-            accent_override: t.accent_override,
-            ambient_rgb: self.snapshot.average_rgb,
-            lights_on: power_on,
-            anim_t: self.anim_t,
-            animated: self.is_live_preview_active(),
-        })
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0));
-
-        column![bar, glow_line].spacing(0).into()
-    }
+fn snapshot_design_palette_brass(snapshot: &EngineSnapshot) -> u32 {
+    snapshot.config.settings.design.palette().brass
 }
 
 fn parse_tab_name(raw: &str) -> Option<Tab> {
@@ -3919,6 +3728,8 @@ struct LaunchFlags {
     settings_section: SettingsSection,
     check_updates: bool,
     background: bool,
+    profile_menu: bool,
+    sidebar_peek: bool,
 }
 
 fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFlags {
@@ -3938,6 +3749,8 @@ fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFla
         settings_section: SettingsSection::Appearance,
         check_updates: false,
         background: false,
+        profile_menu: false,
+        sidebar_peek: false,
     };
     let mut args = iter.into_iter();
     while let Some(arg) = args.next() {
@@ -3996,6 +3809,10 @@ fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFla
             flags.check_updates = true;
         } else if arg == "--background" {
             flags.background = true;
+        } else if arg == "--profile-menu" {
+            flags.profile_menu = true;
+        } else if arg == "--sidebar-peek" {
+            flags.sidebar_peek = true;
         }
     }
     flags

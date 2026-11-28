@@ -194,7 +194,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     });
 
     all.push(PaletteItem {
-        title: "Keyboard Shortcuts".to_string(),
+        title: "Keyboard shortcuts".to_string(),
         subtitle: "View all quick keys & UI Zoom shortcuts (? or Ctrl+/)".to_string(),
         category: "Action",
         icon: UiIcon::Sparkle,
@@ -670,10 +670,10 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
     let left_col = column![
         row![
             icon_canvas(UiIcon::Expand, theme::rgb(t.pink_rose), 13.5),
-            text("NAVIGATION & VIEWPORT")
-                .size(10.5)
+            text("Navigation and window")
+                .size(13.5)
                 .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.pink_rose)),
+                .color(theme::rgb(t.p.ink)),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -690,10 +690,10 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
     let right_col = column![
         row![
             icon_canvas(UiIcon::Sparkle, theme::rgb(t.data_primary), 13.5),
-            text("COMMAND PALETTE & STUDIO")
-                .size(10.5)
+            text("Search and Studio")
+                .size(13.5)
                 .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.data_primary)),
+                .color(theme::rgb(t.p.ink)),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -722,7 +722,7 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
                     .padding(7)
                     .style(theme::chip_style(t, Some(p.brass))),
                 column![
-                    text("Keyboard Shortcuts")
+                    text("Keyboard shortcuts")
                         .size(20)
                         .font(theme::display_semibold(t.design))
                         .color(theme::rgb(p.ink)),
@@ -975,7 +975,7 @@ pub fn view_customize_drawer<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(p.brass_hi), 15.0),
-                text("Control Center")
+                text("Control center")
                     .size(15)
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
@@ -1003,19 +1003,19 @@ pub fn view_customize_drawer<'a>(
             .align_y(Alignment::Center),
             row![
                 column![
-                    text("LIVE ACCENT COLOUR")
-                        .size(10.5)
+                    text("Accent colour")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     accent_row,
                 ]
                 .spacing(6)
                 .width(Length::FillPortion(5)),
                 column![
-                    text("UI SCALE")
-                        .size(10.5)
+                    text("Interface size")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     container(scale_rail)
                         .padding(2)
                         .style(theme::segmented_track_style(t)),
@@ -1023,10 +1023,10 @@ pub fn view_customize_drawer<'a>(
                 .spacing(6)
                 .width(Length::FillPortion(4)),
                 column![
-                    text("RIG STYLE & FPS")
-                        .size(10.5)
+                    text("Rig style and frame rate")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     row![
                         container(rig_rail)
                             .padding(2)
@@ -1045,19 +1045,19 @@ pub fn view_customize_drawer<'a>(
             toggles_row,
             row![
                 column![
-                    text("OVERVIEW TILES")
-                        .size(10.5)
+                    text("Overview tiles")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     tile_row,
                 ]
                 .spacing(5)
                 .width(Length::FillPortion(7)),
                 column![
-                    text("HEADER PINNED SENSORS")
-                        .size(10.5)
+                    text("Sidebar readouts")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     pin_row,
                 ]
                 .spacing(5)
