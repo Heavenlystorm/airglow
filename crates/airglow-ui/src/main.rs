@@ -710,7 +710,14 @@ fn main() -> iced::Result {
 
     iced::daemon(AirglowApp::boot, AirglowApp::update, AirglowApp::view)
         .executor::<CompactTokioExecutor>()
-        .default_font(theme::ui_font(DesignId::Firefly))
+        .font(include_bytes!("../assets/fonts/Geist-Light.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Geist-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Geist-Medium.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Geist-SemiBold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/Geist-Bold.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/GeistMono-Regular.ttf").as_slice())
+        .font(include_bytes!("../assets/fonts/GeistMono-Medium.ttf").as_slice())
+        .default_font(theme::ui_font(DesignId::Aurora))
         .antialiasing(true)
         .title(AirglowApp::title)
         .theme(AirglowApp::theme)
@@ -1058,10 +1065,15 @@ impl AirglowApp {
     }
 
     fn sync_backdrop(&mut self) {
-        let key = (
-            self.snapshot.config.settings.design,
-            self.snapshot.config.appearance.accent_override,
-        );
+        let design = self.snapshot.config.settings.design;
+        // Aurora's sky glows in the live accent; quantize so a crossfade rebuilds the small
+        // backdrop texture a handful of times rather than every frame.
+        let accent = if design == DesignId::Aurora {
+            self.effective_accent().map(|c| c.map(|v| (v / 12) * 12))
+        } else {
+            self.snapshot.config.appearance.accent_override
+        };
+        let key = (design, accent);
         if key != self.backdrop_key {
             self.backdrop_key = key;
             self.backdrop_art = build_backdrop_handle(key.0, key.1);
@@ -1225,7 +1237,7 @@ impl AirglowApp {
         if appr.accent_override.is_some() {
             return appr.accent_override;
         }
-        if self.snapshot.config.settings.design == DesignId::Nightlight {
+        if follows_live_accent(self.snapshot.config.settings.design) {
             return self.live_accent.current();
         }
         None
@@ -3461,7 +3473,11 @@ impl AirglowApp {
             || (self.tab == Tab::Settings
                 && self.settings_section == SettingsSection::Appearance);
         let motes_overlay: Option<Element<'_, Message>> =
-            if appr.firefly_particles && !p.is_light && design != DesignId::Contrast {
+            if appr.firefly_particles
+                && !p.is_light
+                && design != DesignId::Contrast
+                && design != DesignId::Aurora
+            {
                 Some(
                     iced::widget::canvas(BackdropMotesCanvas {
                         design,
@@ -3681,6 +3697,11 @@ impl AirglowApp {
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
     }
+}
+
+/// Designs whose accent follows the colour the rig is showing.
+pub fn follows_live_accent(design: DesignId) -> bool {
+    matches!(design, DesignId::Aurora | DesignId::Nightlight)
 }
 
 fn snapshot_design_palette_brass(snapshot: &EngineSnapshot) -> u32 {
