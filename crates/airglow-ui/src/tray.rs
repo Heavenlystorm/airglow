@@ -312,7 +312,7 @@ impl TrayController {
 
     pub fn update_status(&mut self, avg_rgb: [u8; 3], lights_on: bool, tooltip: &str) {
         let target = if lights_on { avg_rgb } else { [80, 84, 90] };
-        let key = (target[0] / 12, target[1] / 12, target[2] / 12);
+        let key = (target[0] / 16, target[1] / 16, target[2] / 16);
         if key != self.last_tint_key {
             self.last_tint_key = key;
             let rgba = brand::tray_mark_rgba(32, target);

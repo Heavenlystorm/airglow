@@ -128,6 +128,7 @@ fn harmony_palette_grid<'a>(
                     accent_override: t.accent_override,
                     anim_t: app.anim_t,
                     selected: false,
+                    animated: false,
                 }
                 .with_custom_colors(h.colors[0], h.colors[2]),
             )
@@ -436,6 +437,7 @@ pub fn view_lighting<'a>(
                 accent_override: t.accent_override,
                 anim_t: app.anim_t,
                 selected: active,
+                animated: active,
             })
             .width(Length::Fill)
             .height(Length::Fixed(effect_thumb_h));
@@ -550,6 +552,7 @@ pub fn view_lighting<'a>(
                     accent_override: t.accent_override,
                     anim_t: app.anim_t,
                     selected: active,
+                    animated: active,
                 }
                 .with_custom_colors(c1, c2),
             )
@@ -669,6 +672,7 @@ pub fn view_lighting<'a>(
                 accent_override: t.accent_override,
                 anim_t: app.anim_t,
                 selected: active,
+                animated: active,
             })
             .width(Length::Fill)
             .height(Length::Fixed(30.0));
@@ -746,6 +750,7 @@ pub fn view_lighting<'a>(
                 accent_override: t.accent_override,
                 anim_t: app.anim_t,
                 selected: false,
+                animated: app.snapshot.config.active_preset.is_none(),
             })
             .width(Length::Fill)
             .height(Length::Fixed(30.0));

@@ -215,19 +215,60 @@ fn path_matches(entry: &KnownConflict, exe_path: Option<&Path>) -> bool {
 /// is not currently lit by Airglow; pass `None` to report every running conflict (diagnostics).
 pub fn detect_conflicting_apps(lit_vendors: Option<&[&str]>) -> Vec<ConflictingApp> {
     let mut sys = System::new();
+    detect_conflicting_apps_with_system(&mut sys, lit_vendors)
+}
+
+/// Detects conflicting RGB apps using a persistent caller-owned `sysinfo::System`.
+/// Refreshes process names first and only queries full `exe()` paths for processes whose name
+/// matches a `KNOWN_CONFLICTS` entry with `path_must_have` (such as `gcc.exe`).
+pub fn detect_conflicting_apps_with_system(
+    sys: &mut System,
+    lit_vendors: Option<&[&str]>,
+) -> Vec<ConflictingApp> {
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        ProcessRefreshKind::nothing(),
     );
+    detect_conflicting_apps_from_refreshed_system(sys, lit_vendors)
+}
+
+/// Detects conflicting RGB apps from a `sysinfo::System` whose process list was just refreshed.
+/// Queries `exe()` paths only for processes matching a `KNOWN_CONFLICTS` entry with `path_must_have`.
+pub fn detect_conflicting_apps_from_refreshed_system(
+    sys: &mut System,
+    lit_vendors: Option<&[&str]>,
+) -> Vec<ConflictingApp> {
+    let need_exe_pids: Vec<sysinfo::Pid> = sys
+        .processes()
+        .iter()
+        .filter_map(|(&pid, proc_info)| {
+            let raw_name = proc_info.name().to_string_lossy();
+            KNOWN_CONFLICTS
+                .iter()
+                .any(|c| c.path_must_have.is_some() && raw_name.eq_ignore_ascii_case(c.exe))
+                .then_some(pid)
+        })
+        .collect();
+    if !need_exe_pids.is_empty() {
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&need_exe_pids),
+            false,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+        );
+    }
     let running: Vec<(String, Option<PathBuf>)> = sys
         .processes()
         .values()
-        .map(|p| {
-            (
-                p.name().to_string_lossy().to_ascii_lowercase(),
-                p.exe().map(Path::to_path_buf),
-            )
+        .filter_map(|p| {
+            let raw_name = p.name().to_string_lossy();
+            let entry = KNOWN_CONFLICTS
+                .iter()
+                .find(|c| raw_name.eq_ignore_ascii_case(c.exe))?;
+            let exe_path = entry
+                .path_must_have
+                .and_then(|_| p.exe().map(Path::to_path_buf));
+            Some((entry.exe.to_string(), exe_path))
         })
         .collect();
     detect_conflicting_apps_from_list(&running, lit_vendors)

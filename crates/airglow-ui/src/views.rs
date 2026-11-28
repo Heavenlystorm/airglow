@@ -100,7 +100,7 @@ pub fn view_conflict_banner<'a>(
     ]
     .spacing(6);
 
-    for app_c in &app.snapshot.conflicts {
+    for app_c in app.snapshot.conflicts.iter() {
         let mut r = row![
             text(format!(
                 "{} is running — can fight Airglow over {}.",
@@ -373,9 +373,11 @@ fn view_overview_masthead<'a>(
     ]
     .spacing(2);
 
-    let left_cluster: Element<'a, Message> = if t.is_firefly() {
+    let left_cluster: Element<'a, Message> = if t.is_firefly()
+        && let Some(moth) = &app.moth_art
+    {
         row![
-            image(&app.moth_art)
+            image(moth)
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fixed(56.0))
                 .height(Length::Fixed(56.0)),
@@ -1240,6 +1242,7 @@ fn render_profiles_tile<'a>(
             accent_override: t.accent_override,
             anim_t: app.anim_t,
             selected: active,
+            animated: false,
         }
         .with_custom_colors(c1, c2);
 
@@ -2707,26 +2710,31 @@ pub fn view_theater_rig<'a>(
         .map(|w| format!("{w:.0} W"))
         .unwrap_or_else(|| "— W".to_string());
 
-    let top_hud = row![
-        row![
-            image(&app.moth_art)
+    let mut theater_brand = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        theater_brand = theater_brand.push(
+            image(moth)
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fixed(34.0))
                 .height(Length::Fixed(32.0)),
-            column![
-                text("THEATER RIG")
-                    .size(10)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.brass_hi)),
-                text(active_effect_title)
-                    .size(18)
-                    .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(p.ink)),
-            ]
-            .spacing(1),
+        );
+    }
+    theater_brand = theater_brand.push(
+        column![
+            text("THEATER RIG")
+                .size(10)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.brass_hi)),
+            text(active_effect_title)
+                .size(18)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
         ]
-        .spacing(10)
-        .align_y(Alignment::Center),
+        .spacing(1),
+    );
+
+    let top_hud = row![
+        theater_brand,
         Space::new().width(Length::Fill),
         hud_pill(
             "CPU",
@@ -2937,48 +2945,65 @@ pub fn view_compact_companion<'a>(
     .style(theme::power_circle_btn(t, power_on))
     .on_press(Message::TogglePower);
 
-    let header_fg = container(
-        row![
-            image(&app.moth_art)
+    let mut compact_hdr_row = row![].spacing(7).align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        compact_hdr_row = compact_hdr_row.push(
+            image(moth)
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fixed(30.0))
                 .height(Length::Fixed(28.0)),
-            text("Airglow")
-                .size(16)
-                .font(theme::display_semibold(t.design))
-                .color(theme::rgb(p.ink)),
-            Space::new().width(Length::Fill),
-            temp_pill,
-            expand_btn,
-            power_btn,
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center),
+        );
+    }
+    let header_fg = container(
+        compact_hdr_row
+            .push(
+                text("Airglow")
+                    .size(16)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+            )
+            .push(Space::new().width(Length::Fill))
+            .push(temp_pill)
+            .push(expand_btn)
+            .push(power_btn),
     )
     .padding([6, 12])
     .width(Length::Fill)
     .height(Length::Fill);
 
     let top_header: Element<'a, Message> = if t.is_firefly() {
-        let dusk_bg = image(&app.dusk_art)
-            .content_fit(ContentFit::Cover)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
+        let mut header_layers: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+        if let Some(dusk) = &app.dusk_art {
+            header_layers.push(
+                image(dusk)
+                    .content_fit(ContentFit::Cover)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+            );
+        }
+        header_layers.push(
+            container(Space::new().width(Length::Fill).height(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::hero_scrim_style(t))
+                .into(),
+        );
+        header_layers.push(
+            iced::widget::canvas(FireflyParticlesCanvas {
+                palette: p,
+                accent_override: t.accent_override,
+                anim_t: app.anim_t,
+                enabled: appr.firefly_particles,
+                show_lantern_aura: false,
+            })
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::hero_scrim_style(t));
-        let particles = iced::widget::canvas(FireflyParticlesCanvas {
-            palette: p,
-            accent_override: t.accent_override,
-            anim_t: app.anim_t,
-            enabled: appr.firefly_particles,
-            show_lantern_aura: false,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
+            .into(),
+        );
+        header_layers.push(header_fg.into());
         container(
-            stack![dusk_bg, scrim, particles, header_fg]
+            stack(header_layers)
                 .width(Length::Fill)
                 .height(Length::Fixed(50.0)),
         )
@@ -2999,6 +3024,7 @@ pub fn view_compact_companion<'a>(
         ambient_rgb: app.snapshot.average_rgb,
         lights_on: power_on,
         anim_t: app.anim_t,
+        animated: true,
     })
     .width(Length::Fill)
     .height(Length::Fixed(2.0));

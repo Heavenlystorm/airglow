@@ -17,7 +17,8 @@ mod views_lighting;
 mod views_palette;
 mod views_system;
 
-use std::sync::Mutex;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use airglow_core::automations::{ALL_DAYS_MASK, Action, AutomationRule, Trigger};
@@ -29,6 +30,7 @@ use airglow_core::effects::{EffectId, HARMONIES, Layer, LayerKind, LayerStack, S
 use airglow_core::engine::{EngineCommand, EngineHandle, EngineSnapshot};
 use airglow_core::sensors;
 use airglow_core::updates::UpdateStatus;
+use iced::futures::SinkExt;
 use iced::widget::{
     Space, button, column, container, image, operation, row, scrollable, stack, text,
 };
@@ -37,7 +39,7 @@ use iced::{
     window,
 };
 
-use crate::canvas_ambient::{UiIcon, WindowBackdropCanvas, icon_canvas};
+use crate::canvas_ambient::{BackdropMotesCanvas, UiIcon, build_backdrop_handle, icon_canvas};
 use crate::canvas_stage::StageMessage;
 use crate::canvas_widgets::{BrandMarkCanvas, HeaderGlowCanvas};
 use crate::platform::{GlobalHotkeyAction, GlobalHotkeyManager, SingleInstanceGuard, SingleInstanceResult};
@@ -229,9 +231,19 @@ pub enum AddTileTab {
 }
 
 #[derive(Debug, Clone)]
+pub struct PollBackgroundData {
+    show_requested: bool,
+    hk_actions: Vec<GlobalHotkeyAction>,
+    tray_pending: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     Noop,
-    Tick,
+    EngineUpdated,
+    PollBackground(PollBackgroundData),
+    AnimTick,
+    HousekeepingTick,
     WindowOpened(window::Id),
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
@@ -441,12 +453,112 @@ pub enum Message {
     ExportDiagnostics,
 }
 
+struct BackgroundHandles {
+    single_instance: Mutex<Option<SingleInstanceGuard>>,
+    hotkeys: Mutex<Option<GlobalHotkeyManager>>,
+}
+
+struct EngineWatchSub(tokio::sync::watch::Receiver<EngineSnapshot>);
+
+impl Hash for EngineWatchSub {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        0u8.hash(state);
+    }
+}
+
+struct BackgroundPollSub(Arc<BackgroundHandles>);
+
+impl Hash for BackgroundPollSub {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        1u8.hash(state);
+    }
+}
+
+fn engine_watch_stream(
+    sub: &EngineWatchSub,
+) -> iced::futures::stream::BoxStream<'static, Message> {
+    let mut rx = sub.0.clone();
+    Box::pin(iced::stream::channel(4, async move |mut tx| {
+        while rx.changed().await.is_ok() {
+            if tx.send(Message::EngineUpdated).await.is_err() {
+                break;
+            }
+        }
+    }))
+}
+
+fn background_poll_stream(
+    sub: &BackgroundPollSub,
+) -> iced::futures::stream::BoxStream<'static, Message> {
+    let handles = Arc::clone(&sub.0);
+    Box::pin(iced::stream::channel(4, async move |mut tx| {
+        let mut interval = tokio::time::interval(Duration::from_millis(100));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let show_requested = handles
+                .single_instance
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|guard| guard.poll_show_requested()))
+                .unwrap_or(false);
+            let hk_actions = handles
+                .hotkeys
+                .lock()
+                .ok()
+                .map(|h| h.as_ref().map(|mgr| mgr.poll_actions()).unwrap_or_default())
+                .unwrap_or_default();
+            let tray_pending = !tray_icon::TrayIconEvent::receiver().is_empty()
+                || !muda::MenuEvent::receiver().is_empty();
+            if (show_requested || !hk_actions.is_empty() || tray_pending)
+                && tx
+                    .send(Message::PollBackground(PollBackgroundData {
+                        show_requested,
+                        hk_actions,
+                        tray_pending,
+                    }))
+                    .await
+                    .is_err()
+            {
+                break;
+            }
+        }
+    }))
+}
+
+struct CompactTokioExecutor(tokio::runtime::Runtime);
+
+impl iced::Executor for CompactTokioExecutor {
+    fn new() -> Result<Self, std::io::Error> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(4)
+            .thread_name("airglow-async")
+            .enable_all()
+            .build()?;
+        Ok(Self(rt))
+    }
+
+    #[allow(clippy::let_underscore_future)]
+    fn spawn(&self, future: impl std::future::Future<Output = ()> + Send + 'static) {
+        let _ = self.0.spawn(future);
+    }
+
+    fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = self.0.enter();
+        f()
+    }
+
+    fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        self.0.block_on(future)
+    }
+}
+
 pub struct AirglowApp {
     pub engine: EngineHandle,
     pub snapshot: EngineSnapshot,
     pub tray: Option<TrayController>,
-    single_instance: Option<SingleInstanceGuard>,
-    hotkeys: Option<GlobalHotkeyManager>,
+    bg_handles: Arc<BackgroundHandles>,
     pub main_window: Option<window::Id>,
     pub tab: Tab,
     pub pulse_span: PulseSpan,
@@ -465,12 +577,15 @@ pub struct AirglowApp {
     browsing_backup_file: bool,
     start_fullscreen: bool,
     start_maximized: bool,
+    ui_live_preview_sent: bool,
 
-    // Adaptive GPU animation clock & cached bundled Firefly artworks
+    // Adaptive GPU animation clock, cached backdrop & lazy Firefly artworks
     pub boot_instant: Instant,
     pub anim_t: f32,
-    pub moth_art: image::Handle,
-    pub dusk_art: image::Handle,
+    pub backdrop_art: image::Handle,
+    backdrop_key: (DesignId, Option<[u8; 3]>),
+    pub moth_art: Option<image::Handle>,
+    pub dusk_art: Option<image::Handle>,
     pub clock_hhmm: String,
     pub clock_date: String,
     pub focus_timer_secs: u32,
@@ -543,6 +658,14 @@ pub struct AirglowApp {
 }
 
 fn main() -> iced::Result {
+    #[cfg(windows)]
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+        unsafe {
+            std::env::set_var("WGPU_BACKEND", "dx12");
+        }
+    }
+
     let launch = parse_launch_flags();
     match SingleInstanceGuard::acquire(!launch.background) {
         SingleInstanceResult::Primary(guard) => {
@@ -556,6 +679,7 @@ fn main() -> iced::Result {
     }
 
     iced::daemon(AirglowApp::boot, AirglowApp::update, AirglowApp::view)
+        .executor::<CompactTokioExecutor>()
         .title(AirglowApp::title)
         .theme(AirglowApp::theme)
         .scale_factor(AirglowApp::scale_factor)
@@ -710,12 +834,25 @@ impl AirglowApp {
             window::Position::Default
         };
 
-        let app = Self {
+        let bg_handles = Arc::new(BackgroundHandles {
+            single_instance: Mutex::new(single_instance),
+            hotkeys: Mutex::new(hotkeys),
+        });
+        let backdrop_key = (
+            snapshot.config.settings.design,
+            snapshot.config.appearance.accent_override,
+        );
+        let backdrop_art = build_backdrop_handle(backdrop_key.0, backdrop_key.1);
+        let need_firefly =
+            backdrop_key.0 == DesignId::Firefly || launch.theater_rig || compact_window;
+        let moth_art = need_firefly.then(|| image::Handle::from_bytes(FIREFLY_MOTH_PNG));
+        let dusk_art = need_firefly.then(|| image::Handle::from_bytes(FIREFLY_DUSK_PNG));
+
+        let mut app = Self {
             engine,
             snapshot,
             tray,
-            single_instance,
-            hotkeys,
+            bg_handles,
             main_window: None,
             tab: initial_tab,
             pulse_span,
@@ -732,10 +869,13 @@ impl AirglowApp {
             browsing_backup_file: false,
             start_fullscreen: launch.fullscreen,
             start_maximized: launch.maximized || ws.maximized,
+            ui_live_preview_sent: true,
             boot_instant: Instant::now(),
             anim_t: 0.0,
-            moth_art: image::Handle::from_bytes(FIREFLY_MOTH_PNG),
-            dusk_art: image::Handle::from_bytes(FIREFLY_DUSK_PNG),
+            backdrop_art,
+            backdrop_key,
+            moth_art,
+            dusk_art,
             clock_hhmm,
             clock_date,
             focus_timer_secs: 25 * 60,
@@ -794,6 +934,7 @@ impl AirglowApp {
         };
 
         let startup_task = if launch.background && app.tray.is_some() {
+            app.sync_ui_live_preview();
             Task::none()
         } else {
             open_main_window(compact_window, initial_window_size, initial_position)
@@ -831,25 +972,118 @@ impl AirglowApp {
         ))
     }
 
-    fn subscription(&self) -> Subscription<Message> {
-        let tick_ms = if self.main_window.is_none() {
-            300
-        } else if !self.theater_rig
+    fn has_fans_tile(&self) -> bool {
+        self.snapshot
+            .config
+            .active_workspace()
+            .tiles
+            .iter()
+            .any(|t| matches!(t.kind, OverviewTileKind::Fans))
+    }
+
+    fn has_desk_display_tile(&self) -> bool {
+        self.tab == Tab::Overview
+            && !self.theater_rig
             && !self.compact_window
-            && (matches!(self.tab, Tab::Automations | Tab::Devices)
-                || (self.tab == Tab::Settings
-                    && self.settings_section != SettingsSection::Appearance))
-        {
-            200
+            && self
+                .snapshot
+                .config
+                .active_workspace()
+                .tiles
+                .iter()
+                .any(|t| matches!(t.kind, OverviewTileKind::DeskDisplay))
+    }
+
+    fn is_live_preview_active(&self) -> bool {
+        self.main_window.is_some()
+            && (self.theater_rig
+                || self.compact_window
+                || matches!(self.tab, Tab::Lighting | Tab::Studio)
+                || (self.tab == Tab::Overview
+                    && self.snapshot.config.appearance.overview_stage_animated))
+    }
+
+    fn sync_ui_live_preview(&mut self) {
+        let live = self.is_live_preview_active();
+        if live != self.ui_live_preview_sent {
+            self.ui_live_preview_sent = live;
+            self.engine.send(EngineCommand::SetUiLivePreview(live));
+        }
+    }
+
+    fn sync_backdrop(&mut self) {
+        let key = (
+            self.snapshot.config.settings.design,
+            self.snapshot.config.appearance.accent_override,
+        );
+        if key != self.backdrop_key {
+            self.backdrop_key = key;
+            self.backdrop_art = build_backdrop_handle(key.0, key.1);
+        }
+    }
+
+    fn sync_firefly_assets(&mut self) {
+        let need = self.snapshot.config.settings.design == DesignId::Firefly
+            || self.theater_rig
+            || self.compact_window;
+        if need {
+            if self.moth_art.is_none() {
+                self.moth_art = Some(image::Handle::from_bytes(FIREFLY_MOTH_PNG));
+            }
+            if self.dusk_art.is_none() {
+                self.dusk_art = Some(image::Handle::from_bytes(FIREFLY_DUSK_PNG));
+            }
         } else {
-            match self.snapshot.config.appearance.ui_fps_cap {
+            self.moth_art = None;
+            self.dusk_art = None;
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let appr = &self.snapshot.config.appearance;
+
+        let anim_ms = if self.main_window.is_none() {
+            None
+        } else if self.theater_rig
+            || self.compact_window
+            || matches!(self.tab, Tab::Lighting | Tab::Studio)
+            || (self.tab == Tab::Overview && appr.overview_stage_animated)
+        {
+            Some(match appr.ui_fps_cap {
                 15 => 66,
                 60 => 16,
                 _ => 33,
-            }
+            })
+        } else if self.tab == Tab::Overview {
+            (self.has_fans_tile() && appr.spinning_fans).then_some(200)
+        } else if self.tab == Tab::Fans {
+            appr.spinning_fans.then_some(42)
+        } else if matches!(self.tab, Tab::Automations | Tab::Devices)
+            || (self.tab == Tab::Settings && self.settings_section != SettingsSection::Appearance)
+        {
+            None
+        } else {
+            Some(33)
         };
-        Subscription::batch([
-            time::every(Duration::from_millis(tick_ms)).map(|_| Message::Tick),
+
+        let housekeeping_active = self.focus_timer_running
+            || self.toast.is_some()
+            || self.window_state_dirty_at.is_some()
+            || self.tray.is_none()
+            || (self.main_window.is_some() && self.has_desk_display_tile());
+
+        let mut subs = Vec::with_capacity(7);
+        if !anim_ms.is_some_and(|ms| ms <= 33) {
+            subs.push(Subscription::run_with(
+                EngineWatchSub(self.engine.subscribe()),
+                engine_watch_stream,
+            ));
+        }
+        subs.extend([
+            Subscription::run_with(
+                BackgroundPollSub(Arc::clone(&self.bg_handles)),
+                background_poll_stream,
+            ),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
@@ -922,7 +1156,16 @@ impl AirglowApp {
                 }
                 _ => None,
             }),
-        ])
+        ]);
+
+        if let Some(ms) = anim_ms {
+            subs.push(time::every(Duration::from_millis(ms)).map(|_| Message::AnimTick));
+        }
+        if housekeeping_active {
+            subs.push(time::every(Duration::from_secs(1)).map(|_| Message::HousekeepingTick));
+        }
+
+        Subscription::batch(subs)
     }
 
     fn current_accent_hex(&self) -> u32 {
@@ -991,7 +1234,7 @@ impl AirglowApp {
 
     fn send_appearance(&mut self, appr: airglow_core::config::AppearanceConfig) {
         let appr = appr.normalized();
-        self.snapshot.config.appearance = appr.clone();
+        Arc::make_mut(&mut self.snapshot.config).appearance = appr.clone();
         self.engine.send(EngineCommand::UpdateAppearance(appr));
     }
 
@@ -1066,15 +1309,19 @@ impl AirglowApp {
         }
         .normalized();
         if next != self.snapshot.config.window_state {
-            self.snapshot.config.window_state = next.clone();
+            Arc::make_mut(&mut self.snapshot.config).window_state = next.clone();
             self.engine.send(EngineCommand::UpdateWindowState(next));
         }
     }
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
         self.flush_window_state();
-        self.hotkeys = None;
-        self.single_instance = None;
+        if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
+            *hk = None;
+        }
+        if let Ok(mut si) = self.bg_handles.single_instance.lock() {
+            *si = None;
+        }
         self.engine.shutdown();
         iced::exit()
     }
@@ -1094,16 +1341,116 @@ impl AirglowApp {
             .unwrap_or(0);
         let pid = presets[next_idx].id.clone();
         let pname = presets[next_idx].name.clone();
-        self.snapshot.config.active_preset = Some(pid.clone());
+        Arc::make_mut(&mut self.snapshot.config).active_preset = Some(pid.clone());
         self.engine.send(EngineCommand::ApplyPreset(pid));
         self.show_toast(format!("Profile: \"{pname}\""), self.current_accent_hex());
     }
 
+    fn sync_tray_from_snapshot(&mut self) {
+        if let Some(tray) = self.tray.as_mut() {
+            let presets: Vec<(String, String)> = self
+                .snapshot
+                .config
+                .presets
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+            let tray_state = TrayMenuState {
+                lights_on: self.snapshot.effective_scene.on,
+                brightness: self.snapshot.config.scene.brightness,
+                active_preset: self.snapshot.config.active_preset.as_deref(),
+                active_effect: self.snapshot.effective_scene.effect,
+                active_curve: self.snapshot.effective_curve.as_str(),
+                overview_stage_animated: self.snapshot.config.appearance.overview_stage_animated,
+            };
+            tray.sync_state(&presets, &tray_state);
+
+            let unit = self.snapshot.config.settings.temp_unit;
+            let cpu = sensors::format_temp(self.snapshot.sensors.cpu_temp, unit);
+            let gpu = sensors::format_temp(self.snapshot.sensors.gpu_temp, unit);
+            let tip = format!(
+                "Airglow · CPU {cpu} · GPU {gpu} · Fans {}%",
+                self.snapshot.fan_duty
+            );
+            tray.update_status(
+                self.snapshot.average_rgb,
+                self.snapshot.effective_scene.on,
+                &tip,
+            );
+        }
+    }
+
+    fn apply_engine_snapshot(&mut self) {
+        let prev_design = self.snapshot.config.settings.design;
+        let prev_accent = self.snapshot.config.appearance.accent_override;
+        let prev_scale = self.applied_scale.max(0.5);
+        self.snapshot = self.engine.rx.borrow_and_update().clone();
+        let next_scale = self.effective_scale_factor();
+        if (prev_scale - next_scale).abs() > 0.001 && !self.compact_window {
+            self.applied_scale = next_scale;
+            self.window_size = Size::new(
+                self.window_size.width * prev_scale / next_scale,
+                self.window_size.height * prev_scale / next_scale,
+            );
+        }
+        if self.snapshot.config.settings.design != prev_design
+            || self.snapshot.config.appearance.accent_override != prev_accent
+        {
+            self.sync_window_titlebar();
+        }
+        self.pulse_span = PulseSpan::from_mins(self.snapshot.config.appearance.pulse_window_mins);
+        if self.sync_drafts_pending {
+            self.lhm_url_draft = self.snapshot.config.settings.lhm_url.clone();
+            self.openrgb_host_draft = self.snapshot.config.settings.openrgb_host.clone();
+            self.openrgb_port_draft = self.snapshot.config.settings.openrgb_port.to_string();
+            self.tariff_draft =
+                format!("{:.4}", self.snapshot.config.settings.energy_price_eur_kwh);
+            self.sync_drafts_pending = false;
+        }
+        if let Some(sel) = self.selected_layer
+            && !self
+                .snapshot
+                .config
+                .scene
+                .studio_stack
+                .layers
+                .iter()
+                .any(|l| l.id == sel)
+        {
+            self.selected_layer = self
+                .snapshot
+                .config
+                .scene
+                .studio_stack
+                .layers
+                .first()
+                .map(|l| l.id);
+        }
+        self.sync_tray_from_snapshot();
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.update_inner(message);
+        self.sync_ui_live_preview();
+        self.sync_backdrop();
+        self.sync_firefly_assets();
+        task
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
-            Message::Tick => {
+            Message::AnimTick => {
                 self.anim_t = self.boot_instant.elapsed().as_secs_f32();
+                if self.engine.rx.has_changed().unwrap_or(false) {
+                    self.apply_engine_snapshot();
+                }
+                if !self.titlebar_applied && self.main_window.is_some() {
+                    self.sync_window_titlebar();
+                }
+                Task::none()
+            }
+            Message::HousekeepingTick => {
                 if self.focus_timer_last_tick.elapsed() >= Duration::from_secs(1) {
                     let secs_elapsed = self.focus_timer_last_tick.elapsed().as_secs() as u32;
                     self.focus_timer_last_tick = Instant::now();
@@ -1125,76 +1472,39 @@ impl AirglowApp {
                 {
                     self.toast = None;
                 }
-                if !self.titlebar_applied && self.main_window.is_some() {
-                    self.sync_window_titlebar();
-                }
-                if self.engine.rx.has_changed().unwrap_or(false) {
-                    let prev_design = self.snapshot.config.settings.design;
-                    let prev_accent = self.snapshot.config.appearance.accent_override;
-                    let prev_scale = self.applied_scale.max(0.5);
-                    self.snapshot = self.engine.rx.borrow_and_update().clone();
-                    let next_scale = self.effective_scale_factor();
-                    if (prev_scale - next_scale).abs() > 0.001 && !self.compact_window {
-                        self.applied_scale = next_scale;
-                        self.window_size = Size::new(
-                            self.window_size.width * prev_scale / next_scale,
-                            self.window_size.height * prev_scale / next_scale,
-                        );
-                    }
-                    if self.snapshot.config.settings.design != prev_design
-                        || self.snapshot.config.appearance.accent_override != prev_accent
-                    {
-                        self.sync_window_titlebar();
-                    }
-                    self.pulse_span =
-                        PulseSpan::from_mins(self.snapshot.config.appearance.pulse_window_mins);
-                    if self.sync_drafts_pending {
-                        self.lhm_url_draft = self.snapshot.config.settings.lhm_url.clone();
-                        self.openrgb_host_draft = self.snapshot.config.settings.openrgb_host.clone();
-                        self.openrgb_port_draft =
-                            self.snapshot.config.settings.openrgb_port.to_string();
-                        self.tariff_draft =
-                            format!("{:.4}", self.snapshot.config.settings.energy_price_eur_kwh);
-                        self.sync_drafts_pending = false;
-                    }
-                    if let Some(sel) = self.selected_layer
-                        && !self
-                            .snapshot
-                            .config
-                            .scene
-                            .studio_stack
-                            .layers
-                            .iter()
-                            .any(|l| l.id == sel)
-                    {
-                        self.selected_layer = self
-                            .snapshot
-                            .config
-                            .scene
-                            .studio_stack
-                            .layers
-                            .first()
-                            .map(|l| l.id);
-                    }
-                }
                 if self
-                    .single_instance
-                    .as_ref()
-                    .is_some_and(|g| g.poll_show_requested())
+                    .window_state_dirty_at
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
                 {
+                    self.flush_window_state();
+                }
+                if self.tray.is_none()
+                    && self
+                        .tray_retry_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+                {
+                    self.ensure_tray();
+                }
+                Task::none()
+            }
+            Message::EngineUpdated => {
+                let (hhmm, date) = local_clock_strings();
+                self.clock_hhmm = hhmm;
+                self.clock_date = date;
+                if self.engine.rx.has_changed().unwrap_or(false) {
+                    self.apply_engine_snapshot();
+                }
+                Task::none()
+            }
+            Message::PollBackground(bg) => {
+                if bg.show_requested {
                     return self.open_or_restore_main_window();
                 }
-
-                let hk_actions = self
-                    .hotkeys
-                    .as_ref()
-                    .map(|h| h.poll_actions())
-                    .unwrap_or_default();
-                for act in hk_actions {
+                for act in bg.hk_actions {
                     match act {
                         GlobalHotkeyAction::ToggleLights => {
                             let next = !self.snapshot.config.scene.on;
-                            self.snapshot.config.scene.on = next;
+                            Arc::make_mut(&mut self.snapshot.config).scene.on = next;
                             self.engine.send(EngineCommand::SetPower(next));
                         }
                         GlobalHotkeyAction::CycleProfile => {
@@ -1205,56 +1515,11 @@ impl AirglowApp {
                         }
                     }
                 }
-
-                if self
-                    .window_state_dirty_at
-                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(800))
-                {
-                    self.flush_window_state();
-                }
-
-                if self.tray.is_none()
-                    && self
-                        .tray_retry_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
-                {
-                    self.ensure_tray();
-                }
-                let tray_actions = if let Some(tray) = self.tray.as_mut() {
-                    let presets: Vec<(String, String)> = self
-                        .snapshot
-                        .config
-                        .presets
-                        .iter()
-                        .map(|p| (p.id.clone(), p.name.clone()))
-                        .collect();
-                    let tray_state = TrayMenuState {
-                        lights_on: self.snapshot.effective_scene.on,
-                        brightness: self.snapshot.config.scene.brightness,
-                        active_preset: self.snapshot.config.active_preset.as_deref(),
-                        active_effect: self.snapshot.effective_scene.effect,
-                        active_curve: self.snapshot.effective_curve.as_str(),
-                        overview_stage_animated: self
-                            .snapshot
-                            .config
-                            .appearance
-                            .overview_stage_animated,
-                    };
-                    tray.sync_state(&presets, &tray_state);
-
-                    let unit = self.snapshot.config.settings.temp_unit;
-                    let cpu = sensors::format_temp(self.snapshot.sensors.cpu_temp, unit);
-                    let gpu = sensors::format_temp(self.snapshot.sensors.gpu_temp, unit);
-                    let tip = format!(
-                        "Airglow · CPU {cpu} · GPU {gpu} · Fans {}%",
-                        self.snapshot.fan_duty
-                    );
-                    tray.update_status(
-                        self.snapshot.average_rgb,
-                        self.snapshot.effective_scene.on,
-                        &tip,
-                    );
-                    tray.poll_actions()
+                let tray_actions = if bg.tray_pending {
+                    self.tray
+                        .as_ref()
+                        .map(|tray| tray.poll_actions())
+                        .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -1294,7 +1559,7 @@ impl AirglowApp {
                         }
                         TrayAction::ToggleLights => {
                             let next = !self.snapshot.config.scene.on;
-                            self.snapshot.config.scene.on = next;
+                            Arc::make_mut(&mut self.snapshot.config).scene.on = next;
                             self.engine.send(EngineCommand::SetPower(next));
                         }
                         TrayAction::ToggleOverviewStageAnimation => {
@@ -1447,7 +1712,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::SetFullscreenFillWidth(fill) => {
-                self.snapshot.config.fullscreen_fill_width = fill;
+                Arc::make_mut(&mut self.snapshot.config).fullscreen_fill_width = fill;
                 self.engine.send(EngineCommand::SetFullscreenFillWidth(fill));
                 self.show_toast(
                     if fill {
@@ -1462,7 +1727,9 @@ impl AirglowApp {
             Message::SetUiScalePct(pct) => {
                 let prev_scale = self.applied_scale.max(0.5);
                 let normalized_pct = if pct == 0 { 0 } else { pct.clamp(85, 150) };
-                self.snapshot.config.appearance.ui_scale_pct = normalized_pct;
+                Arc::make_mut(&mut self.snapshot.config)
+                    .appearance
+                    .ui_scale_pct = normalized_pct;
                 self.engine.send(EngineCommand::SetUiScalePct(normalized_pct));
                 if normalized_pct == 0 {
                     self.auto_scale = resolve_auto_scale_with_hysteresis(
@@ -1551,46 +1818,51 @@ impl AirglowApp {
             }
             Message::AddOverviewTile(kind) => {
                 let label = kind.label().to_string();
-                self.snapshot.config.add_overview_tile(kind.clone());
+                Arc::make_mut(&mut self.snapshot.config).add_overview_tile(kind.clone());
                 self.engine.send(EngineCommand::AddOverviewTile(kind));
                 self.show_toast(format!("Pinned \"{label}\" tile"), self.current_accent_hex());
                 Task::none()
             }
             Message::RemoveOverviewTile(id) => {
-                self.snapshot.config.remove_overview_tile(&id);
+                Arc::make_mut(&mut self.snapshot.config).remove_overview_tile(&id);
                 self.engine.send(EngineCommand::RemoveOverviewTile(id));
                 self.show_toast("Removed tile from workspace", self.current_accent_hex());
                 Task::none()
             }
             Message::MoveOverviewTile(id, delta) => {
-                self.snapshot.config.move_overview_tile(&id, delta);
+                Arc::make_mut(&mut self.snapshot.config).move_overview_tile(&id, delta);
                 self.engine
                     .send(EngineCommand::MoveOverviewTile { id, delta });
                 Task::none()
             }
             Message::ReorderOverviewTile(id, to_index) => {
-                if self.snapshot.config.reorder_overview_tile_to(&id, to_index) {
+                if Arc::make_mut(&mut self.snapshot.config).reorder_overview_tile_to(&id, to_index)
+                {
                     self.engine
                         .send(EngineCommand::ReorderOverviewTile { id, to_index });
                 }
                 Task::none()
             }
             Message::ResizeOverviewTile(id, span, rows) => {
-                if self.snapshot.config.resize_overview_tile(&id, span, rows) {
+                if Arc::make_mut(&mut self.snapshot.config).resize_overview_tile(&id, span, rows) {
                     self.engine
                         .send(EngineCommand::ResizeOverviewTile { id, span, rows });
                 }
                 Task::none()
             }
             Message::CycleOverviewTileSpan(id) => {
-                if let Some(span) = self.snapshot.config.cycle_overview_tile_span(&id) {
+                if let Some(span) =
+                    Arc::make_mut(&mut self.snapshot.config).cycle_overview_tile_span(&id)
+                {
                     self.show_toast(format!("Tile width: {span}×"), self.current_accent_hex());
                 }
                 self.engine.send(EngineCommand::CycleOverviewTileSpan(id));
                 Task::none()
             }
             Message::ToggleOverviewTileTall(id) => {
-                if let Some(tall) = self.snapshot.config.toggle_overview_tile_tall(&id) {
+                if let Some(tall) =
+                    Arc::make_mut(&mut self.snapshot.config).toggle_overview_tile_tall(&id)
+                {
                     self.show_toast(
                         if tall {
                             "Tile height: Tall"
@@ -1604,7 +1876,9 @@ impl AirglowApp {
                 Task::none()
             }
             Message::CycleOverviewTileStyle(id) => {
-                if let Some(style) = self.snapshot.config.cycle_overview_tile_style(&id) {
+                if let Some(style) =
+                    Arc::make_mut(&mut self.snapshot.config).cycle_overview_tile_style(&id)
+                {
                     self.show_toast(
                         format!("Tile style: {}", style.label()),
                         self.current_accent_hex(),
@@ -1614,7 +1888,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ResetActiveWorkspace => {
-                self.snapshot.config.reset_active_workspace();
+                Arc::make_mut(&mut self.snapshot.config).reset_active_workspace();
                 self.engine.send(EngineCommand::ResetActiveWorkspace);
                 self.show_toast("Workspace layout reset to default", self.current_accent_hex());
                 Task::none()
@@ -1628,7 +1902,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::SwitchWorkspace(id) => {
-                self.snapshot.config.switch_workspace(&id);
+                Arc::make_mut(&mut self.snapshot.config).switch_workspace(&id);
                 self.workspace_rename_open = false;
                 self.engine.send(EngineCommand::SwitchWorkspace(id));
                 Task::none()
@@ -1666,8 +1940,7 @@ impl AirglowApp {
                     raw.to_string()
                 };
                 let tpl = self.workspace_template_draft.clone();
-                self.snapshot
-                    .config
+                Arc::make_mut(&mut self.snapshot.config)
                     .create_workspace(&name, tpl.as_deref());
                 self.engine.send(EngineCommand::CreateWorkspace {
                     name: name.clone(),
@@ -1695,7 +1968,7 @@ impl AirglowApp {
                 let name = self.workspace_rename_draft.trim().to_string();
                 let id = self.snapshot.config.active_workspace_id.clone();
                 if !name.is_empty() {
-                    self.snapshot.config.rename_workspace(&id, &name);
+                    Arc::make_mut(&mut self.snapshot.config).rename_workspace(&id, &name);
                     self.engine
                         .send(EngineCommand::RenameWorkspace { id, name: name.clone() });
                     self.show_toast(format!("Renamed workspace to \"{name}\""), self.current_accent_hex());
@@ -1705,7 +1978,7 @@ impl AirglowApp {
             }
             Message::DeleteWorkspace(id) => {
                 if self.snapshot.config.overview_workspaces.len() > 1 {
-                    self.snapshot.config.delete_workspace(&id);
+                    Arc::make_mut(&mut self.snapshot.config).delete_workspace(&id);
                     self.engine.send(EngineCommand::DeleteWorkspace(id));
                     self.show_toast("Workspace deleted", self.current_accent_hex());
                 }
@@ -2094,9 +2367,10 @@ impl AirglowApp {
                     .find(|l| l.id == id)
                     .cloned()
                 {
-                    self.snapshot.config.settings.design = look.design;
-                    self.snapshot.config.appearance.accent_override = look.accent_override;
-                    self.snapshot.config.appearance.rig_style = look.rig_style;
+                    let cfg = Arc::make_mut(&mut self.snapshot.config);
+                    cfg.settings.design = look.design;
+                    cfg.appearance.accent_override = look.accent_override;
+                    cfg.appearance.rig_style = look.rig_style;
                     self.sync_window_titlebar();
                     let accent = look
                         .accent_override
@@ -2516,7 +2790,9 @@ impl AirglowApp {
             }
             Message::SetFanHysteresis(val) => {
                 let clamped = val.clamp(0.0, 8.0);
-                self.snapshot.config.settings.fan_hysteresis_c = clamped;
+                Arc::make_mut(&mut self.snapshot.config)
+                    .settings
+                    .fan_hysteresis_c = clamped;
                 self.engine.send(EngineCommand::SetFanHysteresis(clamped));
                 Task::none()
             }
@@ -2808,7 +3084,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::SetUpdateChannel(ch) => {
-                self.snapshot.config.update_channel = ch;
+                Arc::make_mut(&mut self.snapshot.config).update_channel = ch;
                 self.engine.send(EngineCommand::SetUpdateChannel(ch));
                 self.show_toast(
                     format!("Update channel: {}", ch.label()),
@@ -2817,7 +3093,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ToggleAutoCheckUpdates(enabled) => {
-                self.snapshot.config.auto_check_updates = enabled;
+                Arc::make_mut(&mut self.snapshot.config).auto_check_updates = enabled;
                 self.engine.send(EngineCommand::SetAutoCheckUpdates(enabled));
                 Task::none()
             }
@@ -2877,7 +3153,9 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ToggleMinimizeToTray(enabled) => {
-                self.snapshot.config.settings.minimize_to_tray_on_close = enabled;
+                Arc::make_mut(&mut self.snapshot.config)
+                    .settings
+                    .minimize_to_tray_on_close = enabled;
                 self.engine
                     .send(EngineCommand::UpdateSettings(self.snapshot.config.settings.clone()));
                 self.show_toast(
@@ -2891,14 +3169,18 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ToggleGlobalHotkeys(enabled) => {
-                self.snapshot.config.settings.global_hotkeys_enabled = enabled;
+                Arc::make_mut(&mut self.snapshot.config)
+                    .settings
+                    .global_hotkeys_enabled = enabled;
                 self.engine
                     .send(EngineCommand::UpdateSettings(self.snapshot.config.settings.clone()));
-                self.hotkeys = if enabled {
-                    Some(GlobalHotkeyManager::start())
-                } else {
-                    None
-                };
+                if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
+                    *hk = if enabled {
+                        Some(GlobalHotkeyManager::start())
+                    } else {
+                        None
+                    };
+                }
                 self.show_toast(
                     if enabled {
                         "Global hotkeys enabled (Ctrl+Alt+Shift+L / P / A)"
@@ -2915,7 +3197,7 @@ impl AirglowApp {
                 } else {
                     FanChannelMode::Auto
                 };
-                for ch in &self.snapshot.lhm_channels {
+                for ch in self.snapshot.lhm_channels.iter() {
                     self.engine.send(EngineCommand::SetFanChannelMode {
                         channel_id: ch.id.clone(),
                         mode,
@@ -2932,7 +3214,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::SetDesign(design) => {
-                self.snapshot.config.settings.design = design;
+                Arc::make_mut(&mut self.snapshot.config).settings.design = design;
                 self.sync_window_titlebar();
                 self.engine.send(EngineCommand::SetDesign(design));
                 self.show_toast(
@@ -3032,18 +3314,40 @@ impl AirglowApp {
         let p = t.p;
         let font = theme::ui_font(design);
 
-        let backdrop = iced::widget::canvas(WindowBackdropCanvas {
-            design,
-            accent_override: appr.accent_override,
-            phase: self.anim_t,
-            animate_motes: appr.firefly_particles,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let backdrop: Element<'_, Message> = image(&self.backdrop_art)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(iced::ContentFit::Fill)
+            .into();
+        let motes_animated = self.is_live_preview_active()
+            || (self.tab == Tab::Fans && appr.spinning_fans)
+            || (self.tab == Tab::Settings
+                && self.settings_section == SettingsSection::Appearance);
+        let motes_overlay: Option<Element<'_, Message>> =
+            if appr.firefly_particles && !p.is_light && design != DesignId::Contrast {
+                Some(
+                    iced::widget::canvas(BackdropMotesCanvas {
+                        design,
+                        accent_override: appr.accent_override,
+                        phase: self.anim_t,
+                        show_grid: design != DesignId::Firefly,
+                        animated: motes_animated,
+                    })
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into(),
+                )
+            } else {
+                None
+            };
 
         if self.compact_window {
             let mini = views::view_compact_companion(self, t, font);
-            let mut layers: Vec<Element<'_, Message>> = vec![backdrop.into(), mini];
+            let mut layers: Vec<Element<'_, Message>> = vec![backdrop];
+            if let Some(motes) = motes_overlay {
+                layers.push(motes);
+            }
+            layers.push(mini);
             if let Some((msg, accent, _)) = &self.toast {
                 layers.push(views_palette::view_toast_overlay(msg, *accent, t, font));
             }
@@ -3058,7 +3362,11 @@ impl AirglowApp {
 
         if self.theater_rig {
             let theater = views::view_theater_rig(self, t, font);
-            let mut layers: Vec<Element<'_, Message>> = vec![backdrop.into(), theater];
+            let mut layers: Vec<Element<'_, Message>> = vec![backdrop];
+            if let Some(motes) = motes_overlay {
+                layers.push(motes);
+            }
+            layers.push(theater);
             if let Some((msg, accent, _)) = &self.toast {
                 layers.push(views_palette::view_toast_overlay(msg, *accent, t, font));
             }
@@ -3192,7 +3500,11 @@ impl AirglowApp {
         .style(theme::window_ground_style(t))
         .into();
 
-        let mut layers: Vec<Element<'_, Message>> = vec![backdrop.into(), base];
+        let mut layers: Vec<Element<'_, Message>> = vec![backdrop];
+        if let Some(motes) = motes_overlay {
+            layers.push(motes);
+        }
+        layers.push(base);
 
         if let Some((msg, accent, _)) = &self.toast {
             layers.push(views_palette::view_toast_overlay(msg, *accent, t, font));
@@ -3519,6 +3831,7 @@ impl AirglowApp {
             ambient_rgb: self.snapshot.average_rgb,
             lights_on: power_on,
             anim_t: self.anim_t,
+            animated: self.is_live_preview_active(),
         })
         .width(Length::Fill)
         .height(Length::Fixed(1.0));

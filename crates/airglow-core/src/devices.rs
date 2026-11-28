@@ -105,7 +105,7 @@ pub fn aura_direct_packets(channel: u8, colors: &[[u8; 3]], order: ColorOrder) -
     packets
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredDevice {
     pub id: String,
     pub name: String,

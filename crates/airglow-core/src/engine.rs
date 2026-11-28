@@ -58,8 +58,8 @@ pub struct ZoneFrame {
     pub zone_name: String,
     pub enabled: bool,
     pub layout: ZoneLayout,
-    pub canvas_pos: Vec<[f32; 2]>,
-    pub fan_rings: Vec<([f32; 2], f32)>,
+    pub canvas_pos: Arc<Vec<[f32; 2]>>,
+    pub fan_rings: Arc<Vec<([f32; 2], f32)>>,
     pub colors: Vec<[u8; 3]>,
 }
 
@@ -84,7 +84,7 @@ pub struct LhmChannelStatus {
 
 #[derive(Debug, Clone)]
 pub struct EngineSnapshot {
-    pub config: AppConfig,
+    pub config: Arc<AppConfig>,
     pub effective_scene: SceneConfig,
     pub effective_curve: String,
     pub trial: Option<TrialInfo>,
@@ -93,21 +93,21 @@ pub struct EngineSnapshot {
     pub frames: Vec<ZoneFrame>,
     pub studio_preview_frames: Vec<ZoneFrame>,
     pub average_rgb: [u8; 3],
-    pub sensors: SensorSnapshot,
-    pub cpu_temp_history: Vec<f32>,
-    pub gpu_temp_history: Vec<f32>,
-    pub ssd_temp_history: Vec<f32>,
-    pub net_down_history: Vec<f32>,
-    pub cpu_power_history: Vec<f32>,
-    pub gpu_power_history: Vec<f32>,
-    pub cost_history: Vec<f32>,
+    pub sensors: Arc<SensorSnapshot>,
+    pub cpu_temp_history: Arc<Vec<f32>>,
+    pub gpu_temp_history: Arc<Vec<f32>>,
+    pub ssd_temp_history: Arc<Vec<f32>>,
+    pub net_down_history: Arc<Vec<f32>>,
+    pub cpu_power_history: Arc<Vec<f32>>,
+    pub gpu_power_history: Arc<Vec<f32>>,
+    pub cost_history: Arc<Vec<f32>>,
     pub fan_temp: Option<f32>,
     pub fan_target: f32,
     pub fan_duty: u8,
     pub fan_rpms: Vec<(String, u16)>,
-    pub lhm_channels: Vec<LhmChannelStatus>,
+    pub lhm_channels: Arc<Vec<LhmChannelStatus>>,
     pub lhm_auth_configured: bool,
-    pub conflicts: Vec<ConflictingApp>,
+    pub conflicts: Arc<Vec<ConflictingApp>>,
     pub idle_secs: u64,
     pub workstation_locked: bool,
     pub studio_test_beat: bool,
@@ -120,14 +120,14 @@ pub struct EngineSnapshot {
     pub gpu_temp_peak: f32,
     pub power_peak_w: f32,
     pub sleep_timer_remaining_s: Option<u32>,
-    pub activity_log: Vec<ActivityEvent>,
+    pub activity_log: Arc<Vec<ActivityEvent>>,
     pub cooling_recording: bool,
     pub cooling_sample_count: usize,
     pub cooling_session_count: usize,
-    pub cooling_sessions: Vec<CoolingSessionSummary>,
+    pub cooling_sessions: Arc<Vec<CoolingSessionSummary>>,
     pub last_notice: Option<String>,
     pub update_status: UpdateStatus,
-    pub hid_devices: Vec<DiscoveredDevice>,
+    pub hid_devices: Arc<Vec<DiscoveredDevice>>,
     pub openrgb: OpenRgbStatus,
     pub fps: f32,
     pub tick_count: u64,
@@ -160,6 +160,7 @@ pub enum EngineCommand {
     SetStudioPaused(bool),
     SetStudioSpeedMult(f32),
     SetStudioPreviewActive(bool),
+    SetUiLivePreview(bool),
     ApplyPreset(String),
     TryPreset(String),
     KeepTrial,
@@ -362,9 +363,38 @@ impl SleepTimer {
     }
 }
 
-fn push_activity(log: &mut VecDeque<ActivityEvent>, kind: &str, text: impl Into<String>) {
-    let (h, m, _) = automations::local_time_hm_wday();
-    push_activity_at(log, format!("{h:02}:{m:02}"), kind, text);
+struct TrackedActivityLog {
+    buf: VecDeque<ActivityEvent>,
+    arc: Arc<Vec<ActivityEvent>>,
+    dirty: bool,
+}
+
+impl TrackedActivityLog {
+    fn new() -> Self {
+        Self {
+            buf: VecDeque::with_capacity(ACTIVITY_LOG_LEN),
+            arc: Arc::new(Vec::new()),
+            dirty: false,
+        }
+    }
+
+    fn push(&mut self, kind: &str, text: impl Into<String>) {
+        let (h, m, _) = automations::local_time_hm_wday();
+        push_activity_at(&mut self.buf, format!("{h:02}:{m:02}"), kind, text);
+        self.dirty = true;
+    }
+
+    fn snapshot_arc(&mut self) -> &Arc<Vec<ActivityEvent>> {
+        if self.dirty {
+            self.arc = Arc::new(self.buf.iter().cloned().collect());
+            self.dirty = false;
+        }
+        &self.arc
+    }
+}
+
+fn push_activity(log: &mut TrackedActivityLog, kind: &str, text: impl Into<String>) {
+    log.push(kind, text);
 }
 
 fn push_activity_at(
@@ -393,8 +423,8 @@ fn frames_colors_equal(prev: &[Vec<[u8; 3]>], frames: &[ZoneFrame]) -> bool {
 
 struct SensorWorkerReport {
     sensors: SensorSnapshot,
-    exes: HashSet<String>,
-    conflicts: Vec<ConflictingApp>,
+    exes: Option<HashSet<String>>,
+    conflicts: Option<Vec<ConflictingApp>>,
     lhm_errors: HashMap<String, String>,
 }
 
@@ -404,6 +434,7 @@ struct WorkerSharedConfig {
     demo_mode: bool,
     lhm_auth: Option<String>,
     lhm_targets: BTreeMap<String, u8>,
+    watch_app_running: bool,
 }
 
 struct HwDesiredState {
@@ -456,6 +487,10 @@ impl EngineHandle {
         }
     }
 
+    pub fn subscribe(&self) -> watch::Receiver<EngineSnapshot> {
+        self.rx.clone()
+    }
+
     pub fn send(&self, cmd: EngineCommand) {
         let _ = self.tx.send(cmd);
     }
@@ -479,16 +514,17 @@ fn build_initial_snapshot(
     lhm_auth_configured: bool,
     last_notice: Option<String>,
 ) -> EngineSnapshot {
+    let empty_sensors = SensorSnapshot::default();
     let frames = render_all_frames(
         &config.zones,
         &config.scene,
         0.0,
-        &SensorSnapshot::default(),
+        &empty_sensors,
         &InputContext::empty(),
         None,
     );
     EngineSnapshot {
-        config: config.clone(),
+        config: Arc::new(config.clone()),
         effective_scene: config.scene.clone(),
         effective_curve: config.active_curve.clone(),
         trial: None,
@@ -500,21 +536,21 @@ fn build_initial_snapshot(
         average_rgb: avg_rgb(&frames),
         frames,
         studio_preview_frames: Vec::new(),
-        sensors: SensorSnapshot::default(),
-        cpu_temp_history: Vec::new(),
-        gpu_temp_history: Vec::new(),
-        ssd_temp_history: Vec::new(),
-        net_down_history: Vec::new(),
-        cpu_power_history: Vec::new(),
-        gpu_power_history: Vec::new(),
-        cost_history: Vec::new(),
+        sensors: Arc::new(empty_sensors),
+        cpu_temp_history: Arc::new(Vec::new()),
+        gpu_temp_history: Arc::new(Vec::new()),
+        ssd_temp_history: Arc::new(Vec::new()),
+        net_down_history: Arc::new(Vec::new()),
+        cpu_power_history: Arc::new(Vec::new()),
+        gpu_power_history: Arc::new(Vec::new()),
+        cost_history: Arc::new(Vec::new()),
         fan_temp: None,
         fan_target: config.settings.fan_failsafe_duty as f32,
         fan_duty: config.settings.fan_failsafe_duty,
         fan_rpms: Vec::new(),
-        lhm_channels: Vec::new(),
+        lhm_channels: Arc::new(Vec::new()),
         lhm_auth_configured,
-        conflicts: Vec::new(),
+        conflicts: Arc::new(Vec::new()),
         idle_secs: 0,
         workstation_locked: false,
         studio_test_beat: false,
@@ -527,14 +563,14 @@ fn build_initial_snapshot(
         gpu_temp_peak: 0.0,
         power_peak_w: 0.0,
         sleep_timer_remaining_s: None,
-        activity_log: Vec::new(),
+        activity_log: Arc::new(Vec::new()),
         cooling_recording: false,
         cooling_sample_count: 0,
         cooling_session_count: 0,
-        cooling_sessions: Vec::new(),
+        cooling_sessions: Arc::new(Vec::new()),
         last_notice,
         update_status: UpdateStatus::Idle,
-        hid_devices: Vec::new(),
+        hid_devices: Arc::new(Vec::new()),
         openrgb: OpenRgbStatus {
             connected: false,
             controller_count: 0,
@@ -656,8 +692,8 @@ fn render_all_frames_cached(
                 zone_name: geom.zone_name.clone(),
                 enabled: z.enabled,
                 layout: z.layout.clone(),
-                canvas_pos: geom.canvas_pos.clone(),
-                fan_rings: geom.fan_rings.clone(),
+                canvas_pos: Arc::clone(&geom.canvas_pos),
+                fan_rings: Arc::clone(&geom.fan_rings),
                 colors,
             }
         })
@@ -699,8 +735,8 @@ pub fn render_studio_preview_frames(
                 zone_name: geom.zone_name.clone(),
                 enabled: z.enabled,
                 layout: z.layout.clone(),
-                canvas_pos: geom.canvas_pos.clone(),
-                fan_rings: geom.fan_rings.clone(),
+                canvas_pos: Arc::clone(&geom.canvas_pos),
+                fan_rings: Arc::clone(&geom.fan_rings),
                 colors,
             }
         })
@@ -874,6 +910,76 @@ fn spawn_update_download(
         });
 }
 
+fn has_active_app_running_rule(config: &AppConfig) -> bool {
+    !config.automations_paused
+        && config
+            .automations
+            .iter()
+            .any(|r| r.enabled && matches!(r.trigger, automations::Trigger::AppRunning { .. }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn non_frame_state_changed(
+    prev: &EngineSnapshot,
+    config: &Arc<AppConfig>,
+    effective_scene: &SceneConfig,
+    effective_curve: &str,
+    trial: &Option<TrialState>,
+    auto_status: &AutomationStatus,
+    identify_zone: &Option<String>,
+    sensors: &Arc<SensorSnapshot>,
+    fan_duty: u8,
+    fan_rpms: &[(String, u16)],
+    lhm_channels: &Arc<Vec<LhmChannelStatus>>,
+    lhm_auth_configured: bool,
+    conflicts: &Arc<Vec<ConflictingApp>>,
+    workstation_locked: bool,
+    studio_test_beat: bool,
+    studio_paused: bool,
+    studio_speed_mult: f32,
+    sleep_timer_remaining_s: Option<u32>,
+    activity_log: &Arc<Vec<ActivityEvent>>,
+    cooling_recording: bool,
+    cooling_sample_count: usize,
+    cooling_session_count: usize,
+    cooling_sessions: &Arc<Vec<CoolingSessionSummary>>,
+    last_notice: &Option<String>,
+    update_status: &UpdateStatus,
+    hid_devices: &Arc<Vec<DiscoveredDevice>>,
+    openrgb: &OpenRgbStatus,
+) -> bool {
+    (!Arc::ptr_eq(config, &prev.config) && **config != *prev.config)
+        || !Arc::ptr_eq(sensors, &prev.sensors)
+        || *effective_scene != prev.effective_scene
+        || effective_curve != prev.effective_curve
+        || !match (trial, &prev.trial) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.info == *b,
+            _ => false,
+        }
+        || *auto_status != prev.automation_status
+        || *identify_zone != prev.identify_zone
+        || fan_duty != prev.fan_duty
+        || fan_rpms != prev.fan_rpms.as_slice()
+        || !Arc::ptr_eq(lhm_channels, &prev.lhm_channels)
+        || lhm_auth_configured != prev.lhm_auth_configured
+        || !Arc::ptr_eq(conflicts, &prev.conflicts)
+        || workstation_locked != prev.workstation_locked
+        || studio_test_beat != prev.studio_test_beat
+        || studio_paused != prev.studio_paused
+        || (studio_speed_mult - prev.studio_speed_mult).abs() > f32::EPSILON
+        || sleep_timer_remaining_s != prev.sleep_timer_remaining_s
+        || !Arc::ptr_eq(activity_log, &prev.activity_log)
+        || cooling_recording != prev.cooling_recording
+        || cooling_sample_count != prev.cooling_sample_count
+        || cooling_session_count != prev.cooling_session_count
+        || !Arc::ptr_eq(cooling_sessions, &prev.cooling_sessions)
+        || *last_notice != prev.last_notice
+        || *update_status != prev.update_status
+        || !Arc::ptr_eq(hid_devices, &prev.hid_devices)
+        || *openrgb != prev.openrgb
+}
+
 fn apply_set_ui_scale_pct(
     config: &mut AppConfig,
     pct: u16,
@@ -893,7 +999,7 @@ fn apply_set_ui_scale_pct(
         *dirty_save = true;
     }
     watch_tx.send_modify(|snap| {
-        snap.config.appearance = config.appearance.clone();
+        Arc::make_mut(&mut snap.config).appearance = config.appearance.clone();
     });
 }
 
@@ -907,11 +1013,13 @@ fn run_engine(
 ) {
     let started = Instant::now();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let mut watch_app_running = has_active_app_running_rule(&config);
     let shared_cfg = Arc::new(Mutex::new(WorkerSharedConfig {
         lhm_url: config.settings.lhm_url.clone(),
         demo_mode: config.settings.demo_mode,
         lhm_auth: lhm_auth.clone(),
         lhm_targets: BTreeMap::new(),
+        watch_app_running,
     }));
     let (sensor_tx, sensor_rx) = mpsc::channel::<SensorWorkerReport>();
 
@@ -934,6 +1042,7 @@ fn run_engine(
                         demo_mode: true,
                         lhm_auth: None,
                         lhm_targets: BTreeMap::new(),
+                        watch_app_running: false,
                     });
                 let elapsed = started.elapsed().as_secs_f32();
                 let snap = poller.poll(
@@ -952,14 +1061,9 @@ fn run_engine(
                     lhm_ctrl.resend_all();
                 }
 
-                let exes = poller.running_exe_names();
-                let conflicts = if polls % 3 == 0 {
-                    system::detect_conflicting_apps(None)
-                } else {
-                    let list: Vec<(String, Option<std::path::PathBuf>)> =
-                        exes.iter().map(|e| (e.clone(), None)).collect();
-                    system::detect_conflicting_apps_from_list(&list, None)
-                };
+                let check_conflicts = polls.is_multiple_of(3);
+                let (exes, conflicts) =
+                    poller.poll_processes(cfg_snap.watch_app_running, check_conflicts);
 
                 let report = SensorWorkerReport {
                     sensors: snap,
@@ -1184,6 +1288,8 @@ fn run_engine(
     let mut studio_paused = false;
     let mut studio_speed_mult: f32 = 1.0;
     let mut studio_preview_active = false;
+    let mut ui_live_preview = true;
+    let mut sent_first_snapshot = false;
     let mut anim_time: f32 = 0.0;
     let mut surprise_counter: u64 = 1;
 
@@ -1195,8 +1301,24 @@ fn run_engine(
     let mut fan_hysteresis = FanHysteresis::new();
     let mut crossfader = RgbCrossfader::new(CROSSFADE_DURATION);
     let mut sleep_timer: Option<SleepTimer> = None;
-    let mut activity_log: VecDeque<ActivityEvent> = VecDeque::with_capacity(ACTIVITY_LOG_LEN);
+    let mut activity_log = TrackedActivityLog::new();
     push_activity(&mut activity_log, "system", "Airglow started");
+
+    // Cached Arcs so steady 30 FPS ticks reuse existing allocations with near-zero churn.
+    let mut config_arc = Arc::new(config.clone());
+    let mut sensors_arc = Arc::new(sensors.clone());
+    let mut cpu_temp_history_arc = Arc::new(Vec::new());
+    let mut gpu_temp_history_arc = Arc::new(Vec::new());
+    let mut ssd_temp_history_arc = Arc::new(Vec::new());
+    let mut net_down_history_arc = Arc::new(Vec::new());
+    let mut cpu_power_history_arc = Arc::new(Vec::new());
+    let mut gpu_power_history_arc = Arc::new(Vec::new());
+    let mut cost_history_arc = Arc::new(Vec::new());
+    let mut lhm_channels_arc = Arc::new(Vec::new());
+    let mut conflicts_arc = Arc::new(Vec::new());
+    let mut cooling_sessions_arc = Arc::new(cooling_recorder.summaries());
+    let mut cooling_dirty = false;
+    let mut hid_devices_arc = Arc::new(Vec::new());
 
     let mut cpu_temp_peak: f32 = 0.0;
     let mut gpu_temp_peak: f32 = 0.0;
@@ -1229,8 +1351,10 @@ fn run_engine(
 
     loop {
         let mut shutdown = false;
+        let mut maybe_config_changed = false;
         let cmd_now = Instant::now();
         while let Ok(cmd) = cmd_rx.try_recv() {
+            maybe_config_changed = true;
             match cmd {
                 EngineCommand::Shutdown => shutdown = true,
                 EngineCommand::SetPower(on) => {
@@ -1453,6 +1577,9 @@ fn run_engine(
                 EngineCommand::SetStudioPreviewActive(active) => {
                     studio_preview_active = active;
                 }
+                EngineCommand::SetUiLivePreview(live) => {
+                    ui_live_preview = live;
+                }
                 EngineCommand::ApplyPreset(pid) => {
                     if let Some(preset) = config.presets.iter().find(|p| p.id == pid).cloned() {
                         trial = None;
@@ -1628,6 +1755,7 @@ fn run_engine(
                     let note = format!("Curve: {}", config.active_curve);
                     match cooling_recorder.start(note) {
                         Ok(_) => {
+                            cooling_dirty = true;
                             last_notice = Some("Cooling recording started.".to_string());
                         }
                         Err(e) => {
@@ -1637,6 +1765,7 @@ fn run_engine(
                 }
                 EngineCommand::StopCoolingRecording => match cooling_recorder.stop() {
                     Ok(sess) => {
+                        cooling_dirty = true;
                         last_notice = Some(format!(
                             "Saved cooling recording ({} samples).",
                             sess.samples.len()
@@ -1853,6 +1982,9 @@ fn run_engine(
                                     res.closed.join(", ")
                                 ));
                                 conflicts.retain(|c| !c.name.eq_ignore_ascii_case(&name));
+                                if conflicts != *conflicts_arc {
+                                    conflicts_arc = Arc::new(conflicts.clone());
+                                }
                             } else if !res.services.is_empty() {
                                 last_notice = Some(format!(
                                     "{name} runs as a Windows service ({}); stop it in Services.",
@@ -2244,10 +2376,24 @@ fn run_engine(
         smoothed_fps = smoothed_fps * 0.8 + instant_fps * 0.2;
 
         let mut got_sensor_tick = false;
+        let mut cpu_t_dirty = false;
+        let mut gpu_t_dirty = false;
+        let mut ssd_t_dirty = false;
+        let mut net_dirty = false;
+        let mut cpu_p_dirty = false;
+        let mut gpu_p_dirty = false;
+        let mut cost_dirty = false;
         while let Ok(report) = sensor_rx.try_recv() {
             sensors = report.sensors;
-            running_exes = report.exes;
-            conflicts = report.conflicts;
+            if let Some(exes) = report.exes {
+                running_exes = exes;
+            }
+            if let Some(new_conflicts) = report.conflicts
+                && new_conflicts != *conflicts_arc
+            {
+                conflicts = new_conflicts;
+                conflicts_arc = Arc::new(conflicts.clone());
+            }
             lhm_errors = report.lhm_errors;
             got_sensor_tick = true;
 
@@ -2262,6 +2408,13 @@ fn run_engine(
                 cpu_power_hist.clear();
                 gpu_power_hist.clear();
                 cost_hist.clear();
+                cpu_t_dirty = true;
+                gpu_t_dirty = true;
+                ssd_t_dirty = true;
+                net_dirty = true;
+                cpu_p_dirty = true;
+                gpu_p_dirty = true;
+                cost_dirty = true;
                 cpu_temp_peak = 0.0;
                 gpu_temp_peak = 0.0;
                 power_peak_w = 0.0;
@@ -2272,28 +2425,59 @@ fn run_engine(
                 if let Some(t) = sensors.cpu_temp {
                     cpu_temp_peak = cpu_temp_peak.max(t);
                     push_ring(&mut cpu_temp_hist, t);
+                    cpu_t_dirty = true;
                 }
                 if let Some(t) = sensors.gpu_temp {
                     gpu_temp_peak = gpu_temp_peak.max(t);
                     push_ring(&mut gpu_temp_hist, t);
+                    gpu_t_dirty = true;
                 }
                 if let Some(t) = sensors.ssd_temp {
                     push_ring(&mut ssd_temp_hist, t);
+                    ssd_t_dirty = true;
                 }
                 if let Some(bps) = sensors.net_down_bps {
                     push_ring(&mut net_down_hist, bps);
+                    net_dirty = true;
                 }
                 if let Some(w) = sensors.cpu_power_w {
                     push_ring(&mut cpu_power_hist, w);
+                    cpu_p_dirty = true;
                 }
                 if let Some(w) = sensors.gpu_power_w {
                     push_ring(&mut gpu_power_hist, w);
+                    gpu_p_dirty = true;
                 }
                 if let Some(total_w) = sensors.total_power_w {
                     power_peak_w = power_peak_w.max(total_w);
                     let cost = (total_w / 1000.0) * config.settings.energy_price_eur_kwh;
                     push_ring(&mut cost_hist, cost);
+                    cost_dirty = true;
                 }
+            }
+        }
+        if got_sensor_tick {
+            sensors_arc = Arc::new(sensors.clone());
+            if cpu_t_dirty {
+                cpu_temp_history_arc = Arc::new(cpu_temp_hist.iter().copied().collect());
+            }
+            if gpu_t_dirty {
+                gpu_temp_history_arc = Arc::new(gpu_temp_hist.iter().copied().collect());
+            }
+            if ssd_t_dirty {
+                ssd_temp_history_arc = Arc::new(ssd_temp_hist.iter().copied().collect());
+            }
+            if net_dirty {
+                net_down_history_arc = Arc::new(net_down_hist.iter().copied().collect());
+            }
+            if cpu_p_dirty {
+                cpu_power_history_arc = Arc::new(cpu_power_hist.iter().copied().collect());
+            }
+            if gpu_p_dirty {
+                gpu_power_history_arc = Arc::new(gpu_power_hist.iter().copied().collect());
+            }
+            if cost_dirty {
+                cost_history_arc = Arc::new(cost_hist.iter().copied().collect());
             }
         }
 
@@ -2309,6 +2493,9 @@ fn run_engine(
             if st.scan_gen != last_seen_scan_gen {
                 last_seen_scan_gen = st.scan_gen;
                 hid_devices = st.hid_devices.clone();
+                if hid_devices != *hid_devices_arc {
+                    hid_devices_arc = Arc::new(hid_devices.clone());
+                }
                 let cur_hid_online: HashSet<String> = hid_devices
                     .iter()
                     .filter(|d| d.online)
@@ -2423,6 +2610,7 @@ fn run_engine(
                     config.scene.on = false;
                     crossfader.trigger(now);
                     dirty_save = trial.is_none();
+                    maybe_config_changed = true;
                 }
                 last_notice = Some("Sleep timer finished — lights turned off.".to_string());
                 push_activity(
@@ -2538,6 +2726,14 @@ fn run_engine(
 
         if let Ok(mut wcfg) = shared_cfg.lock() {
             wcfg.lhm_targets = lhm_targets;
+            let next_watch = has_active_app_running_rule(&config);
+            if next_watch != watch_app_running {
+                watch_app_running = next_watch;
+                wcfg.watch_app_running = next_watch;
+            }
+        }
+        if lhm_channels != *lhm_channels_arc {
+            lhm_channels_arc = Arc::new(lhm_channels);
         }
 
         let mut fan_rpms = hw_fan_rpms.clone();
@@ -2573,7 +2769,7 @@ fn run_engine(
                 failsafe: config.settings.fan_failsafe_duty,
                 points: curve_pts.iter().map(|p| [p.temp, p.duty]).collect(),
             };
-            let ch_samples = lhm_channels
+            let ch_samples = lhm_channels_arc
                 .iter()
                 .map(|c| CoolingChannelSample {
                     id: c.id.clone(),
@@ -2598,6 +2794,7 @@ fn run_engine(
                 curve: Some(curve_meta),
                 channels: ch_samples,
             });
+            cooling_dirty = true;
         }
 
         let active_identify = match &identify_target {
@@ -2653,7 +2850,51 @@ fn run_engine(
         );
         let crossfade_active = crossfader.apply(&mut frames, now);
 
-        let studio_preview_frames = if render_studio_preview {
+        if maybe_config_changed && config != *config_arc {
+            config_arc = Arc::new(config.clone());
+        }
+        let activity_log_arc = Arc::clone(activity_log.snapshot_arc());
+        if cooling_dirty {
+            cooling_sessions_arc = Arc::new(cooling_recorder.summaries());
+            cooling_dirty = false;
+        }
+
+        let should_publish_ui = if !sent_first_snapshot || ui_live_preview {
+            true
+        } else {
+            let prev = watch_tx.borrow();
+            non_frame_state_changed(
+                &prev,
+                &config_arc,
+                &effective_scene,
+                &effective_curve,
+                &trial,
+                &auto_status,
+                &active_identify,
+                &sensors_arc,
+                stepped,
+                &fan_rpms,
+                &lhm_channels_arc,
+                lhm_auth.is_some(),
+                &conflicts_arc,
+                workstation_locked,
+                studio_test_beat,
+                studio_paused,
+                studio_speed_mult,
+                sleep_timer_remaining_s,
+                &activity_log_arc,
+                cooling_recorder.is_recording(),
+                cooling_recorder.active_sample_count(),
+                cooling_recorder.sessions().len(),
+                &cooling_sessions_arc,
+                &last_notice,
+                &update_status,
+                &hid_devices_arc,
+                &openrgb_status,
+            )
+        };
+
+        let studio_preview_frames = if render_studio_preview && should_publish_ui {
             render_studio_preview_frames(
                 &config.zones,
                 &cached_geoms,
@@ -2706,55 +2947,58 @@ fn run_engine(
             last_save = now;
         }
 
-        let _ = watch_tx.send(EngineSnapshot {
-            config: config.clone(),
-            effective_scene: effective_scene.clone(),
-            effective_curve,
-            trial: trial.as_ref().map(|t| t.info.clone()),
-            automation_status: auto_status,
-            identify_zone: active_identify.clone(),
-            frames,
-            studio_preview_frames,
-            average_rgb,
-            sensors: sensors.clone(),
-            cpu_temp_history: cpu_temp_hist.iter().copied().collect(),
-            gpu_temp_history: gpu_temp_hist.iter().copied().collect(),
-            ssd_temp_history: ssd_temp_hist.iter().copied().collect(),
-            net_down_history: net_down_hist.iter().copied().collect(),
-            cpu_power_history: cpu_power_hist.iter().copied().collect(),
-            gpu_power_history: gpu_power_hist.iter().copied().collect(),
-            cost_history: cost_hist.iter().copied().collect(),
-            fan_temp,
-            fan_target,
-            fan_duty: stepped,
-            fan_rpms,
-            lhm_channels,
-            lhm_auth_configured: lhm_auth.is_some(),
-            conflicts: conflicts.clone(),
-            idle_secs,
-            workstation_locked,
-            studio_test_beat,
-            studio_paused,
-            studio_speed_mult,
-            audio_frame,
-            audio_bands: audio_frame.bands,
-            audio_bass: audio_frame.bass,
-            cpu_temp_peak,
-            gpu_temp_peak,
-            power_peak_w,
-            sleep_timer_remaining_s,
-            activity_log: activity_log.iter().cloned().collect(),
-            cooling_recording: cooling_recorder.is_recording(),
-            cooling_sample_count: cooling_recorder.active_sample_count(),
-            cooling_session_count: cooling_recorder.sessions().len(),
-            cooling_sessions: cooling_recorder.summaries(),
-            last_notice: last_notice.clone(),
-            update_status: update_status.clone(),
-            hid_devices: hid_devices.clone(),
-            openrgb: openrgb_status.clone(),
-            fps: smoothed_fps,
-            tick_count,
-        });
+        if should_publish_ui {
+            sent_first_snapshot = true;
+            let _ = watch_tx.send(EngineSnapshot {
+                config: Arc::clone(&config_arc),
+                effective_scene: effective_scene.clone(),
+                effective_curve,
+                trial: trial.as_ref().map(|t| t.info.clone()),
+                automation_status: auto_status,
+                identify_zone: active_identify.clone(),
+                frames,
+                studio_preview_frames,
+                average_rgb,
+                sensors: Arc::clone(&sensors_arc),
+                cpu_temp_history: Arc::clone(&cpu_temp_history_arc),
+                gpu_temp_history: Arc::clone(&gpu_temp_history_arc),
+                ssd_temp_history: Arc::clone(&ssd_temp_history_arc),
+                net_down_history: Arc::clone(&net_down_history_arc),
+                cpu_power_history: Arc::clone(&cpu_power_history_arc),
+                gpu_power_history: Arc::clone(&gpu_power_history_arc),
+                cost_history: Arc::clone(&cost_history_arc),
+                fan_temp,
+                fan_target,
+                fan_duty: stepped,
+                fan_rpms,
+                lhm_channels: Arc::clone(&lhm_channels_arc),
+                lhm_auth_configured: lhm_auth.is_some(),
+                conflicts: Arc::clone(&conflicts_arc),
+                idle_secs,
+                workstation_locked,
+                studio_test_beat,
+                studio_paused,
+                studio_speed_mult,
+                audio_frame,
+                audio_bands: audio_frame.bands,
+                audio_bass: audio_frame.bass,
+                cpu_temp_peak,
+                gpu_temp_peak,
+                power_peak_w,
+                sleep_timer_remaining_s,
+                activity_log: activity_log_arc,
+                cooling_recording: cooling_recorder.is_recording(),
+                cooling_sample_count: cooling_recorder.active_sample_count(),
+                cooling_session_count: cooling_recorder.sessions().len(),
+                cooling_sessions: Arc::clone(&cooling_sessions_arc),
+                last_notice: last_notice.clone(),
+                update_status: update_status.clone(),
+                hid_devices: Arc::clone(&hid_devices_arc),
+                openrgb: openrgb_status.clone(),
+                fps: smoothed_fps,
+                tick_count,
+            });
+        }
 
         let wait_ms = if crossfade_active
             || active_identify.is_some()
@@ -3065,6 +3309,161 @@ mod tests {
         assert_eq!(watch_rx.borrow_and_update().config.appearance.ui_scale_pct, 140);
         assert_eq!(store.load_or_default().appearance.ui_scale_pct, 0);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zone_frame_shares_arc_geometry_across_renders() {
+        let mut cfg = AppConfig::default();
+        cfg.scene.effect = EffectId::Rainbow;
+        let geoms: Vec<ZoneGeometry> = cfg.zones.iter().map(ZoneGeometry::from_layout).collect();
+        let frames_a = render_all_frames_cached(
+            &cfg.zones,
+            &geoms,
+            &cfg.scene,
+            0.1,
+            &SensorSnapshot::default(),
+            &InputContext::empty(),
+            None,
+        );
+        let frames_b = render_all_frames_cached(
+            &cfg.zones,
+            &geoms,
+            &cfg.scene,
+            0.5,
+            &SensorSnapshot::default(),
+            &InputContext::empty(),
+            None,
+        );
+        let studio = render_studio_preview_frames(
+            &cfg.zones,
+            &geoms,
+            &cfg.scene.studio_stack,
+            0.2,
+            &SensorSnapshot::default(),
+            &InputContext::empty(),
+        );
+
+        assert_eq!(frames_a.len(), geoms.len());
+        for i in 0..geoms.len() {
+            assert!(Arc::ptr_eq(&frames_a[i].canvas_pos, &geoms[i].canvas_pos));
+            assert!(Arc::ptr_eq(&frames_a[i].fan_rings, &geoms[i].fan_rings));
+            assert!(Arc::ptr_eq(&frames_a[i].canvas_pos, &frames_b[i].canvas_pos));
+            assert!(Arc::ptr_eq(&frames_a[i].fan_rings, &frames_b[i].fan_rings));
+            assert!(Arc::ptr_eq(&studio[i].canvas_pos, &geoms[i].canvas_pos));
+            assert!(Arc::ptr_eq(&studio[i].fan_rings, &geoms[i].fan_rings));
+        }
+    }
+
+    #[test]
+    fn set_ui_live_preview_false_suppresses_unchanged_broadcasts_while_keeping_hw_active() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_engine_live_preview_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(&dir);
+        let mut cfg = AppConfig::default();
+        cfg.settings.demo_mode = false;
+        cfg.settings.openrgb_enabled = false;
+        cfg.auto_check_updates = false;
+        cfg.scene.on = true;
+        cfg.scene.effect = EffectId::Rainbow;
+        cfg.automations_paused = true;
+
+        let initial = build_initial_snapshot(&cfg, false, None);
+        let (watch_tx, watch_rx) = watch::channel(initial);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<EngineCommand>();
+        let handle = EngineHandle {
+            tx: cmd_tx,
+            rx: watch_rx,
+            join: Some(
+                thread::Builder::new()
+                    .name("airglow-engine-test".to_string())
+                    .spawn(move || run_engine(store, cfg, None, None, cmd_rx, watch_tx))
+                    .expect("spawn test engine"),
+            ),
+        };
+
+        let mut sub = handle.subscribe();
+        // Verify initial snapshot non_frame_state_changed contract: identical non-frame state
+        // with different tick/fps/idle_secs must NOT trigger a broadcast when ui_live_preview=false.
+        {
+            let snap = sub.borrow();
+            assert!(!non_frame_state_changed(
+                &snap,
+                &snap.config,
+                &snap.effective_scene,
+                &snap.effective_curve,
+                &None,
+                &snap.automation_status,
+                &snap.identify_zone,
+                &snap.sensors,
+                snap.fan_duty,
+                &snap.fan_rpms,
+                &snap.lhm_channels,
+                snap.lhm_auth_configured,
+                &snap.conflicts,
+                snap.workstation_locked,
+                snap.studio_test_beat,
+                snap.studio_paused,
+                snap.studio_speed_mult,
+                snap.sleep_timer_remaining_s,
+                &snap.activity_log,
+                snap.cooling_recording,
+                snap.cooling_sample_count,
+                snap.cooling_session_count,
+                &snap.cooling_sessions,
+                &snap.last_notice,
+                &snap.update_status,
+                &snap.hid_devices,
+                &snap.openrgb,
+            ));
+        }
+
+        // Wait for the engine's first live tick + first sensor poll to settle.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if sub.has_changed().unwrap_or(false) && sub.borrow_and_update().tick_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Disable UI live preview; after any in-flight poll settles, 220ms of 30 FPS Rainbow ticks
+        // must produce zero watch broadcasts, while hardware ticks keep advancing.
+        handle.send(EngineCommand::SetUiLivePreview(false));
+        thread::sleep(Duration::from_millis(80));
+        let settled = sub.borrow_and_update().clone();
+        let tick_before = settled.tick_count;
+        let colors_before = settled.frames[0].colors.clone();
+
+        thread::sleep(Duration::from_millis(220));
+        assert!(
+            !sub.has_changed().expect("watch channel open"),
+            "expected zero UI broadcasts while ui_live_preview=false and non-frame state is unchanged"
+        );
+
+        // A non-frame change (brightness) must publish immediately even with ui_live_preview=false.
+        handle.send(EngineCommand::SetBrightness(55));
+        let wait_until = Instant::now() + Duration::from_secs(1);
+        while !sub.has_changed().unwrap_or(false) && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(sub.has_changed().expect("watch channel open"));
+        let after = sub.borrow_and_update().clone();
+        assert_eq!(after.config.scene.brightness, 55);
+        assert!(
+            after.tick_count >= tick_before + 3,
+            "expected hardware loop to keep running at ~30 FPS (before={tick_before}, after={})",
+            after.tick_count
+        );
+        assert_ne!(
+            after.frames[0].colors, colors_before,
+            "expected animated hardware rainbow frames to keep updating"
+        );
+
+        drop(handle);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
