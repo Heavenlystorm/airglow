@@ -2768,7 +2768,9 @@ pub fn view_theater_rig<'a>(
         .unwrap_or_else(|| "— W".to_string());
 
     let mut theater_brand = row![].spacing(10).align_y(Alignment::Center);
-    if let Some(moth) = &app.moth_art {
+    if t.is_firefly()
+        && let Some(moth) = &app.moth_art
+    {
         theater_brand = theater_brand.push(
             image(moth)
                 .content_fit(ContentFit::Contain)
@@ -3003,12 +3005,27 @@ pub fn view_compact_companion<'a>(
     .on_press(Message::TogglePower);
 
     let mut compact_hdr_row = row![].spacing(7).align_y(Alignment::Center);
-    if let Some(moth) = &app.moth_art {
+    if t.is_firefly()
+        && let Some(moth) = &app.moth_art
+    {
         compact_hdr_row = compact_hdr_row.push(
             image(moth)
                 .content_fit(ContentFit::Contain)
                 .width(Length::Fixed(30.0))
                 .height(Length::Fixed(28.0)),
+        );
+    } else {
+        compact_hdr_row = compact_hdr_row.push(
+            container(
+                iced::widget::canvas(crate::canvas_widgets::BrandMarkCanvas {
+                    palette: p,
+                    accent_override: t.accent_override,
+                })
+                .width(Length::Fixed(18.0))
+                .height(Length::Fixed(18.0)),
+            )
+            .padding(4)
+            .style(theme::brand_badge_style(t)),
         );
     }
     let header_fg = container(

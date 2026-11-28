@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.2.1</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.4.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.2.1.md">v2.2.1 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.4.0.md">v2.4.0 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -39,9 +39,9 @@
 
 <br />
 
-<img src="docs/screenshots/overview-firefly.png" alt="Airglow 2.1.0 Firefly Overview 2D Bento Dashboard" width="100%" />
+<img src="docs/screenshots/overview-nightlight.png" alt="Airglow 2.4.0 Overview in the Nightlight design with the grouped sidebar" width="100%" />
 
-<em>Airglow 2.1.0 Overview in the flagship <strong>Firefly</strong> design — live 2D Bento dashboard with real-time rig stage, CPU/GPU tachometers, fan curve preview, and power telemetry.</em>
+<em>Airglow 2.4.0 Overview in the new default <strong>Nightlight</strong> design: grouped sidebar, live rig stage, CPU and GPU gauges, fan curve preview and power telemetry, tinted by the colour your lights are showing.</em>
 
 </div>
 
@@ -57,10 +57,18 @@
 
 ---
 
-## What's New in 2.2.1
+## What's New in 2.4.0
 
 > [!TIP]
-> **Airglow 2.2.1 is out now.** Read the [v2.2.1 Hotfix Notes](docs/RELEASE_NOTES_v2.2.1.md) & [v2.2.0 Release Notes](docs/RELEASE_NOTES_v2.2.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.4.0 brings Nightlight and a new sidebar.** Read the [v2.4.0 Release Notes](docs/RELEASE_NOTES_v2.4.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Nightlight, the new default design** — The interface takes its accent from the colour your rig is showing, tuned for contrast and crossfaded over about 400 ms. Cards separate by tone instead of outlines, and every control has distinct hover, press and selected states. Existing installs keep their design; switch in **Settings → Appearance**.
+- **Grouped sidebar on every design** — **Light** (Overview, Lighting, Studio), **Air** (Fans, Automations) and **Rig** (Devices, Settings), with a profile switcher, search (`Ctrl+K`), live temperatures and the lights switch always in the same place. Narrow windows get an icon rail with tooltips; `Ctrl+B` shows the full sidebar or pins the rail.
+- **Calmer pages** — Sentence-case section titles instead of all-caps labels, page names that match the sidebar (Fans, Automations, Stage), Settings sections in the sidebar instead of a second sidebar, and swatches that wrap in narrow windows.
+
+## Previously in 2.2.1
+
+> Read the [v2.2.1 Hotfix Notes](docs/RELEASE_NOTES_v2.2.1.md) & [v2.2.0 Release Notes](docs/RELEASE_NOTES_v2.2.0.md).
 
 - **In-App Updater & Restart Fix (`v2.2.1`)** — Fixed Windows `CreateProcessW` creation flags (`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`) so **Update & Restart** reliably launches the swap script, replaces `Airglow.exe`, and restarts automatically.
 
@@ -89,16 +97,16 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/lighting-atelier.png">
-        <img src="docs/screenshots/lighting-atelier.png" alt="Airglow 2.1.0 Lighting Atelier" width="100%" />
+      <a href="docs/screenshots/lighting-nightlight.png">
+        <img src="docs/screenshots/lighting-nightlight.png" alt="Airglow 2.4.0 Lighting page in Nightlight" width="100%" />
       </a>
-      <p><strong>Lighting Atelier</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 16 live-animated effects, 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
+      <p><strong>Lighting</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 16 live-animated effects, 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/fans-cockpit.png">
-        <img src="docs/screenshots/fans-cockpit.png" alt="Airglow 2.1.0 Fans Cooling Cockpit" width="100%" />
+      <a href="docs/screenshots/fans-nightlight.png">
+        <img src="docs/screenshots/fans-nightlight.png" alt="Airglow 2.4.0 Fans page in Nightlight with a blue live accent" width="100%" />
       </a>
-      <p><strong>Fans Cooling Cockpit</strong> — Draggable curve editor with thermal regime bands (<em>Cool / Nominal / Warm / Critical</em>), live crosshair pill, <code>0–8 °C</code> acoustic hysteresis, 7 illuminated LHM fan bars &amp; CSV thermal session recorder.</p>
+      <p><strong>Fans</strong> (with blue lights, so Nightlight's accent turns blue) — Draggable curve editor with thermal regime bands (<em>Cool / Nominal / Warm / Critical</em>), live crosshair pill, <code>0–8 °C</code> acoustic hysteresis, 7 illuminated LHM fan bars &amp; CSV thermal session recorder.</p>
     </td>
   </tr>
 </table>
@@ -115,7 +123,7 @@
       <a href="docs/screenshots/paper-light.png">
         <img src="docs/screenshots/paper-light.png" alt="Airglow Paper Light Design" width="100%" />
       </a>
-      <p><strong>13 Designs incl. Daylight Paper</strong> — Seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
+      <p><strong>14 Designs incl. Daylight Paper</strong> — Seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
     </td>
   </tr>
 </table>
@@ -147,7 +155,7 @@
     <td width="50%" valign="top">
       <h3>Appearance Studio &amp; Living Rig Stage</h3>
       <ul>
-        <li><strong>13 Interface Designs</strong> — Flagship <em>Firefly</em> plus dark, daylight, phosphor CRT, and high-contrast themes.</li>
+        <li><strong>14 Interface Designs</strong> — Default <em>Nightlight</em> (accent follows your lights), <em>Firefly</em>, plus dark, daylight, phosphor CRT, and high-contrast themes.</li>
         <li><strong>Deep Personalisation</strong> — Live <code>#HEX</code> Accent Overrides + curated swatches, Saved Looks, Rig Stage Styles (<em>Living / Architectural / Minimal</em>), GPU Power Mode (<code>15 / 30 / 60 FPS</code>), and automatic <strong>Windows 11 DWM native titlebar tinting</strong>.</li>
         <li><strong>Living PC Case Stage</strong> — Spinning 7-blade fans scaled to live RPM, toggleable thermal airflow ribbons, AIO OLED CPU readout, matrix keyboard lighting, hover X-Ray tooltips, and snap-to-grid <strong>Arrange</strong> mode.</li>
       </ul>
@@ -164,13 +172,14 @@
 </table>
 
 <details>
-<summary><strong>Browse all 13 built-in Interface Designs</strong></summary>
+<summary><strong>Browse all 14 built-in Interface Designs</strong></summary>
 
 <br />
 
 | Design | Aesthetic |
 | --- | --- |
-| **Firefly** *(default)* | Dusk plum, glowing lantern moth, apricot and mint |
+| **Nightlight** *(default)* | Ink-violet calm, lit by the colour of your rig |
+| **Firefly** | Dusk plum, glowing lantern moth, apricot and mint |
 | **Graphite** | Charcoal workshop, warm ivory and brass |
 | **Paper** | Daylight paper and dark ink |
 | **Midnight** | Deep navy and azure signal |
@@ -190,7 +199,7 @@
 
 ## Quick Start (Windows)
 
-1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.1.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
+1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.4.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
 2. **Verify (optional)** — Checksums for every release artifact are published in `SHA256SUMS.txt`.
 3. **Launch** `Airglow.exe` directly — no installer or runtime required. Existing Airglow 1.x settings in `%APPDATA%\Airglow` migrate automatically into `%APPDATA%\Airglow-rs\config.json` on first run, and **Settings → Updates** keeps future releases 1-click away.
 
@@ -207,6 +216,7 @@
 | `Shift + F11` | Toggle Theater Rig mode |
 | `Ctrl + M` | Toggle Compact Companion Mini-Mode (`430×404`) |
 | `Ctrl + K` | Open Command Palette |
+| `Ctrl + B` | Show the full sidebar (narrow windows) / fold it to the icon rail |
 | `?` / `Ctrl + /` | Open Keyboard Shortcuts sheet |
 | `↑` / `↓` / `Enter` | Navigate &amp; run Command Palette item |
 | `Ctrl + Z` / `Ctrl + Y` | Studio Undo / Redo (30 steps) |
@@ -224,7 +234,7 @@ crates/
 ├── airglow-core/   # Headless hardware, sensor, lighting, fan & automation engine
 │   └── src/
 │       ├── lib.rs          # Core crate exports & shared types
-│       ├── config.rs       # 13 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
+│       ├── config.rs       # 14 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
 │       ├── devices.rs      # Native USB HID (NZXT HUE 2 / ASUS Aura) packet builders & scanner
 │       ├── openrgb.rs      # OpenRGB SDK TCP client & zone/matrix mapping
 │       ├── geometry.rs     # 1.6 × 1.0 PC case zone layouts (Fans, Strip, Matrix)
@@ -244,11 +254,13 @@ crates/
     └── src/
         ├── main.rs             # Iced daemon lifecycle, HiDPI scaling, shortcuts, DWM sync & tray bridge
         ├── brand.rs            # Procedural brand mark & dynamic live-tinted tray icon generator
-        ├── theme.rs            # All 13 design token maps & milled-hardware widget styles
+        ├── theme.rs            # All 14 design token maps, Nightlight's flat surface language & widget styles
+        ├── shell.rs            # Grouped navigation sidebar / icon rail, profile switcher & readouts
+        ├── live_accent.rs      # Nightlight's live LED accent (legibility tuning & crossfade)
         ├── bento_grid.rs       # Custom 60 FPS 2D Bento widget with drag-and-drop & corner resize
         ├── canvas_stage.rs     # Living PC rig stage, spinning fans, airflow ribbons & X-Ray tooltips
         ├── canvas_curves.rs    # Interactive draggable fan curves & cooling graphs
-        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 16 effect artworks & 13 design previews
+        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 16 effect artworks & 14 design previews
         ├── canvas_colorwheel.rs# Cached GPU HSV Color Wheel with ambient jewel halo
         ├── canvas_ambient.rs   # Firefly bokeh particles, WindowBackdropCanvas & 24-band EQ visualizer
         ├── views.rs            # Overview Bento dashboard, Tile Catalog & Workspace switcher
