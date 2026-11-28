@@ -52,6 +52,7 @@ impl TempUnit {
 #[serde(rename_all = "lowercase")]
 pub enum DesignId {
     #[default]
+    Aurora,
     Nightlight,
     Firefly,
     Graphite,
@@ -69,7 +70,8 @@ pub enum DesignId {
 }
 
 impl DesignId {
-    pub const ALL: [DesignId; 14] = [
+    pub const ALL: [DesignId; 15] = [
+        DesignId::Aurora,
         DesignId::Nightlight,
         DesignId::Firefly,
         DesignId::Graphite,
@@ -88,6 +90,7 @@ impl DesignId {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Aurora => "Aurora",
             Self::Nightlight => "Nightlight",
             Self::Firefly => "Firefly",
             Self::Graphite => "Graphite",
@@ -107,6 +110,7 @@ impl DesignId {
 
     pub fn tagline(self) -> &'static str {
         match self {
+            Self::Aurora => "Frosted glass over the glow of your rig",
             Self::Nightlight => "Ink-violet calm, lit by the colour of your rig",
             Self::Firefly => "Dusk plum, glowing lantern moth, apricot and mint",
             Self::Graphite => "Charcoal workshop, warm ivory and brass",
@@ -126,6 +130,26 @@ impl DesignId {
 
     pub fn palette(self) -> DesignPalette {
         match self {
+            Self::Aurora => DesignPalette {
+                is_light: false,
+                square_corners: false,
+                monospaced: false,
+                ground: 0x08070e,
+                panel: 0x16141f,
+                raised: 0x23202e,
+                well: 0x0d0c14,
+                line: 0x2d2a3a,
+                ink: 0xf7f5fc,
+                ink_2: 0xc4bfd3,
+                ink_3: 0x8f89a3,
+                brass: 0xb09cff,
+                brass_hi: 0xd4c9ff,
+                hot: 0xff7f8c,
+                warm: 0xffcb6b,
+                ok: 0x7be4c6,
+                radius_panel: 18.0,
+                radius_ctl: 10.0,
+            },
             Self::Nightlight => DesignPalette {
                 is_light: false,
                 square_corners: false,
@@ -1009,7 +1033,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            design: DesignId::Nightlight,
+            design: DesignId::Aurora,
             lhm_url: "http://127.0.0.1:8085".to_string(),
             openrgb_enabled: true,
             openrgb_host: "127.0.0.1".to_string(),
@@ -2357,6 +2381,7 @@ impl ConfigStore {
 
 pub fn parse_design_id(s: &str) -> DesignId {
     match s.trim().to_ascii_lowercase().as_str() {
+        "aurora" => DesignId::Aurora,
         "nightlight" => DesignId::Nightlight,
         "firefly" => DesignId::Firefly,
         "graphite" => DesignId::Graphite,
@@ -2371,7 +2396,7 @@ pub fn parse_design_id(s: &str) -> DesignId {
         "spore" => DesignId::Spore,
         "rim" => DesignId::Rim,
         "darkroom" => DesignId::Darkroom,
-        _ => DesignId::Nightlight,
+        _ => DesignId::Aurora,
     }
 }
 
@@ -2749,17 +2774,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fourteen_designs_have_distinct_names_and_valid_color_order() {
-        assert_eq!(DesignId::ALL.len(), 14);
-        assert_eq!(DesignId::default(), DesignId::Nightlight);
-        assert_eq!(DesignId::ALL[0], DesignId::Nightlight);
+    fn all_fifteen_designs_have_distinct_names_and_valid_color_order() {
+        assert_eq!(DesignId::ALL.len(), 15);
+        assert_eq!(DesignId::default(), DesignId::Aurora);
+        assert_eq!(DesignId::ALL[0], DesignId::Aurora);
+        assert_eq!(parse_design_id("aurora"), DesignId::Aurora);
         assert_eq!(parse_design_id("nightlight"), DesignId::Nightlight);
         assert_eq!(parse_design_id("firefly"), DesignId::Firefly);
-        assert_eq!(AppSettings::default().design, DesignId::Nightlight);
+        assert_eq!(AppSettings::default().design, DesignId::Aurora);
         let mut labels: Vec<&str> = DesignId::ALL.iter().map(|d| d.label()).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), 14);
+        assert_eq!(labels.len(), 15);
         assert_eq!(ColorOrder::Grb.reorder([10, 20, 30]), [20, 10, 30]);
         assert_eq!(TempUnit::C.format_temp(50.0), "50°C");
         assert_eq!(TempUnit::F.format_temp(50.0), "122°F");

@@ -151,10 +151,98 @@ fn add_nebula_linear(base: [f32; 3], u: f32, v: f32, aspect: f32, spec: &NebulaS
     ]
 }
 
+fn hue_shift(c: Color, degrees: f32) -> Color {
+    let (r, g, b) = (c.r, c.g, c.b);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d < 1e-5 {
+        return c;
+    }
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let mut h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    } / 6.0;
+    h = (h + degrees / 360.0).rem_euclid(1.0);
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p2 = 2.0 * l - q;
+    let ch = |mut t: f32| {
+        t = t.rem_euclid(1.0);
+        if t < 1.0 / 6.0 {
+            p2 + (q - p2) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p2 + (q - p2) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p2
+        }
+    };
+    Color::from_rgb(ch(h + 1.0 / 3.0), ch(h), ch(h - 1.0 / 3.0))
+}
+
+/// Aurora's backdrop: a near-black sky with large, soft colour fields. The main field takes
+/// the live accent (the colour your rig is showing), a second one an analogous hue, plus a
+/// cool glacier glow and a deep indigo floor. Frosted panels sit on top, so this is what the
+/// "glass" appears to blur.
+fn build_aurora_rgba(accent: Color) -> Vec<u8> {
+    let w = BACKDROP_W as usize;
+    let h = BACKDROP_H as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+    let aspect = w as f32 / h as f32;
+    let top = hex_to_linear(0x0c0a17);
+    let bot = hex_to_linear(0x05040a);
+    let fields: [(f32, f32, f32, [f32; 3], f32); 4] = [
+        (0.12, 0.06, 0.30, color_to_linear(accent), 0.24),
+        (0.96, 0.26, 0.32, color_to_linear(hue_shift(accent, -52.0)), 0.17),
+        (0.42, 1.10, 0.28, hex_to_linear(0x1fc8b0), 0.09),
+        (0.78, 0.96, 0.40, hex_to_linear(0x3b2a9e), 0.20),
+    ];
+    let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
+    for y in 0..h {
+        let v = y as f32 * inv_h;
+        for x in 0..w {
+            let u = x as f32 * inv_w;
+            let mut lin = mix_lin(top, bot, v);
+            for &(cx, cy, sigma, col, a) in &fields {
+                let dx = (u - cx) * aspect;
+                let dy = v - cy;
+                let d2 = dx * dx + dy * dy;
+                let k = a * (-d2 / (2.0 * sigma * sigma)).exp();
+                for i in 0..3 {
+                    lin[i] += col[i] * k;
+                }
+            }
+            // Soft shoulder so overlapping fields bloom instead of clipping.
+            for c in &mut lin {
+                *c = *c / (1.0 + *c * 0.6);
+            }
+            let dither = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5;
+            let idx = (y * w + x) * 4;
+            pixels[idx] = ((linear_to_srgb_ch(lin[0]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = ((linear_to_srgb_ch(lin[1]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = ((linear_to_srgb_ch(lin[2]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+    pixels
+}
+
 pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -> Vec<u8> {
     let w = BACKDROP_W as usize;
     let h = BACKDROP_H as usize;
     let mut pixels = vec![0u8; w * h * 4];
+
+    if design == DesignId::Aurora {
+        let (accent, _) = resolve_accent(design.palette(), accent_override);
+        return build_aurora_rgba(accent);
+    }
 
     if design == DesignId::Contrast {
         for px in pixels.chunks_exact_mut(4) {
@@ -170,6 +258,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     let ov_blend = if accent_override.is_some() { 0.45 } else { 0.0 };
 
     let (g_top, g_mid, g_bot) = match design {
+        DesignId::Aurora => unreachable!(),
         DesignId::Nightlight => (hex_to_linear(0x13101b), hex_to_linear(0x0e0c14), hex_to_linear(0x0a090f)),
         DesignId::Firefly => (hex_to_linear(0x1e1730), hex_to_linear(0x161123), hex_to_linear(0x100c1a)),
         DesignId::Midnight => (hex_to_linear(0x050e28), hex_to_linear(0x03081c), hex_to_linear(0x010412)),
@@ -187,6 +276,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     };
 
     let (tr_out, tr_in, tr_a, bl_out, bl_in, bl_a, zen_col, zen_a) = match design {
+        DesignId::Aurora => unreachable!(),
         // Nightlight keeps the ground almost still: the live accent lives in the UI, not the sky.
         DesignId::Nightlight => (
             mix_lin(hex_to_linear(0x6d3f7a), accent, ov_blend * 0.5),
@@ -1661,7 +1751,7 @@ mod tests {
 
     #[test]
     fn build_backdrop_handle_sizes_and_contrast_black() {
-        assert_eq!(DesignId::ALL.len(), 14);
+        assert_eq!(DesignId::ALL.len(), 15);
         for &design in &DesignId::ALL {
             let rgba = build_backdrop_rgba(design, None);
             assert_eq!(rgba.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
