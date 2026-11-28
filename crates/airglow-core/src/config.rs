@@ -2749,15 +2749,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_thirteen_designs_have_distinct_names_and_valid_color_order() {
-        assert_eq!(DesignId::ALL.len(), 13);
+    fn all_fourteen_designs_have_distinct_names_and_valid_color_order() {
+        assert_eq!(DesignId::ALL.len(), 14);
         assert_eq!(DesignId::default(), DesignId::Nightlight);
         assert_eq!(DesignId::ALL[0], DesignId::Nightlight);
+        assert_eq!(parse_design_id("nightlight"), DesignId::Nightlight);
         assert_eq!(parse_design_id("firefly"), DesignId::Firefly);
+        assert_eq!(AppSettings::default().design, DesignId::Nightlight);
         let mut labels: Vec<&str> = DesignId::ALL.iter().map(|d| d.label()).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), 13);
+        assert_eq!(labels.len(), 14);
         assert_eq!(ColorOrder::Grb.reorder([10, 20, 30]), [20, 10, 30]);
         assert_eq!(TempUnit::C.format_temp(50.0), "50°C");
         assert_eq!(TempUnit::F.format_temp(50.0), "122°F");

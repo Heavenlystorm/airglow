@@ -1101,7 +1101,7 @@ pub fn view_toast_overlay<'a>(
     let pill = theme::shadow_wrap(
         pill_inner,
         t,
-        999.0,
+        if t.borderless { 12.0 } else { 999.0 },
         iced::Shadow {
             color: iced::Color::from_rgba(0.02, 0.01, 0.06, if t.p.is_light { 0.18 } else { 0.56 }),
             offset: iced::Vector::new(0.0, 6.0),

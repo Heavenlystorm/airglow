@@ -3926,7 +3926,7 @@ mod tests {
     }
 
     #[test]
-    fn tactile_surfaces_docks_buttons_and_sliders_cover_all_13_designs() {
+    fn tactile_surfaces_docks_buttons_and_sliders_cover_all_designs() {
         let rose = [244, 143, 177];
         for design in DesignId::ALL {
             for ov in [None, Some(rose)] {
@@ -3957,7 +3957,7 @@ mod tests {
                 assert!(seg_tr.background.is_some());
                 assert!(e.border.width >= 1.5);
 
-                if design != DesignId::Contrast {
+                if design != DesignId::Contrast && !t.borderless {
                     for card_shadow_blur in [
                         p.shadow.blur_radius,
                         h.shadow.blur_radius,
@@ -3994,38 +3994,53 @@ mod tests {
                 let tab_off = nav_tab_style(t, false)(&theme, button::Status::Active);
                 let seg_on = segmented_pill_style(t, true)(&theme, button::Status::Active);
                 let seg_off = segmented_pill_style(t, false)(&theme, button::Status::Active);
-                assert!(tab_on.border.width >= 1.0);
-                assert_eq!(tab_off.border.width, 0.0);
-                assert!(seg_on.border.width >= 1.0);
-                assert_eq!(seg_off.border.width, 0.0);
-
-                // Settings nav items
                 let nav_active = settings_nav_item_style(t, true)(&theme, button::Status::Active);
                 let nav_idle = settings_nav_item_style(t, false)(&theme, button::Status::Active);
                 let nav_hover = settings_nav_item_style(t, false)(&theme, button::Status::Hovered);
-                assert!(nav_active.border.width >= 1.0);
-                assert_eq!(nav_idle.border.width, 0.0);
-                assert!(nav_hover.border.width >= 1.0);
-
-                // Slider dimensions
                 let sl = slider_style(t)(&theme, slider::Status::Active);
-                assert!((sl.rail.width - 5.5).abs() < 0.01);
+                if t.borderless {
+                    // Flat surfaces: states differ by fill, not by outlines, and any outline
+                    // that does appear (selection, focus) is opaque.
+                    assert_ne!(tab_on.background, tab_off.background);
+                    assert_ne!(seg_on.background, seg_off.background);
+                    assert_ne!(nav_active.background, nav_idle.background);
+                    assert_ne!(nav_hover.background, nav_idle.background);
+                    assert_ne!(sec_rest.background, sec_press.background);
+                    assert_ne!(pri_rest.background, pri_press.background);
+                    for b in [p.border, h.border, c.border, dock.border, seg_tr.border] {
+                        assert!(b.width == 0.0 || (b.color.a - 1.0).abs() < 1e-4);
+                    }
+                    assert!((sl.rail.width - 4.0).abs() < 0.01);
+                } else {
+                    assert!(tab_on.border.width >= 1.0);
+                    assert_eq!(tab_off.border.width, 0.0);
+                    assert!(seg_on.border.width >= 1.0);
+                    assert_eq!(seg_off.border.width, 0.0);
 
-                // Opaque borders prevent iced_wgpu premultiplied cutout seams
-                for border_alpha in [
-                    p.border.color.a,
-                    h.border.color.a,
-                    c.border.color.a,
-                    b.border.color.a,
-                    dock.border.color.a,
-                    seg_tr.border.color.a,
-                    pri_rest.border.color.a,
-                    sec_rest.border.color.a,
-                ] {
-                    assert!(
-                        (border_alpha - 1.0).abs() < 1e-4,
-                        "expected opaque border for {design:?}, got alpha {border_alpha}"
-                    );
+                    // Settings nav items
+                    assert!(nav_active.border.width >= 1.0);
+                    assert_eq!(nav_idle.border.width, 0.0);
+                    assert!(nav_hover.border.width >= 1.0);
+
+                    // Slider dimensions
+                    assert!((sl.rail.width - 5.5).abs() < 0.01);
+
+                    // Opaque borders prevent iced_wgpu premultiplied cutout seams
+                    for border_alpha in [
+                        p.border.color.a,
+                        h.border.color.a,
+                        c.border.color.a,
+                        b.border.color.a,
+                        dock.border.color.a,
+                        seg_tr.border.color.a,
+                        pri_rest.border.color.a,
+                        sec_rest.border.color.a,
+                    ] {
+                        assert!(
+                            (border_alpha - 1.0).abs() < 1e-4,
+                            "expected opaque border for {design:?}, got alpha {border_alpha}"
+                        );
+                    }
                 }
 
                 // Custom scrollable style covers active, hovered, and dragged states cleanly
