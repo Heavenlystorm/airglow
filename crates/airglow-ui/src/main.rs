@@ -9,6 +9,7 @@ mod canvas_colorwheel;
 mod canvas_curves;
 mod canvas_stage;
 mod canvas_widgets;
+mod dev_snapshot;
 mod platform;
 mod theme;
 mod tray;
@@ -245,6 +246,8 @@ pub enum Message {
     AnimTick,
     HousekeepingTick,
     WindowOpened(window::Id),
+    DevSnapshotDue(window::Id),
+    DevSnapshotTaken(window::Screenshot),
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
     WindowMoved(Point),
@@ -1598,22 +1601,35 @@ impl AirglowApp {
                 if self.tray.is_none() {
                     self.ensure_tray();
                 }
-                if self.start_fullscreen && !self.compact_window {
+                let dev_snapshot = if dev_snapshot::requested_path().is_some() {
+                    let wait = dev_snapshot::delay();
+                    Task::perform(tokio::time::sleep(wait), move |_| Message::DevSnapshotDue(id))
+                } else {
+                    Task::none()
+                };
+                let opened = if self.start_fullscreen && !self.compact_window {
                     self.start_fullscreen = false;
                     self.is_fullscreen = true;
-                    return Task::batch([
+                    Task::batch([
                         window::set_mode(id, window::Mode::Fullscreen),
                         window::gain_focus(id),
-                    ]);
-                }
-                if self.start_maximized && !self.compact_window {
+                    ])
+                } else if self.start_maximized && !self.compact_window {
                     self.start_maximized = false;
-                    return Task::batch([
-                        window::maximize(id, true),
-                        window::gain_focus(id),
-                    ]);
+                    Task::batch([window::maximize(id, true), window::gain_focus(id)])
+                } else {
+                    window::gain_focus(id)
+                };
+                Task::batch([opened, dev_snapshot])
+            }
+            Message::DevSnapshotDue(id) => window::screenshot(id).map(Message::DevSnapshotTaken),
+            Message::DevSnapshotTaken(shot) => {
+                if let Some(path) = dev_snapshot::requested_path()
+                    && let Err(e) = dev_snapshot::write_bmp(&path, &shot)
+                {
+                    eprintln!("dev snapshot failed: {e}");
                 }
-                window::gain_focus(id)
+                iced::exit()
             }
             Message::WindowClosed(id) => {
                 if self.main_window == Some(id) {

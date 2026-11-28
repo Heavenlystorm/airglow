@@ -228,8 +228,20 @@ mod imp {
 
     impl SingleInstanceGuard {
         pub fn acquire(signal_existing_to_show: bool) -> SingleInstanceResult {
-            let (mutex_str, event_str) =
+            let (mut mutex_str, mut event_str) =
                 single_instance_object_names(current_desktop_name().as_deref());
+            // Dev/preview builds can run beside the installed app under their own instance tag.
+            if let Ok(tag) = std::env::var("AIRGLOW_INSTANCE_TAG") {
+                let tag: String = tag
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(32)
+                    .collect();
+                if !tag.is_empty() {
+                    mutex_str = format!("{mutex_str}_{tag}");
+                    event_str = format!("{event_str}_{tag}");
+                }
+            }
             let mutex_name = to_wide_null(&mutex_str);
             let event_name = to_wide_null(&event_str);
 
