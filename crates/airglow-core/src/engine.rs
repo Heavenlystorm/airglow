@@ -45,6 +45,13 @@ const SLEEP_FADE_SECS: f32 = 120.0;
 const HW_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 const IDENTIFY_SECS: f32 = 6.0;
 
+/// `AIRGLOW_NO_HARDWARE=1` turns off every hardware write (HID LEDs, HID fan duty, OpenRGB,
+/// LibreHardwareMonitor fan targets) while keeping read-only telemetry. Used for UI previews
+/// and screenshots alongside a running Airglow.
+pub fn hardware_output_disabled() -> bool {
+    std::env::var_os("AIRGLOW_NO_HARDWARE").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityEvent {
     pub time_hm: String,
@@ -1030,6 +1037,7 @@ fn run_engine(
     let sensor_worker = thread::Builder::new()
         .name("airglow-sensors".to_string())
         .spawn(move || {
+            let no_hardware = hardware_output_disabled();
             let mut poller = SensorPoller::new();
             let mut lhm_ctrl = LhmFanController::new();
             let mut polls = 0u64;
@@ -1051,7 +1059,9 @@ fn run_engine(
                     cfg_snap.demo_mode,
                     elapsed,
                 );
-                if snap.lhm_connected {
+                if no_hardware {
+                    // Read-only telemetry: never POST fan targets to LibreHardwareMonitor.
+                } else if snap.lhm_connected {
                     lhm_ctrl.apply(
                         &cfg_snap.lhm_url,
                         cfg_snap.lhm_auth.as_deref(),
@@ -1131,6 +1141,7 @@ fn run_engine(
         thread::Builder::new()
             .name("airglow-hw".to_string())
             .spawn(move || {
+                let no_hardware = hardware_output_disabled();
                 let mut hid_mgr = HidOutputManager::new();
                 let mut openrgb_client = OpenRgbClient::new();
                 let mut openrgb_status = OpenRgbStatus {
@@ -1196,8 +1207,14 @@ fn run_engine(
                             openrgb_client.disconnect();
                             last_rescan_gen = rescan_gen;
                         }
-                        hid_devices = hid_mgr.rescan();
-                        openrgb_status = if orgb_en {
+                        // Dev/preview runs (`AIRGLOW_NO_HARDWARE=1`) never open HID or OpenRGB, so
+                        // they cannot fight a running Airglow for the user's LEDs and fans.
+                        hid_devices = if no_hardware {
+                            Vec::new()
+                        } else {
+                            hid_mgr.rescan()
+                        };
+                        openrgb_status = if orgb_en && !no_hardware {
                             openrgb_client.ensure_connected(&orgb_host, orgb_port)
                         } else {
                             openrgb_client.disconnect();
