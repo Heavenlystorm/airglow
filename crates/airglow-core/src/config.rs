@@ -886,8 +886,6 @@ impl AppearanceConfig {
             1.50
         } else if approx_physical_width >= 2200.0 {
             1.25
-        } else if approx_physical_width >= 1820.0 {
-            1.10
         } else {
             1.0
         }
@@ -3122,12 +3120,11 @@ mod tests {
         auto_cfg.normalize();
         assert_eq!(auto_cfg.ui_scale_pct, 0);
 
-        // Auto responsive HiDPI scaling across standard & widescreen physical widths
+        // Auto responsive HiDPI scaling uses clean quarter-step ratios (1.0 / 1.25 / 1.50)
         assert!((auto_cfg.resolve_scale_factor(1440.0) - 1.0).abs() < 1e-6); // 1440x900
         assert!((auto_cfg.resolve_scale_factor(1819.0) - 1.0).abs() < 1e-6);
-        assert!((auto_cfg.resolve_scale_factor(1820.0) - 1.10).abs() < 1e-6);
-        assert!((auto_cfg.resolve_scale_factor(1920.0) - 1.10).abs() < 1e-6); // 1920x1080
-        assert!((auto_cfg.resolve_scale_factor(2199.0) - 1.10).abs() < 1e-6);
+        assert!((auto_cfg.resolve_scale_factor(1920.0) - 1.0).abs() < 1e-6); // 1920x1080 native 1:1
+        assert!((auto_cfg.resolve_scale_factor(2199.0) - 1.0).abs() < 1e-6);
         assert!((auto_cfg.resolve_scale_factor(2200.0) - 1.25).abs() < 1e-6);
         assert!((auto_cfg.resolve_scale_factor(2560.0) - 1.25).abs() < 1e-6); // 2560x1440 -> 2048x1152 logical
         assert!((auto_cfg.resolve_scale_factor(3249.0) - 1.25).abs() < 1e-6);

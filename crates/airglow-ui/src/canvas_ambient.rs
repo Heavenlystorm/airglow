@@ -645,10 +645,18 @@ pub enum UiIcon {
     Sliders,
     Swap,
     Reset,
+    Close,
+    ArrowUp,
+    ArrowDown,
+    ArrowUpRight,
+    ChevronDown,
+    ChevronUp,
+    Record,
+    Stop,
 }
 
 impl UiIcon {
-    pub const ALL: [UiIcon; 19] = [
+    pub const ALL: [UiIcon; 27] = [
         UiIcon::Overview,
         UiIcon::Lighting,
         UiIcon::Studio,
@@ -668,6 +676,14 @@ impl UiIcon {
         UiIcon::Sliders,
         UiIcon::Swap,
         UiIcon::Reset,
+        UiIcon::Close,
+        UiIcon::ArrowUp,
+        UiIcon::ArrowDown,
+        UiIcon::ArrowUpRight,
+        UiIcon::ChevronDown,
+        UiIcon::ChevronUp,
+        UiIcon::Record,
+        UiIcon::Stop,
     ];
 }
 
@@ -973,20 +989,19 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.stroke(&Path::line(p(3.5, 16.5), p(8.2, 11.8)), st);
             }
             UiIcon::Minimize => {
-                let tr = Path::new(|b| {
-                    b.move_to(p(12.0, 4.0));
-                    b.line_to(p(12.0, 8.0));
-                    b.line_to(p(16.0, 8.0));
-                });
-                let bl = Path::new(|b| {
-                    b.move_to(p(8.0, 16.0));
-                    b.line_to(p(8.0, 12.0));
-                    b.line_to(p(4.0, 12.0));
-                });
-                frame.stroke(&tr, st);
-                frame.stroke(&bl, st);
-                frame.stroke(&Path::line(p(16.8, 3.2), p(12.0, 8.0)), st);
-                frame.stroke(&Path::line(p(3.2, 16.8), p(8.0, 12.0)), st);
+                // Picture-in-Picture / Compact Mini-Mode window glyph (clearly distinct from Fullscreen)
+                let outer = Path::rounded_rectangle(
+                    p(2.6, 3.8),
+                    Size::new(14.8 * k, 12.4 * k),
+                    iced::border::Radius::from(2.4 * k),
+                );
+                frame.stroke(&outer, st);
+                let pip = Path::rounded_rectangle(
+                    p(9.8, 9.6),
+                    Size::new(5.6 * k, 4.6 * k),
+                    iced::border::Radius::from(1.2 * k),
+                );
+                frame.fill(&pip, self.color);
             }
             UiIcon::Search => {
                 let lens = Path::circle(p(8.9, 8.9), 5.3 * k);
@@ -1042,6 +1057,66 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                     b.line_to(p(9.1, 6.9));
                 });
                 frame.stroke(&head, st);
+            }
+            UiIcon::Close => {
+                frame.stroke(&Path::line(p(5.2, 5.2), p(14.8, 14.8)), st);
+                frame.stroke(&Path::line(p(14.8, 5.2), p(5.2, 14.8)), st);
+            }
+            UiIcon::ArrowUp => {
+                frame.stroke(&Path::line(p(10.0, 16.0), p(10.0, 4.4)), st);
+                let head = Path::new(|b| {
+                    b.move_to(p(5.6, 8.8));
+                    b.line_to(p(10.0, 4.2));
+                    b.line_to(p(14.4, 8.8));
+                });
+                frame.stroke(&head, st);
+            }
+            UiIcon::ArrowDown => {
+                frame.stroke(&Path::line(p(10.0, 4.0), p(10.0, 15.6)), st);
+                let head = Path::new(|b| {
+                    b.move_to(p(5.6, 11.2));
+                    b.line_to(p(10.0, 15.8));
+                    b.line_to(p(14.4, 11.2));
+                });
+                frame.stroke(&head, st);
+            }
+            UiIcon::ArrowUpRight => {
+                frame.stroke(&Path::line(p(5.4, 14.6), p(14.6, 5.4)), st);
+                let head = Path::new(|b| {
+                    b.move_to(p(8.4, 5.2));
+                    b.line_to(p(14.8, 5.2));
+                    b.line_to(p(14.8, 11.6));
+                });
+                frame.stroke(&head, st);
+            }
+            UiIcon::ChevronDown => {
+                let chev = Path::new(|b| {
+                    b.move_to(p(5.2, 7.6));
+                    b.line_to(p(10.0, 12.6));
+                    b.line_to(p(14.8, 7.6));
+                });
+                frame.stroke(&chev, st);
+            }
+            UiIcon::ChevronUp => {
+                let chev = Path::new(|b| {
+                    b.move_to(p(5.2, 12.4));
+                    b.line_to(p(10.0, 7.4));
+                    b.line_to(p(14.8, 12.4));
+                });
+                frame.stroke(&chev, st);
+            }
+            UiIcon::Record => {
+                let outer = Path::circle(p(10.0, 10.0), 6.2 * k);
+                frame.stroke(&outer, st);
+                frame.fill(&Path::circle(p(10.0, 10.0), 3.1 * k), self.color);
+            }
+            UiIcon::Stop => {
+                let sq = Path::rounded_rectangle(
+                    p(5.2, 5.2),
+                    Size::new(9.6 * k, 9.6 * k),
+                    iced::border::Radius::from(1.8 * k),
+                );
+                frame.fill(&sq, self.color);
             }
         }
         });
@@ -1596,8 +1671,8 @@ mod tests {
     }
 
     #[test]
-    fn ui_icon_canvas_constructs_all_19_variants() {
-        assert_eq!(UiIcon::ALL.len(), 19);
+    fn ui_icon_canvas_constructs_all_variants() {
+        assert_eq!(UiIcon::ALL.len(), 27);
         for &icon in &UiIcon::ALL {
             let _el: Element<'static, ()> = icon_canvas(icon, Color::WHITE, 15.0);
         }

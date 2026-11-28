@@ -32,7 +32,7 @@ use airglow_core::sensors;
 use airglow_core::updates::UpdateStatus;
 use iced::futures::SinkExt;
 use iced::widget::{
-    Space, button, column, container, image, operation, row, scrollable, stack, text,
+    Space, button, column, container, image, operation, row, stack, text,
 };
 use iced::{
     Alignment, Element, Event, Length, Point, Size, Subscription, Task, Theme, keyboard, time,
@@ -339,6 +339,7 @@ pub enum Message {
     TogglePower,
     SetBrightness(u8),
     SelectEffect(EffectId),
+    SetLightingGalleryTab(u8),
     ApplyHarmony(usize),
     ApplyStudioEffect(String),
     UpdateSceneParams(SceneParams),
@@ -362,6 +363,7 @@ pub enum Message {
     SaveCurrentPreset,
 
     // Studio workbench
+    SetStudioLeftTab(u8),
     AddLayer(LayerKind),
     RemoveLayer(u64),
     MoveLayer(u64, bool),
@@ -625,6 +627,7 @@ pub struct AirglowApp {
     pub preset_name_draft: String,
     pub lighting_hex_draft: String,
     pub expanded_zone: Option<String>,
+    pub lighting_gallery_tab: u8,
 
     // Studio state
     pub selected_layer: Option<u64>,
@@ -632,6 +635,7 @@ pub struct AirglowApp {
     pub studio_redo: Vec<LayerStack>,
     pub studio_save_name: String,
     pub studio_hex_draft: String,
+    pub studio_left_tab: u8,
 
     // Automations builder drafts
     pub auto_trigger: AutoTriggerDraft,
@@ -680,6 +684,8 @@ fn main() -> iced::Result {
 
     iced::daemon(AirglowApp::boot, AirglowApp::update, AirglowApp::view)
         .executor::<CompactTokioExecutor>()
+        .default_font(theme::ui_font(DesignId::Firefly))
+        .antialiasing(true)
         .title(AirglowApp::title)
         .theme(AirglowApp::theme)
         .scale_factor(AirglowApp::scale_factor)
@@ -689,6 +695,8 @@ fn main() -> iced::Result {
 
 /// Resolves responsive Auto UI scale factor from `approx_physical_width` with a 120px hysteresis
 /// band around each tier threshold so `window::resize_events` never oscillate.
+/// Uses clean Windows quarter-step ratios (`1.0`, `1.25`, `1.50`) so native 1080p/ultrawide
+/// viewports stay razor-sharp at 1:1 without fractional `1.10x` blurring.
 pub fn resolve_auto_scale_with_hysteresis(approx_phys_w: f32, current_auto_scale: f32) -> f32 {
     const BAND: f32 = 120.0;
     if (current_auto_scale - 1.50).abs() < 0.02 && approx_phys_w >= 3250.0 - BAND {
@@ -698,11 +706,6 @@ pub fn resolve_auto_scale_with_hysteresis(approx_phys_w: f32, current_auto_scale
         && (2200.0 - BAND..3250.0).contains(&approx_phys_w)
     {
         return 1.25;
-    }
-    if (current_auto_scale - 1.10).abs() < 0.02
-        && (1820.0 - BAND..2200.0).contains(&approx_phys_w)
-    {
-        return 1.10;
     }
     airglow_core::config::AppearanceConfig {
         ui_scale_pct: 0,
@@ -907,11 +910,13 @@ impl AirglowApp {
             preset_name_draft: String::new(),
             lighting_hex_draft,
             expanded_zone: None,
+            lighting_gallery_tab: 0,
             selected_layer,
             studio_undo: Vec::new(),
             studio_redo: Vec::new(),
             studio_save_name,
             studio_hex_draft,
+            studio_left_tab: 0,
             auto_trigger: AutoTriggerDraft::AppRunning,
             auto_action: AutoActionDraft::ApplyPreset,
             auto_start_draft: "23:00".to_string(),
@@ -2430,6 +2435,10 @@ impl AirglowApp {
                 self.show_toast(format!("Effect: {}", eff.label()), self.current_accent_hex());
                 Task::none()
             }
+            Message::SetLightingGalleryTab(tab) => {
+                self.lighting_gallery_tab = tab.min(2);
+                Task::none()
+            }
             Message::ApplyHarmony(idx) => {
                 if let Some(h) = HARMONIES.get(idx) {
                     self.engine.send(EngineCommand::ApplyHarmony(idx));
@@ -2603,6 +2612,10 @@ impl AirglowApp {
             }
 
             // Studio workbench
+            Message::SetStudioLeftTab(tab) => {
+                self.studio_left_tab = tab.min(1);
+                Task::none()
+            }
             Message::AddLayer(kind) => {
                 self.push_studio_undo();
                 let next_id = self.snapshot.config.scene.studio_stack.next_id;
@@ -3475,7 +3488,9 @@ impl AirglowApp {
                 .into()
             };
 
-            scrollable(responsive_inner).height(Length::Fill).into()
+            theme::styled_scrollable(responsive_inner, t)
+                .height(Length::Fill)
+                .into()
         } else {
             let mut stage_col = column![].spacing(0).width(Length::Fill).height(Length::Fill);
             if has_banners {
@@ -3571,18 +3586,23 @@ impl AirglowApp {
         .style(theme::shortcut_badge_btn(t, false))
         .on_press(Message::SelectTab(Tab::Lighting));
 
-        let brand = row![
+        let narrow_header = self.window_size.width < 1360.0;
+        let ultra_narrow_header = self.window_size.width < 1160.0;
+
+        let mut brand = row![
             mark,
             text("Airglow")
                 .size(18)
                 .font(theme::ui_bold(design))
                 .color(theme::rgb(p.ink)),
-            profile_pill,
         ]
         .spacing(9)
         .align_y(Alignment::Center);
+        if !narrow_header {
+            brand = brand.push(profile_pill);
+        }
 
-        let mut dock_row = row![].spacing(3).align_y(Alignment::Center);
+        let mut dock_row = row![].spacing(if narrow_header { 2 } else { 3 }).align_y(Alignment::Center);
         let update_available = matches!(
             self.snapshot.update_status,
             UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
@@ -3612,9 +3632,11 @@ impl AirglowApp {
 
             let mut tab_content = row![
                 icon_canvas(icon, icon_col, 15.0),
-                text(tab_item.label()).size(13.5).font(tab_font),
+                text(tab_item.label())
+                    .size(if narrow_header { 12.5 } else { 13.5 })
+                    .font(tab_font),
             ]
-            .spacing(6)
+            .spacing(if narrow_header { 5 } else { 6 })
             .align_y(Alignment::Center);
 
             if show_dot {
@@ -3623,7 +3645,7 @@ impl AirglowApp {
 
             dock_row = dock_row.push(
                 button(tab_content)
-                    .padding([6, 11])
+                    .padding(if narrow_header { [6, 8] } else { [6, 11] })
                     .style(theme::nav_tab_style(t, active))
                     .on_press(Message::SelectTab(tab_item)),
             );
@@ -3797,16 +3819,16 @@ impl AirglowApp {
         .style(theme::power_circle_btn(t, power_on))
         .on_press(Message::TogglePower);
 
-        let right_group = row![
-            cmd_pill,
-            temp_pill,
-            scale_pill,
-            fullscreen_pill,
-            compact_pill,
-            power_btn,
-        ]
-        .spacing(7)
-        .align_y(Alignment::Center);
+        let mut right_group = row![cmd_pill, temp_pill]
+            .spacing(if narrow_header { 5 } else { 7 })
+            .align_y(Alignment::Center);
+        if !ultra_narrow_header {
+            right_group = right_group.push(scale_pill);
+        }
+        right_group = right_group
+            .push(fullscreen_pill)
+            .push(compact_pill)
+            .push(power_btn);
 
         let bar = container(
             row![
@@ -4240,7 +4262,7 @@ mod tests {
 
         // Hysteresis 120px band prevents oscillation around 2200px & 3250px thresholds
         assert!((resolve_auto_scale_with_hysteresis(2120.0, 1.25) - 1.25).abs() < 0.001);
-        assert!((resolve_auto_scale_with_hysteresis(2050.0, 1.25) - 1.10).abs() < 0.001);
+        assert!((resolve_auto_scale_with_hysteresis(2050.0, 1.25) - 1.00).abs() < 0.001);
         assert!((resolve_auto_scale_with_hysteresis(3180.0, 1.50) - 1.50).abs() < 0.001);
         assert!((resolve_auto_scale_with_hysteresis(3100.0, 1.50) - 1.25).abs() < 0.001);
     }

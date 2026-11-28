@@ -1751,6 +1751,22 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                     glow * 0.82,
                 );
                 Some(pts)
+            } else if let Some(&val) = self.gpu_w.first() {
+                let y = plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h;
+                frame.stroke(
+                    &Path::line(Point::new(plot_left, y), Point::new(plot_left + span_w, y)),
+                    Stroke {
+                        style: canvas::Style::Solid(Color { a: 0.55, ..gpu_col }),
+                        width: 1.5,
+                        line_dash: LineDash {
+                            segments: &[4.0, 4.0],
+                            offset: 0,
+                        },
+                        ..Stroke::default()
+                    },
+                );
+                frame.fill(&Path::circle(Point::new(plot_left + span_w, y), 2.5), gpu_col);
+                None
             } else {
                 None
             };
@@ -1773,6 +1789,16 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                     glow,
                 );
                 Some(pts)
+            } else if let Some(&val) = self.cpu_w.first() {
+                let y = plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h;
+                frame.stroke(
+                    &Path::line(Point::new(plot_left, y), Point::new(plot_left + span_w, y)),
+                    Stroke::default()
+                        .with_color(Color { a: 0.72, ..cpu_col })
+                        .with_width(1.8),
+                );
+                frame.fill(&Path::circle(Point::new(plot_left + span_w, y), 2.8), cpu_col);
+                None
             } else {
                 None
             };
@@ -1968,7 +1994,7 @@ impl<Message> canvas::Program<Message> for SegmentedBarCanvas {
                 let seg_rect = Path::rounded_rectangle(
                     Point::new(x, inner_pad),
                     Size::new(bar_w, inner_h),
-                    iced::border::Radius::from((bar_w * 0.45).min(inner_h * 0.5)),
+                    iced::border::Radius::from((bar_w * 0.42).min(inner_h * 0.5)),
                 );
                 if i < lit {
                     let progress = if lit > 1 {
@@ -1976,19 +2002,21 @@ impl<Message> canvas::Program<Message> for SegmentedBarCanvas {
                     } else {
                         1.0
                     };
-                    let seg_col = mix_color(
-                        Color { a: 0.58, ..col },
-                        mix_color(col, Color::WHITE, 0.25),
-                        progress,
+                    let seg_top = mix_color(col, Color::WHITE, 0.24 + 0.16 * progress);
+                    let seg_bot = mix_color(
+                        Color { a: 0.72, ..col },
+                        col,
+                        0.45 + 0.55 * progress,
                     );
-                    frame.fill(&seg_rect, seg_col);
-                    frame.fill_rectangle(
-                        Point::new(x + 0.5, inner_pad + 0.5),
-                        Size::new((bar_w - 1.0).max(1.0), (inner_h * 0.30).max(1.0)),
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.24 * progress),
-                    );
+                    let seg_g = gradient::Linear::new(
+                        Point::new(x, inner_pad),
+                        Point::new(x, inner_pad + inner_h),
+                    )
+                    .add_stop(0.0, seg_top)
+                    .add_stop(1.0, seg_bot);
+                    frame.fill(&seg_rect, Fill::from(Gradient::Linear(seg_g)));
                 } else {
-                    frame.fill(&seg_rect, rgba(p.line, 0.28));
+                    frame.fill(&seg_rect, rgba(p.line, 0.24));
                 }
             }
 
@@ -2055,6 +2083,51 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
         let full_h = bounds.height.max(10.0);
 
         let render_bar = |frame: &mut Frame| {
+        // Compact narrow telemetry bars (e.g. Live Sensor Explorer 86×16px) render as a crisp,
+        // silky continuous illuminated pill bar instead of 24 sub-2px vertical slits that alias.
+        if w < 140.0 || full_h < 18.0 {
+            let bar_h = (full_h * 0.46).clamp(5.0, 8.0);
+            let bar_y = (full_h - bar_h) * 0.5;
+            let rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { bar_h * 0.5 });
+            let trough = Path::rounded_rectangle(
+                Point::new(1.0, bar_y),
+                Size::new((w - 2.0).max(8.0), bar_h),
+                rad,
+            );
+            let trough_col = if p.is_light {
+                rgba(p.line, 0.38)
+            } else {
+                mix_color(rgb(p.well), Color::BLACK, 0.25)
+            };
+            frame.fill(&trough, trough_col);
+            frame.stroke(
+                &trough,
+                Stroke::default()
+                    .with_color(if p.is_light {
+                        rgba(p.line, 0.55)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                    })
+                    .with_width(0.8),
+            );
+            let fill_w = ((w - 2.0) * frac).max(if frac > 0.005 { bar_h } else { 0.0 });
+            if fill_w > 0.5 {
+                let fill_rect = Path::rounded_rectangle(
+                    Point::new(1.0, bar_y),
+                    Size::new(fill_w.min((w - 2.0).max(1.0)), bar_h),
+                    rad,
+                );
+                let fill_g = gradient::Linear::new(
+                    Point::new(1.0, bar_y),
+                    Point::new(1.0 + fill_w, bar_y),
+                )
+                .add_stop(0.0, Color { a: 0.72, ..col })
+                .add_stop(0.75, col)
+                .add_stop(1.0, col_hi);
+                frame.fill(&fill_rect, Fill::from(Gradient::Linear(fill_g)));
+            }
+            return;
+        }
 
         const SEGMENTS: usize = 24;
         let (block_h, block_y, base_y) = if full_h >= 22.0 {
@@ -2157,15 +2230,15 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
 
                 // Soft top specular highlight cap
                 if !p.square_corners && bar_w >= 3.0 && block_h >= 9.0 {
-                    let cap_h = (block_h * 0.22).clamp(1.6, 5.0);
+                    let cap_h = (block_h * 0.18).clamp(1.5, 4.0);
                     let cap_rect = Path::rounded_rectangle(
-                        Point::new(bx + 0.7, block_y + 0.8),
-                        Size::new((bar_w - 1.4).max(1.0), cap_h),
+                        Point::new(bx + 0.8, block_y + 0.8),
+                        Size::new((bar_w - 1.6).max(1.0), cap_h),
                         iced::border::Radius::from((corner_r * 0.75).max(1.0)),
                     );
                     frame.fill(
                         &cap_rect,
-                        Color::from_rgba(1.0, 1.0, 1.0, (0.30 + shimmer) * seg_fill),
+                        Color::from_rgba(1.0, 1.0, 1.0, (0.18 + shimmer * 0.6) * seg_fill),
                     );
                 }
 
@@ -2795,10 +2868,16 @@ impl EffectThumbCanvas {
         let w = bounds.width.max(10.0);
         let h = bounds.height.max(10.0);
         let (_, accent_hi) = resolve_accent(self.palette, self.accent_override);
-        let rad = iced::border::Radius::from(if self.palette.square_corners { 0.0 } else { 6.0 });
+        let corner_r = if self.palette.square_corners { 0.0 } else { 7.0 };
+        let rad = iced::border::Radius::from(corner_r);
 
-        let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), rad);
-        frame.fill(&bg, Color::from_rgb8(8, 8, 14));
+        // Inset by 0.5px so the rounded outer silhouette and specular rim never clip at canvas edges
+        let bg = Path::rounded_rectangle(
+            Point::new(0.5, 0.5),
+            Size::new((w - 1.0).max(4.0), (h - 1.0).max(4.0)),
+            rad,
+        );
+        frame.fill(&bg, Color::from_rgb8(10, 9, 18));
 
         let c1 = Color::from_rgb8(self.color[0], self.color[1], self.color[2]);
         let c2 = Color::from_rgb8(self.secondary[0], self.secondary[1], self.secondary[2]);
@@ -2822,45 +2901,46 @@ impl EffectThumbCanvas {
                 frame.fill(&bg, Fill::from(Gradient::Linear(bg_g)));
 
                 let center = Point::new(w * 0.5, h * 0.5);
-                // Wide horizontal ambient wing glows filling the tile
+                let safe_r = (h * 0.44).min(w * 0.36);
+                // Contained breathing glows that stay cleanly inside the rounded thumbnail corners
                 fill_radial_glow(
                     frame,
-                    Point::new(w * 0.28, h * 0.5),
-                    h * (0.72 + 0.28 * breath),
+                    Point::new(w * 0.32, h * 0.5),
+                    safe_r * (0.95 + 0.20 * breath),
                     c1,
-                    0.28 + 0.28 * breath,
+                    0.26 + 0.24 * breath,
                     4,
                 );
                 fill_radial_glow(
                     frame,
-                    Point::new(w * 0.72, h * 0.5),
-                    h * (0.72 + 0.28 * breath),
+                    Point::new(w * 0.68, h * 0.5),
+                    safe_r * (0.95 + 0.20 * breath),
                     mix_color(c1, Color::from_rgb8(244, 166, 206), 0.25),
-                    0.26 + 0.26 * breath,
+                    0.24 + 0.22 * breath,
                     4,
                 );
                 fill_radial_glow(
                     frame,
                     center,
-                    h * (0.58 + 0.45 * breath),
+                    safe_r * (0.85 + 0.25 * breath),
                     mix_color(c1, Color::WHITE, 0.22),
-                    0.50 + 0.42 * breath,
+                    0.48 + 0.38 * breath,
                     5,
                 );
                 // Soft concentric breathing aura rings
-                for &(mult, alpha) in &[(0.40_f32, 0.34_f32), (0.64, 0.18)] {
+                for &(mult, alpha) in &[(0.32_f32, 0.34_f32), (0.46, 0.18)] {
                     frame.stroke(
-                        &Path::circle(center, h * (mult + 0.16 * breath)),
+                        &Path::circle(center, h * (mult + 0.08 * breath)),
                         Stroke::default()
                             .with_color(Color {
                                 a: alpha * (0.45 + 0.55 * breath),
                                 ..mix_color(c1, Color::WHITE, 0.45)
                             })
-                            .with_width(1.2),
+                            .with_width(1.1),
                     );
                 }
                 frame.fill(
-                    &Path::circle(center, h * (0.16 + 0.12 * breath)),
+                    &Path::circle(center, h * (0.14 + 0.08 * breath)),
                     mix_color(c1, Color::WHITE, 0.48 + 0.25 * breath),
                 );
             }
@@ -3015,20 +3095,22 @@ impl EffectThumbCanvas {
                 ];
                 let samples = 14;
                 for (y_base, amp, spd, phase, col, alpha) in ribbons {
+                    let pad_x = if self.palette.square_corners { 1.0 } else { 5.0 };
+                    let pad_y = if self.palette.square_corners { 1.0 } else { 4.0 };
                     let mut crest = Vec::with_capacity(samples + 1);
                     for i in 0..=samples {
                         let fx = i as f32 / samples as f32;
                         let wave = (fx * 4.8 + t * spd + phase).sin() * amp
                             + (fx * 9.2 - t * spd * 0.7 + phase).cos() * (amp * 0.35);
-                        let py = ((y_base + wave) * h).clamp(4.0, h - 4.0);
-                        crest.push(Point::new(fx * w, py));
+                        let py = ((y_base + wave) * h).clamp(pad_y + 2.0, h - pad_y);
+                        crest.push(Point::new(pad_x + fx * (w - pad_x * 2.0).max(4.0), py));
                     }
                     let curtain = Path::new(|b| {
-                        b.move_to(Point::new(0.0, 0.0));
+                        b.move_to(Point::new(pad_x, pad_y));
                         for &pt in &crest {
                             b.line_to(pt);
                         }
-                        b.line_to(Point::new(w, 0.0));
+                        b.line_to(Point::new(w - pad_x, pad_y));
                         b.close();
                     });
                     let cg = gradient::Linear::new(Point::new(0.0, 2.0), Point::new(0.0, h * 0.92))
@@ -3167,31 +3249,31 @@ impl EffectThumbCanvas {
                     .add_stop(1.0, Color::from_rgb8(236, 72, 78));
                 frame.fill(&bg, Fill::from(Gradient::Linear(base_g)));
 
-                let hx = w * (0.68 + 0.08 * (t * 0.9).sin());
-                let hy = h * (0.46 + 0.10 * (t * 0.7).cos());
+                let hx = w * (0.64 + 0.06 * (t * 0.9).sin());
+                let hy = h * (0.48 + 0.06 * (t * 0.7).cos());
                 let hot_pt = Point::new(hx, hy);
                 fill_radial_glow(
                     frame,
                     hot_pt,
-                    h * 0.72,
+                    h * 0.44,
                     Color::from_rgb8(255, 86, 62),
-                    0.72,
+                    0.68,
                     4,
                 );
                 fill_radial_glow(
                     frame,
-                    Point::new(w * 0.24, h * 0.54),
-                    h * 0.65,
+                    Point::new(w * 0.28, h * 0.52),
+                    h * 0.42,
                     Color::from_rgb8(76, 224, 206),
-                    0.48,
+                    0.46,
                     3,
                 );
-                // Crisp delicate thermal contour rings around hotspot
-                for ring in [0.24_f32, 0.44, 0.64] {
+                // Crisp delicate thermal contour rings around hotspot (contained inside thumbnail)
+                for ring in [0.18_f32, 0.31, 0.42] {
                     frame.stroke(
                         &Path::circle(hot_pt, h * ring),
                         Stroke::default()
-                            .with_color(Color::from_rgba(1.0, 0.95, 0.88, 0.28 - ring * 0.22))
+                            .with_color(Color::from_rgba(1.0, 0.95, 0.88, 0.28 - ring * 0.32))
                             .with_width(0.9),
                     );
                 }
@@ -3330,7 +3412,7 @@ impl EffectThumbCanvas {
                 let wave_path = Path::new(|b| {
                     for i in 0..=wave_steps {
                         let fx = i as f32 / wave_steps as f32;
-                        let env = (fx * PI).sin().powf(1.4);
+                        let env = (fx * PI).sin().max(0.0).powf(1.4);
                         let amp = h * (0.14 + 0.24 * decay) * env;
                         let y = h * 0.5 + (fx * 16.0 - t * 6.0).sin() * amp;
                         let pt = Point::new(fx * w, y);
@@ -3362,10 +3444,10 @@ impl EffectThumbCanvas {
                         .with_line_cap(LineCap::Round),
                 );
 
-                // 3 staggered expanding concentric soundwave ripples
+                // 3 staggered expanding concentric soundwave ripples (contained inside rounded box)
                 for k in 0..3 {
                     let phase = (beat_t + k as f32 / 3.0).fract();
-                    let ring_r = h * (0.16 + 0.72 * phase);
+                    let ring_r = h * (0.14 + 0.34 * phase);
                     let ring_col = if k % 2 == 0 { c1 } else { secondary_wave };
                     frame.stroke(
                         &Path::circle(center, ring_r),
@@ -3374,12 +3456,12 @@ impl EffectThumbCanvas {
                                 a: (1.0 - phase).powf(1.6) * 0.72,
                                 ..mix_color(ring_col, Color::WHITE, 0.30)
                             })
-                            .with_width(1.4),
+                            .with_width(1.3),
                     );
                 }
 
-                let base_r = h * (0.20 + 0.14 * decay);
-                fill_radial_glow(frame, center, h * 0.68, c1, 0.52 + 0.38 * decay, 4);
+                let base_r = h * (0.16 + 0.10 * decay);
+                fill_radial_glow(frame, center, h * 0.44, c1, 0.50 + 0.34 * decay, 4);
                 frame.fill(
                     &Path::circle(center, base_r),
                     mix_color(c1, Color::WHITE, 0.46 + 0.28 * decay),
