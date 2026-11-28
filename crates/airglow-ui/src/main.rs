@@ -9,8 +9,10 @@ mod canvas_colorwheel;
 mod canvas_curves;
 mod canvas_stage;
 mod canvas_widgets;
+mod aurora_sky;
 mod dev_snapshot;
 mod live_accent;
+mod motion;
 mod platform;
 mod shell;
 mod theme;
@@ -263,6 +265,9 @@ pub enum Message {
     ToggleProfileMenu,
     CloseProfileMenu,
     AccentTick,
+    MotionTick,
+    WindowFocusChanged(bool),
+    SetMotion(airglow_core::config::MotionPref),
     DevSnapshotDue(window::Id),
     DevSnapshotTaken(window::Screenshot),
     WindowClosed(window::Id),
@@ -590,6 +595,8 @@ pub struct AirglowApp {
     pub sidebar_peek: bool,
     pub live_accent: live_accent::LiveAccent,
     live_accent_last_step: Instant,
+    /// Shared animation clock (page/overlay entrances, tweens, reveals, flare, sky).
+    pub motion: motion::Motion,
 
     // Live Viewport, Fullscreen, Auto-HiDPI Scale & Theater Rig
     pub window_size: Size,
@@ -907,6 +914,7 @@ impl AirglowApp {
                 la
             },
             live_accent_last_step: Instant::now(),
+            motion: motion::Motion::new(snapshot_for_accent.config.appearance.motion),
             window_size: initial_window_size,
             window_pos,
             saved_window_size_phys,
@@ -1147,6 +1155,8 @@ impl AirglowApp {
             window::resize_events().map(|(id, size)| Message::WindowResized(id, size)),
             iced::event::listen_with(|ev, status, _win| match ev {
                 Event::Window(window::Event::Moved(pos)) => Some(Message::WindowMoved(pos)),
+                Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
+                Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     match key {
                         keyboard::Key::Named(keyboard::key::Named::F11) => {
@@ -1226,6 +1236,20 @@ impl AirglowApp {
         if self.live_accent.animating() && self.main_window.is_some() {
             subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AccentTick));
         }
+        if self.main_window.is_some() && !self.theater_rig {
+            // Living sky on Aurora, live-graph glides on Overview.
+            let ambient_visible = self.snapshot.config.settings.design
+                == airglow_core::config::DesignId::Aurora
+                || self.tab == Tab::Overview;
+            if self.motion.busy() {
+                subs.push(time::every(Duration::from_millis(16)).map(|_| Message::MotionTick));
+            } else if ambient_visible
+                && self.motion.ambient()
+                && !anim_ms.is_some_and(|ms| ms <= 33)
+            {
+                subs.push(time::every(Duration::from_millis(33)).map(|_| Message::MotionTick));
+            }
+        }
 
         Subscription::batch(subs)
     }
@@ -1256,6 +1280,7 @@ impl AirglowApp {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, accent: u32) {
+        self.motion.overlay_opened(Instant::now());
         self.toast = Some((msg.into(), accent, Instant::now()));
     }
 
@@ -1460,6 +1485,13 @@ impl AirglowApp {
     fn apply_engine_snapshot(&mut self) {
         let prev_design = self.snapshot.config.settings.design;
         let prev_accent = self.snapshot.config.appearance.accent_override;
+        let prev_scene_key = (
+            self.snapshot.effective_scene.on,
+            self.snapshot.effective_scene.effect,
+            self.snapshot.effective_scene.params.color,
+        );
+        let prev_cpu_hist = Arc::clone(&self.snapshot.cpu_temp_history);
+        let prev_motion_pref = self.snapshot.config.appearance.motion;
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
         let next_scale = self.effective_scale_factor();
@@ -1474,6 +1506,50 @@ impl AirglowApp {
             || self.snapshot.config.appearance.accent_override != prev_accent
         {
             self.sync_window_titlebar();
+        }
+        let now = Instant::now();
+        let scene_key = (
+            self.snapshot.effective_scene.on,
+            self.snapshot.effective_scene.effect,
+            self.snapshot.effective_scene.params.color,
+        );
+        if scene_key != prev_scene_key {
+            self.motion.flare(now);
+        }
+        if !Arc::ptr_eq(&prev_cpu_hist, &self.snapshot.cpu_temp_history) {
+            self.motion.sample_arrived(now);
+        }
+        {
+            let s = Arc::clone(&self.snapshot.sensors);
+            let m = &mut self.motion;
+            if let Some(v) = s.cpu_temp {
+                m.track("cpu_temp", v, now);
+            }
+            if let Some(v) = s.gpu_temp {
+                m.track("gpu_temp", v, now);
+            }
+            if let Some(v) = s.ssd_temp {
+                m.track("ssd_temp", v, now);
+            }
+            m.track("cpu_load", s.cpu_load, now);
+            m.track("gpu_load", s.gpu_load, now);
+            m.track("ram_load", s.ram_load, now);
+            if let Some(v) = s.cpu_power_w {
+                m.track("cpu_power", v, now);
+            }
+            if let Some(v) = s.gpu_power_w {
+                m.track("gpu_power", v, now);
+            }
+            if let Some(v) = s.total_power_w {
+                m.track("total_power", v, now);
+            }
+            if let Some(v) = s.net_down_bps {
+                m.track("net_down", v, now);
+            }
+            m.track("fan_duty", self.snapshot.fan_duty as f32, now);
+        }
+        if self.snapshot.config.appearance.motion != prev_motion_pref {
+            self.motion.set_pref(self.snapshot.config.appearance.motion);
         }
         let was_animating = self.live_accent.animating();
         self.live_accent.retarget(
@@ -1516,6 +1592,20 @@ impl AirglowApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let now = Instant::now();
+        match &message {
+            Message::SelectTab(tab) if *tab != self.tab => self.motion.page_changed(now),
+            Message::SelectSettingsSection(sec) if *sec != self.settings_section => {
+                self.motion.page_changed(now)
+            }
+            Message::ToggleCommandPalette if !self.palette_open => self.motion.overlay_opened(now),
+            Message::ToggleProfileMenu if !self.profile_menu_open => self.motion.overlay_opened(now),
+            Message::ToggleShortcuts if !self.show_shortcuts => self.motion.overlay_opened(now),
+            Message::ToggleSidebar if shell::is_narrow(self) && !self.sidebar_peek => {
+                self.motion.overlay_opened(now)
+            }
+            _ => {}
+        }
         if matches!(
             message,
             Message::SelectTab(_)
@@ -1684,6 +1774,8 @@ impl AirglowApp {
             }
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
+                // Launch reveal: the first page enters like any page change.
+                self.motion.page_changed(Instant::now());
                 self.titlebar_applied = false;
                 self.sync_window_titlebar();
                 if self.tray.is_none() {
@@ -1728,6 +1820,18 @@ impl AirglowApp {
             }
             Message::CloseProfileMenu => {
                 self.profile_menu_open = false;
+                Task::none()
+            }
+            Message::MotionTick => Task::none(),
+            Message::WindowFocusChanged(focused) => {
+                self.motion.focused = focused;
+                Task::none()
+            }
+            Message::SetMotion(pref) => {
+                let mut appr = self.snapshot.config.appearance.clone();
+                appr.motion = pref;
+                self.motion.set_pref(pref);
+                self.send_appearance(appr);
                 Task::none()
             }
             Message::AccentTick => {
@@ -3463,11 +3567,23 @@ impl AirglowApp {
         let p = t.p;
         let font = theme::ui_font(design);
 
-        let backdrop: Element<'_, Message> = image(&self.backdrop_art)
+        let backdrop: Element<'_, Message> = if design == DesignId::Aurora {
+            iced::widget::canvas(aurora_sky::AuroraSky {
+                handle: self.backdrop_art.clone(),
+                t: self.motion.seconds(),
+                live: self.motion.ambient() && !self.compact_window,
+                flare: self.motion.flare_level(),
+            })
             .width(Length::Fill)
             .height(Length::Fill)
-            .content_fit(iced::ContentFit::Fill)
-            .into();
+            .into()
+        } else {
+            image(&self.backdrop_art)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(iced::ContentFit::Fill)
+                .into()
+        };
         let motes_animated = self.is_live_preview_active()
             || (self.tab == Tab::Fans && appr.spinning_fans)
             || (self.tab == Tab::Settings
@@ -3643,6 +3759,30 @@ impl AirglowApp {
             stage_col.into()
         };
 
+        let page_p = self.motion.page();
+        let main_stage: Element<'_, Message> = if page_p < 0.999 {
+            let lift = (1.0 - page_p) * 18.0;
+            let veil = (1.0 - page_p) * 0.6;
+            let ground = theme::rgb(p.ground);
+            stack![
+                column![Space::new().height(lift), main_stage]
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                container(Space::new())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(move |_| container::Style {
+                        background: Some(iced::Background::Color(iced::Color { a: veil, ..ground })),
+                        ..Default::default()
+                    }),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        } else {
+            main_stage
+        };
+
         let rail = shell::rail_mode(self);
         let nav: Element<'_, Message> = if rail {
             shell::view_rail(self, t, font)
@@ -3670,9 +3810,11 @@ impl AirglowApp {
         }
         layers.push(base);
 
+        let ov = self.motion.overlay();
+        let rise = |el, dy, dx| motion_rise(el, ov, dy, dx);
         let peeking = rail && self.sidebar_peek;
         if peeking {
-            layers.push(shell::view_peek(self, t, font));
+            layers.push(rise(shell::view_peek(self, t, font), 0.0, -28.0));
         }
         if self.profile_menu_open {
             let (left, top) = if rail && !peeking {
@@ -3680,22 +3822,33 @@ impl AirglowApp {
             } else {
                 (10.0, 104.0)
             };
-            layers.push(shell::view_profile_menu(self, t, font, left, top));
+            layers.push(rise(shell::view_profile_menu(self, t, font, left, top), -8.0, 0.0));
         }
 
         if let Some((msg, accent, _)) = &self.toast {
-            layers.push(views_palette::view_toast_overlay(msg, *accent, t, font));
+            layers.push(rise(views_palette::view_toast_overlay(msg, *accent, t, font), 26.0, 0.0));
         }
 
         if self.palette_open {
-            layers.push(views_palette::view_command_palette(self, t, font));
+            layers.push(rise(views_palette::view_command_palette(self, t, font), 14.0, 0.0));
         }
 
         if self.show_shortcuts {
-            layers.push(views_palette::view_shortcuts_modal(t, font));
+            layers.push(rise(views_palette::view_shortcuts_modal(t, font), 14.0, 0.0));
         }
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
+    }
+}
+
+/// Slides a floating layer in from `(dx, dy)` while `progress` runs 0 → 1.
+fn motion_rise<'a>(el: Element<'a, Message>, progress: f32, dy: f32, dx: f32) -> Element<'a, Message> {
+    if progress >= 0.999 {
+        el
+    } else {
+        iced::widget::float(el)
+            .translate(move |_, _| iced::Vector::new((1.0 - progress) * dx, (1.0 - progress) * dy))
+            .into()
     }
 }
 

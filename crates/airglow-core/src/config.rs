@@ -816,6 +816,30 @@ pub const ACCENT_SWATCHES: &[(&str, [u8; 3])] = &[
     ("Gold", [0xff, 0xd1, 0x66]),
 ];
 
+/// How much the interface animates. `System` follows Windows' "Animation effects" switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MotionPref {
+    #[default]
+    System,
+    Full,
+    Reduced,
+    Off,
+}
+
+impl MotionPref {
+    pub const ALL: [MotionPref; 4] = [Self::System, Self::Full, Self::Reduced, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "Match Windows",
+            Self::Full => "Full",
+            Self::Reduced => "Reduced",
+            Self::Off => "Off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RigStyle {
@@ -885,6 +909,9 @@ pub struct AppearanceConfig {
     /// in narrow windows).
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// Interface motion (page transitions, chart animations, living backdrop).
+    #[serde(default)]
+    pub motion: MotionPref,
 }
 
 impl Default for AppearanceConfig {
@@ -904,6 +931,7 @@ impl Default for AppearanceConfig {
             hidden_overview_tiles: Vec::new(),
             header_pins: default_header_pins(),
             sidebar_collapsed: false,
+            motion: MotionPref::System,
         }
     }
 }
