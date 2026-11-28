@@ -3495,9 +3495,11 @@ fn view_settings_appearance<'a>(
         let mut r = row![].spacing(12);
         for &d in chunk {
             let selected = settings.design == d;
+            // Previews show each design's own palette; only a manual accent carries over
+            // (Nightlight's live accent belongs to Nightlight alone).
             let preview = iced::widget::canvas(DesignPreviewCanvas {
                 design: d,
-                accent_override: t.accent_override,
+                accent_override: appr.accent_override,
                 selected,
                 anim_t: app.anim_t,
             })
