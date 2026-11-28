@@ -130,7 +130,7 @@ pub fn view_fans<'a>(
                 icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 20.0),
                 column![
                     row![
-                        text("Cooling Cockpit")
+                        text("Fans")
                             .size(21)
                             .font(theme::display_semibold(t.design))
                             .color(theme::rgb(p.ink)),
@@ -149,15 +149,22 @@ pub fn view_fans<'a>(
                     .spacing(10)
                     .align_y(Alignment::Center),
                     text(format!(
-                        "Following {} · Drag control nodes, double-click to add, right-click to remove",
-                        app.snapshot.config.settings.temp_source.label()
+                        "Following {}. Drag a point to reshape the curve, double-click to add one, right-click to remove it.",
+                        {
+                            let l = app.snapshot.config.settings.temp_source.label();
+                            let mut c = l.chars();
+                            match c.next() {
+                                Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+                                None => String::new(),
+                            }
+                        }
                     ))
-                    .size(11.5)
+                    .size(12)
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
                 ]
-                .spacing(2),
-                Space::new().width(Length::Fill),
+                .spacing(2)
+                .width(Length::Fill),
                 container(curve_tabs)
                     .padding(3)
                     .style(theme::segmented_track_style(t)),
@@ -181,7 +188,7 @@ pub fn view_fans<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 13.0),
-                        text("Reset Curve").size(12).font(font),
+                        text("Reset curve").size(12).font(font),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -223,10 +230,10 @@ pub fn view_fans<'a>(
         row![
             status_dot(if rec_on { p.hot } else { t.data_primary }, 8.5),
             column![
-                text("LIVE THERMAL SESSION RECORDER")
-                    .size(11)
+                text("Thermal recorder")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(if rec_on { p.hot } else { p.ink_2 })),
+                    .color(theme::rgb(t.p.ink)),
                 text(rec_status)
                     .size(12)
                     .font(font)
@@ -242,9 +249,9 @@ pub fn view_fans<'a>(
                         12.5,
                     ),
                     text(if rec_on {
-                        "Stop Recording"
+                        "Stop recording"
                     } else {
-                        "Start Recording"
+                        "Start recording"
                     })
                     .size(12)
                     .font(theme::ui_semibold(t.design)),
@@ -706,10 +713,10 @@ pub fn view_fans<'a>(
             column![
                 row![
                     icon_canvas(UiIcon::Sliders, theme::rgb(t.data_secondary), 15.0),
-                    text("FAN & PUMP CHANNELS")
-                        .size(11.5)
+                    text("Fan and pump channels")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_2)),
+                        .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
                     status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, 7.0),
                     text(if s.lhm_connected {
@@ -759,10 +766,10 @@ pub fn view_fans<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Fans, theme::rgb(p.brass_hi), 14.5),
-                text("ACOUSTIC HYSTERESIS & HARDWARE SAFETY")
-                    .size(11)
+                text("Noise and safety")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 container(
                     text(format!("{hyst:.1} °C deadband"))
@@ -866,13 +873,13 @@ pub fn view_automations<'a>(
         icon_canvas(UiIcon::Automations, theme::rgb(p.brass_hi), 22.0),
         column![
             row![
-                text("Smart Rules Studio")
+                text("Automations")
                     .size(23)
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
                 container(
                     text(if paused {
-                        "PAUSED".to_string()
+                        "Paused".to_string()
                     } else if active_count > 0 {
                         format!("{active_count} ACTIVE NOW")
                     } else {
@@ -925,7 +932,7 @@ pub fn view_automations<'a>(
                 text(if paused {
                     "Resume Engine"
                 } else {
-                    "Pause Rules"
+                    "Pause rules"
                 })
                 .size(12)
                 .font(theme::ui_semibold(t.design)),
@@ -1006,7 +1013,7 @@ pub fn view_automations<'a>(
     let recipes_row = row![
         recipe_card(
             UiIcon::Lighting,
-            "SCHEDULE",
+            "Schedule",
             t.pink_rose,
             "Sunset Dim",
             "23:00–07:00  →  Dim 20%",
@@ -1015,7 +1022,7 @@ pub fn view_automations<'a>(
         ),
         recipe_card(
             UiIcon::Sparkle,
-            "APP LAUNCH",
+            "App launch",
             p.brass_hi,
             "Gaming Boost",
             "Cyberpunk2077.exe  →  Gaming",
@@ -1024,7 +1031,7 @@ pub fn view_automations<'a>(
         ),
         recipe_card(
             UiIcon::Fans,
-            "ACOUSTIC",
+            "Quiet",
             t.data_primary,
             "Quiet When Idle",
             "Idle ≥ 15 min  →  Silent Curve",
@@ -1033,7 +1040,7 @@ pub fn view_automations<'a>(
         ),
         recipe_card(
             UiIcon::Sliders,
-            "THERMAL GUARD",
+            "Thermal guard",
             p.warm,
             "Thermal Boost",
             "Temp > 75°C  →  Performance",
@@ -1072,19 +1079,19 @@ pub fn view_automations<'a>(
             let in_control = is_light_win || is_fan_win;
 
             let (pill_lbl, pill_col) = if paused {
-                ("PAUSED", p.warm)
+                ("Paused", p.warm)
             } else if !rule.enabled {
-                ("DISABLED", p.ink_3)
+                ("Off", p.ink_3)
             } else if is_light_win && is_fan_win {
-                ("CONTROLLING RIG", p.brass_hi)
+                ("Running", p.brass_hi)
             } else if is_light_win {
-                ("CONTROLLING LIGHTS", p.brass_hi)
+                ("Running", p.brass_hi)
             } else if is_fan_win {
-                ("CONTROLLING FANS", t.data_primary)
+                ("Running", t.data_primary)
             } else if is_active {
-                ("ACTIVE · OVERRIDDEN", p.ok)
+                ("Overridden", p.ok)
             } else {
-                ("STANDBY", p.ink_3)
+                ("Waiting", p.ink_3)
             };
 
             let trig_text = rule.trigger.describe();
@@ -1190,13 +1197,13 @@ pub fn view_automations<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.pink_rose), 14.0),
-                text("LIVE ENGINE EVALUATOR & GUARD")
-                    .size(11)
+                text("Live status")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.pink_rose)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 container(
-                    text(if paused { "PAUSED" } else { "250MS POLL" })
+                    text(if paused { "Paused" } else { "250MS POLL" })
                         .size(10)
                         .font(mono)
                         .color(theme::rgb(if paused { p.warm } else { p.ok })),
@@ -1212,7 +1219,7 @@ pub fn view_automations<'a>(
             row![
                 container(
                     column![
-                        text("IDLE TIMER")
+                        text("Idle timer")
                             .size(9.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink_3)),
@@ -1228,7 +1235,7 @@ pub fn view_automations<'a>(
                 .style(theme::well_style(t)),
                 container(
                     column![
-                        text("THERMAL PEAK")
+                        text("Thermal peak")
                             .size(9.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink_3)),
@@ -1248,7 +1255,7 @@ pub fn view_automations<'a>(
                 .style(theme::well_style(t)),
                 container(
                     column![
-                        text("WORKSTATION")
+                        text("Workstation")
                             .size(9.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink_3)),
@@ -1310,10 +1317,10 @@ pub fn view_automations<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Automations, theme::rgb(t.data_primary), 15.0),
-                text("ACTIVE PRIORITY STACK")
-                    .size(11.5)
+                text("Rule priority")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 text(format!(
                     "{} rule(s) · {} active",
@@ -1354,7 +1361,7 @@ pub fn view_automations<'a>(
 
     // Right Main Split (`FillPortion(5)`): Spacious Rule Composer Card
     let trig_seg_1 = row![
-        button(text("Time Window").size(11.5).font(font))
+        button(text("Time window").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
             .style(theme::segmented_pill_style(
@@ -1524,7 +1531,7 @@ pub fn view_automations<'a>(
                 app.auto_action == AutoActionDraft::ApplyPreset,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::ApplyPreset)),
-        button(text("Lights Off").size(11.5).font(font))
+        button(text("Lights off").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
             .style(theme::segmented_pill_style(
@@ -1540,7 +1547,7 @@ pub fn view_automations<'a>(
                 app.auto_action == AutoActionDraft::Dim,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::Dim)),
-        button(text("Fan Curve").size(11.5).font(font))
+        button(text("Fan curve").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
             .style(theme::segmented_pill_style(
@@ -1621,10 +1628,10 @@ pub fn view_automations<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Plus, theme::rgb(p.brass_hi), 15.0),
-                text("RULE COMPOSER")
-                    .size(11.5)
+                text("New rule")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.brass_hi)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -1657,7 +1664,7 @@ pub fn view_automations<'a>(
                 container(
                     row![
                         icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 14.0),
-                        text("Add Automation Rule")
+                        text("Add rule")
                             .size(13)
                             .font(theme::ui_semibold(t.design)),
                     ]
@@ -1827,57 +1834,57 @@ pub fn view_devices<'a>(
     let top_summary = row![
         summary_card(
             UiIcon::Devices,
-            "USB HID CONTROLLERS",
+            "USB controllers",
             format!("{}", app.snapshot.hid_devices.len()),
             if app.snapshot.hid_devices.is_empty() {
-                "SIMULATED".to_string()
+                "Simulated".to_string()
             } else {
-                "NATIVE USB".to_string()
+                "Connected".to_string()
             },
             if app.snapshot.hid_devices.is_empty() {
-                "Live 2D virtual rig active".to_string()
+                "No USB lighting found, showing the virtual rig".to_string()
             } else {
-                "Direct low-latency HID streams".to_string()
+                "Driven directly over USB".to_string()
             },
             p.ok,
         ),
         summary_card(
             UiIcon::Lighting,
-            "OPENRGB SDK",
+            "OpenRGB",
             format!("{}", app.snapshot.openrgb.controller_count),
             if app.snapshot.openrgb.connected {
-                "ONLINE".to_string()
+                "Online".to_string()
             } else {
-                "STANDBY".to_string()
+                "Standby".to_string()
             },
             truncate_str(&app.snapshot.openrgb.message, 34),
             t.data_secondary,
         ),
         summary_card(
             UiIcon::Sparkle,
-            "ACTIVE ZONES & LEDS",
+            "Zones and LEDs",
             format!("{total_leds}"),
-            format!("{enabled_zones}/{total_zones} ZONES"),
-            format!("{:.0} FPS hardware crossfade stream", app.snapshot.fps.max(1.0)),
+            format!("{enabled_zones} of {total_zones} zones"),
+            format!("Streaming at {:.0} FPS", app.snapshot.fps.max(1.0)),
             p.brass_hi,
         ),
         summary_card(
             UiIcon::Sliders,
-            "LHM SENSORS",
+            "Sensors",
             if lhm_sensor_count > 0 {
                 format!("{lhm_sensor_count}")
             } else {
                 "12".to_string()
             },
             if s.lhm_connected {
-                "LIVE BRIDGE".to_string()
+                "Live".to_string()
             } else {
-                "SYSINFO".to_string()
+                "Windows".to_string()
             },
             if s.lhm_connected {
-                "LibreHardwareMonitor JSON active".to_string()
+                "From LibreHardwareMonitor".to_string()
             } else {
-                "Native Windows telemetry active".to_string()
+                "From Windows".to_string()
             },
             t.data_primary,
         ),
@@ -1897,7 +1904,7 @@ pub fn view_devices<'a>(
                         .style(theme::chip_style(t, Some(p.ok))),
                     column![
                         row![
-                            text("Airglow Virtual Rig Controller")
+                            text("Virtual rig")
                                 .size(13.5)
                                 .font(theme::ui_semibold(t.design)),
                             container(
@@ -1991,7 +1998,7 @@ pub fn view_devices<'a>(
                                     .size(13)
                                     .font(theme::ui_semibold(t.design)),
                                 container(
-                                    text("OPENRGB TCP")
+                                    text("OpenRGB TCP")
                                         .size(9.5)
                                         .font(mono)
                                         .color(theme::rgb(t.data_secondary)),
@@ -2025,10 +2032,10 @@ pub fn view_devices<'a>(
     }
 
     hw_scroll_col = hw_scroll_col.push(
-        text("ADDRESSABLE ZONE TOPOLOGY & COLOUR ORDER")
-            .size(11)
+        text("Zones and colour order")
+            .size(13.5)
             .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink_3)),
+            .color(theme::rgb(t.p.ink)),
     );
 
     for z in &app.snapshot.config.zones {
@@ -2105,10 +2112,10 @@ pub fn view_devices<'a>(
             column![
                 row![
                     icon_canvas(UiIcon::Devices, theme::rgb(p.brass_hi), 16.0),
-                    text("CONNECTED RGB & FAN CONTROLLERS")
-                        .size(11.5)
+                    text("Connected controllers")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_2)),
+                        .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
                     button(
                         row![
@@ -2375,10 +2382,10 @@ pub fn view_devices<'a>(
             column![
                 row![
                     icon_canvas(UiIcon::Search, theme::rgb(t.data_primary), 15.0),
-                    text("LIVE SENSOR EXPLORER")
-                        .size(11.5)
+                    text("Sensors")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_2)),
+                        .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
                     container(
                         text(format!("{match_count} live"))
@@ -2869,17 +2876,6 @@ fn zone_setup_editor<'a>(
 // 4. SETTINGS — FULL-WIDTH BALANCED 2-PANE ATELIER
 // ===========================================================================
 
-fn settings_section_ui_icon(sec: SettingsSection) -> UiIcon {
-    match sec {
-        SettingsSection::Appearance => UiIcon::Customize,
-        SettingsSection::Updates => UiIcon::Refresh,
-        SettingsSection::General => UiIcon::Sliders,
-        SettingsSection::LightingCooling => UiIcon::Lighting,
-        SettingsSection::SensorsDevices => UiIcon::Devices,
-        SettingsSection::BackupDiagnostics => UiIcon::Settings,
-    }
-}
-
 pub fn view_settings<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -2892,133 +2888,35 @@ pub fn view_settings<'a>(
         UpdateStatus::Available { .. } | UpdateStatus::ReadyToRestart { .. }
     );
 
-    // Left Category Sidebar (`230px` crisp modern navigation rail with `UiIcon` vectors)
-    let mut settings_brand = row![].spacing(10).align_y(Alignment::Center);
-    if let Some(moth) = &app.moth_art {
-        settings_brand = settings_brand.push(
-            image(moth)
-                .content_fit(ContentFit::Contain)
-                .width(Length::Fixed(32.0))
-                .height(Length::Fixed(30.0)),
-        );
-    } else {
-        settings_brand = settings_brand.push(
-            container(
-                iced::widget::canvas(crate::canvas_widgets::BrandMarkCanvas {
-                    palette: p,
-                    accent_override: t.accent_override,
-                })
-                .width(Length::Fixed(22.0))
-                .height(Length::Fixed(22.0)),
-            )
-            .padding(4)
-            .style(theme::brand_badge_style(t)),
-        );
-    }
-    let mut nav_col = column![
-        container(
-            settings_brand.push(
-                column![
-                    text("Settings")
-                        .size(17)
-                        .font(theme::display_semibold(t.design))
-                        .color(theme::rgb(p.ink)),
-                    text(format!("Airglow v{}", current_version()))
-                        .size(10.5)
-                        .font(mono)
-                        .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(1),
-            ),
-        )
-        .padding([4, 6]),
-        Space::new().height(4),
-    ]
-    .spacing(6);
-
-    for sec in SettingsSection::ALL {
-        let active = app.settings_section == sec;
-        let show_update_dot = sec == SettingsSection::Updates && update_available;
-        let icon_col = if active {
-            theme::rgb(p.brass_hi)
-        } else {
-            theme::rgb(p.ink_3)
-        };
-        let mut label_row = row![
-            icon_canvas(settings_section_ui_icon(sec), icon_col, 16.0),
-            column![
-                text(sec.label())
-                    .size(12.5)
-                    .font(if active {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    })
-                    .color(theme::rgb(if active { p.ink } else { p.ink_2 })),
-                text(sec.subtitle())
-                    .size(10)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
-            ]
-            .spacing(1)
-            .width(Length::Fill),
-        ]
-        .spacing(9)
-        .align_y(Alignment::Center);
-
-        if show_update_dot {
-            label_row = label_row.push(status_dot(p.brass_hi, 7.0));
-        }
-
-        nav_col = nav_col.push(
-            button(label_row)
-                .padding([9, 11])
-                .width(Length::Fill)
-                .style(theme::settings_nav_item_style(t, active))
+    // Section navigation lives in the app sidebar. When the sidebar is folded to its icon
+    // rail, a compact section strip sits above the page instead.
+    let _ = (mono, update_available, font);
+    let section_strip: Option<Element<'a, Message>> = if crate::shell::rail_mode(app) {
+        let mut strip = row![].spacing(2).align_y(Alignment::Center);
+        for sec in SettingsSection::ALL {
+            let active = app.settings_section == sec;
+            strip = strip.push(
+                button(text(sec.short_label()).size(12.5).font(if active {
+                    theme::ui_semibold(t.design)
+                } else {
+                    font
+                }))
+                .padding([6, 11])
+                .style(theme::segmented_pill_style(t, active))
                 .on_press(Message::SelectSettingsSection(sec)),
-        );
-    }
-
-    let app_cpu = app.snapshot.sensors.app_cpu_pct;
-    let app_mem = app.snapshot.sensors.app_mem_mb;
-    nav_col = nav_col
-        .push(Space::new().height(Length::Fill))
-        .push(
-            container(
-                column![
-                    row![
-                        status_dot(p.ok, 6.5),
-                        text("Engine Footprint")
-                            .size(11)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink_2)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                    text(format!("{app_cpu:.1}% CPU · {app_mem:.0} MB RAM"))
-                        .size(10.5)
-                        .font(mono)
-                        .color(theme::rgb(t.data_primary)),
-                ]
-                .spacing(3),
-            )
-            .padding([9, 10])
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
-        );
-
-    let sidebar = theme::shadow_wrap(
-        container(nav_col.height(Length::Fill))
-            .padding(t.pad(12))
-            .width(Length::Fixed(230.0))
-            .height(Length::Fill)
-            .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
-        t,
-        theme::panel_radius_for(t),
-        theme::card_shadow(t, false),
-    )
-    .width(Length::Fixed(230.0))
-    .height(Length::Fill);
+            );
+        }
+        Some(
+            iced::widget::scrollable(container(strip).padding(3).style(theme::segmented_track_style(t)))
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    iced::widget::scrollable::Scrollbar::new().width(0).scroller_width(0),
+                ))
+                .into(),
+        )
+    } else {
+        None
+    };
+    let _ = p;
 
     let content: Element<'a, Message> = match app.settings_section {
         SettingsSection::Appearance => view_settings_appearance(app, t, font),
@@ -3047,16 +2945,16 @@ pub fn view_settings<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    container(
-        row![sidebar, right_pane]
-            .spacing(t.sp(18))
-            .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding([18, 26])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+    let mut page = column![].spacing(t.sp(14)).width(Length::Fill).height(Length::Fill);
+    if let Some(strip) = section_strip {
+        page = page.push(strip);
+    }
+    page = page.push(right_pane);
+    container(page)
+        .padding([18, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 fn view_settings_appearance<'a>(
@@ -3115,16 +3013,17 @@ fn view_settings_appearance<'a>(
             .find(|(_, c)| *c == rgb)
             .map(|(n, _)| *n)
             .unwrap_or("Custom"),
+        None if settings.design == airglow_core::config::DesignId::Nightlight => "Matches your lights",
         None => "Theme default",
     };
 
     let mut banner_row = row![
         column![
             row![
-                text("Appearance Studio")
+                text("Appearance")
                     .size(24)
                     .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(0xfff4e4)),
+                    .color(theme::rgb(if t.borderless { p.ink } else { 0xfff4e4 })),
                 Space::new().width(8),
                 container(
                     text(format!(
@@ -3139,10 +3038,10 @@ fn view_settings_appearance<'a>(
                 .style(theme::chip_style(t, Some(p.brass_hi))),
             ]
             .align_y(Alignment::Center),
-            text("Combine any of 13 curated interface designs with live custom accents, Saved Looks, Rig Styles, and Auto-HiDPI scaling.")
-                .size(12)
+            text("Pick a design, an accent colour and how the rig is drawn. Saved looks keep combinations you like.")
+                .size(12.5)
                 .font(font)
-                .color(theme::rgb(0xe2d4df)),
+                .color(theme::rgb(if t.borderless { p.ink_2 } else { 0xe2d4df })),
         ]
         .spacing(4)
         .width(Length::Fill),
@@ -3158,7 +3057,10 @@ fn view_settings_appearance<'a>(
         );
     }
 
-    let hero_banner = theme::shadow_wrap(
+    let hero_banner: Element<'a, Message> = if t.borderless {
+        container(banner_row).padding([2, 4]).width(Length::Fill).into()
+    } else {
+        theme::shadow_wrap(
         container(
             stack![
                 dusk_bg,
@@ -3179,7 +3081,9 @@ fn view_settings_appearance<'a>(
         theme::panel_radius_for(t),
         theme::card_shadow(t, true),
     )
-    .width(Length::Fill);
+    .width(Length::Fill)
+    .into()
+    };
 
     // 2-Column Bento Row: Live Accent Override (left) | Saved Studio Looks (right)
     let mut accent_rows = column![].spacing(7);
@@ -3187,7 +3091,13 @@ fn view_settings_appearance<'a>(
         button(
             row![
                 status_dot(settings.design.palette().brass, 9.5),
-                text("Default").size(11.5).font(font),
+                text(if settings.design == airglow_core::config::DesignId::Nightlight {
+                    "Match my lights"
+                } else {
+                    "Default"
+                })
+                .size(11.5)
+                .font(font),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3262,10 +3172,10 @@ fn view_settings_appearance<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sparkle, theme::rgb(t.pink_rose), 14.5),
-                text("LIVE ACCENT OVERRIDE")
-                    .size(11.5)
+                text("Accent colour")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.pink_rose)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -3374,10 +3284,10 @@ fn view_settings_appearance<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Customize, theme::rgb(p.brass_hi), 14.5),
-                text("SAVED THEME LOOKS")
-                    .size(11.5)
+                text("Saved looks")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.brass_hi)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 text_input("Name this look…", &app.look_name_draft)
                     .size(12)
@@ -3455,10 +3365,10 @@ fn view_settings_appearance<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
-                text("RIG VISUALS, GPU POWER MODE & VIEWPORT")
-                    .size(11.5)
+                text("Rig visuals and performance")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 container(
                     text("Shortcuts: Ctrl + / Ctrl - / Ctrl 0")
@@ -3606,7 +3516,7 @@ fn view_settings_appearance<'a>(
             if selected {
                 title_row = title_row.push(
                     container(
-                        text("IN USE")
+                        text("In use")
                             .size(9.5)
                             .font(theme::ui_semibold(t.design)),
                     )
@@ -3659,10 +3569,10 @@ fn view_settings_appearance<'a>(
         perf_card,
         container(
             column![
-                text("INTERFACE DESIGNS (ALL 13)")
-                    .size(11.5)
+                text("Designs")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_3)),
+                    .color(theme::rgb(t.p.ink)),
                 grid,
             ]
             .spacing(12),
@@ -3822,7 +3732,7 @@ fn view_settings_updates<'a>(
                 );
             }
             actions = actions.push(
-                button(text("Open Release Notes").size(12).font(font))
+                button(text("Release notes").size(12).font(font))
                     .padding([8, 14])
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::OpenUrl(html_url.clone())),
@@ -4017,7 +3927,7 @@ fn view_settings_updates<'a>(
                                 .color(theme::rgb(p.ink)),
                             Space::new().width(8),
                             container(
-                                text(cfg.update_channel.label().to_uppercase())
+                                text(cfg.update_channel.label())
                                     .size(10)
                                     .font(mono)
                                     .color(theme::rgb(p.brass_hi)),
@@ -4126,10 +4036,10 @@ fn view_settings_updates<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sparkle, theme::rgb(t.pink_rose), 15.0),
-                text("RELEASE HIGHLIGHTS")
-                    .size(11.5)
+                text("What's new")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.pink_rose)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4221,10 +4131,10 @@ fn view_settings_updates<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Devices, theme::rgb(t.data_primary), 15.0),
-                text("SYSTEM & RUNTIME TELEMETRY")
-                    .size(11.5)
+                text("System")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_primary)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4254,11 +4164,11 @@ fn view_settings_updates<'a>(
                 p.ok,
             ),
             row![
-                button(text("Open Config Folder").size(12).font(font))
+                button(text("Open data folder").size(12).font(font))
                     .padding([7, 14])
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::OpenConfigFolder),
-                button(text("Export Diagnostics").size(12).font(font))
+                button(text("Export diagnostics").size(12).font(font))
                     .padding([7, 14])
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::ExportDiagnostics),
@@ -4279,10 +4189,10 @@ fn view_settings_updates<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Check, theme::rgb(p.ok), 15.0),
-                text("SHA-256 UPDATE SECURITY & INTEGRITY")
-                    .size(11.5)
+                text("Update integrity")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ok)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4308,10 +4218,10 @@ fn view_settings_updates<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Lighting, theme::rgb(t.data_secondary), 15.0),
-                text("HARDWARE DRIVERS & COMMUNITY LINKS")
-                    .size(11.5)
+                text("Drivers and links")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_secondary)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4401,10 +4311,10 @@ fn view_settings_general<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
-                text("UNITS, ENERGY TARIFF & HISTORY")
-                    .size(11.5)
+                text("Units, energy price and history")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_primary)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4501,10 +4411,10 @@ fn view_settings_general<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Settings, theme::rgb(p.brass_hi), 15.0),
-                text("WINDOWS STARTUP & TRAY LIFECYCLE")
-                    .size(11.5)
+                text("Startup and tray")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.brass_hi)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4612,10 +4522,10 @@ fn view_settings_lighting_cooling<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Lighting, theme::rgb(t.pink_rose), 15.0),
-                text("LIGHTING POWER, SLEEP & CROSSFADE")
-                    .size(11.5)
+                text("Lighting power and sleep")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.pink_rose)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4670,7 +4580,7 @@ fn view_settings_lighting_cooling<'a>(
             container(
                 row![
                     column![
-                        text("Quick Sleep Fade Timer")
+                        text("Sleep timer")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                         text(match app.snapshot.sleep_timer_remaining_s {
@@ -4734,10 +4644,10 @@ fn view_settings_lighting_cooling<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 15.0),
-                text("COOLING CURVES, SENSOR SOURCE & HYSTERESIS")
-                    .size(11.5)
+                text("Cooling")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_primary)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -4848,10 +4758,10 @@ fn view_settings_sensors_devices<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
-                text("LIBREHARDWAREMONITOR BRIDGE")
-                    .size(11.5)
+                text("LibreHardwareMonitor")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_primary)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 status_dot(if s.lhm_connected { p.ok } else { p.warm }, 7.5),
                 text(if s.lhm_connected {
@@ -4932,10 +4842,10 @@ fn view_settings_sensors_devices<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Lighting, theme::rgb(t.data_secondary), 15.0),
-                text("OPENRGB SDK SERVER")
-                    .size(11.5)
+                text("OpenRGB")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_secondary)),
+                    .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 status_dot(
                     if app.snapshot.openrgb.connected {
@@ -5029,7 +4939,7 @@ fn view_settings_sensors_devices<'a>(
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                    button(text("Scan Processes").size(12).font(font))
+                    button(text("Scan now").size(12).font(font))
                         .padding([7, 14])
                         .style(theme::btn_secondary(t, false))
                         .on_press(Message::RescanHardware),
@@ -5088,7 +4998,7 @@ fn view_settings_backup<'a>(
                 container(
                     row![
                         icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 13.5),
-                        text("Export Full Rig Backup Bundle")
+                        text("Export rig backup")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                     ]
@@ -5152,17 +5062,17 @@ fn view_settings_backup<'a>(
         column![
             row![
                 icon_canvas(UiIcon::Settings, theme::rgb(t.data_primary), 15.0),
-                text("DIAGNOSTICS, MIGRATION & WORKSPACE RESET")
-                    .size(11.5)
+                text("Diagnostics and reset")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.data_primary)),
+                    .color(theme::rgb(t.p.ink)),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
             container(
                 row![
                     column![
-                        text("Local Configuration Directory")
+                        text("Data folder")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                         text("Inspect config.json, cooling CSV logs, and optional lhm-auth.json.")
@@ -5172,7 +5082,7 @@ fn view_settings_backup<'a>(
                     ]
                     .spacing(1)
                     .width(Length::Fill),
-                    button(text("Open Folder").size(12).font(theme::ui_semibold(t.design)))
+                    button(text("Open folder").size(12).font(theme::ui_semibold(t.design)))
                         .padding([7, 14])
                         .style(theme::btn_secondary(t, false))
                         .on_press(Message::OpenConfigFolder),
@@ -5186,7 +5096,7 @@ fn view_settings_backup<'a>(
             container(
                 row![
                     column![
-                        text("Scrubbed Hardware Diagnostics")
+                        text("Hardware diagnostics")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                         text("Exports a sanitized JSON report with zero usernames or tokens.")
@@ -5196,7 +5106,7 @@ fn view_settings_backup<'a>(
                     ]
                     .spacing(1)
                     .width(Length::Fill),
-                    button(text("Export Report").size(12).font(font))
+                    button(text("Export report").size(12).font(font))
                         .padding([7, 14])
                         .style(theme::btn_secondary(t, false))
                         .on_press(Message::ExportDiagnostics),
@@ -5208,7 +5118,7 @@ fn view_settings_backup<'a>(
             .width(Length::Fill)
             .style(theme::well_style(t)),
             row![
-                button(text("Import Legacy Python Config").size(12).font(font))
+                button(text("Import from Airglow 1.x").size(12).font(font))
                     .padding([7, 14])
                     .width(Length::Fill)
                     .style(theme::btn_secondary(t, false))
@@ -5216,7 +5126,7 @@ fn view_settings_backup<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Reset, theme::rgb(p.hot), 13.0),
-                        text("Reset Active Workspace")
+                        text("Reset workspace")
                             .size(12)
                             .font(theme::ui_semibold(t.design)),
                     ]

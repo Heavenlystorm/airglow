@@ -34,6 +34,8 @@ pub struct DesignTokens {
     pub flat_surface: bool,
     pub pill_tabs: bool,
     pub pill_controls: bool,
+    /// Tone-stepped, border-free surfaces (Nightlight): cards separate by luminance, not lines.
+    pub borderless: bool,
 }
 
 impl DesignTokens {
@@ -44,6 +46,25 @@ impl DesignTokens {
     ) -> Self {
         let p = design.palette();
         let mut tokens = match design {
+            DesignId::Nightlight => Self {
+                design,
+                p,
+                accent_override: None,
+                compact_density,
+                line_soft: 0x231f2d,
+                data_primary: 0x8fe3c8,   // cool mint
+                data_secondary: 0xc4b3f4, // lilac
+                pink_rose: 0xf59bc1,      // rose
+                appbar_left: 0x110f18,
+                appbar_mid: 0x110f18,
+                appbar_right: 0x110f18,
+                appbar_border: 0x1d1a26,
+                primary_ink: 0x26140a,
+                flat_surface: false,
+                pill_tabs: false,
+                pill_controls: false,
+                borderless: true,
+            },
             DesignId::Firefly => Self {
                 design,
                 p,
@@ -61,6 +82,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: true,
                 pill_controls: false,
+                borderless: false,
             },
             DesignId::Graphite => Self {
                 design,
@@ -79,6 +101,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: false,
                 pill_controls: false,
+                borderless: false,
             },
             DesignId::Paper => Self {
                 design,
@@ -97,6 +120,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: false,
                 pill_controls: false,
+                borderless: false,
             },
             DesignId::Spore => Self {
                 design,
@@ -115,6 +139,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: true,
                 pill_controls: true,
+                borderless: false,
             },
             DesignId::Neon => Self {
                 design,
@@ -133,6 +158,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: false,
                 pill_controls: false,
+                borderless: false,
             },
             DesignId::Kiln => Self {
                 design,
@@ -151,6 +177,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: true,
                 pill_controls: true,
+                borderless: false,
             },
             DesignId::Lumen => Self {
                 design,
@@ -169,6 +196,7 @@ impl DesignTokens {
                 flat_surface: false,
                 pill_tabs: true,
                 pill_controls: true,
+                borderless: false,
             },
             DesignId::Ascii
             | DesignId::Amber
@@ -198,6 +226,7 @@ impl DesignTokens {
                     flat_surface: design == DesignId::Contrast,
                     pill_tabs: false,
                     pill_controls: false,
+                    borderless: false,
                 }
             }
         };
@@ -529,7 +558,7 @@ pub fn styled_scrollable<'a, Message: 'a>(
 
 pub fn ui_font(design: DesignId) -> Font {
     match design {
-        DesignId::Firefly | DesignId::Kiln | DesignId::Lumen | DesignId::Spore => {
+        DesignId::Nightlight | DesignId::Firefly | DesignId::Kiln | DesignId::Lumen | DesignId::Spore => {
             Font::with_name("Segoe UI")
         }
         DesignId::Ascii | DesignId::Amber | DesignId::Rim => Font::with_name("Consolas"),
@@ -573,8 +602,21 @@ pub fn display_semibold(design: DesignId) -> Font {
     }
 }
 
+/// Set once per frame from the root view so data labels pick the design's numeral face.
+static NIGHTLIGHT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_active_design(design: DesignId) {
+    NIGHTLIGHT_ACTIVE.store(design == DesignId::Nightlight, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Face for figures and data labels. Nightlight reads numbers like an instrument
+/// (Bahnschrift, DIN-style) instead of code; other designs keep Consolas.
 pub fn mono_font() -> Font {
-    Font::with_name("Consolas")
+    if NIGHTLIGHT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        Font::with_name("Bahnschrift")
+    } else {
+        Font::with_name("Consolas")
+    }
 }
 
 pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>) -> Theme {
@@ -612,6 +654,294 @@ fn panel_radius(t: DesignTokens) -> f32 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Nightlight surface language (`DesignTokens::borderless`)
+//
+// Cards separate from the ground by luminance alone: no hairlines, no gradients, no drop
+// shadows. Borders appear only when they carry meaning (selection, focus, editing). Every
+// interactive surface has three clearly different states: hover lifts one tone, press sinks
+// into the well, and selection takes a wash of the live accent.
+// ---------------------------------------------------------------------------
+
+fn nl_border(radius: f32) -> Border {
+    Border {
+        color: Color::TRANSPARENT,
+        width: 0.0,
+        radius: Radius::from(radius),
+    }
+}
+
+/// Flat Nightlight card plate.
+fn nl_surface(
+    t: DesignTokens,
+    tint_hex: Option<u32>,
+    hovered: bool,
+    radius: f32,
+    hero: bool,
+) -> container::Style {
+    let p = t.p;
+    let mut bg = rgb(p.panel);
+    if hero {
+        bg = mix_color(bg, rgb(p.raised), 0.30);
+    }
+    if hovered {
+        bg = mix_color(bg, rgb(p.raised), 0.55);
+    }
+    if let Some(hex) = tint_hex {
+        bg = opaque_over(bg, rgb(hex), if hovered { 0.08 } else { 0.05 });
+    }
+    container::Style {
+        background: Some(Background::Color(bg)),
+        border: nl_border(radius),
+        text_color: Some(rgb(p.ink)),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Flat Nightlight button: raised plate (or transparent ghost) at rest, one tone lighter on
+/// hover, sunk into the well on press, accent wash when active.
+fn nl_button(
+    t: DesignTokens,
+    active: bool,
+    status: button::Status,
+    radius: f32,
+    ghost: bool,
+) -> button::Style {
+    let p = t.p;
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
+    let disabled = matches!(status, button::Status::Disabled);
+    let (bg, txt) = if disabled {
+        (
+            if ghost { Color::TRANSPARENT } else { mix_color(rgb(p.panel), rgb(p.raised), 0.5) },
+            rgba(p.ink_3, 0.55),
+        )
+    } else if active {
+        let amt = if pressed {
+            0.30
+        } else if hovered {
+            0.25
+        } else {
+            0.19
+        };
+        (opaque_over(rgb(p.raised), rgb(p.brass), amt), rgb(p.brass_hi))
+    } else if pressed {
+        (rgb(p.well), rgb(p.ink))
+    } else if hovered {
+        (lighten(p.raised, 0.07), rgb(p.ink))
+    } else if ghost {
+        (Color::TRANSPARENT, rgb(p.ink_2))
+    } else {
+        (rgb(p.raised), rgb(p.ink))
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: txt,
+        border: nl_border(radius),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Nightlight navigation row (sidebar, settings sections, palette rows).
+fn nl_nav_item(t: DesignTokens, active: bool, status: button::Status, radius: f32) -> button::Style {
+    let p = t.p;
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
+    let (bg, txt) = if active {
+        (
+            opaque_over(rgb(p.raised), rgb(p.brass), if hovered { 0.13 } else { 0.09 }),
+            rgb(p.ink),
+        )
+    } else if pressed {
+        (rgb(p.well), rgb(p.ink))
+    } else if hovered {
+        (mix_color(rgb(p.panel), rgb(p.raised), 0.70), rgb(p.ink))
+    } else {
+        (Color::TRANSPARENT, rgb(p.ink_2))
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: txt,
+        border: nl_border(radius),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Navigation sidebar plate (all designs). Nightlight uses a flat ink plate one step above
+/// the ground; other designs reuse their app-bar material.
+pub fn sidebar_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |theme| {
+        let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(t.appbar_mid))),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
+        let mut style = appbar_style(t)(theme);
+        if let Some(Background::Gradient(_)) = style.background {
+            style.background = Some(Background::Color(Color {
+                a: if p.is_light { 0.95 } else { 0.92 },
+                ..rgb(t.appbar_mid)
+            }));
+        }
+        style
+    }
+}
+
+/// One-pixel divider rule (sidebar edge, section breaks).
+pub fn rule_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let p = t.p;
+        let c = if t.borderless {
+            rgb(t.appbar_border)
+        } else if t.design == DesignId::Contrast {
+            rgb(p.line)
+        } else {
+            rgb(t.appbar_border)
+        };
+        container::Style {
+            background: Some(Background::Color(c)),
+            ..Default::default()
+        }
+    }
+}
+
+/// Small accent bar marking the active sidebar destination.
+pub fn nav_indicator_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(if on {
+            rgb(if t.p.is_light { t.p.brass } else { t.p.brass_hi })
+        } else {
+            Color::TRANSPARENT
+        })),
+        border: Border {
+            radius: Radius::from(if t.p.square_corners { 0.0 } else { 2.0 }),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Sidebar navigation row style for every design.
+pub fn sidebar_item_style(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        if t.borderless {
+            return nl_nav_item(t, active, status, 8.0);
+        }
+        settings_nav_item_style(t, active)(theme, status)
+    }
+}
+
+/// Nested sidebar row (Settings sections): text-only, quieter than a destination.
+pub fn sidebar_sub_item_style(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let p = t.p;
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let bg = if pressed {
+            if p.is_light { darken(p.well, 0.03) } else { rgb(p.well) }
+        } else if hovered {
+            if p.is_light {
+                opaque_over(rgb(p.panel), rgb(p.raised), 0.6)
+            } else {
+                mix_color(rgb(t.appbar_mid), rgb(p.raised), 0.6)
+            }
+        } else {
+            Color::TRANSPARENT
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: if active {
+                rgb(if p.is_light { p.brass } else { p.brass_hi })
+            } else if hovered {
+                rgb(p.ink)
+            } else {
+                rgb(p.ink_2)
+            },
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: Radius::from(if p.square_corners { 0.0 } else { 7.0 }),
+            },
+            shadow: Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Search affordance in the sidebar: reads as a field, behaves as a button.
+pub fn search_field_btn(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let p = t.p;
+        if t.borderless {
+            let hovered = matches!(status, button::Status::Hovered);
+            let pressed = matches!(status, button::Status::Pressed);
+            return button::Style {
+                background: Some(Background::Color(if pressed {
+                    rgb(p.well)
+                } else if hovered {
+                    rgb(p.raised)
+                } else {
+                    mix_color(rgb(p.well), rgb(p.raised), 0.35)
+                })),
+                text_color: rgb(p.ink_2),
+                border: nl_border(8.0),
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
+        btn_ghost(t, false)(theme, status)
+    }
+}
+
+/// Tooltip bubble (rail labels, icon buttons).
+pub fn tooltip_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let p = t.p;
+        let bg = if p.is_light {
+            rgb(0xffffff)
+        } else {
+            lighten(p.raised, 0.05)
+        };
+        container::Style {
+            background: Some(Background::Color(bg)),
+            border: Border {
+                color: if t.design == DesignId::Contrast {
+                    rgb(p.line)
+                } else if p.is_light {
+                    surface_hairline(bg, true, 0.16)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if p.is_light || t.design == DesignId::Contrast { 1.0 } else { 0.0 },
+                radius: Radius::from(if p.square_corners { 0.0 } else { 7.0 }),
+            },
+            text_color: Some(rgb(p.ink)),
+            shadow: if t.design == DesignId::Contrast {
+                Shadow::default()
+            } else {
+                Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.02, if p.is_light { 0.16 } else { 0.5 }),
+                    offset: Vector::new(0.0, 4.0),
+                    blur_radius: 12.0,
+                }
+            },
+            snap: true,
+        }
+    }
+}
+
 /// Core 150deg diagonal hardware surface (`panel_hi` top-left -> `panel` mid -> `mix(panel, ground, 0.42)`
 /// bottom-right, optionally kissed with `7%` of `tint_hex`), crisp top-lit hairline, and grounded elevation.
 fn build_diagonal_card_style(
@@ -622,6 +952,10 @@ fn build_diagonal_card_style(
     hero_boost: bool,
 ) -> container::Style {
     let p = t.p;
+
+    if t.borderless {
+        return nl_surface(t, tint_hex, hovered, radius, hero_boost);
+    }
 
     if t.design == DesignId::Contrast {
         let edge = match tint_hex {
@@ -829,6 +1163,10 @@ fn build_tactile_secondary_btn(
     let is_hovered = matches!(status, button::Status::Hovered);
     let is_pressed = matches!(status, button::Status::Pressed);
     let is_disabled = matches!(status, button::Status::Disabled);
+
+    if t.borderless {
+        return nl_button(t, active, status, radius.min(10.0), subtle_ghost_rest);
+    }
 
     if t.design == DesignId::Contrast {
         return button::Style {
@@ -1244,6 +1582,9 @@ pub fn nav_tab_style(
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 999.0 };
+        if tokens.borderless {
+            return nl_nav_item(tokens, active, status, 8.0);
+        }
 
         if tokens.design == DesignId::Contrast {
             return button::Style {
@@ -1408,6 +1749,14 @@ pub fn nav_tab_style(
 pub fn brand_badge_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(p.raised))),
+                border: nl_border(9.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let (bg, mid) = if t.is_firefly() {
             let t_c = mix_color(rgb(0x473756), rgb(p.brass_hi), 0.16);
             let b_c = rgb(0x2c2238);
@@ -1533,7 +1882,7 @@ pub fn editing_tile_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
             width: if t.design == DesignId::Contrast { 2.0 } else { 1.5 },
             radius: Radius::from(radius),
         };
-        if t.design != DesignId::Contrast {
+        if t.design != DesignId::Contrast && !t.borderless {
             style.shadow = Shadow {
                 color: rgba(p.brass, if p.is_light { 0.22 } else { 0.30 }),
                 offset: Vector::new(0.0, 4.0),
@@ -1553,6 +1902,9 @@ pub fn settings_nav_item_style(
         let p = t.p;
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
+        if t.borderless {
+            return nl_nav_item(t, active, status, 8.0);
+        }
         let radius = if p.square_corners {
             0.0
         } else if t.is_firefly() || t.pill_controls {
@@ -1670,6 +2022,14 @@ pub fn settings_nav_item_style(
 pub fn well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(p.well))),
+                border: nl_border(12.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let (bg, mid) = if t.design == DesignId::Contrast {
             (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
@@ -1725,6 +2085,14 @@ pub fn well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
 pub fn bento_stage_well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(p.well))),
+                border: nl_border(12.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 12.0 };
         let (bg, mid) = if t.is_firefly() {
             let top = rgb(0x161221);
@@ -1775,6 +2143,14 @@ pub fn bento_stage_well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::
 pub fn ambient_pill_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(p.raised))),
+                border: nl_border(8.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 999.0 };
         let (bg, mid) = if t.design == DesignId::Contrast {
             (Background::Color(rgb(p.well)), rgb(p.well))
@@ -1841,6 +2217,14 @@ pub fn ambient_pill_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
 pub fn segmented_track_style(tokens: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = tokens.p;
+        if tokens.borderless {
+            return container::Style {
+                background: Some(Background::Color(rgb(p.well))),
+                border: nl_border(10.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 999.0 };
         let (bg, mid) = if tokens.design == DesignId::Contrast {
             (Background::Color(rgb(p.well)), rgb(p.well))
@@ -1896,6 +2280,27 @@ pub fn segmented_pill_style(
         let p = tokens.p;
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
+        if tokens.borderless {
+            let (bg, txt) = if active {
+                (
+                    opaque_over(rgb(p.raised), rgb(p.brass), if is_hovered { 0.22 } else { 0.17 }),
+                    rgb(p.brass_hi),
+                )
+            } else if is_pressed {
+                (rgb(p.panel), rgb(p.ink))
+            } else if is_hovered {
+                (mix_color(rgb(p.well), rgb(p.raised), 0.75), rgb(p.ink))
+            } else {
+                (Color::TRANSPARENT, rgb(p.ink_2))
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: txt,
+                border: nl_border(8.0),
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 999.0 };
 
         if tokens.design == DesignId::Contrast {
@@ -2044,6 +2449,14 @@ pub fn segmented_item_btn(
 pub fn banner_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(opaque_over(rgb(p.panel), rgb(accent), 0.13))),
+                border: nl_border(12.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let base = card_surface_mid(t);
         let left = opaque_over(base, rgb(accent), if p.is_light { 0.18 } else { 0.22 });
         let right = opaque_over(base, rgb(accent), if p.is_light { 0.08 } else { 0.10 });
@@ -2090,7 +2503,7 @@ pub fn active_card_box(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> cont
             width: 1.5,
             radius: Radius::from(panel_radius(t)),
         };
-        if t.design != DesignId::Contrast {
+        if t.design != DesignId::Contrast && !t.borderless {
             style.shadow = Shadow {
                 color: rgba(if t.is_firefly() { t.pink_rose } else { p.brass }, 0.22),
                 offset: Vector::new(0.0, 4.0),
@@ -2127,6 +2540,21 @@ pub fn hero_scrim_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style 
 pub fn chip_style(t: DesignTokens, accent: Option<u32>) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            let (bg, txt) = match accent {
+                Some(c) => (
+                    opaque_over(rgb(p.panel), rgb(c), 0.15),
+                    rgb(mix_hex(c, 0xffffff, 0.30)),
+                ),
+                None => (rgb(p.raised), rgb(p.ink_2)),
+            };
+            return container::Style {
+                background: Some(Background::Color(bg)),
+                border: nl_border(6.0),
+                text_color: Some(txt),
+                ..Default::default()
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 999.0 };
         let base = card_surface_mid(t);
         let (bg, border_c, txt_c) = match accent {
@@ -2202,6 +2630,29 @@ pub fn btn_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button
         let is_pressed = matches!(status, button::Status::Pressed);
         let is_disabled = matches!(status, button::Status::Disabled);
         let radius = t.ctl_radius();
+
+        if t.borderless {
+            let accent = rgb(p.brass);
+            let bg = if is_disabled {
+                opaque_over(rgb(p.panel), accent, 0.38)
+            } else if is_pressed {
+                mix_color(accent, Color::BLACK, 0.14)
+            } else if is_hovered {
+                mix_color(accent, Color::WHITE, 0.14)
+            } else {
+                accent
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color {
+                    a: if is_disabled { 0.6 } else { 1.0 },
+                    ..rgb(t.primary_ink)
+                },
+                border: nl_border(radius),
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
 
         if t.design == DesignId::Contrast {
             return button::Style {
@@ -2323,6 +2774,22 @@ pub fn btn_danger(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button:
         let is_pressed = matches!(status, button::Status::Pressed);
         let hot = rgb(p.hot);
         let base = card_surface_mid(t);
+        if t.borderless {
+            let amt = if is_pressed {
+                0.34
+            } else if is_hovered {
+                0.27
+            } else {
+                0.17
+            };
+            return button::Style {
+                background: Some(Background::Color(opaque_over(rgb(p.raised), hot, amt))),
+                text_color: mix_color(hot, Color::WHITE, 0.25),
+                border: nl_border(t.ctl_radius()),
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
         let (top, bot) = if is_pressed {
             (
                 opaque_over(base, hot, 0.22),
@@ -2397,6 +2864,29 @@ pub fn card_button(
         } else {
             p.radius_panel.max(11.0)
         };
+
+        if t.borderless {
+            let mut bg = rgb(p.panel);
+            if is_pressed {
+                bg = rgb(p.well);
+            } else if is_hovered {
+                bg = mix_color(bg, rgb(p.raised), 0.65);
+            }
+            if active {
+                bg = opaque_over(bg, rgb(p.brass), 0.10);
+            }
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: rgb(p.ink),
+                border: Border {
+                    color: if active { rgb(p.brass_hi) } else { Color::TRANSPARENT },
+                    width: if active { 1.5 } else { 0.0 },
+                    radius: Radius::from(radius.min(12.0)),
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
 
         let card = build_diagonal_card_style(
             t,
@@ -2478,7 +2968,10 @@ pub fn power_circle_btn(
         if on {
             let mut s = btn_primary(t)(theme, status);
             s.border.radius = Radius::from(radius);
-            if !matches!(status, button::Status::Pressed) && t.design != DesignId::Contrast {
+            if !matches!(status, button::Status::Pressed)
+                && t.design != DesignId::Contrast
+                && !t.borderless
+            {
                 let hovered = matches!(status, button::Status::Hovered);
                 s.shadow = Shadow {
                     color: rgba(p.brass, if hovered { 0.52 } else { 0.36 }),
@@ -2507,6 +3000,26 @@ pub fn toggle_track_btn(
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 999.0 };
+        if t.borderless {
+            let bg = if on {
+                if is_hovered {
+                    mix_color(rgb(p.brass), Color::WHITE, 0.12)
+                } else {
+                    rgb(p.brass)
+                }
+            } else if is_hovered || is_pressed {
+                lighten(p.raised, 0.10)
+            } else {
+                lighten(p.raised, 0.04)
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: Color::TRANSPARENT,
+                border: nl_border(radius),
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
 
         let base = card_surface_mid(t);
         let (bg, mid) = if on {
@@ -2586,6 +3099,15 @@ pub fn toggle_knob_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> contai
     move |_| {
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(if on { rgb(0xfffaf6) } else { rgb(p.ink_3) })),
+                border: nl_border(radius),
+                shadow: Shadow::default(),
+                snap: true,
+                ..Default::default()
+            };
+        }
         let (bg, knob_mid) = if on {
             let top = Color::WHITE;
             let bot = mix_color(rgb(p.brass_hi), Color::WHITE, 0.62);
@@ -2696,6 +3218,26 @@ pub fn slider_style(t: DesignTokens) -> impl Fn(&Theme, slider::Status) -> slide
     move |_, status| {
         let p = t.p;
         let active = matches!(status, slider::Status::Hovered | slider::Status::Dragged);
+        if t.borderless {
+            return slider::Style {
+                rail: slider::Rail {
+                    backgrounds: (
+                        Background::Color(rgb(p.brass)),
+                        Background::Color(lighten(p.raised, 0.05)),
+                    ),
+                    width: 4.0,
+                    border: nl_border(999.0),
+                },
+                handle: slider::Handle {
+                    shape: slider::HandleShape::Circle {
+                        radius: if active { 8.0 } else { 7.0 },
+                    },
+                    background: Background::Color(rgb(0xfffaf6)),
+                    border_width: if active { 3.0 } else { 0.0 },
+                    border_color: rgb(p.brass),
+                },
+            };
+        }
 
         let active_rail = if t.is_firefly() {
             Background::Gradient(Gradient::Linear(
@@ -2799,6 +3341,26 @@ pub fn text_input_style(t: DesignTokens) -> impl Fn(&Theme, text_input::Status) 
         let p = t.p;
         let focused = matches!(status, text_input::Status::Focused { .. });
         let hovered = matches!(status, text_input::Status::Hovered);
+        if t.borderless {
+            return text_input::Style {
+                background: Background::Color(rgb(p.well)),
+                border: Border {
+                    color: if focused {
+                        rgb(p.brass_hi)
+                    } else if hovered {
+                        lighten(p.line, 0.10)
+                    } else {
+                        rgb(p.line)
+                    },
+                    width: if focused { 1.5 } else { 1.0 },
+                    radius: Radius::from(8.0),
+                },
+                icon: rgb(p.ink_3),
+                placeholder: rgb(p.ink_3),
+                value: rgb(p.ink),
+                selection: rgba(p.brass, 0.34),
+            };
+        }
 
         let (bg, mid) = if t.design == DesignId::Contrast {
             (Background::Color(rgb(p.well)), rgb(p.well))
@@ -2865,6 +3427,24 @@ pub fn checkbox_style(t: DesignTokens) -> impl Fn(&Theme, checkbox::Status) -> c
             checkbox::Status::Hovered { is_checked } => (is_checked, true),
             checkbox::Status::Disabled { is_checked } => (is_checked, false),
         };
+        if t.borderless {
+            return checkbox::Style {
+                background: Background::Color(if is_checked {
+                    rgb(p.brass)
+                } else if hovered {
+                    rgb(p.raised)
+                } else {
+                    rgb(p.well)
+                }),
+                icon_color: rgb(t.primary_ink),
+                border: Border {
+                    color: if is_checked { rgb(p.brass) } else { rgb(p.line) },
+                    width: 1.0,
+                    radius: Radius::from(5.0),
+                },
+                text_color: Some(rgb(p.ink)),
+            };
+        }
 
         let (bg, mid) = if is_checked {
             let top = mix_color(rgb(p.brass_hi), Color::WHITE, if hovered { 0.26 } else { 0.16 });
@@ -2940,6 +3520,19 @@ pub fn modal_backdrop_style(t: DesignTokens) -> impl Fn(&Theme) -> container::St
 pub fn palette_modal_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(mix_color(rgb(p.panel), rgb(p.raised), 0.55))),
+                border: Border {
+                    color: rgb(p.line),
+                    width: 1.0,
+                    radius: Radius::from(14.0),
+                },
+                text_color: Some(rgb(p.ink)),
+                shadow: modal_shadow(t),
+                snap: true,
+            };
+        }
         let radius = if p.square_corners { 0.0 } else { 18.0 };
         let mut style = build_diagonal_card_style(t, Some(p.brass), false, radius, true);
         let mid = card_surface_mid(t);
@@ -2966,6 +3559,9 @@ pub fn palette_row_btn(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let p = t.p;
+        if t.borderless {
+            return nl_nav_item(t, selected, status, 8.0);
+        }
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 10.0 };
         let base = card_surface_mid(t);
@@ -3044,6 +3640,19 @@ pub fn pill_action_btn(
 pub fn drawer_panel_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(mix_color(rgb(p.panel), rgb(p.raised), 0.55))),
+                border: Border {
+                    color: rgb(p.line),
+                    width: 1.0,
+                    radius: Radius::from(14.0),
+                },
+                text_color: Some(rgb(p.ink)),
+                shadow: modal_shadow(t),
+                snap: true,
+            };
+        }
         let radius = panel_radius(t);
         let mut style = build_diagonal_card_style(t, Some(p.brass), false, radius, true);
         let mid = card_surface_mid(t);
@@ -3062,6 +3671,19 @@ pub fn drawer_panel_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
 pub fn toast_pill_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.borderless {
+            return container::Style {
+                background: Some(Background::Color(lighten(p.raised, 0.04))),
+                border: nl_border(12.0),
+                text_color: Some(rgb(p.ink)),
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.02, 0.55),
+                    offset: Vector::new(0.0, 8.0),
+                    blur_radius: 24.0,
+                },
+                snap: true,
+            };
+        }
         let (bg, mid) = if p.is_light {
             let top = Color::WHITE;
             let bot = rgb(p.panel);

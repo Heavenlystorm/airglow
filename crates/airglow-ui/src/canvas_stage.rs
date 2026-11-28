@@ -3149,7 +3149,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             );
         }
 
-        // 8. Optional Overview "LIVING RIG" top glass eyebrow caption
+        // 8. Optional Overview "Living rig" top glass eyebrow caption
         if let Some(label) = self.eyebrow {
             let dot_pt = Point::new(16.0, 15.0);
             let dot_col = if self.lights_on && amb_lum > 0.14 {

@@ -92,7 +92,7 @@ pub fn view_conflict_banner<'a>(
     let p = t.p;
 
     let mut items = column![
-        text("CONFLICTING RGB SOFTWARE DETECTED")
+        text("Other RGB software is running")
             .size(11)
             .font(theme::ui_semibold(t.design))
             .color(theme::rgb(p.warm)),
@@ -339,8 +339,12 @@ fn view_overview_masthead<'a>(
 
     let title_stack = column![
         text(ws_name)
-            .size(36)
-            .font(theme::ui_bold(t.design))
+            .size(if t.borderless { 28 } else { 32 })
+            .font(if t.borderless {
+                theme::ui_semibold(t.design)
+            } else {
+                theme::ui_bold(t.design)
+            })
             .color(theme::rgb(p.ink)),
         row![
             status_dot(
@@ -1056,7 +1060,7 @@ fn render_lighting_tile<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 12.0),
-                        text("Open Lighting")
+                        text("Open lighting")
                             .size(11.5)
                             .font(theme::ui_semibold(t.design)),
                         icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.0),
@@ -1699,7 +1703,7 @@ fn render_desk_display_tile<'a>(
     let fs = app.focus_timer_secs % 60;
 
     let mut head = row![
-        text("Desk Display")
+        text("Desk display")
             .size(14)
             .font(theme::ui_semibold(t.design))
             .color(theme::rgb(p.ink)),
@@ -1864,7 +1868,7 @@ fn render_lookbook_tile<'a>(
     }
 
     let mut head = row![
-        text("Lighting Lookbook")
+        text("Lookbook")
             .size(14)
             .font(theme::ui_semibold(t.design))
             .color(theme::rgb(p.ink)),
@@ -2774,7 +2778,7 @@ pub fn view_theater_rig<'a>(
     }
     theater_brand = theater_brand.push(
         column![
-            text("THEATER RIG")
+            text("Theater")
                 .size(10)
                 .font(theme::ui_semibold(t.design))
                 .color(theme::rgb(p.brass_hi)),
@@ -2799,7 +2803,7 @@ pub fn view_theater_rig<'a>(
             sensors::format_temp(s.gpu_temp, unit),
             thermal_temp_color(s.gpu_temp, t, t.data_secondary),
         ),
-        hud_pill("POWER", power_str, p.brass_hi),
+        hud_pill("Power", power_str, p.brass_hi),
         hud_pill("FANS", format!("{}%", app.snapshot.fan_duty), p.ok),
         Space::new().width(Length::Fill),
         button(
@@ -2846,7 +2850,7 @@ pub fn view_theater_rig<'a>(
         cpu_temp: s.cpu_temp,
         gpu_temp: s.gpu_temp,
         ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: Some("AIRGLOW THEATER"),
+        eyebrow: Some("Theater"),
         animate_lighting: true,
     })
     .width(Length::Fill)
@@ -3103,7 +3107,7 @@ pub fn view_compact_companion<'a>(
         cpu_temp: s.cpu_temp,
         gpu_temp: s.gpu_temp,
         ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: Some("LIVING RIG"),
+        eyebrow: Some("Living rig"),
         animate_lighting: true,
     })
     .width(Length::Fill)
@@ -3745,7 +3749,7 @@ pub fn view_studio<'a>(
             .height(Length::Fill),
             studio_hairline(t),
             column![
-                text("VISUAL")
+                text("Visual")
                     .size(10)
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(p.ink_3)),
@@ -3753,7 +3757,7 @@ pub fn view_studio<'a>(
                 add_visual_2,
                 add_visual_3,
                 Space::new().height(2),
-                text("MUSIC")
+                text("Music")
                     .size(10)
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(if p.is_light { p.brass } else { t.pink_rose })),
@@ -3835,10 +3839,10 @@ pub fn view_studio<'a>(
 
         column![
             column![
-                text("SAVE CURRENT LOOK")
-                    .size(10)
+                text("Save this look")
+                    .size(13.5)
                     .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_3)),
+                    .color(theme::rgb(t.p.ink)),
                 row![
                     text_input("Effect name", &app.studio_save_name)
                         .style(theme::text_input_style(t))
@@ -3938,7 +3942,7 @@ pub fn view_studio<'a>(
         cpu_temp: app.snapshot.sensors.cpu_temp,
         gpu_temp: app.snapshot.sensors.gpu_temp,
         ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: Some("STUDIO LIVE RIG"),
+        eyebrow: Some("Live preview"),
         animate_lighting: true,
     })
     .width(Length::Fill)
@@ -4050,10 +4054,10 @@ pub fn view_studio<'a>(
                     Message::SetStudioMasterSpeed,
                 ),
                 column![
-                    text("COLOUR PALETTES")
-                        .size(10)
+                    text("Colour palettes")
+                        .size(13.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink_3)),
+                        .color(theme::rgb(t.p.ink)),
                     palette_strip,
                 ]
                 .spacing(5),
@@ -4160,7 +4164,7 @@ pub fn view_studio<'a>(
             .spacing(9)
             .align_y(Alignment::Center),
             column![
-                text("BLEND MODE")
+                text("Blend mode")
                     .size(10)
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(p.ink_3)),
@@ -4174,7 +4178,7 @@ pub fn view_studio<'a>(
         .spacing(10);
 
         let section_colour = column![
-            text("PRIMARY COLOUR")
+            text("Primary colour")
                 .size(10)
                 .font(theme::ui_semibold(t.design))
                 .color(theme::rgb(p.ink_3)),
@@ -4222,10 +4226,10 @@ pub fn view_studio<'a>(
         .spacing(9);
 
         let section_motion_audio = column![
-            text("MOTION & AUDIO")
-                .size(10)
+            text("Motion and audio")
+                .size(13.5)
                 .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
+                .color(theme::rgb(t.p.ink)),
             studio_pill_slider(
                 t,
                 "Opacity",

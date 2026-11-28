@@ -52,6 +52,7 @@ impl TempUnit {
 #[serde(rename_all = "lowercase")]
 pub enum DesignId {
     #[default]
+    Nightlight,
     Firefly,
     Graphite,
     Ascii,
@@ -68,7 +69,8 @@ pub enum DesignId {
 }
 
 impl DesignId {
-    pub const ALL: [DesignId; 13] = [
+    pub const ALL: [DesignId; 14] = [
+        DesignId::Nightlight,
         DesignId::Firefly,
         DesignId::Graphite,
         DesignId::Ascii,
@@ -86,6 +88,7 @@ impl DesignId {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Nightlight => "Nightlight",
             Self::Firefly => "Firefly",
             Self::Graphite => "Graphite",
             Self::Ascii => "ASCII",
@@ -104,6 +107,7 @@ impl DesignId {
 
     pub fn tagline(self) -> &'static str {
         match self {
+            Self::Nightlight => "Ink-violet calm, lit by the colour of your rig",
             Self::Firefly => "Dusk plum, glowing lantern moth, apricot and mint",
             Self::Graphite => "Charcoal workshop, warm ivory and brass",
             Self::Ascii => "P1 phosphor serial console",
@@ -122,6 +126,26 @@ impl DesignId {
 
     pub fn palette(self) -> DesignPalette {
         match self {
+            Self::Nightlight => DesignPalette {
+                is_light: false,
+                square_corners: false,
+                monospaced: false,
+                ground: 0x0e0c14,
+                panel: 0x17141f,
+                raised: 0x221e2c,
+                well: 0x110f17,
+                line: 0x2c2738,
+                ink: 0xf2eef8,
+                ink_2: 0xb6afc4,
+                ink_3: 0x847d95,
+                brass: 0xffa66e,
+                brass_hi: 0xffc79f,
+                hot: 0xff7a7a,
+                warm: 0xffc65c,
+                ok: 0x7fdcbc,
+                radius_panel: 14.0,
+                radius_ctl: 9.0,
+            },
             Self::Firefly => DesignPalette {
                 is_light: false,
                 square_corners: false,
@@ -833,6 +857,10 @@ pub struct AppearanceConfig {
     pub hidden_overview_tiles: Vec<String>,
     #[serde(default = "default_header_pins")]
     pub header_pins: Vec<String>,
+    /// User pinned the navigation sidebar to its icon-only rail (it also folds automatically
+    /// in narrow windows).
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for AppearanceConfig {
@@ -851,6 +879,7 @@ impl Default for AppearanceConfig {
             pulse_window_mins: 5,
             hidden_overview_tiles: Vec::new(),
             header_pins: default_header_pins(),
+            sidebar_collapsed: false,
         }
     }
 }
@@ -980,7 +1009,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            design: DesignId::Firefly,
+            design: DesignId::Nightlight,
             lhm_url: "http://127.0.0.1:8085".to_string(),
             openrgb_enabled: true,
             openrgb_host: "127.0.0.1".to_string(),
@@ -2328,6 +2357,7 @@ impl ConfigStore {
 
 pub fn parse_design_id(s: &str) -> DesignId {
     match s.trim().to_ascii_lowercase().as_str() {
+        "nightlight" => DesignId::Nightlight,
         "firefly" => DesignId::Firefly,
         "graphite" => DesignId::Graphite,
         "ascii" => DesignId::Ascii,
@@ -2341,7 +2371,7 @@ pub fn parse_design_id(s: &str) -> DesignId {
         "spore" => DesignId::Spore,
         "rim" => DesignId::Rim,
         "darkroom" => DesignId::Darkroom,
-        _ => DesignId::Firefly,
+        _ => DesignId::Nightlight,
     }
 }
 
@@ -2721,8 +2751,8 @@ mod tests {
     #[test]
     fn all_thirteen_designs_have_distinct_names_and_valid_color_order() {
         assert_eq!(DesignId::ALL.len(), 13);
-        assert_eq!(DesignId::default(), DesignId::Firefly);
-        assert_eq!(DesignId::ALL[0], DesignId::Firefly);
+        assert_eq!(DesignId::default(), DesignId::Nightlight);
+        assert_eq!(DesignId::ALL[0], DesignId::Nightlight);
         assert_eq!(parse_design_id("firefly"), DesignId::Firefly);
         let mut labels: Vec<&str> = DesignId::ALL.iter().map(|d| d.label()).collect();
         labels.sort_unstable();
