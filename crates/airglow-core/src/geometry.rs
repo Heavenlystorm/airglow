@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::PI;
+use std::sync::Arc;
 
 use crate::config::{ColorOrder, ZoneConfig};
 
@@ -86,7 +87,7 @@ pub struct ZoneGeometry {
     pub zone_id: String,
     pub zone_name: String,
     /// Canvas coordinates `(0..CANVAS_W, 0..CANVAS_H)` for drawing on the case stage.
-    pub canvas_pos: Vec<[f32; 2]>,
+    pub canvas_pos: Arc<Vec<[f32; 2]>>,
     /// Normalized coordinates `(0..1, 0..1)` passed into lighting effects.
     pub norm_pos: Vec<[f32; 2]>,
     /// Normalized position `0..1` around each individual fan ring or along a strip/matrix row.
@@ -94,7 +95,7 @@ pub struct ZoneGeometry {
     /// Fan index within the zone.
     pub fan_index: Vec<usize>,
     /// Physical fan center coordinates in canvas units for drawing fan housing rings.
-    pub fan_rings: Vec<([f32; 2], f32)>,
+    pub fan_rings: Arc<Vec<([f32; 2], f32)>>,
 }
 
 impl ZoneGeometry {
@@ -225,11 +226,11 @@ impl ZoneGeometry {
         Self {
             zone_id: zone.id.clone(),
             zone_name: zone.name.clone(),
-            canvas_pos,
+            canvas_pos: Arc::new(canvas_pos),
             norm_pos,
             local,
             fan_index,
-            fan_rings,
+            fan_rings: Arc::new(fan_rings),
         }
     }
 

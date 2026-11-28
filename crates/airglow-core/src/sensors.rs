@@ -122,6 +122,7 @@ pub struct SensorPoller {
     ever_connected_lhm: bool,
     missed_lhm_polls: u8,
     last_lhm_snap: Option<SensorSnapshot>,
+    lhm_buf: Vec<u8>,
 }
 
 impl SensorPoller {
@@ -146,6 +147,7 @@ impl SensorPoller {
             ever_connected_lhm: false,
             missed_lhm_polls: 0,
             last_lhm_snap: None,
+            lhm_buf: Vec::with_capacity(64 * 1024),
         }
     }
 
@@ -210,7 +212,7 @@ impl SensorPoller {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Processor".to_string());
 
-        if let Some(tree) = fetch_lhm_json(lhm_url, auth_header) {
+        if let Some(tree) = fetch_lhm_json_with_buf(lhm_url, auth_header, &mut self.lhm_buf) {
             let mut snap = parse_lhm_tree(&tree);
             snap.online = true;
             snap.lhm_connected = true;
@@ -345,9 +347,46 @@ impl SensorPoller {
             .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
             .collect()
     }
+
+    /// Refreshes the persistent process table once (only when `collect_exes` or
+    /// `check_conflicts` is true) and returns optional running exe names and conflicts.
+    pub fn poll_processes(
+        &mut self,
+        collect_exes: bool,
+        check_conflicts: bool,
+    ) -> (Option<HashSet<String>>, Option<Vec<crate::system::ConflictingApp>>) {
+        if !collect_exes && !check_conflicts {
+            return (None, None);
+        }
+        self.sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let exes = collect_exes.then(|| {
+            self.sys
+                .processes()
+                .values()
+                .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
+                .collect()
+        });
+        let conflicts = check_conflicts.then(|| {
+            crate::system::detect_conflicting_apps_from_refreshed_system(&mut self.sys, None)
+        });
+        (exes, conflicts)
+    }
 }
 
 pub fn fetch_lhm_json(base_url: &str, auth_header: Option<&str>) -> Option<Value> {
+    let mut buf = Vec::with_capacity(64 * 1024);
+    fetch_lhm_json_with_buf(base_url, auth_header, &mut buf)
+}
+
+pub fn fetch_lhm_json_with_buf(
+    base_url: &str,
+    auth_header: Option<&str>,
+    raw: &mut Vec<u8>,
+) -> Option<Value> {
     let trimmed = base_url.trim().trim_end_matches('/');
     let host_port = trimmed.strip_prefix("http://")?;
     let (host, path) = match host_port.split_once('/') {
@@ -364,16 +403,18 @@ pub fn fetch_lhm_json(base_url: &str, auth_header: Option<&str>) -> Option<Value
     let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
     let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-    if let Some(auth) = auth_header {
-        if !auth.is_empty() && !auth.contains('\r') && !auth.contains('\n') {
-            req.push_str(&format!("Authorization: {auth}\r\n"));
-        }
+    if let Some(auth) = auth_header
+        && !auth.is_empty()
+        && !auth.contains('\r')
+        && !auth.contains('\n')
+    {
+        req.push_str(&format!("Authorization: {auth}\r\n"));
     }
     req.push_str("\r\n");
     stream.write_all(req.as_bytes()).ok()?;
 
-    let mut raw = Vec::with_capacity(64 * 1024);
-    stream.read_to_end(&mut raw).ok()?;
+    raw.clear();
+    stream.read_to_end(raw).ok()?;
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
     let body = &raw[split + 4..];

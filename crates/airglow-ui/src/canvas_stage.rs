@@ -104,13 +104,13 @@ fn stage_world_bounds(frames: &[ZoneFrame], arrange_mode: bool) -> (f32, f32, f3
         if !z.enabled && !arrange_mode {
             continue;
         }
-        for &p in &z.canvas_pos {
+        for &p in z.canvas_pos.iter() {
             x0 = x0.min(p[0] - 0.05);
             y0 = y0.min(p[1] - 0.05);
             x1 = x1.max(p[0] + 0.05);
             y1 = y1.max(p[1] + 0.05);
         }
-        for &([cx, cy], r) in &z.fan_rings {
+        for &([cx, cy], r) in z.fan_rings.iter() {
             x0 = x0.min(cx - r - 0.04);
             y0 = y0.min(cy - r - 0.04);
             x1 = x1.max(cx + r + 0.04);
@@ -187,7 +187,7 @@ fn zone_center(zone: &ZoneFrame) -> Option<[f32; 2]> {
         return Some([x, y]);
     }
     let (mut sx, mut sy) = (0.0f32, 0.0f32);
-    for p in &zone.canvas_pos {
+    for p in zone.canvas_pos.iter() {
         sx += p[0];
         sy += p[1];
     }
@@ -200,13 +200,13 @@ fn zone_bounds(zone: &ZoneFrame) -> Option<(f32, f32, f32, f32)> {
     let mut y0 = f32::INFINITY;
     let mut x1 = f32::NEG_INFINITY;
     let mut y1 = f32::NEG_INFINITY;
-    for p in &zone.canvas_pos {
+    for p in zone.canvas_pos.iter() {
         x0 = x0.min(p[0]);
         y0 = y0.min(p[1]);
         x1 = x1.max(p[0]);
         y1 = y1.max(p[1]);
     }
-    for &([cx, cy], r) in &zone.fan_rings {
+    for &([cx, cy], r) in zone.fan_rings.iter() {
         x0 = x0.min(cx - r);
         y0 = y0.min(cy - r);
         x1 = x1.max(cx + r);
@@ -614,7 +614,7 @@ fn hit_test_zone<'a>(
             continue;
         }
         // Check LED proximity first
-        for &pt in &z.canvas_pos {
+        for &pt in z.canvas_pos.iter() {
             let sx = ox + pt[0] * scale;
             let sy = oy + pt[1] * scale;
             let d = ((sx - pos.x).powi(2) + (sy - pos.y).powi(2)).sqrt();
@@ -623,7 +623,7 @@ fn hit_test_zone<'a>(
             }
         }
         // Also check inside fan ring discs
-        for &([cx, cy], r_norm) in &z.fan_rings {
+        for &([cx, cy], r_norm) in z.fan_rings.iter() {
             let sx = ox + cx * scale;
             let sy = oy + cy * scale;
             let r = (r_norm * scale).max(7.0);
@@ -995,6 +995,7 @@ fn stage_static_hash(stage: &CaseStageCanvas<'_>, bounds: Rectangle) -> u64 {
     rig_style_id(stage.rig_style).hash(&mut h);
     stage.arrange_mode.hash(&mut h);
     stage.show_labels.hash(&mut h);
+    stage.animate_lighting.hash(&mut h);
     (stage.spinning_fans && stage.animate_lighting).hash(&mut h);
     stage.eyebrow.is_some().hash(&mut h);
     stage.frames.len().hash(&mut h);
@@ -1003,7 +1004,7 @@ fn stage_static_hash(stage: &CaseStageCanvas<'_>, bounds: Rectangle) -> u64 {
         z.enabled.hash(&mut h);
         z.canvas_pos.len().hash(&mut h);
         z.fan_rings.len().hash(&mut h);
-        for &([cx, cy], r) in &z.fan_rings {
+        for &([cx, cy], r) in z.fan_rings.iter() {
             ((cx * 1000.0).round() as i32).hash(&mut h);
             ((cy * 1000.0).round() as i32).hash(&mut h);
             ((r * 1000.0).round() as i32).hash(&mut h);
@@ -1556,7 +1557,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     (ch_w * 0.80).min(bounds.width * 0.52),
                     halo_col,
                     if minimal { 0.06 } else { 0.11 },
-                    5,
+                    3,
                 );
                 fill_radial_bloom(
                     frame,
@@ -1564,7 +1565,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     (wide_margin * 1.15).max(90.0),
                     wing_tint_l,
                     if minimal { 0.045 } else { 0.085 },
-                    4,
+                    3,
                 );
                 fill_radial_bloom(
                     frame,
@@ -1572,7 +1573,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     (wide_margin * 1.15).max(90.0),
                     wing_tint_r,
                     if minimal { 0.045 } else { 0.085 },
-                    4,
+                    3,
                 );
 
                 // Full-width architectural datum gridlines extending cleanly across the wide viewport
@@ -1903,6 +1904,38 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     .with_color(chassis_rim)
                     .with_width((1.05 * s_fac.sqrt()).clamp(0.9, 1.8)),
             );
+            if !self.animate_lighting && !minimal {
+                // Crisp anodized glass rim highlight + top lip bevel when lighting animation is Off
+                let inner_rim = Path::rounded_rectangle(
+                    Point::new(ch_x + 1.4, ch_y + 1.4),
+                    Size::new((ch_w - 2.8).max(20.0), (ch_h - 2.8).max(20.0)),
+                    iced::border::Radius::from((ch_rad - 1.0).max(1.0)),
+                );
+                frame.stroke(
+                    &inner_rim,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.085))
+                        .with_width(0.85),
+                );
+                let top_lip = gradient::Linear::new(
+                    Point::new(ch_x + 12.0, ch_y + 1.5),
+                    Point::new(ch_r - 12.0, ch_y + 1.5),
+                )
+                .add_stop(0.0, Color { a: 0.0, ..accent_hi })
+                .add_stop(0.5, Color { a: 0.30, ..accent_hi })
+                .add_stop(1.0, Color { a: 0.0, ..accent_hi });
+                frame.stroke(
+                    &Path::line(
+                        Point::new(ch_x + 12.0, ch_y + 1.5),
+                        Point::new(ch_r - 12.0, ch_y + 1.5),
+                    ),
+                    Stroke {
+                        style: canvas::Style::Gradient(Gradient::Linear(top_lip)),
+                        width: 1.1,
+                        ..Stroke::default()
+                    },
+                );
+            }
 
             if !minimal {
                 let tick_len = (ch_w / 18.0).clamp(7.0, 22.0);
@@ -2120,7 +2153,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 }
 
                 // Fan housings (static disc + shrouds; plus static blades if !spinning_fans)
-                for &([cx, cy], r_norm) in &zone.fan_rings {
+                for &([cx, cy], r_norm) in zone.fan_rings.iter() {
                     let center = Point::new(ox + cx * scale, oy + cy * scale);
                     let r = (r_norm * scale).max(5.5);
                     let hub_r = r * 0.29;
@@ -2235,7 +2268,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         a: 0.35,
                         ..base_ring_col
                     };
-                    for pos in &zone.canvas_pos {
+                    for pos in zone.canvas_pos.iter() {
                         let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
                         let cap = Path::rounded_rectangle(
                             Point::new(pt.x - cell_w * 0.5, pt.y - cell_h * 0.5),
@@ -2248,40 +2281,64 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             Stroke::default().with_color(cap_stroke).with_width(0.6),
                         );
                     }
-                } else if let ZoneLayout::Strip { .. } = &zone.layout {
-                    if zone.canvas_pos.len() >= 2 {
-                        let track = Path::new(|b| {
-                            for (i, pos) in zone.canvas_pos.iter().enumerate() {
-                                let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
-                                if i == 0 {
-                                    b.move_to(pt);
-                                } else {
-                                    b.line_to(pt);
+                } else {
+                    if let ZoneLayout::Strip { .. } = &zone.layout {
+                        if zone.canvas_pos.len() >= 2 {
+                            let track = Path::new(|b| {
+                                for (i, pos) in zone.canvas_pos.iter().enumerate() {
+                                    let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
+                                    if i == 0 {
+                                        b.move_to(pt);
+                                    } else {
+                                        b.line_to(pt);
+                                    }
                                 }
-                            }
-                        });
-                        frame.stroke(
-                            &track,
-                            Stroke::default()
-                                .with_color(if firefly {
-                                    Color::from_rgba8(48, 40, 62, 0.75)
+                            });
+                            frame.stroke(
+                                &track,
+                                Stroke::default()
+                                    .with_color(if firefly {
+                                        Color::from_rgba8(48, 40, 62, 0.75)
+                                    } else {
+                                        Color::from_rgba8(36, 42, 48, 0.75)
+                                    })
+                                    .with_width((5.2 * s_fac).clamp(3.2, 10.5))
+                                    .with_line_cap(LineCap::Round)
+                                    .with_line_join(LineJoin::Round),
+                            );
+                        } else if let Some(&pt0) = zone.canvas_pos.first() {
+                            let pt = Point::new(ox + pt0[0] * scale, oy + pt0[1] * scale);
+                            frame.fill(
+                                &Path::circle(pt, (5.2 * s_fac).clamp(3.2, 10.5)),
+                                if firefly {
+                                    Color::from_rgba8(44, 36, 58, 0.85)
                                 } else {
-                                    Color::from_rgba8(36, 42, 48, 0.75)
-                                })
-                                .with_width((5.2 * s_fac).clamp(3.2, 10.5))
-                                .with_line_cap(LineCap::Round)
-                                .with_line_join(LineJoin::Round),
-                        );
-                    } else if let Some(&pt0) = zone.canvas_pos.first() {
-                        let pt = Point::new(ox + pt0[0] * scale, oy + pt0[1] * scale);
-                        frame.fill(
-                            &Path::circle(pt, (5.2 * s_fac).clamp(3.2, 10.5)),
-                            if firefly {
-                                Color::from_rgba8(44, 36, 58, 0.85)
-                            } else {
-                                Color::from_rgba8(36, 42, 48, 0.85)
-                            },
-                        );
+                                    Color::from_rgba8(36, 42, 48, 0.85)
+                                },
+                            );
+                        }
+                    }
+
+                    // Subtle dormant dark LED sockets on fan rings & strips when lighting animation is Off
+                    if !self.animate_lighting {
+                        let sock_r = (scale * 0.0125).clamp(1.8, 6.2);
+                        let sock_fill = if firefly {
+                            Color::from_rgba8(34, 28, 46, 0.86)
+                        } else {
+                            Color::from_rgba8(22, 26, 32, 0.86)
+                        };
+                        let sock_rim = Color {
+                            a: 0.34,
+                            ..base_ring_col
+                        };
+                        for pos in zone.canvas_pos.iter() {
+                            let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
+                            frame.fill(&Path::circle(pt, sock_r), sock_fill);
+                            frame.stroke(
+                                &Path::circle(pt, sock_r),
+                                Stroke::default().with_color(sock_rim).with_width(0.65),
+                            );
+                        }
                     }
                 }
             }
@@ -2408,7 +2465,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     wing_spill_r,
                     left_spill,
                     (0.18 * amb_lum.sqrt()).clamp(0.06, 0.21),
-                    5,
+                    3,
                 );
                 fill_radial_bloom(
                     frame,
@@ -2419,7 +2476,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     wing_spill_r,
                     right_spill,
                     (0.18 * amb_lum.sqrt()).clamp(0.06, 0.21),
-                    5,
+                    3,
                 );
                 fill_radial_bloom(
                     frame,
@@ -2427,7 +2484,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     (ch_w * 0.76).min(bounds.width * 0.48),
                     amb,
                     (0.15 * amb_lum.sqrt()).clamp(0.05, 0.18),
-                    5,
+                    3,
                 );
 
                 let reflect_h = (bounds.height - desk_y).clamp(2.0, 24.0);
@@ -2470,7 +2527,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 wash_r,
                 amb,
                 (0.19 * amb_lum.sqrt()).clamp(0.07, 0.21),
-                5,
+                3,
             );
             fill_radial_bloom(
                 frame,
@@ -2478,7 +2535,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 wash_r * 0.54,
                 amb,
                 (0.10 * amb_lum.sqrt()).clamp(0.04, 0.12),
-                4,
+                3,
             );
             if firefly && !architectural {
                 fill_radial_bloom(
@@ -2487,7 +2544,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     wash_r * 0.42,
                     accent,
                     0.075,
-                    4,
+                    3,
                 );
             }
             // Soft colored bounce light catching the inner metallic rim of the chassis frame
@@ -2512,7 +2569,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 stage_w * 0.44,
                 Color::from_rgb8(98, 72, 114),
                 0.075,
-                4,
+                3,
             );
         }
 
@@ -2640,7 +2697,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 None
             };
 
-            for &([cx, cy], r_norm) in &zone.fan_rings {
+            for &([cx, cy], r_norm) in zone.fan_rings.iter() {
                 let center = Point::new(ox + cx * scale, oy + cy * scale);
                 let r = (r_norm * scale).max(5.5);
                 let hub_r = r * 0.29;
@@ -2748,24 +2805,17 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 if lit && lum > 0.02 {
                     let k = lum.sqrt();
                     if self.ambient_bloom {
-                        let spread = if is_matrix { 2.8 } else { 4.3 };
-                        // 4-layer volumetric halo
+                        let spread = if is_matrix { 2.5 } else { 3.8 };
+                        // 2 precision calibrated volumetric bloom layers
                         frame.fill(
                             &Path::circle(pt, led_r * spread),
                             Color {
-                                a: (0.068 * k).clamp(0.012, 0.088),
+                                a: (0.095 * k).clamp(0.018, 0.125),
                                 ..c
                             },
                         );
                         frame.fill(
-                            &Path::circle(pt, led_r * (spread * 0.70)),
-                            Color {
-                                a: (0.14 * k).clamp(0.028, 0.18),
-                                ..c
-                            },
-                        );
-                        frame.fill(
-                            &Path::circle(pt, led_r * (spread * 0.44)),
+                            &Path::circle(pt, led_r * (spread * 0.50)),
                             Color {
                                 a: (0.26 * k).clamp(0.055, 0.34),
                                 ..c
@@ -3100,7 +3150,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 accent_hi
             };
             if self.lights_on && self.ambient_bloom {
-                fill_radial_bloom(frame, dot_pt, 7.5, dot_col, 0.42, 4);
+                fill_radial_bloom(frame, dot_pt, 7.5, dot_col, 0.42, 3);
             }
             frame.fill(&Path::circle(dot_pt, 3.0), dot_col);
             frame.fill_text(canvas::Text {
@@ -3171,6 +3221,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn viewport_fills_mini_and_fullscreen_without_postage_stamp() {
@@ -3204,8 +3255,8 @@ mod tests {
                 length: 0.4,
                 reverse: false,
             },
-            canvas_pos: vec![[x - 0.1, y], [x + 0.1, y]],
-            fan_rings: vec![],
+            canvas_pos: Arc::new(vec![[x - 0.1, y], [x + 0.1, y]]),
+            fan_rings: Arc::new(vec![]),
             colors: vec![[255, 160, 90], [165, 222, 206]],
         };
 

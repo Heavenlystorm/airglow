@@ -1,6 +1,7 @@
-//! Full-window living atmospheric backdrop (`WindowBackdropCanvas`), crisp anti-aliased
-//! geometric vector UI icons (`UiIcon` + `icon_canvas`), ambient bioluminescent Firefly
-//! particles, and 24-band luminous audio spectrum visualizer.
+//! Cached dithered atmospheric backdrop (`build_backdrop_handle`), lightweight animated bokeh
+//! & sparse grid overlay (`BackdropMotesCanvas`), crisp anti-aliased geometric vector UI icons
+//! (`UiIcon` + `icon_canvas`), ambient bioluminescent Firefly particles, and 24-band luminous
+//! audio spectrum visualizer.
 
 #![allow(dead_code)]
 
@@ -17,6 +18,61 @@ use iced::widget::canvas::{
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::theme::{rgb, rgba};
+
+pub(crate) const BACKDROP_W: u32 = 320;
+pub(crate) const BACKDROP_H: u32 = 180;
+
+const BAYER_4X4: [[f32; 4]; 4] = [
+    [0.0, 8.0, 2.0, 10.0],
+    [12.0, 4.0, 14.0, 6.0],
+    [3.0, 11.0, 1.0, 9.0],
+    [15.0, 7.0, 13.0, 5.0],
+];
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn color_to_linear(c: Color) -> [f32; 3] {
+    [
+        srgb_to_linear_ch(c.r),
+        srgb_to_linear_ch(c.g),
+        srgb_to_linear_ch(c.b),
+    ]
+}
+
+fn hex_to_linear(hex: u32) -> [f32; 3] {
+    let r = ((hex >> 16) & 0xff) as f32 / 255.0;
+    let g = ((hex >> 8) & 0xff) as f32 / 255.0;
+    let b = (hex & 0xff) as f32 / 255.0;
+    [
+        srgb_to_linear_ch(r),
+        srgb_to_linear_ch(g),
+        srgb_to_linear_ch(b),
+    ]
+}
+
+fn mix_lin(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    [
+        a[0] + (b[0] - a[0]) * t,
+        a[1] + (b[1] - a[1]) * t,
+        a[2] + (b[2] - a[2]) * t,
+    ]
+}
 
 fn is_firefly_palette(p: DesignPalette) -> bool {
     p.ground == 0x221d30 || p.radius_panel >= 15.0
@@ -53,7 +109,7 @@ fn fill_bokeh_halo(
     if max_r <= 0.4 || peak_alpha <= 0.002 {
         return;
     }
-    let n = steps.max(3);
+    let n = steps.max(2);
     for i in (0..n).rev() {
         let f = (i + 1) as f32 / n as f32;
         let r = max_r * f;
@@ -63,49 +119,278 @@ fn fill_bokeh_halo(
     }
 }
 
-/// Smooth two-tone multi-ring radial nebula wash rendered once into a cached static layer.
-fn fill_atmospheric_nebula(
-    frame: &mut Frame,
-    center: Point,
-    max_r: f32,
-    outer_col: Color,
-    inner_col: Color,
-    peak_alpha: f32,
-    steps: usize,
-) {
-    if max_r <= 2.0 || peak_alpha <= 0.001 {
-        return;
-    }
-    let n = steps.max(8);
-    for i in (0..n).rev() {
-        let f = (i + 1) as f32 / n as f32;
-        let r = max_r * f;
-        // Smooth cosine bell falloff -> zero visible ring edges
-        let bell = 0.5 * (1.0 + (f * PI).cos());
-        let a = ((peak_alpha / n as f32) * (0.55 + 1.85 * bell)).clamp(0.0, 0.28);
-        let col = mix_color(inner_col, outer_col, f.sqrt());
-        frame.fill(&Path::circle(center, r), Color { a, ..col });
-    }
+// ---------------------------------------------------------------------------
+// 1. Cached Dithered Backdrop (`build_backdrop_handle`) & Motes (`BackdropMotesCanvas`)
+// ---------------------------------------------------------------------------
+
+struct NebulaSpec {
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    inner: [f32; 3],
+    outer: [f32; 3],
+    alpha: f32,
 }
 
-// ---------------------------------------------------------------------------
-// 1. Full-Window Living Atmospheric Backdrop (`WindowBackdropCanvas`)
-// ---------------------------------------------------------------------------
+fn add_nebula_linear(base: [f32; 3], u: f32, v: f32, aspect: f32, spec: &NebulaSpec) -> [f32; 3] {
+    let dx = (u - spec.cx) * aspect;
+    let dy = v - spec.cy;
+    let dist = (dx * dx + dy * dy).sqrt();
+    if dist >= spec.radius || spec.alpha <= 0.0005 {
+        return base;
+    }
+    let f = (dist / spec.radius).clamp(0.0, 1.0);
+    // Smooth cosine bell in linear light for silky zero-edge falloff
+    let bell = 0.5 * (1.0 + (f * PI).cos());
+    let w = (bell * bell * spec.alpha).clamp(0.0, 0.85);
+    let col = mix_lin(spec.inner, spec.outer, f.sqrt());
+    [
+        base[0] * (1.0 - w) + col[0] * w,
+        base[1] * (1.0 - w) + col[1] * w,
+        base[2] * (1.0 - w) + col[2] * w,
+    ]
+}
 
-/// Full-viewport atmospheric backdrop with cached static base layer (deep multi-stop ground +
-/// dual radial light nebulae + `24px` architectural constellation dot grid) and a lightweight
-/// dynamic layer of 14 drifting bioluminescent ambient motes.
-pub struct WindowBackdropCanvas {
+pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -> Vec<u8> {
+    let w = BACKDROP_W as usize;
+    let h = BACKDROP_H as usize;
+    let mut pixels = vec![0u8; w * h * 4];
+
+    if design == DesignId::Contrast {
+        for px in pixels.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        return pixels;
+    }
+
+    let p = design.palette();
+    let (accent_c, accent_hi_c) = resolve_accent(p, accent_override);
+    let accent = color_to_linear(accent_c);
+    let accent_hi = color_to_linear(accent_hi_c);
+    let ov_blend = if accent_override.is_some() { 0.45 } else { 0.0 };
+
+    let (g_top, g_mid, g_bot) = match design {
+        DesignId::Firefly => (hex_to_linear(0x1e1730), hex_to_linear(0x161123), hex_to_linear(0x100c1a)),
+        DesignId::Midnight => (hex_to_linear(0x050e28), hex_to_linear(0x03081c), hex_to_linear(0x010412)),
+        DesignId::Kiln => (hex_to_linear(0x150a08), hex_to_linear(0x0c0605), hex_to_linear(0x070303)),
+        DesignId::Neon => (hex_to_linear(0x0e0b1f), hex_to_linear(0x080712), hex_to_linear(0x04040b)),
+        DesignId::Lumen => (hex_to_linear(0x0d0a1f), hex_to_linear(0x070513), hex_to_linear(0x04030b)),
+        DesignId::Spore => (hex_to_linear(0x17100a), hex_to_linear(0x100b07), hex_to_linear(0x0a0604)),
+        DesignId::Paper => (hex_to_linear(0xf2eee5), hex_to_linear(0xe8e4db), hex_to_linear(0xded8cc)),
+        DesignId::Graphite => (hex_to_linear(0x1b1c1f), hex_to_linear(0x161719), hex_to_linear(0x101113)),
+        DesignId::Ascii => (hex_to_linear(0x080c08), hex_to_linear(0x060806), hex_to_linear(0x030503)),
+        DesignId::Amber => (hex_to_linear(0x120d05), hex_to_linear(0x0c0903), hex_to_linear(0x070501)),
+        DesignId::Rim => (hex_to_linear(0x060403), hex_to_linear(0x030201), hex_to_linear(0x010100)),
+        DesignId::Darkroom => (hex_to_linear(0x0d0907), hex_to_linear(0x090604), hex_to_linear(0x050302)),
+        DesignId::Contrast => unreachable!(),
+    };
+
+    let (tr_out, tr_in, tr_a, bl_out, bl_in, bl_a, zen_col, zen_a) = match design {
+        DesignId::Firefly => (
+            mix_lin(hex_to_linear(0xd874a4), accent, ov_blend),
+            mix_lin(hex_to_linear(0xffc78e), accent_hi, ov_blend),
+            0.22,
+            hex_to_linear(0x6b56bd),
+            hex_to_linear(0x8edac7),
+            0.17,
+            hex_to_linear(0xc982b8),
+            0.10,
+        ),
+        DesignId::Midnight => (
+            mix_lin(hex_to_linear(0x154ec2), accent, ov_blend),
+            mix_lin(hex_to_linear(0x5cc8ff), accent_hi, ov_blend),
+            0.24,
+            hex_to_linear(0x0e3a7a),
+            hex_to_linear(0x38bdf8),
+            0.18,
+            hex_to_linear(0x3b82f6),
+            0.10,
+        ),
+        DesignId::Kiln => (
+            mix_lin(hex_to_linear(0xd9480f), accent, ov_blend),
+            mix_lin(hex_to_linear(0xffb347), accent_hi, ov_blend),
+            0.22,
+            hex_to_linear(0x8a2609),
+            hex_to_linear(0xff7a29),
+            0.16,
+            hex_to_linear(0xd96b27),
+            0.09,
+        ),
+        DesignId::Neon => (
+            mix_lin(hex_to_linear(0xd91b8f), accent, ov_blend),
+            mix_lin(hex_to_linear(0xff74c5), accent_hi, ov_blend),
+            0.22,
+            hex_to_linear(0x3b28cc),
+            hex_to_linear(0x2fe6ff),
+            0.19,
+            hex_to_linear(0x9b3cf2),
+            0.10,
+        ),
+        DesignId::Lumen => (
+            mix_lin(hex_to_linear(0x5b46b8), accent, ov_blend),
+            mix_lin(hex_to_linear(0xffb86b), accent_hi, ov_blend),
+            0.20,
+            hex_to_linear(0x29225e),
+            hex_to_linear(0x72d699),
+            0.15,
+            hex_to_linear(0x7c5cd6),
+            0.09,
+        ),
+        DesignId::Spore => (
+            mix_lin(hex_to_linear(0x9c5a49), accent, ov_blend),
+            mix_lin(hex_to_linear(0xf6c3ba), accent_hi, ov_blend),
+            0.19,
+            hex_to_linear(0x5c3d28),
+            hex_to_linear(0xe8b98f),
+            0.14,
+            hex_to_linear(0xb0755c),
+            0.08,
+        ),
+        DesignId::Paper => (
+            mix_lin(hex_to_linear(0xe6cc9c), accent, ov_blend * 0.5),
+            [1.0, 0.988, 0.955],
+            0.30,
+            hex_to_linear(0xc9bea8),
+            hex_to_linear(0xdbd2be),
+            0.20,
+            [1.0, 0.985, 0.96],
+            0.0,
+        ),
+        DesignId::Graphite => (
+            accent,
+            accent_hi,
+            0.13,
+            hex_to_linear(0x4c6860),
+            hex_to_linear(0x7cc58e),
+            0.09,
+            accent,
+            0.06,
+        ),
+        DesignId::Ascii => (
+            mix_lin(hex_to_linear(0x226630), accent, ov_blend),
+            mix_lin(hex_to_linear(0x77ff8f), accent_hi, ov_blend),
+            0.14,
+            hex_to_linear(0x164420),
+            hex_to_linear(0x4acc66),
+            0.10,
+            hex_to_linear(0x3a944a),
+            0.06,
+        ),
+        DesignId::Amber => (
+            mix_lin(hex_to_linear(0x8a5210), accent, ov_blend),
+            mix_lin(hex_to_linear(0xffb347), accent_hi, ov_blend),
+            0.16,
+            hex_to_linear(0x593408),
+            hex_to_linear(0xe69838),
+            0.11,
+            hex_to_linear(0xb36c19),
+            0.07,
+        ),
+        DesignId::Rim => (
+            mix_lin(hex_to_linear(0x9a3d14), accent, ov_blend),
+            mix_lin(hex_to_linear(0xf97c3d), accent_hi, ov_blend),
+            0.15,
+            hex_to_linear(0x1c3d66),
+            hex_to_linear(0x6db0f4),
+            0.11,
+            hex_to_linear(0xbf5b28),
+            0.06,
+        ),
+        DesignId::Darkroom => (
+            mix_lin(hex_to_linear(0x8c4a18), accent, ov_blend),
+            mix_lin(hex_to_linear(0xec8d38), accent_hi, ov_blend),
+            0.16,
+            hex_to_linear(0x522a14),
+            hex_to_linear(0xc06e41),
+            0.11,
+            hex_to_linear(0xa85b24),
+            0.06,
+        ),
+        DesignId::Contrast => unreachable!(),
+    };
+
+    let nebulae = [
+        NebulaSpec {
+            cx: 0.83,
+            cy: 0.14,
+            radius: 0.92,
+            inner: tr_in,
+            outer: tr_out,
+            alpha: tr_a,
+        },
+        NebulaSpec {
+            cx: 0.15,
+            cy: 0.87,
+            radius: 0.88,
+            inner: bl_in,
+            outer: bl_out,
+            alpha: bl_a,
+        },
+        NebulaSpec {
+            cx: 0.48,
+            cy: -0.06,
+            radius: 0.70,
+            inner: zen_col,
+            outer: tr_out,
+            alpha: zen_a,
+        },
+    ];
+
+    let aspect = w as f32 / h as f32;
+    let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
+
+    for y in 0..h {
+        let v = y as f32 * inv_h;
+        for x in 0..w {
+            let u = x as f32 * inv_w;
+            let grad_t = (0.28 * u + 0.72 * v).clamp(0.0, 1.0);
+            let mut lin = if grad_t <= 0.52 {
+                mix_lin(g_top, g_mid, grad_t / 0.52)
+            } else {
+                mix_lin(g_mid, g_bot, (grad_t - 0.52) / 0.48)
+            };
+
+            for neb in &nebulae {
+                lin = add_nebula_linear(lin, u, v, aspect, neb);
+            }
+
+            let dither = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5;
+            let idx = (y * w + x) * 4;
+            pixels[idx] = ((linear_to_srgb_ch(lin[0]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 1] = ((linear_to_srgb_ch(lin[1]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 2] = ((linear_to_srgb_ch(lin[2]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+
+    pixels
+}
+
+/// Builds a `320×180` Bayer-dithered RGBA atmospheric backdrop texture tailored to `design`
+/// and `accent_override`, replacing dozens of full-screen vector circles with a single GPU quad.
+pub fn build_backdrop_handle(
+    design: DesignId,
+    accent_override: Option<[u8; 3]>,
+) -> iced::widget::image::Handle {
+    let pixels = build_backdrop_rgba(design, accent_override);
+    iced::widget::image::Handle::from_rgba(BACKDROP_W, BACKDROP_H, pixels)
+}
+
+pub struct BackdropMotesCanvas {
     pub design: DesignId,
     pub accent_override: Option<[u8; 3]>,
     pub phase: f32,
-    pub animate_motes: bool,
+    pub show_grid: bool,
+    pub animated: bool,
 }
 
 #[derive(Default)]
-pub struct WindowBackdropState {
-    cache: canvas::Cache,
-    key: Cell<u64>,
+pub struct BackdropMotesState {
+    grid_cache: canvas::Cache,
+    grid_key: Cell<u64>,
+    motes_cache: canvas::Cache,
+    motes_key: Cell<u64>,
 }
 
 struct BackdropMote {
@@ -121,7 +406,7 @@ struct BackdropMote {
     hue_slot: u8,
 }
 
-const BACKDROP_MOTES: [BackdropMote; 14] = [
+const BACKDROP_MOTES: [BackdropMote; 10] = [
     BackdropMote { base_x: 0.12, base_y: 0.22, amp_x: 0.032, amp_y: 0.065, speed_x: 0.17, speed_y: 0.23, phase_offset: 0.3, pulse_hz: 0.42, radius: 2.1, hue_slot: 0 },
     BackdropMote { base_x: 0.28, base_y: 0.78, amp_x: 0.038, amp_y: 0.072, speed_x: 0.14, speed_y: 0.19, phase_offset: 1.7, pulse_hz: 0.36, radius: 1.8, hue_slot: 2 },
     BackdropMote { base_x: 0.44, base_y: 0.18, amp_x: 0.028, amp_y: 0.058, speed_x: 0.21, speed_y: 0.26, phase_offset: 2.9, pulse_hz: 0.48, radius: 1.6, hue_slot: 1 },
@@ -132,28 +417,105 @@ const BACKDROP_MOTES: [BackdropMote; 14] = [
     BackdropMote { base_x: 0.74, base_y: 0.44, amp_x: 0.034, amp_y: 0.062, speed_x: 0.13, speed_y: 0.20, phase_offset: 2.2, pulse_hz: 0.46, radius: 2.0, hue_slot: 1 },
     BackdropMote { base_x: 0.36, base_y: 0.48, amp_x: 0.031, amp_y: 0.060, speed_x: 0.16, speed_y: 0.18, phase_offset: 4.8, pulse_hz: 0.34, radius: 1.5, hue_slot: 2 },
     BackdropMote { base_x: 0.54, base_y: 0.62, amp_x: 0.029, amp_y: 0.066, speed_x: 0.20, speed_y: 0.27, phase_offset: 1.2, pulse_hz: 0.49, radius: 1.8, hue_slot: 0 },
-    BackdropMote { base_x: 0.19, base_y: 0.40, amp_x: 0.033, amp_y: 0.054, speed_x: 0.15, speed_y: 0.22, phase_offset: 3.9, pulse_hz: 0.41, radius: 1.6, hue_slot: 1 },
-    BackdropMote { base_x: 0.68, base_y: 0.14, amp_x: 0.027, amp_y: 0.052, speed_x: 0.22, speed_y: 0.28, phase_offset: 5.7, pulse_hz: 0.53, radius: 2.1, hue_slot: 0 },
-    BackdropMote { base_x: 0.88, base_y: 0.88, amp_x: 0.024, amp_y: 0.050, speed_x: 0.17, speed_y: 0.19, phase_offset: 0.6, pulse_hz: 0.38, radius: 1.7, hue_slot: 2 },
-    BackdropMote { base_x: 0.49, base_y: 0.90, amp_x: 0.036, amp_y: 0.048, speed_x: 0.14, speed_y: 0.21, phase_offset: 2.6, pulse_hz: 0.43, radius: 1.9, hue_slot: 1 },
 ];
 
-pub(crate) fn backdrop_cache_key(
+pub(crate) fn motes_grid_cache_key(
+    width: f32,
+    height: f32,
+    design: DesignId,
+    show_grid: bool,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (width.round() as u32).hash(&mut hasher);
+    (height.round() as u32).hash(&mut hasher);
+    design.hash(&mut hasher);
+    show_grid.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(crate) fn motes_static_cache_key(
     width: f32,
     height: f32,
     design: DesignId,
     accent_override: Option<[u8; 3]>,
+    animated: bool,
 ) -> u64 {
     let mut hasher = DefaultHasher::new();
     (width.round() as u32).hash(&mut hasher);
     (height.round() as u32).hash(&mut hasher);
     design.hash(&mut hasher);
     accent_override.hash(&mut hasher);
+    animated.hash(&mut hasher);
     hasher.finish()
 }
 
-impl<Message> canvas::Program<Message> for WindowBackdropCanvas {
-    type State = WindowBackdropState;
+#[allow(clippy::too_many_arguments)]
+fn draw_bokeh_motes(
+    frame: &mut Frame,
+    w: f32,
+    h: f32,
+    t: f32,
+    design: DesignId,
+    p: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+    accent: Color,
+    accent_hi: Color,
+) {
+    let hue_0 = if design == DesignId::Firefly && accent_override.is_none() {
+        Color::from_rgb8(255, 210, 142)
+    } else {
+        accent_hi
+    };
+    let hue_1 = if design == DesignId::Firefly && accent_override.is_none() {
+        Color::from_rgb8(244, 158, 192)
+    } else {
+        accent
+    };
+    let hue_2 = if design == DesignId::Firefly {
+        Color::from_rgb8(165, 222, 206)
+    } else {
+        rgb(p.ok)
+    };
+
+    for m in &BACKDROP_MOTES {
+        let nx = (m.base_x + (t * m.speed_x + m.phase_offset).sin() * m.amp_x).clamp(0.02, 0.98);
+        let ny = (m.base_y
+            + (t * m.speed_y + m.phase_offset * 1.35).cos() * m.amp_y
+            + (t * m.speed_x * 0.5 + m.phase_offset).sin() * 0.02)
+            .clamp(0.04, 0.96);
+        let pt = Point::new(nx * w, ny * h);
+
+        let pulse = 0.5 + 0.5 * (t * m.pulse_hz * PI + m.phase_offset * 1.9).sin();
+        let glow_k = 0.26 + 0.74 * pulse.powf(1.5);
+
+        let col = match m.hue_slot {
+            0 => hue_0,
+            1 => hue_1,
+            _ => hue_2,
+        };
+
+        // 2-step outer halo + crisp specular core (3 circles per mote = 30 total)
+        fill_bokeh_halo(
+            frame,
+            pt,
+            m.radius * (5.2 + 2.2 * pulse),
+            col,
+            0.16 * glow_k,
+            2,
+        );
+        let core = mix_color(col, Color::WHITE, 0.46 * pulse + 0.20);
+        frame.fill(
+            &Path::circle(pt, m.radius * (0.72 + 0.28 * pulse)),
+            Color {
+                a: (0.46 * glow_k).clamp(0.0, 0.60),
+                ..core
+            },
+        );
+    }
+}
+
+impl<Message> canvas::Program<Message> for BackdropMotesCanvas {
+    type State = BackdropMotesState;
 
     fn draw(
         &self,
@@ -163,7 +525,7 @@ impl<Message> canvas::Program<Message> for WindowBackdropCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        if bounds.width < 8.0 || bounds.height < 8.0 {
+        if bounds.width < 8.0 || bounds.height < 8.0 || self.design == DesignId::Contrast {
             return Vec::new();
         }
 
@@ -171,256 +533,90 @@ impl<Message> canvas::Program<Message> for WindowBackdropCanvas {
         let h = bounds.height;
         let p = self.design.palette();
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
+        let mut out = Vec::with_capacity(2);
 
-        let key = backdrop_cache_key(w, h, self.design, self.accent_override);
-        if state.key.get() != key {
-            state.cache.clear();
-            state.key.set(key);
-        }
-
-        let static_geo = state.cache.draw(renderer, bounds.size(), |frame| {
-            // 1. Rich deep ground gradient
-            let (g_top, g_mid, g_bot) = match self.design {
-                DesignId::Firefly => (rgb(0x1b152a), rgb(0x151021), rgb(0x110d1b)),
-                DesignId::Midnight => (rgb(0x040c24), rgb(0x02071a), rgb(0x010411)),
-                DesignId::Kiln => (rgb(0x130907), rgb(0x0b0605), rgb(0x070303)),
-                DesignId::Neon => (rgb(0x0c0a1a), rgb(0x07070f), rgb(0x04040a)),
-                DesignId::Lumen => (rgb(0x0b091b), rgb(0x060510), rgb(0x04030a)),
-                DesignId::Spore => (rgb(0x150e09), rgb(0x0f0a06), rgb(0x0a0604)),
-                DesignId::Paper => (rgb(0xf1ede4), rgb(0xe8e4db), rgb(0xdfd9cd)),
-                DesignId::Contrast => (Color::BLACK, Color::BLACK, Color::BLACK),
-                _ => (
-                    mix_color(rgb(p.ground), Color::WHITE, 0.02),
-                    rgb(p.ground),
-                    mix_color(rgb(p.ground), Color::BLACK, 0.28),
-                ),
-            };
-
-            let ground_grad = gradient::Linear::new(Point::ORIGIN, Point::new(w * 0.30, h))
-                .add_stop(0.0, g_top)
-                .add_stop(0.52, g_mid)
-                .add_stop(1.0, g_bot);
-            frame.fill(
-                &Path::rectangle(Point::ORIGIN, Size::new(w, h)),
-                Fill::from(Gradient::Linear(ground_grad)),
-            );
-
-            if self.design == DesignId::Contrast {
-                return;
+        if self.show_grid {
+            let key = motes_grid_cache_key(w, h, self.design, self.show_grid);
+            if state.grid_key.get() != key {
+                state.grid_cache.clear();
+                state.grid_key.set(key);
             }
-
-            // 2. Two multi-ring radial atmospheric light washes (+ subtle zenith bloom)
-            let span = w.max(h);
-            let ov_blend = if self.accent_override.is_some() { 0.42 } else { 0.0 };
-
-            let (tr_outer, tr_inner, tr_alpha, bl_outer, bl_inner, bl_alpha) = match self.design {
-                DesignId::Firefly => (
-                    mix_color(rgb(0xd874a4), accent, ov_blend),
-                    mix_color(rgb(0xffc78e), accent_hi, ov_blend),
-                    0.135,
-                    rgb(0x6b56bd),
-                    rgb(0x8edac7),
-                    0.105,
-                ),
-                DesignId::Midnight => (
-                    mix_color(rgb(0x154ec2), accent, ov_blend),
-                    mix_color(rgb(0x5cc8ff), accent_hi, ov_blend),
-                    0.145,
-                    rgb(0x0e3a7a),
-                    rgb(0x38bdf8),
-                    0.11,
-                ),
-                DesignId::Kiln => (
-                    mix_color(rgb(0xd9480f), accent, ov_blend),
-                    mix_color(rgb(0xffb347), accent_hi, ov_blend),
-                    0.135,
-                    rgb(0x8a2609),
-                    rgb(0xff7a29),
-                    0.10,
-                ),
-                DesignId::Neon => (
-                    mix_color(rgb(0xd91b8f), accent, ov_blend),
-                    mix_color(rgb(0xff74c5), accent_hi, ov_blend),
-                    0.135,
-                    rgb(0x3b28cc),
-                    rgb(0x2fe6ff),
-                    0.115,
-                ),
-                DesignId::Lumen => (
-                    mix_color(rgb(0x5b46b8), accent, ov_blend),
-                    mix_color(rgb(0xffb86b), accent_hi, ov_blend),
-                    0.12,
-                    rgb(0x29225e),
-                    rgb(0x72d699),
-                    0.09,
-                ),
-                DesignId::Spore => (
-                    mix_color(rgb(0x9c5a49), accent, ov_blend),
-                    mix_color(rgb(0xf6c3ba), accent_hi, ov_blend),
-                    0.115,
-                    rgb(0x5c3d28),
-                    rgb(0xe8b98f),
-                    0.085,
-                ),
-                DesignId::Paper => (
-                    rgb(0xe3c896),
-                    Color::from_rgb8(255, 252, 244),
-                    0.22,
-                    rgb(0xc7bca6),
-                    rgb(0xd8ceb9),
-                    0.14,
-                ),
-                _ => (
-                    accent,
-                    accent_hi,
-                    0.095,
-                    rgb(p.ok),
-                    accent,
-                    0.070,
-                ),
-            };
-
-            fill_atmospheric_nebula(
-                frame,
-                Point::new(w * 0.83, h * 0.14),
-                span * 0.56,
-                tr_outer,
-                tr_inner,
-                tr_alpha,
-                24,
-            );
-            fill_atmospheric_nebula(
-                frame,
-                Point::new(w * 0.15, h * 0.87),
-                span * 0.54,
-                bl_outer,
-                bl_inner,
-                bl_alpha,
-                24,
-            );
-
-            // Subtle upper-center zenith horizon glow
-            if !p.is_light {
-                fill_atmospheric_nebula(
-                    frame,
-                    Point::new(w * 0.48, -h * 0.06),
-                    w * 0.42,
-                    tr_outer,
-                    bl_inner,
-                    0.055,
-                    14,
-                );
-            }
-
-            // 3. Ultra-subtle 24px architectural constellation dot grid (`alpha ~0.035`)
-            let step = 24.0_f32;
-            let dot_col = if p.is_light {
-                Color::from_rgba(0.14, 0.12, 0.09, 0.045)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.035)
-            };
-            let major_col = if p.is_light {
-                Color::from_rgba(0.14, 0.12, 0.09, 0.085)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.068)
-            };
-
-            let cols = (w / step).ceil() as usize;
-            let rows = (h / step).ceil() as usize;
-            for iy in 0..rows {
-                let y = 12.0 + iy as f32 * step;
-                if y >= h {
-                    break;
-                }
-                for ix in 0..cols {
-                    let x = 12.0 + ix as f32 * step;
-                    if x >= w {
+            let grid_geo = state.grid_cache.draw(renderer, bounds.size(), |frame| {
+                let step = 72.0_f32;
+                let cross_col = if p.is_light {
+                    Color::from_rgba(0.14, 0.12, 0.09, 0.065)
+                } else {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.052)
+                };
+                let cols = (w / step).ceil() as usize;
+                let rows = (h / step).ceil() as usize;
+                for iy in 0..rows {
+                    let y = 36.0 + iy as f32 * step;
+                    if y >= h {
                         break;
                     }
-                    if ix % 6 == 0 && iy % 6 == 0 {
-                        // Subtle constellation node crosshair
+                    for ix in 0..cols {
+                        let x = 36.0 + ix as f32 * step;
+                        if x >= w {
+                            break;
+                        }
                         frame.fill_rectangle(
                             Point::new(x - 2.5, y - 0.5),
                             Size::new(5.0, 1.0),
-                            major_col,
+                            cross_col,
                         );
                         frame.fill_rectangle(
                             Point::new(x - 0.5, y - 2.5),
                             Size::new(1.0, 5.0),
-                            major_col,
-                        );
-                    } else {
-                        frame.fill_rectangle(
-                            Point::new(x - 0.65, y - 0.65),
-                            Size::new(1.3, 1.3),
-                            dot_col,
+                            cross_col,
                         );
                     }
                 }
+            });
+            out.push(grid_geo);
+        }
+
+        if p.is_light {
+            return out;
+        }
+
+        let motes_geo = if !self.animated {
+            let mkey = motes_static_cache_key(w, h, self.design, self.accent_override, self.animated);
+            if state.motes_key.get() != mkey {
+                state.motes_cache.clear();
+                state.motes_key.set(mkey);
             }
-        });
-
-        // 4. Lightweight dynamic pass: 14 drifting luminous bokeh motes on dark themes
-        if !self.animate_motes || p.is_light || self.design == DesignId::Contrast {
-            return vec![static_geo];
-        }
-
-        let mut dyn_frame = Frame::new(renderer, bounds.size());
-        let t = self.phase;
-
-        let hue_0 = if self.design == DesignId::Firefly && self.accent_override.is_none() {
-            Color::from_rgb8(255, 210, 142) // warm lantern gold
+            state.motes_cache.draw(renderer, bounds.size(), |frame| {
+                draw_bokeh_motes(
+                    frame,
+                    w,
+                    h,
+                    0.4,
+                    self.design,
+                    p,
+                    self.accent_override,
+                    accent,
+                    accent_hi,
+                );
+            })
         } else {
-            accent_hi
-        };
-        let hue_1 = if self.design == DesignId::Firefly && self.accent_override.is_none() {
-            Color::from_rgb8(244, 158, 192) // dusk rose-pink
-        } else {
-            accent
-        };
-        let hue_2 = if self.design == DesignId::Firefly {
-            Color::from_rgb8(165, 222, 206) // bioluminescent mint
-        } else {
-            rgb(p.ok)
-        };
-
-        for m in &BACKDROP_MOTES {
-            let nx = (m.base_x + (t * m.speed_x + m.phase_offset).sin() * m.amp_x).clamp(0.02, 0.98);
-            let ny = (m.base_y
-                + (t * m.speed_y + m.phase_offset * 1.35).cos() * m.amp_y
-                + (t * m.speed_x * 0.5 + m.phase_offset).sin() * 0.02)
-                .clamp(0.04, 0.96);
-            let pt = Point::new(nx * w, ny * h);
-
-            let pulse = 0.5 + 0.5 * (t * m.pulse_hz * PI + m.phase_offset * 1.9).sin();
-            let glow_k = 0.25 + 0.75 * pulse.powf(1.5);
-
-            let col = match m.hue_slot {
-                0 => hue_0,
-                1 => hue_1,
-                _ => hue_2,
-            };
-
-            fill_bokeh_halo(
+            let mut dyn_frame = Frame::new(renderer, bounds.size());
+            draw_bokeh_motes(
                 &mut dyn_frame,
-                pt,
-                m.radius * (5.6 + 2.6 * pulse),
-                col,
-                0.15 * glow_k,
-                3,
+                w,
+                h,
+                self.phase,
+                self.design,
+                p,
+                self.accent_override,
+                accent,
+                accent_hi,
             );
+            dyn_frame.into_geometry()
+        };
 
-            let core = mix_color(col, Color::WHITE, 0.45 * pulse + 0.20);
-            dyn_frame.fill(
-                &Path::circle(pt, m.radius * (0.68 + 0.28 * pulse)),
-                Color {
-                    a: (0.44 * glow_k).clamp(0.0, 0.58),
-                    ..core
-                },
-            );
-        }
-
-        vec![static_geo, dyn_frame.into_geometry()]
+        out.push(motes_geo);
+        out
     }
 }
 
@@ -1360,17 +1556,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backdrop_cache_key_stable_across_phase_and_sensitive_to_design_or_size() {
-        let k1 = backdrop_cache_key(2048.0, 1152.0, DesignId::Firefly, None);
-        let k2 = backdrop_cache_key(2048.2, 1151.9, DesignId::Firefly, None);
+    fn build_backdrop_handle_sizes_and_contrast_black() {
+        assert_eq!(DesignId::ALL.len(), 13);
+        for &design in &DesignId::ALL {
+            let rgba = build_backdrop_rgba(design, None);
+            assert_eq!(rgba.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
+            let _handle = build_backdrop_handle(design, None);
+            let _handle_ov = build_backdrop_handle(design, Some([244, 143, 177]));
+        }
+
+        let contrast = build_backdrop_rgba(DesignId::Contrast, Some([244, 143, 177]));
+        assert!(contrast.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+    }
+
+    #[test]
+    fn motes_grid_cache_key_stable_and_sensitive_to_design_size_and_grid() {
+        let k1 = motes_grid_cache_key(2048.0, 1152.0, DesignId::Firefly, true);
+        let k2 = motes_grid_cache_key(2048.2, 1151.9, DesignId::Firefly, true);
         assert_eq!(k1, k2);
 
-        let k_resize = backdrop_cache_key(1440.0, 900.0, DesignId::Firefly, None);
-        let k_design = backdrop_cache_key(2048.0, 1152.0, DesignId::Midnight, None);
-        let k_accent = backdrop_cache_key(2048.0, 1152.0, DesignId::Firefly, Some([244, 143, 177]));
+        let k_resize = motes_grid_cache_key(1440.0, 900.0, DesignId::Firefly, true);
+        let k_design = motes_grid_cache_key(2048.0, 1152.0, DesignId::Midnight, true);
+        let k_grid_off = motes_grid_cache_key(2048.0, 1152.0, DesignId::Firefly, false);
         assert_ne!(k1, k_resize);
         assert_ne!(k1, k_design);
-        assert_ne!(k1, k_accent);
+        assert_ne!(k1, k_grid_off);
+
+        let mk_static = motes_static_cache_key(2048.0, 1152.0, DesignId::Firefly, None, false);
+        let mk_anim = motes_static_cache_key(2048.0, 1152.0, DesignId::Firefly, None, true);
+        assert_ne!(mk_static, mk_anim);
+
+        let _motes = BackdropMotesCanvas {
+            design: DesignId::Firefly,
+            accent_override: None,
+            phase: 1.5,
+            show_grid: true,
+            animated: true,
+        };
     }
 
     #[test]

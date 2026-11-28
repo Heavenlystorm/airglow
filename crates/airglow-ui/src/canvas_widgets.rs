@@ -24,6 +24,24 @@ pub struct CachedLayerState {
     key: Cell<u64>,
 }
 
+#[derive(Default)]
+pub struct PowerGraphState {
+    static_cache: canvas::Cache,
+    static_key: Cell<u64>,
+    curves_cache: canvas::Cache,
+    curves_key: Cell<u64>,
+}
+
+#[derive(Default)]
+pub struct MiniFanCurveState {
+    static_cache: canvas::Cache,
+    static_key: Cell<u64>,
+    probe_cache: canvas::Cache,
+    probe_key: Cell<u64>,
+    fan_cache: canvas::Cache,
+    fan_key: Cell<u64>,
+}
+
 fn hash_palette_visuals(p: DesignPalette, h: &mut DefaultHasher) {
     p.ground.hash(h);
     p.panel.hash(h);
@@ -397,96 +415,109 @@ pub struct BrandMarkCanvas {
 }
 
 impl<Message> canvas::Program<Message> for BrandMarkCanvas {
-    type State = ();
+    type State = CachedLayerState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let s = bounds.width.min(bounds.height);
-        let cx = bounds.width * 0.5;
-        let cy = bounds.height * 0.72;
-        let firefly = is_firefly_palette(self.palette);
-        let (accent, _) = resolve_accent(self.palette, self.accent_override);
-        let body = rgb(self.palette.ink);
-        let glow = if self.accent_override.is_some() {
-            mix_color(accent, Color::from_rgb8(165, 222, 206), 0.35)
-        } else if firefly {
-            Color::from_rgb8(165, 222, 206)
-        } else {
-            Color::from_rgb8(110, 240, 160)
-        };
+        let mut hasher = DefaultHasher::new();
+        ((bounds.width * 2.0).round() as i32).hash(&mut hasher);
+        ((bounds.height * 2.0).round() as i32).hash(&mut hasher);
+        hash_palette_visuals(self.palette, &mut hasher);
+        self.accent_override.hash(&mut hasher);
+        let key = hasher.finish();
+        if state.key.get() != key {
+            state.cache.clear();
+            state.key.set(key);
+        }
 
-        fill_radial_glow(
-            &mut frame,
-            Point::new(cx, cy - s * 0.16),
-            s * 0.48,
-            if firefly || self.accent_override.is_some() {
-                accent
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let s = bounds.width.min(bounds.height);
+            let cx = bounds.width * 0.5;
+            let cy = bounds.height * 0.72;
+            let firefly = is_firefly_palette(self.palette);
+            let (accent, _) = resolve_accent(self.palette, self.accent_override);
+            let body = rgb(self.palette.ink);
+            let glow = if self.accent_override.is_some() {
+                mix_color(accent, Color::from_rgb8(165, 222, 206), 0.35)
+            } else if firefly {
+                Color::from_rgb8(165, 222, 206)
             } else {
-                glow
-            },
-            0.24,
-            4,
-        );
+                Color::from_rgb8(110, 240, 160)
+            };
 
-        let horizon = Path::line(Point::new(cx - s * 0.42, cy), Point::new(cx + s * 0.42, cy));
-        frame.stroke(
-            &horizon,
-            Stroke::default()
-                .with_color(body)
-                .with_width(1.8)
-                .with_line_cap(LineCap::Round),
-        );
+            fill_radial_glow(
+                frame,
+                Point::new(cx, cy - s * 0.16),
+                s * 0.48,
+                if firefly || self.accent_override.is_some() {
+                    accent
+                } else {
+                    glow
+                },
+                0.24,
+                4,
+            );
 
-        let limb = Path::new(|b| {
-            b.move_to(Point::new(cx - s * 0.21, cy));
-            b.arc(Arc {
-                center: Point::new(cx, cy),
-                radius: s * 0.21,
-                start_angle: iced::Radians(PI),
-                end_angle: iced::Radians(2.0 * PI),
+            let horizon =
+                Path::line(Point::new(cx - s * 0.42, cy), Point::new(cx + s * 0.42, cy));
+            frame.stroke(
+                &horizon,
+                Stroke::default()
+                    .with_color(body)
+                    .with_width(1.8)
+                    .with_line_cap(LineCap::Round),
+            );
+
+            let limb = Path::new(|b| {
+                b.move_to(Point::new(cx - s * 0.21, cy));
+                b.arc(Arc {
+                    center: Point::new(cx, cy),
+                    radius: s * 0.21,
+                    start_angle: iced::Radians(PI),
+                    end_angle: iced::Radians(2.0 * PI),
+                });
+                b.close();
             });
-            b.close();
-        });
-        frame.fill(&limb, body);
+            frame.fill(&limb, body);
 
-        let arc_path = Path::new(|b| {
-            b.arc(Arc {
-                center: Point::new(cx, cy),
-                radius: s * 0.37,
-                start_angle: iced::Radians(196.0_f32.to_radians()),
-                end_angle: iced::Radians(344.0_f32.to_radians()),
+            let arc_path = Path::new(|b| {
+                b.arc(Arc {
+                    center: Point::new(cx, cy),
+                    radius: s * 0.37,
+                    start_angle: iced::Radians(196.0_f32.to_radians()),
+                    end_angle: iced::Radians(344.0_f32.to_radians()),
+                });
             });
+            frame.stroke(
+                &arc_path,
+                Stroke::default()
+                    .with_color(Color { a: 0.20, ..glow })
+                    .with_width(5.6)
+                    .with_line_cap(LineCap::Round),
+            );
+            frame.stroke(
+                &arc_path,
+                Stroke::default()
+                    .with_color(glow)
+                    .with_width(2.0)
+                    .with_line_cap(LineCap::Round),
+            );
+            frame.stroke(
+                &arc_path,
+                Stroke::default()
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.42))
+                    .with_width(0.8)
+                    .with_line_cap(LineCap::Round),
+            );
         });
-        frame.stroke(
-            &arc_path,
-            Stroke::default()
-                .with_color(Color { a: 0.20, ..glow })
-                .with_width(5.6)
-                .with_line_cap(LineCap::Round),
-        );
-        frame.stroke(
-            &arc_path,
-            Stroke::default()
-                .with_color(glow)
-                .with_width(2.0)
-                .with_line_cap(LineCap::Round),
-        );
-        frame.stroke(
-            &arc_path,
-            Stroke::default()
-                .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.42))
-                .with_width(0.8)
-                .with_line_cap(LineCap::Round),
-        );
 
-        vec![frame.into_geometry()]
+        vec![geom]
     }
 }
 
@@ -497,22 +528,11 @@ pub struct HeaderGlowCanvas {
     pub ambient_rgb: [u8; 3],
     pub lights_on: bool,
     pub anim_t: f32,
+    pub animated: bool,
 }
 
-impl<Message> canvas::Program<Message> for HeaderGlowCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width.max(10.0);
-        let h = bounds.height.max(1.0);
+impl HeaderGlowCanvas {
+    fn resolve_stops(&self) -> (Color, Color, Color) {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
@@ -563,7 +583,69 @@ impl<Message> canvas::Program<Message> for HeaderGlowCanvas {
         } else {
             rgba(p.line, 0.35)
         };
+        (left_col, mid_col, right_col)
+    }
+}
 
+impl<Message> canvas::Program<Message> for HeaderGlowCanvas {
+    type State = CachedLayerState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let w = bounds.width.max(10.0);
+        let h = bounds.height.max(1.0);
+        let (left_col, mid_col, right_col) = self.resolve_stops();
+
+        if !self.animated {
+            let mut hasher = DefaultHasher::new();
+            ((w * 2.0).round() as i32).hash(&mut hasher);
+            ((h * 2.0).round() as i32).hash(&mut hasher);
+            hash_palette_visuals(self.palette, &mut hasher);
+            self.accent_override.hash(&mut hasher);
+            self.lights_on.hash(&mut hasher);
+            if self.lights_on {
+                [
+                    self.ambient_rgb[0] / 8,
+                    self.ambient_rgb[1] / 8,
+                    self.ambient_rgb[2] / 8,
+                ]
+                .hash(&mut hasher);
+            }
+            let key = hasher.finish();
+            if state.key.get() != key {
+                state.cache.clear();
+                state.key.set(key);
+            }
+
+            let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+                let center_glint = mix_color(
+                    mid_col,
+                    Color::from_rgba(1.0, 0.96, 0.92, mid_col.a),
+                    0.28,
+                );
+                let base = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0))
+                    .add_stop(0.0, Color { a: 0.06, ..left_col })
+                    .add_stop(0.20, left_col)
+                    .add_stop(0.42, mid_col)
+                    .add_stop(0.50, center_glint)
+                    .add_stop(0.58, mid_col)
+                    .add_stop(0.80, right_col)
+                    .add_stop(1.0, Color { a: 0.06, ..right_col });
+                frame.fill(
+                    &Path::rectangle(Point::ORIGIN, Size::new(w, h)),
+                    Fill::from(Gradient::Linear(base)),
+                );
+            });
+            return vec![geom];
+        }
+
+        let mut frame = Frame::new(renderer, bounds.size());
         let base = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0))
             .add_stop(0.0, Color { a: 0.08, ..left_col })
             .add_stop(0.24, left_col)
@@ -1514,7 +1596,7 @@ pub struct PowerGraphCanvas<'a> {
 }
 
 impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
-    type State = CachedLayerState;
+    type State = PowerGraphState;
 
     fn draw(
         &self,
@@ -1553,14 +1635,15 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
         p.well.hash(&mut hasher);
         p.line.hash(&mut hasher);
         p.ink_3.hash(&mut hasher);
+        p.is_light.hash(&mut hasher);
         p.square_corners.hash(&mut hasher);
         let key = hasher.finish();
-        if state.key.get() != key {
-            state.cache.clear();
-            state.key.set(key);
+        if state.static_key.get() != key {
+            state.static_cache.clear();
+            state.static_key.set(key);
         }
 
-        let static_geom = state.cache.draw(renderer, bounds.size(), |frame| {
+        let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
             let guide_col = if p.is_light {
                 Color::from_rgba(0.12, 0.12, 0.10, 0.10)
             } else {
@@ -1604,174 +1687,216 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
             });
         });
 
-        // Layer 2 (DYNAMIC): Curves + interactive cursor hover probe
-        let mut frame = Frame::new(renderer, bounds.size());
+        let hover_pos = cursor
+            .position_in(bounds)
+            .filter(|hpos| hpos.x >= plot_left && hpos.x <= plot_left + span_w);
 
-        let to_pts = |samples: &[f32]| -> Vec<Point> {
-            let max_i = (samples.len() - 1) as f32;
-            samples
-                .iter()
-                .enumerate()
-                .map(|(i, &val)| {
-                    Point::new(
-                        plot_left + (i as f32 / max_i) * span_w,
-                        plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h,
-                    )
-                })
-                .collect()
-        };
-
-        let cpu_col = if firefly {
-            Color::from_rgb8(165, 222, 206)
-        } else {
-            accent
-        };
-        let gpu_col = if firefly {
-            if let Some([r, g, b]) = self.accent_override {
-                mix_color(Color::from_rgb8(r, g, b), Color::from_rgb8(215, 195, 245), 0.35)
-            } else {
-                Color::from_rgb8(209, 185, 240)
-            }
-        } else {
-            rgb(p.ink_2)
-        };
-        let glow = if !self.show_halo {
-            0.0
-        } else if p.square_corners {
-            0.35
-        } else {
-            1.0
-        };
-        let scale_h = (plot_h / 72.0).clamp(0.85, 1.75);
-
-        let gpu_pts = if self.gpu_w.len() >= 2 {
-            let pts = to_pts(self.gpu_w);
-            draw_living_light_series(
-                &mut frame,
-                &pts,
-                plot_top,
-                plot_bottom,
-                plot_left,
-                span_w,
-                gpu_col,
-                0.15,
-                (1.75 * scale_h.sqrt()).clamp(1.5, 2.5),
-                true,
-                false,
-                self.anim_t + 2.1,
-                glow * 0.82,
-            );
-            Some(pts)
-        } else {
-            None
-        };
-
-        let cpu_pts = if self.cpu_w.len() >= 2 {
-            let pts = to_pts(self.cpu_w);
-            draw_living_light_series(
-                &mut frame,
-                &pts,
-                plot_top,
-                plot_bottom,
-                plot_left,
-                span_w,
-                cpu_col,
-                0.28,
-                (2.05 * scale_h.sqrt()).clamp(1.8, 3.0),
-                false,
-                true,
-                self.anim_t,
-                glow,
-            );
-            Some(pts)
-        } else {
-            None
-        };
-
-        // Interactive cursor hover probe (hairline + glowing intersection dots + wattage pill)
-        if let Some(hpos) = cursor.position_in(bounds)
-            && hpos.x >= plot_left
-            && hpos.x <= plot_left + span_w
-            && (cpu_pts.is_some() || gpu_pts.is_some())
-        {
-            let frac = ((hpos.x - plot_left) / span_w).clamp(0.0, 1.0);
-            let px = plot_left + frac * span_w;
-
-            let probe_g = gradient::Linear::new(
-                Point::new(px, plot_top),
-                Point::new(px, plot_bottom),
-            )
-            .add_stop(0.0, rgba(p.ink, 0.12))
-            .add_stop(0.4, rgba(p.ink, 0.50))
-            .add_stop(1.0, rgba(p.ink, 0.14));
-            frame.stroke(
-                &Path::line(Point::new(px, plot_top), Point::new(px, plot_bottom)),
-                Stroke {
-                    style: canvas::Style::Gradient(Gradient::Linear(probe_g)),
-                    width: 1.0,
-                    ..Stroke::default()
-                },
-            );
-
-            let mut anchor_y = hpos.y;
-            if let Some(pts) = &gpu_pts
-                && let Some(pt) = sample_point_at_frac(pts, frac)
-            {
-                if self.show_halo {
-                    fill_radial_glow(&mut frame, pt, 7.0, gpu_col, 0.50, 3);
-                }
-                frame.fill(&Path::circle(pt, 2.8), mix_color(gpu_col, Color::WHITE, 0.60));
-                anchor_y = pt.y;
-            }
-            if let Some(pts) = &cpu_pts
-                && let Some(pt) = sample_point_at_frac(pts, frac)
-            {
-                if self.show_halo {
-                    fill_radial_glow(&mut frame, pt, 7.5, cpu_col, 0.55, 3);
-                }
-                frame.fill(&Path::circle(pt, 3.0), mix_color(cpu_col, Color::WHITE, 0.65));
-                anchor_y = anchor_y.min(pt.y);
-            }
-
-            let cv = sample_interpolated(self.cpu_w, frac);
-            let gv = sample_interpolated(self.gpu_w, frac);
-            let tip = match (cv, gv) {
-                (Some(c), Some(g)) => format!("CPU {c:.0} W · GPU {g:.0} W"),
-                (Some(c), None) => format!("CPU {c:.0} W"),
-                (None, Some(g)) => format!("GPU {g:.0} W"),
-                (None, None) => String::new(),
+        let render_layer2 = |frame: &mut Frame| {
+            let to_pts = |samples: &[f32]| -> Vec<Point> {
+                let max_i = (samples.len() - 1) as f32;
+                samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &val)| {
+                        Point::new(
+                            plot_left + (i as f32 / max_i) * span_w,
+                            plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h,
+                        )
+                    })
+                    .collect()
             };
-            if !tip.is_empty() {
-                let pill_h = 19.0;
-                let pill_w = (tip.len() as f32 * 5.7 + 14.0).min(w - 12.0);
-                let tx = if px + 10.0 + pill_w > plot_right - 2.0 {
-                    (px - pill_w - 8.0).max(4.0)
+
+            let cpu_col = if firefly {
+                Color::from_rgb8(165, 222, 206)
+            } else {
+                accent
+            };
+            let gpu_col = if firefly {
+                if let Some([r, g, b]) = self.accent_override {
+                    mix_color(
+                        Color::from_rgb8(r, g, b),
+                        Color::from_rgb8(215, 195, 245),
+                        0.35,
+                    )
                 } else {
-                    px + 8.0
-                };
-                let ty = (anchor_y - pill_h - 6.0)
-                    .clamp(plot_top, (plot_bottom - pill_h - 2.0).max(plot_top));
-                let pill = Path::rounded_rectangle(
-                    Point::new(tx, ty),
-                    Size::new(pill_w, pill_h),
-                    iced::border::Radius::from(5.5),
+                    Color::from_rgb8(209, 185, 240)
+                }
+            } else {
+                rgb(p.ink_2)
+            };
+            let glow = if !self.show_halo {
+                0.0
+            } else if p.square_corners {
+                0.35
+            } else {
+                1.0
+            };
+            let scale_h = (plot_h / 72.0).clamp(0.85, 1.75);
+
+            let gpu_pts = if self.gpu_w.len() >= 2 {
+                let pts = to_pts(self.gpu_w);
+                draw_living_light_series(
+                    frame,
+                    &pts,
+                    plot_top,
+                    plot_bottom,
+                    plot_left,
+                    span_w,
+                    gpu_col,
+                    0.15,
+                    (1.75 * scale_h.sqrt()).clamp(1.5, 2.5),
+                    true,
+                    false,
+                    self.anim_t + 2.1,
+                    glow * 0.82,
                 );
-                frame.fill(&pill, rgba(p.raised, 0.94));
+                Some(pts)
+            } else {
+                None
+            };
+
+            let cpu_pts = if self.cpu_w.len() >= 2 {
+                let pts = to_pts(self.cpu_w);
+                draw_living_light_series(
+                    frame,
+                    &pts,
+                    plot_top,
+                    plot_bottom,
+                    plot_left,
+                    span_w,
+                    cpu_col,
+                    0.28,
+                    (2.05 * scale_h.sqrt()).clamp(1.8, 3.0),
+                    false,
+                    true,
+                    self.anim_t,
+                    glow,
+                );
+                Some(pts)
+            } else {
+                None
+            };
+
+            // Interactive cursor hover probe (hairline + glowing intersection dots + wattage pill)
+            if let Some(hpos) = hover_pos
+                && (cpu_pts.is_some() || gpu_pts.is_some())
+            {
+                let frac = ((hpos.x - plot_left) / span_w).clamp(0.0, 1.0);
+                let px = plot_left + frac * span_w;
+
+                let probe_g = gradient::Linear::new(
+                    Point::new(px, plot_top),
+                    Point::new(px, plot_bottom),
+                )
+                .add_stop(0.0, rgba(p.ink, 0.12))
+                .add_stop(0.4, rgba(p.ink, 0.50))
+                .add_stop(1.0, rgba(p.ink, 0.14));
                 frame.stroke(
-                    &pill,
-                    Stroke::default()
-                        .with_color(Color { a: 0.68, ..accent })
-                        .with_width(1.0),
+                    &Path::line(Point::new(px, plot_top), Point::new(px, plot_bottom)),
+                    Stroke {
+                        style: canvas::Style::Gradient(Gradient::Linear(probe_g)),
+                        width: 1.0,
+                        ..Stroke::default()
+                    },
                 );
-                frame.fill_text(canvas::Text {
-                    content: tip,
-                    position: Point::new(tx + 7.0, ty + 3.0),
-                    color: accent_hi,
-                    size: iced::Pixels(10.0),
-                    ..canvas::Text::default()
-                });
+
+                let mut anchor_y = hpos.y;
+                if let Some(pts) = &gpu_pts
+                    && let Some(pt) = sample_point_at_frac(pts, frac)
+                {
+                    if self.show_halo {
+                        fill_radial_glow(frame, pt, 7.0, gpu_col, 0.50, 3);
+                    }
+                    frame.fill(&Path::circle(pt, 2.8), mix_color(gpu_col, Color::WHITE, 0.60));
+                    anchor_y = pt.y;
+                }
+                if let Some(pts) = &cpu_pts
+                    && let Some(pt) = sample_point_at_frac(pts, frac)
+                {
+                    if self.show_halo {
+                        fill_radial_glow(frame, pt, 7.5, cpu_col, 0.55, 3);
+                    }
+                    frame.fill(&Path::circle(pt, 3.0), mix_color(cpu_col, Color::WHITE, 0.65));
+                    anchor_y = anchor_y.min(pt.y);
+                }
+
+                let cv = sample_interpolated(self.cpu_w, frac);
+                let gv = sample_interpolated(self.gpu_w, frac);
+                let tip = match (cv, gv) {
+                    (Some(c), Some(g)) => format!("CPU {c:.0} W · GPU {g:.0} W"),
+                    (Some(c), None) => format!("CPU {c:.0} W"),
+                    (None, Some(g)) => format!("GPU {g:.0} W"),
+                    (None, None) => String::new(),
+                };
+                if !tip.is_empty() {
+                    let pill_h = 19.0;
+                    let pill_w = (tip.len() as f32 * 5.7 + 14.0).min(w - 12.0);
+                    let tx = if px + 10.0 + pill_w > plot_right - 2.0 {
+                        (px - pill_w - 8.0).max(4.0)
+                    } else {
+                        px + 8.0
+                    };
+                    let ty = (anchor_y - pill_h - 6.0)
+                        .clamp(plot_top, (plot_bottom - pill_h - 2.0).max(plot_top));
+                    let pill = Path::rounded_rectangle(
+                        Point::new(tx, ty),
+                        Size::new(pill_w, pill_h),
+                        iced::border::Radius::from(5.5),
+                    );
+                    frame.fill(&pill, rgba(p.raised, 0.94));
+                    frame.stroke(
+                        &pill,
+                        Stroke::default()
+                            .with_color(Color { a: 0.68, ..accent })
+                            .with_width(1.0),
+                    );
+                    frame.fill_text(canvas::Text {
+                        content: tip,
+                        position: Point::new(tx + 7.0, ty + 3.0),
+                        color: accent_hi,
+                        size: iced::Pixels(10.0),
+                        ..canvas::Text::default()
+                    });
+                }
             }
+        };
+
+        if !self.show_halo {
+            let mut c_hasher = DefaultHasher::new();
+            ((w * 2.0).round() as i32).hash(&mut c_hasher);
+            ((h * 2.0).round() as i32).hash(&mut c_hasher);
+            (max_w as u32).hash(&mut c_hasher);
+            hash_palette_visuals(p, &mut c_hasher);
+            self.accent_override.hash(&mut c_hasher);
+            self.cpu_w.len().hash(&mut c_hasher);
+            for &v in self.cpu_w {
+                ((v * 10.0).round().clamp(-1e6, 1e6) as i32).hash(&mut c_hasher);
+            }
+            self.gpu_w.len().hash(&mut c_hasher);
+            for &v in self.gpu_w {
+                ((v * 10.0).round().clamp(-1e6, 1e6) as i32).hash(&mut c_hasher);
+            }
+            let hover_q = hover_pos.map(|hp| {
+                (
+                    (hp.x * 2.0).round() as i32,
+                    (hp.y * 2.0).round() as i32,
+                )
+            });
+            hover_q.hash(&mut c_hasher);
+            let c_key = c_hasher.finish();
+            if state.curves_key.get() != c_key {
+                state.curves_cache.clear();
+                state.curves_key.set(c_key);
+            }
+            let curves_geom = state
+                .curves_cache
+                .draw(renderer, bounds.size(), render_layer2);
+            return vec![static_geom, curves_geom];
         }
+
+        // Layer 2 (DYNAMIC when halo enabled): Curves + interactive cursor hover probe
+        let mut frame = Frame::new(renderer, bounds.size());
+        render_layer2(&mut frame);
 
         vec![static_geom, frame.into_geometry()]
     }
@@ -2192,7 +2317,7 @@ pub struct MiniFanCurveCanvas {
 }
 
 impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
-    type State = CachedLayerState;
+    type State = MiniFanCurveState;
 
     fn draw(
         &self,
@@ -2251,12 +2376,12 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             ((dp * 10.0).round() as i32).hash(&mut hasher);
         }
         let key = hasher.finish();
-        if state.key.get() != key {
-            state.cache.clear();
-            state.key.set(key);
+        if state.static_key.get() != key {
+            state.static_cache.clear();
+            state.static_key.set(key);
         }
 
-        let static_geom = state.cache.draw(renderer, bounds.size(), |frame| {
+        let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
         // 1. Soft bottom-right ambient wash + subtle gridlines
         if self.show_halo && !p.square_corners {
             fill_radial_glow(
@@ -2429,48 +2554,207 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         }
         });
 
-        // Layer 2 (DYNAMIC): Dotted live (temp, duty) crosshair + operating-point orb + fan emblem
-        let mut frame = Frame::new(renderer, bounds.size());
-        // 3. Dotted live (temp, duty) crosshair + pulsing operating-point orb
+        // Layer 2a (CACHED): Static dotted live (temp, duty) crosshair + operating orb + pill badge
         let live_temp = self.current_temp.unwrap_or(42.0).clamp(T_MIN, T_MAX);
         let live_duty = self.current_duty.clamp(0.0, 100.0);
-        let op_pt = to_pt(live_temp, live_duty);
+        let rounded_temp = live_temp.round() as i32;
+        let rounded_duty = live_duty.round() as i32;
+        let op_pt = to_pt(rounded_temp as f32, rounded_duty as f32);
         let op_col = if firefly && self.accent_override.is_none() {
             accent_hi
         } else {
             curve_hi
         };
+        let fan_r = (h * 0.175).clamp(7.5, 12.5);
+        let fan_c = Point::new(pad_l + fan_r + 3.5, pad_t + fan_r + 2.5);
 
-        let cross_dash = LineDash {
-            segments: &[2.5, 3.5],
-            offset: 0,
-        };
-        frame.stroke(
-            &Path::line(Point::new(op_pt.x, pad_t), Point::new(op_pt.x, plot_bottom)),
-            Stroke {
-                style: canvas::Style::Solid(Color { a: 0.48, ..op_col }),
-                width: 1.0,
-                line_dash: cross_dash,
-                ..Stroke::default()
-            },
-        );
-        frame.stroke(
-            &Path::line(
-                Point::new(pad_l, op_pt.y),
-                Point::new(pad_l + plot_w, op_pt.y),
-            ),
-            Stroke {
-                style: canvas::Style::Solid(Color { a: 0.36, ..op_col }),
-                width: 1.0,
-                line_dash: cross_dash,
-                ..Stroke::default()
-            },
-        );
+        let mut probe_hasher = DefaultHasher::new();
+        ((w * 2.0).round() as i32).hash(&mut probe_hasher);
+        ((h * 2.0).round() as i32).hash(&mut probe_hasher);
+        self.current_temp.is_some().hash(&mut probe_hasher);
+        rounded_temp.hash(&mut probe_hasher);
+        rounded_duty.hash(&mut probe_hasher);
+        self.show_halo.hash(&mut probe_hasher);
+        self.accent_override.hash(&mut probe_hasher);
+        hash_palette_visuals(p, &mut probe_hasher);
+        let probe_key = probe_hasher.finish();
+        if state.probe_key.get() != probe_key {
+            state.probe_cache.clear();
+            state.probe_key.set(probe_key);
+        }
 
-        let pulse = 0.5 + 0.5 * (self.phase * 2.8).sin();
-        if glow > 0.05 {
-            fill_radial_glow(&mut frame, op_pt, 11.0, op_col, 0.50 * glow, 4);
+        let probe_geom = state.probe_cache.draw(renderer, bounds.size(), |frame| {
+            let cross_dash = LineDash {
+                segments: &[2.5, 3.5],
+                offset: 0,
+            };
             frame.stroke(
+                &Path::line(Point::new(op_pt.x, pad_t), Point::new(op_pt.x, plot_bottom)),
+                Stroke {
+                    style: canvas::Style::Solid(Color { a: 0.48, ..op_col }),
+                    width: 1.0,
+                    line_dash: cross_dash,
+                    ..Stroke::default()
+                },
+            );
+            frame.stroke(
+                &Path::line(
+                    Point::new(pad_l, op_pt.y),
+                    Point::new(pad_l + plot_w, op_pt.y),
+                ),
+                Stroke {
+                    style: canvas::Style::Solid(Color { a: 0.36, ..op_col }),
+                    width: 1.0,
+                    line_dash: cross_dash,
+                    ..Stroke::default()
+                },
+            );
+
+            if glow > 0.05 {
+                fill_radial_glow(frame, op_pt, 11.0, op_col, 0.50 * glow, 4);
+            }
+            frame.fill(&Path::circle(op_pt, 3.6), op_col);
+            frame.fill(&Path::circle(op_pt, 1.7), Color::WHITE);
+
+            // Compact live operating pill badge when room permits (avoids top-left fan emblem)
+            if w >= 148.0 && h >= 48.0 {
+                let lbl = if self.current_temp.is_some() {
+                    format!("{rounded_temp}°C → {rounded_duty}%")
+                } else {
+                    format!("{rounded_duty}% duty")
+                };
+                let pw = (lbl.chars().count() as f32 * 5.4 + 12.0).min(w * 0.56);
+                let ph = 16.5_f32;
+                let min_safe_x = fan_c.x + fan_r + 6.0;
+                let px = if op_pt.x + 8.0 + pw <= pad_l + plot_w {
+                    (op_pt.x + 8.0).max(min_safe_x)
+                } else {
+                    (op_pt.x - pw - 8.0).max(min_safe_x)
+                }
+                .min((w - pw - 4.0).max(min_safe_x));
+                let py = if op_pt.y > pad_t + plot_h * 0.52 {
+                    (op_pt.y - ph - 6.0).max(pad_t + 2.0)
+                } else {
+                    (op_pt.y + 7.0).min(plot_bottom - ph - 2.0)
+                };
+                let pill = Path::rounded_rectangle(
+                    Point::new(px, py),
+                    Size::new(pw, ph),
+                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 4.5 }),
+                );
+                frame.fill(&pill, rgba(p.ground, 0.90));
+                frame.stroke(
+                    &pill,
+                    Stroke::default()
+                        .with_color(Color { a: 0.55, ..op_col })
+                        .with_width(0.9),
+                );
+                frame.fill_text(canvas::Text {
+                    content: lbl,
+                    position: Point::new(px + pw * 0.5, py + ph * 0.5),
+                    color: rgb(p.ink),
+                    size: iced::Pixels(9.5),
+                    font: crate::theme::mono_font(),
+                    align_x: iced::alignment::Horizontal::Center.into(),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
+        });
+
+        // Layer 2b: Crisp 7-blade mini-fan emblem (cached when !self.spinning)
+        let draw_fan_emblem = |frame: &mut Frame, theta: f32| {
+            if glow > 0.05 && self.spinning {
+                fill_radial_glow(frame, fan_c, fan_r * 1.45, curve_col, 0.24 * glow, 3);
+            }
+            frame.fill(&Path::circle(fan_c, fan_r), rgba(p.ground, 0.90));
+            frame.stroke(
+                &Path::circle(fan_c, fan_r),
+                Stroke::default()
+                    .with_color(Color {
+                        a: 0.55,
+                        ..curve_col
+                    })
+                    .with_width(1.05),
+            );
+
+            let hub_r = fan_r * 0.28;
+            let tip_r = fan_r * 0.84;
+            let blade_fill = Color {
+                a: if p.is_light { 0.32 } else { 0.36 },
+                ..curve_col
+            };
+            let blade_edge = Color {
+                a: 0.72,
+                ..curve_hi
+            };
+            for b_idx in 0..7 {
+                let a0 = theta + (b_idx as f32) * (2.0 * PI / 7.0);
+                let a_tip = a0 + 0.44;
+                let a_back = a0 + 0.14;
+                let root0 = Point::new(fan_c.x + a0.cos() * hub_r, fan_c.y + a0.sin() * hub_r);
+                let tip = Point::new(fan_c.x + a_tip.cos() * tip_r, fan_c.y + a_tip.sin() * tip_r);
+                let ctrl_lead = Point::new(
+                    fan_c.x + (a0 + 0.12).cos() * (fan_r * 0.62),
+                    fan_c.y + (a0 + 0.12).sin() * (fan_r * 0.62),
+                );
+                let ctrl_trail = Point::new(
+                    fan_c.x + (a_tip + 0.16).cos() * (fan_r * 0.54),
+                    fan_c.y + (a_tip + 0.16).sin() * (fan_r * 0.54),
+                );
+                let root1 = Point::new(
+                    fan_c.x + a_back.cos() * hub_r,
+                    fan_c.y + a_back.sin() * hub_r,
+                );
+                let blade = Path::new(|pb| {
+                    pb.move_to(root0);
+                    pb.quadratic_curve_to(ctrl_lead, tip);
+                    pb.quadratic_curve_to(ctrl_trail, root1);
+                    pb.close();
+                });
+                frame.fill(&blade, blade_fill);
+                let lead = Path::new(|pb| {
+                    pb.move_to(root0);
+                    pb.quadratic_curve_to(ctrl_lead, tip);
+                });
+                frame.stroke(
+                    &lead,
+                    Stroke::default().with_color(blade_edge).with_width(0.8),
+                );
+            }
+            frame.fill(&Path::circle(fan_c, hub_r), rgb(p.well));
+            frame.stroke(
+                &Path::circle(fan_c, hub_r),
+                Stroke::default().with_color(curve_hi).with_width(0.9),
+            );
+        };
+
+        let fan_geom = if !self.spinning {
+            let mut fan_hasher = DefaultHasher::new();
+            ((w * 2.0).round() as i32).hash(&mut fan_hasher);
+            ((h * 2.0).round() as i32).hash(&mut fan_hasher);
+            self.show_halo.hash(&mut fan_hasher);
+            self.accent_override.hash(&mut fan_hasher);
+            hash_palette_visuals(p, &mut fan_hasher);
+            let fan_key = fan_hasher.finish();
+            if state.fan_key.get() != fan_key {
+                state.fan_cache.clear();
+                state.fan_key.set(fan_key);
+            }
+            state
+                .fan_cache
+                .draw(renderer, bounds.size(), |frame| draw_fan_emblem(frame, 0.35))
+        } else {
+            let mut frame = Frame::new(renderer, bounds.size());
+            let theta = self.phase * (1.8 + (live_duty / 100.0) * 6.4);
+            draw_fan_emblem(&mut frame, theta);
+            frame.into_geometry()
+        };
+
+        if glow > 0.05 {
+            let mut pulse_frame = Frame::new(renderer, bounds.size());
+            let pulse = 0.5 + 0.5 * (self.phase * 2.8).sin();
+            pulse_frame.stroke(
                 &Path::circle(op_pt, 5.2 + 3.2 * pulse),
                 Stroke::default()
                     .with_color(Color {
@@ -2479,128 +2763,10 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                     })
                     .with_width(1.1),
             );
-        }
-        frame.fill(&Path::circle(op_pt, 3.6), op_col);
-        frame.fill(&Path::circle(op_pt, 1.7), Color::WHITE);
-
-        // 4. Crisp animated 7-blade mini-fan emblem in the top-left corner
-        let fan_r = (h * 0.175).clamp(7.5, 12.5);
-        let fan_c = Point::new(pad_l + fan_r + 3.5, pad_t + fan_r + 2.5);
-        if glow > 0.05 && self.spinning {
-            fill_radial_glow(&mut frame, fan_c, fan_r * 1.45, curve_col, 0.24 * glow, 3);
-        }
-        frame.fill(&Path::circle(fan_c, fan_r), rgba(p.ground, 0.90));
-        frame.stroke(
-            &Path::circle(fan_c, fan_r),
-            Stroke::default()
-                .with_color(Color {
-                    a: 0.55,
-                    ..curve_col
-                })
-                .with_width(1.05),
-        );
-
-        let theta = if self.spinning {
-            self.phase * (1.8 + (live_duty / 100.0) * 6.4)
-        } else {
-            0.35
-        };
-        let hub_r = fan_r * 0.28;
-        let tip_r = fan_r * 0.84;
-        let blade_fill = Color {
-            a: if p.is_light { 0.32 } else { 0.36 },
-            ..curve_col
-        };
-        let blade_edge = Color {
-            a: 0.72,
-            ..curve_hi
-        };
-        for b_idx in 0..7 {
-            let a0 = theta + (b_idx as f32) * (2.0 * PI / 7.0);
-            let a_tip = a0 + 0.44;
-            let a_back = a0 + 0.14;
-            let root0 = Point::new(fan_c.x + a0.cos() * hub_r, fan_c.y + a0.sin() * hub_r);
-            let tip = Point::new(fan_c.x + a_tip.cos() * tip_r, fan_c.y + a_tip.sin() * tip_r);
-            let ctrl_lead = Point::new(
-                fan_c.x + (a0 + 0.12).cos() * (fan_r * 0.62),
-                fan_c.y + (a0 + 0.12).sin() * (fan_r * 0.62),
-            );
-            let ctrl_trail = Point::new(
-                fan_c.x + (a_tip + 0.16).cos() * (fan_r * 0.54),
-                fan_c.y + (a_tip + 0.16).sin() * (fan_r * 0.54),
-            );
-            let root1 = Point::new(
-                fan_c.x + a_back.cos() * hub_r,
-                fan_c.y + a_back.sin() * hub_r,
-            );
-            let blade = Path::new(|pb| {
-                pb.move_to(root0);
-                pb.quadratic_curve_to(ctrl_lead, tip);
-                pb.quadratic_curve_to(ctrl_trail, root1);
-                pb.close();
-            });
-            frame.fill(&blade, blade_fill);
-            let lead = Path::new(|pb| {
-                pb.move_to(root0);
-                pb.quadratic_curve_to(ctrl_lead, tip);
-            });
-            frame.stroke(
-                &lead,
-                Stroke::default().with_color(blade_edge).with_width(0.8),
-            );
-        }
-        frame.fill(&Path::circle(fan_c, hub_r), rgb(p.well));
-        frame.stroke(
-            &Path::circle(fan_c, hub_r),
-            Stroke::default().with_color(curve_hi).with_width(0.9),
-        );
-
-        // Compact live operating pill badge when room permits (avoids top-left fan emblem)
-        if w >= 148.0 && h >= 48.0 {
-            let lbl = if self.current_temp.is_some() {
-                format!("{live_temp:.0}°C → {live_duty:.0}%")
-            } else {
-                format!("{live_duty:.0}% duty")
-            };
-            let pw = (lbl.chars().count() as f32 * 5.4 + 12.0).min(w * 0.56);
-            let ph = 16.5_f32;
-            let min_safe_x = fan_c.x + fan_r + 6.0;
-            let px = if op_pt.x + 8.0 + pw <= pad_l + plot_w {
-                (op_pt.x + 8.0).max(min_safe_x)
-            } else {
-                (op_pt.x - pw - 8.0).max(min_safe_x)
-            }
-            .min((w - pw - 4.0).max(min_safe_x));
-            let py = if op_pt.y > pad_t + plot_h * 0.52 {
-                (op_pt.y - ph - 6.0).max(pad_t + 2.0)
-            } else {
-                (op_pt.y + 7.0).min(plot_bottom - ph - 2.0)
-            };
-            let pill = Path::rounded_rectangle(
-                Point::new(px, py),
-                Size::new(pw, ph),
-                iced::border::Radius::from(if p.square_corners { 0.0 } else { 4.5 }),
-            );
-            frame.fill(&pill, rgba(p.ground, 0.90));
-            frame.stroke(
-                &pill,
-                Stroke::default()
-                    .with_color(Color { a: 0.55, ..op_col })
-                    .with_width(0.9),
-            );
-            frame.fill_text(canvas::Text {
-                content: lbl,
-                position: Point::new(px + pw * 0.5, py + ph * 0.5),
-                color: rgb(p.ink),
-                size: iced::Pixels(9.5),
-                font: crate::theme::mono_font(),
-                align_x: iced::alignment::Horizontal::Center.into(),
-                align_y: iced::alignment::Vertical::Center,
-                ..canvas::Text::default()
-            });
+            return vec![static_geom, probe_geom, fan_geom, pulse_frame.into_geometry()];
         }
 
-        vec![static_geom, frame.into_geometry()]
+        vec![static_geom, probe_geom, fan_geom]
     }
 }
 
@@ -2613,6 +2779,7 @@ pub struct EffectThumbCanvas {
     pub accent_override: Option<[u8; 3]>,
     pub anim_t: f32,
     pub selected: bool,
+    pub animated: bool,
 }
 
 impl EffectThumbCanvas {
@@ -2623,23 +2790,10 @@ impl EffectThumbCanvas {
         self.secondary = secondary;
         self
     }
-}
 
-impl<Message> canvas::Program<Message> for EffectThumbCanvas {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
+    fn render_artwork(&self, frame: &mut Frame, bounds: Rectangle, t: f32, static_glass_rim: bool) {
         let w = bounds.width.max(10.0);
         let h = bounds.height.max(10.0);
-        let t = self.anim_t;
         let (_, accent_hi) = resolve_accent(self.palette, self.accent_override);
         let rad = iced::border::Radius::from(if self.palette.square_corners { 0.0 } else { 6.0 });
 
@@ -2670,28 +2824,28 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 let center = Point::new(w * 0.5, h * 0.5);
                 // Wide horizontal ambient wing glows filling the tile
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.28, h * 0.5),
                     h * (0.72 + 0.28 * breath),
                     c1,
                     0.28 + 0.28 * breath,
-                    5,
+                    4,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.72, h * 0.5),
                     h * (0.72 + 0.28 * breath),
                     mix_color(c1, Color::from_rgb8(244, 166, 206), 0.25),
                     0.26 + 0.26 * breath,
-                    5,
+                    4,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     center,
                     h * (0.58 + 0.45 * breath),
                     mix_color(c1, Color::WHITE, 0.22),
                     0.50 + 0.42 * breath,
-                    6,
+                    5,
                 );
                 // Soft concentric breathing aura rings
                 for &(mult, alpha) in &[(0.40_f32, 0.34_f32), (0.64, 0.18)] {
@@ -2721,17 +2875,15 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 frame.fill(&bg, Fill::from(Gradient::Linear(g)));
             }
             EffectId::Rainbow => {
-                let steps = 24;
-                let sw = w / steps as f32;
-                for i in 0..steps {
-                    let hue = ((i as f32 / steps as f32) + t * 0.32).fract();
-                    let [r, g, b] = airglow_core::effects::hsv_to_rgb(hue, 0.95, 0.96);
-                    frame.fill_rectangle(
-                        Point::new(i as f32 * sw, 0.0),
-                        Size::new(sw + 1.0, h),
-                        Color::from_rgb(r, g, b),
-                    );
+                let mut g = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0));
+                let stops = 7;
+                for i in 0..stops {
+                    let frac = i as f32 / (stops - 1) as f32;
+                    let hue = (frac + t * 0.32).fract();
+                    let [r, gr, b] = airglow_core::effects::hsv_to_rgb(hue, 0.95, 0.96);
+                    g = g.add_stop(frac, Color::from_rgb(r, gr, b));
                 }
+                frame.fill(&bg, Fill::from(Gradient::Linear(g)));
             }
             EffectId::Gradient => {
                 let shift = 0.5 + 0.35 * (t * 1.1).sin();
@@ -2757,7 +2909,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
 
                 // Subtle illuminated orbital ring
                 let track = Path::new(|b| {
-                    let steps = 32;
+                    let steps = 24;
                     for i in 0..=steps {
                         let a = (i as f32 / steps as f32) * 2.0 * PI;
                         let pt = orbit_pt(a);
@@ -2777,7 +2929,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 );
 
                 let head_a = t * 2.6;
-                let segs = 22;
+                let segs = 14;
                 let tail_arc = 3.6_f32;
                 let accent_tail = mix_color(c1, Color::from_rgb8(255, 196, 132), 0.32);
 
@@ -2815,9 +2967,9 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
 
                 // Subtle counter-orbiting warm echo comet for rich depth
                 let echo_a = head_a + PI;
-                for s in 0..10 {
-                    let f0 = s as f32 / 10.0;
-                    let f1 = (s + 1) as f32 / 10.0;
+                for s in 0..7 {
+                    let f0 = s as f32 / 7.0;
+                    let f1 = (s + 1) as f32 / 7.0;
                     let p0 = orbit_pt(echo_a - 1.6 * (1.0 - f0));
                     let p1 = orbit_pt(echo_a - 1.6 * (1.0 - f1));
                     frame.stroke(
@@ -2834,7 +2986,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
 
                 // Bright flaring head + trailing ember sparks
                 let head_pt = orbit_pt(head_a);
-                fill_radial_glow(&mut frame, head_pt, 10.5, c1, 0.80, 5);
+                fill_radial_glow(frame, head_pt, 10.5, c1, 0.80, 4);
                 frame.fill(&Path::circle(head_pt, 2.7), Color::WHITE);
                 for k in 1..=3 {
                     let sa = head_a - 0.28 * k as f32;
@@ -2861,7 +3013,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                     (0.56_f32, 0.18_f32, 0.95_f32, 1.7_f32, Color::from_rgb8(244, 124, 194), 0.44_f32),
                     (0.64_f32, 0.15_f32, 1.30_f32, 3.1_f32, Color::from_rgb8(76, 242, 192), 0.58_f32),
                 ];
-                let samples = 18;
+                let samples = 14;
                 for (y_base, amp, spd, phase, col, alpha) in ribbons {
                     let mut crest = Vec::with_capacity(samples + 1);
                     for i in 0..=samples {
@@ -2946,7 +3098,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                             .with_width(1.2)
                             .with_line_cap(LineCap::Round),
                     );
-                    fill_radial_glow(&mut frame, Point::new(x, y), h * 0.28, col, 0.55 * pulse, 4);
+                    fill_radial_glow(frame, Point::new(x, y), h * 0.28, col, 0.55 * pulse, 3);
                     frame.fill(
                         &Path::circle(Point::new(x, y), 1.9),
                         Color {
@@ -2999,7 +3151,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                             ..Stroke::default()
                         },
                     );
-                    fill_radial_glow(&mut frame, head, 6.0, col, 0.65 * env, 4);
+                    fill_radial_glow(frame, head, 6.0, col, 0.65 * env, 3);
                     frame.fill(
                         &Path::circle(head, 1.9),
                         Color::from_rgba(1.0, 0.98, 0.94, 0.95 * env),
@@ -3019,20 +3171,20 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 let hy = h * (0.46 + 0.10 * (t * 0.7).cos());
                 let hot_pt = Point::new(hx, hy);
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     hot_pt,
                     h * 0.72,
                     Color::from_rgb8(255, 86, 62),
                     0.72,
-                    5,
+                    4,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.24, h * 0.54),
                     h * 0.65,
                     Color::from_rgb8(76, 224, 206),
                     0.48,
-                    4,
+                    3,
                 );
                 // Crisp delicate thermal contour rings around hotspot
                 for ring in [0.24_f32, 0.44, 0.64] {
@@ -3073,36 +3225,36 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 let p2 = 0.72 + 0.28 * (t * 1.3 + 3.1).sin();
                 let p3 = 0.72 + 0.28 * (t * 1.3 + 4.7).sin();
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.20, h * 0.50),
                     h * 0.52,
                     Color::from_rgb8(255, 95, 36),
                     0.55 * p0,
-                    4,
+                    3,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.80, h * 0.50),
                     h * 0.52,
                     Color::from_rgb8(47, 130, 255),
                     0.55 * p1,
-                    4,
+                    3,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.50, h * 0.16),
                     h * 0.42,
                     Color::from_rgb8(34, 224, 132),
                     0.45 * p2,
-                    4,
+                    3,
                 );
                 fill_radial_glow(
-                    &mut frame,
+                    frame,
                     Point::new(w * 0.50, h * 0.84),
                     h * 0.42,
                     Color::from_rgb8(168, 72, 255),
                     0.45 * p3,
-                    4,
+                    3,
                 );
                 let mon = Path::rounded_rectangle(
                     Point::new(w * 0.23, h * 0.21),
@@ -3162,12 +3314,19 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
 
                 let bg_g = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
                     .add_stop(0.0, mix_color(Color::from_rgb8(12, 10, 24), c1, 0.14))
-                    .add_stop(0.5, mix_color(Color::from_rgb8(18, 12, 34), secondary_wave, 0.22 + 0.18 * decay))
+                    .add_stop(
+                        0.5,
+                        mix_color(
+                            Color::from_rgb8(18, 12, 34),
+                            secondary_wave,
+                            0.22 + 0.18 * decay,
+                        ),
+                    )
                     .add_stop(1.0, mix_color(Color::from_rgb8(12, 10, 24), c1, 0.14));
                 frame.fill(&bg, Fill::from(Gradient::Linear(bg_g)));
 
                 // Symmetrical horizontal acoustic waveform across full tile width
-                let wave_steps = 28;
+                let wave_steps = 22;
                 let wave_path = Path::new(|b| {
                     for i in 0..=wave_steps {
                         let fx = i as f32 / wave_steps as f32;
@@ -3220,7 +3379,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 }
 
                 let base_r = h * (0.20 + 0.14 * decay);
-                fill_radial_glow(&mut frame, center, h * 0.68, c1, 0.52 + 0.38 * decay, 5);
+                fill_radial_glow(frame, center, h * 0.68, c1, 0.52 + 0.38 * decay, 4);
                 frame.fill(
                     &Path::circle(center, base_r),
                     mix_color(c1, Color::WHITE, 0.46 + 0.28 * decay),
@@ -3272,7 +3431,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                     (0.82 + 0.10 * (t * 0.65 + 2.4).sin(), 0.54 + 0.14 * (t * 0.9).cos(), h * 0.64, ribbon_b),
                 ];
                 for (nx, ny, r, col) in blobs {
-                    fill_radial_glow(&mut frame, Point::new(w * nx, h * ny), r, col, 0.54, 5);
+                    fill_radial_glow(frame, Point::new(w * nx, h * ny), r, col, 0.54, 4);
                 }
 
                 // Flowing dual-ribbon artwork + blended highlight mid-wave
@@ -3282,7 +3441,7 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                     (2.15_f32, 0.20_f32, ribbon_b, 1.35_f32, 0.92_f32),
                 ] {
                     let ribbon = Path::new(|b| {
-                        let steps = 22;
+                        let steps = 16;
                         for i in 0..=steps {
                             let fx = i as f32 / steps as f32;
                             let y = h * (0.50 + amp * (fx * 5.2 + t * 1.4 + phase).sin());
@@ -3365,6 +3524,30 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
             }
         }
 
+        // Subtle inner glass highlight rim on static showcase thumbnails
+        if static_glass_rim && !self.palette.square_corners && w >= 18.0 && h >= 14.0 {
+            let inner_rim = Path::rounded_rectangle(
+                Point::new(1.0, 1.0),
+                Size::new((w - 2.0).max(2.0), (h - 2.0).max(2.0)),
+                iced::border::Radius::from(5.0),
+            );
+            let rim_grad = gradient::Linear::new(Point::new(0.0, 1.0), Point::new(0.0, h - 1.0))
+                .add_stop(
+                    0.0,
+                    Color::from_rgba(1.0, 1.0, 1.0, if self.selected { 0.28 } else { 0.18 }),
+                )
+                .add_stop(0.35, Color::from_rgba(1.0, 1.0, 1.0, 0.04))
+                .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.0, 0.12));
+            frame.stroke(
+                &inner_rim,
+                Stroke {
+                    style: canvas::Style::Gradient(Gradient::Linear(rim_grad)),
+                    width: 1.0,
+                    ..Stroke::default()
+                },
+            );
+        }
+
         // Crisp subtle inner edge + selected accent outline
         frame.stroke(
             &bg,
@@ -3379,7 +3562,43 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
                 })
                 .with_width(if self.selected { 1.6 } else { 1.0 }),
         );
+    }
+}
 
+impl<Message> canvas::Program<Message> for EffectThumbCanvas {
+    type State = CachedLayerState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        if !self.animated {
+            let mut hasher = DefaultHasher::new();
+            ((bounds.width * 2.0).round() as i32).hash(&mut hasher);
+            ((bounds.height * 2.0).round() as i32).hash(&mut hasher);
+            self.effect.hash(&mut hasher);
+            self.color.hash(&mut hasher);
+            self.secondary.hash(&mut hasher);
+            hash_palette_visuals(self.palette, &mut hasher);
+            self.accent_override.hash(&mut hasher);
+            self.selected.hash(&mut hasher);
+            let key = hasher.finish();
+            if state.key.get() != key {
+                state.cache.clear();
+                state.key.set(key);
+            }
+            let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+                self.render_artwork(frame, bounds, 1.35, true);
+            });
+            return vec![geom];
+        }
+
+        let mut frame = Frame::new(renderer, bounds.size());
+        self.render_artwork(&mut frame, bounds, self.anim_t, false);
         vec![frame.into_geometry()]
     }
 }

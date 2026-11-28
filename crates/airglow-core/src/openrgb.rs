@@ -21,7 +21,7 @@ pub struct OpenRgbControllerInfo {
     pub led_count: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRgbStatus {
     pub connected: bool,
     pub controller_count: u32,

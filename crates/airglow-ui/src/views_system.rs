@@ -414,7 +414,7 @@ pub fn view_fans<'a>(
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
     let mut channels_list = column![].spacing(9);
     if !app.snapshot.lhm_channels.is_empty() {
-        for ch in &app.snapshot.lhm_channels {
+        for ch in app.snapshot.lhm_channels.iter() {
             let cid_auto = ch.id.clone();
             let cid_curve = ch.id.clone();
             let cid_steady = ch.id.clone();
@@ -836,7 +836,7 @@ pub fn view_automations<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
 
     let active_count = status.active_ids.len();
-    let header_bar = row![
+    let mut auto_hdr = row![
         icon_canvas(UiIcon::Automations, theme::rgb(p.brass_hi), 22.0),
         column![
             row![
@@ -877,10 +877,18 @@ pub fn view_automations<'a>(
         ]
         .spacing(2)
         .width(Length::Fill),
-        image(&app.moth_art)
-            .content_fit(ContentFit::Contain)
-            .width(Length::Fixed(48.0))
-            .height(Length::Fixed(44.0)),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        auto_hdr = auto_hdr.push(
+            image(moth)
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fixed(48.0))
+                .height(Length::Fixed(44.0)),
+        );
+    }
+    let header_bar = auto_hdr.push(
         button(
             row![
                 icon_canvas(
@@ -908,9 +916,7 @@ pub fn view_automations<'a>(
             }
         })
         .on_press(Message::SetAutomationsPaused(!paused)),
-    ]
-    .spacing(12)
-    .align_y(Alignment::Center);
+    );
 
     // Top Row: 4 Rich Visual Smart Recipe Cards
     let recipe_card = |icon: UiIcon,
@@ -1886,7 +1892,7 @@ pub fn view_devices<'a>(
             .style(theme::well_style(t)),
         );
     } else {
-        for dev in &app.snapshot.hid_devices {
+        for dev in app.snapshot.hid_devices.iter() {
             let health_col = if dev.online { p.ok } else { p.warm };
             hw_scroll_col = hw_scroll_col.push(
                 container(
@@ -2814,13 +2820,31 @@ pub fn view_settings<'a>(
     );
 
     // Left Category Sidebar (`230px` crisp modern navigation rail with `UiIcon` vectors)
+    let mut settings_brand = row![].spacing(10).align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        settings_brand = settings_brand.push(
+            image(moth)
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fixed(32.0))
+                .height(Length::Fixed(30.0)),
+        );
+    } else {
+        settings_brand = settings_brand.push(
+            container(
+                iced::widget::canvas(crate::canvas_widgets::BrandMarkCanvas {
+                    palette: p,
+                    accent_override: t.accent_override,
+                })
+                .width(Length::Fixed(22.0))
+                .height(Length::Fixed(22.0)),
+            )
+            .padding(4)
+            .style(theme::brand_badge_style(t)),
+        );
+    }
     let mut nav_col = column![
         container(
-            row![
-                image(&app.moth_art)
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fixed(32.0))
-                    .height(Length::Fixed(30.0)),
+            settings_brand.push(
                 column![
                     text("Settings")
                         .size(17)
@@ -2832,9 +2856,7 @@ pub fn view_settings<'a>(
                         .color(theme::rgb(p.ink_3)),
                 ]
                 .spacing(1),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+            ),
         )
         .padding([4, 6]),
         Space::new().height(4),
@@ -2960,10 +2982,22 @@ fn view_settings_appearance<'a>(
     let settings = &app.snapshot.config.settings;
     let appr = &app.snapshot.config.appearance;
 
-    let dusk_bg = image(&app.dusk_art)
-        .content_fit(ContentFit::Cover)
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let dusk_bg: Element<'a, Message> = if let Some(dusk) = &app.dusk_art {
+        image(dusk)
+            .content_fit(ContentFit::Cover)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(theme::rgb(0x1b1528))),
+                ..Default::default()
+            })
+            .into()
+    };
     let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2977,10 +3011,6 @@ fn view_settings_appearance<'a>(
     })
     .width(Length::Fill)
     .height(Length::Fill);
-    let moth_img = image(&app.moth_art)
-        .content_fit(ContentFit::Contain)
-        .width(Length::Fixed(74.0))
-        .height(Length::Fixed(68.0));
 
     let active_accent_name = match appr.accent_override {
         Some(rgb) => ACCENT_SWATCHES
@@ -2991,48 +3021,55 @@ fn view_settings_appearance<'a>(
         None => "Theme default",
     };
 
+    let mut banner_row = row![
+        column![
+            row![
+                text("Appearance Studio")
+                    .size(24)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(0xfff4e4)),
+                Space::new().width(8),
+                container(
+                    text(format!(
+                        "{} · {}",
+                        settings.design.label(),
+                        active_accent_name
+                    ))
+                    .size(11)
+                    .font(theme::ui_semibold(t.design)),
+                )
+                .padding([4, 10])
+                .style(theme::chip_style(t, Some(p.brass_hi))),
+            ]
+            .align_y(Alignment::Center),
+            text("Combine any of 13 curated interface designs with live custom accents, Saved Looks, Rig Styles, and Auto-HiDPI scaling.")
+                .size(12)
+                .font(font)
+                .color(theme::rgb(0xe2d4df)),
+        ]
+        .spacing(4)
+        .width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        banner_row = banner_row.push(
+            image(moth)
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fixed(74.0))
+                .height(Length::Fixed(68.0)),
+        );
+    }
+
     let hero_banner = container(
         stack![
             dusk_bg,
             scrim,
             particles,
-            container(
-                row![
-                    column![
-                        row![
-                            text("Appearance Studio")
-                                .size(24)
-                                .font(theme::display_semibold(t.design))
-                                .color(theme::rgb(0xfff4e4)),
-                            Space::new().width(8),
-                            container(
-                                text(format!(
-                                    "{} · {}",
-                                    settings.design.label(),
-                                    active_accent_name
-                                ))
-                                .size(11)
-                                .font(theme::ui_semibold(t.design)),
-                            )
-                            .padding([4, 10])
-                            .style(theme::chip_style(t, Some(p.brass_hi))),
-                        ]
-                        .align_y(Alignment::Center),
-                        text("Combine any of 13 curated interface designs with live custom accents, Saved Looks, Rig Styles, and Auto-HiDPI scaling.")
-                            .size(12)
-                            .font(font)
-                            .color(theme::rgb(0xe2d4df)),
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
-                    moth_img,
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding([12, 20])
-            .width(Length::Fill)
-            .height(Length::Fill),
+            container(banner_row)
+                .padding([12, 20])
+                .width(Length::Fill)
+                .height(Length::Fill),
         ]
         .width(Length::Fill)
         .height(Length::Fixed(96.0)),
@@ -3833,57 +3870,76 @@ fn view_settings_updates<'a>(
         .into(),
     };
 
+    let mut updater_hdr = row![].spacing(14).align_y(Alignment::Center);
+    if let Some(moth) = &app.moth_art {
+        updater_hdr = updater_hdr.push(
+            image(moth)
+                .content_fit(ContentFit::Contain)
+                .width(Length::Fixed(54.0))
+                .height(Length::Fixed(50.0)),
+        );
+    } else {
+        updater_hdr = updater_hdr.push(
+            container(
+                iced::widget::canvas(crate::canvas_widgets::BrandMarkCanvas {
+                    palette: p,
+                    accent_override: t.accent_override,
+                })
+                .width(Length::Fixed(34.0))
+                .height(Length::Fixed(34.0)),
+            )
+            .padding(6)
+            .style(theme::brand_badge_style(t)),
+        );
+    }
     let updater_hero_card = container(
         column![
-            row![
-                image(&app.moth_art)
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fixed(54.0))
-                    .height(Length::Fixed(50.0)),
-                column![
-                    row![
-                        text(format!("Airglow v{}", current_version()))
-                            .size(22)
-                            .font(theme::display_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
-                        Space::new().width(8),
-                        container(
-                            text(cfg.update_channel.label().to_uppercase())
-                                .size(10)
-                                .font(mono)
-                                .color(theme::rgb(p.brass_hi)),
-                        )
-                        .padding([3, 8])
-                        .style(theme::chip_style(t, Some(p.brass))),
+            updater_hdr
+                .push(
+                    column![
+                        row![
+                            text(format!("Airglow v{}", current_version()))
+                                .size(22)
+                                .font(theme::display_semibold(t.design))
+                                .color(theme::rgb(p.ink)),
+                            Space::new().width(8),
+                            container(
+                                text(cfg.update_channel.label().to_uppercase())
+                                    .size(10)
+                                    .font(mono)
+                                    .color(theme::rgb(p.brass_hi)),
+                            )
+                            .padding([3, 8])
+                            .style(theme::chip_style(t, Some(p.brass))),
+                        ]
+                        .align_y(Alignment::Center),
+                        text("Native Rust + Iced 0.14 GPU UI · Pure-Rust HID & OpenRGB engine · Zero telemetry")
+                            .size(12)
+                            .font(font)
+                            .color(theme::rgb(p.ink_3)),
                     ]
-                    .align_y(Alignment::Center),
-                    text("Native Rust + Iced 0.14 GPU UI · Pure-Rust HID & OpenRGB engine · Zero telemetry")
-                        .size(12)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(3)
-                .width(Length::Fill),
-                button(
-                    row![
-                        icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.5),
-                        text(if is_busy {
-                            "Checking…"
-                        } else {
-                            "Check for updates"
-                        })
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
+                    .spacing(3)
+                    .width(Length::Fill),
                 )
-                .padding([8, 16])
-                .style(theme::btn_primary(t))
-                .on_press(Message::CheckForUpdates),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
+                .push(
+                    button(
+                        row![
+                            icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.5),
+                            text(if is_busy {
+                                "Checking…"
+                            } else {
+                                "Check for updates"
+                            })
+                            .size(12)
+                            .font(theme::ui_semibold(t.design)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([8, 16])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::CheckForUpdates),
+                ),
             status_panel,
             row![
                 row![

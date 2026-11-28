@@ -527,31 +527,31 @@ fn build_diagonal_card_style(
     };
 
     let border_col = if p.is_light {
-        let base = Color::from_rgba(0.11, 0.11, 0.09, if hovered { 0.21 } else { 0.115 });
+        let base = Color::from_rgba(0.11, 0.11, 0.09, if hovered { 0.23 } else { 0.135 });
         if let Some(hex) = tint_hex {
-            mix_color(base, rgba(hex, if hovered { 0.48 } else { 0.24 }), 0.38)
+            mix_color(base, rgba(hex, if hovered { 0.50 } else { 0.26 }), 0.40)
         } else if hero_boost {
-            mix_color(base, rgba(p.brass, 0.45), 0.42)
+            mix_color(base, rgba(p.brass, 0.48), 0.44)
         } else {
             base
         }
     } else {
         let base_alpha = if hovered {
-            0.185
+            0.205
         } else if hero_boost {
-            0.135
+            0.155
         } else {
-            0.088
+            0.105
         };
         let base = Color::from_rgba(1.0, 1.0, 1.0, base_alpha);
         if let Some(hex) = tint_hex {
             mix_color(
                 base,
-                rgba(hex, if hovered { 0.56 } else { 0.30 }),
-                if hovered { 0.42 } else { 0.22 },
+                rgba(hex, if hovered { 0.58 } else { 0.34 }),
+                if hovered { 0.44 } else { 0.24 },
             )
         } else if hero_boost {
-            mix_color(base, rgba(p.brass_hi, 0.46), 0.36)
+            mix_color(base, rgba(p.brass_hi, 0.48), 0.38)
         } else {
             base
         }
@@ -559,9 +559,15 @@ fn build_diagonal_card_style(
 
     let shadow = if p.is_light {
         Shadow {
-            color: Color::from_rgba(0.20, 0.16, 0.10, if hovered { 0.15 } else { 0.105 }),
-            offset: Vector::new(0.0, if hovered { 7.0 } else { 5.0 }),
-            blur_radius: if hovered { 20.0 } else { 15.0 },
+            color: Color::from_rgba(0.20, 0.16, 0.10, if hovered { 0.16 } else { 0.115 }),
+            offset: Vector::new(0.0, if hovered { 6.0 } else { 4.0 }),
+            blur_radius: if hero_boost {
+                16.0
+            } else if hovered {
+                15.0
+            } else {
+                12.0
+            },
         }
     } else {
         Shadow {
@@ -570,29 +576,29 @@ fn build_diagonal_card_style(
                 0.01,
                 0.05,
                 if hero_boost {
-                    0.54
+                    0.48
                 } else if hovered {
-                    0.50
+                    0.44
                 } else {
-                    0.42
+                    0.38
                 },
             ),
             offset: Vector::new(
                 0.0,
                 if hero_boost {
-                    8.0
-                } else if hovered {
-                    7.0
-                } else {
                     6.0
+                } else if hovered {
+                    5.0
+                } else {
+                    4.0
                 },
             ),
             blur_radius: if hero_boost {
-                26.0
+                16.0
             } else if hovered {
-                22.0
+                14.0
             } else {
-                18.0
+                12.0
             },
         }
     };
@@ -1297,7 +1303,7 @@ pub fn card_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
 }
 
 /// Overview Bento card surface (`16px` radius, rich 150deg diagonal surface, crisp hairline,
-/// grounded `(0, 6, blur 18)` shadow; glowing accent frame when `editing`).
+/// grounded `(0, 4, blur 12)` shadow; glowing accent frame when `editing`).
 pub fn bento_tile_style(
     t: DesignTokens,
     editing: bool,
@@ -1325,8 +1331,8 @@ pub fn editing_tile_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
         if t.design != DesignId::Contrast {
             style.shadow = Shadow {
                 color: rgba(p.brass, if p.is_light { 0.22 } else { 0.30 }),
-                offset: Vector::new(0.0, 5.0),
-                blur_radius: 20.0,
+                offset: Vector::new(0.0, 4.0),
+                blur_radius: 15.0,
             };
         }
         style
@@ -2214,7 +2220,7 @@ pub fn power_circle_btn(
                 s.shadow = Shadow {
                     color: rgba(p.brass, if hovered { 0.52 } else { 0.36 }),
                     offset: Vector::new(0.0, 2.0),
-                    blur_radius: if hovered { 18.0 } else { 14.0 },
+                    blur_radius: if hovered { 15.0 } else { 12.0 },
                 };
             }
             s
@@ -2768,9 +2774,9 @@ pub fn toast_pill_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> cont
             },
             text_color: Some(rgb(p.ink)),
             shadow: Shadow {
-                color: Color::from_rgba(0.03, 0.01, 0.07, 0.58),
-                offset: Vector::new(0.0, 8.0),
-                blur_radius: 22.0,
+                color: Color::from_rgba(0.03, 0.01, 0.07, 0.54),
+                offset: Vector::new(0.0, 6.0),
+                blur_radius: 16.0,
             },
             snap: true,
         }
@@ -3005,6 +3011,25 @@ mod tests {
                 assert!(dock.background.is_some());
                 assert!(seg_tr.background.is_some());
                 assert!(e.border.width >= 1.5);
+
+                if design != DesignId::Contrast {
+                    for card_shadow_blur in [
+                        p.shadow.blur_radius,
+                        h.shadow.blur_radius,
+                        c.shadow.blur_radius,
+                        b.shadow.blur_radius,
+                        rc.shadow.blur_radius,
+                        rc_h.shadow.blur_radius,
+                    ] {
+                        assert!(
+                            (12.0..=16.0).contains(&card_shadow_blur),
+                            "unexpected card blur_radius {card_shadow_blur} for {design:?}"
+                        );
+                    }
+                } else {
+                    assert_eq!(p.shadow.blur_radius, 0.0);
+                    assert_eq!(h.shadow.blur_radius, 0.0);
+                }
 
                 // Primary & secondary button physical press states
                 let pri_rest = btn_primary(t)(&theme, button::Status::Active);
