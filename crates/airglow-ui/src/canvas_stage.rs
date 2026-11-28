@@ -756,7 +756,7 @@ fn draw_pcb_trace_pulse(
         pts[pts.len() - 1]
     };
 
-    let fade = (u * PI).sin().powf(0.8);
+    let fade = (u * PI).sin().max(0.0).powf(0.8);
     let head = sample_at(u);
     let tail = sample_at((u - 0.14).max(0.0));
     frame.stroke(
@@ -1513,8 +1513,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     .add_stop(0.55, Color::from_rgb8(11, 14, 19))
                     .add_stop(1.0, Color::from_rgb8(8, 10, 15))
             };
+            let stage_rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { 11.0 });
             frame.fill(
-                &Path::rectangle(Point::ORIGIN, bounds.size()),
+                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), stage_rad),
                 Fill::from(Gradient::Linear(bg_grad)),
             );
 
@@ -1905,7 +1906,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     .with_width((1.05 * s_fac.sqrt()).clamp(0.9, 1.8)),
             );
             if !self.animate_lighting && !minimal {
-                // Crisp anodized glass rim highlight + top lip bevel when lighting animation is Off
+                // Crisp anodized glass rim highlight + subtle studio sheen when lighting animation is Off
                 let inner_rim = Path::rounded_rectangle(
                     Point::new(ch_x + 1.4, ch_y + 1.4),
                     Size::new((ch_w - 2.8).max(20.0), (ch_h - 2.8).max(20.0)),
@@ -1914,15 +1915,15 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 frame.stroke(
                     &inner_rim,
                     Stroke::default()
-                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.085))
-                        .with_width(0.85),
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.13))
+                        .with_width(0.95),
                 );
                 let top_lip = gradient::Linear::new(
                     Point::new(ch_x + 12.0, ch_y + 1.5),
                     Point::new(ch_r - 12.0, ch_y + 1.5),
                 )
                 .add_stop(0.0, Color { a: 0.0, ..accent_hi })
-                .add_stop(0.5, Color { a: 0.30, ..accent_hi })
+                .add_stop(0.5, Color { a: 0.42, ..accent_hi })
                 .add_stop(1.0, Color { a: 0.0, ..accent_hi });
                 frame.stroke(
                     &Path::line(
@@ -1931,10 +1932,19 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     ),
                     Stroke {
                         style: canvas::Style::Gradient(Gradient::Linear(top_lip)),
-                        width: 1.1,
+                        width: 1.2,
                         ..Stroke::default()
                     },
                 );
+                // Soft subtle architectural highlight across motherboard & hardware silhouettes
+                let glass_sheen = gradient::Linear::new(
+                    Point::new(ch_x, ch_y),
+                    Point::new(ch_x + ch_w * 0.55, ch_y + ch_h * 0.65),
+                )
+                .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, 0.055))
+                .add_stop(0.45, Color::from_rgba(1.0, 1.0, 1.0, 0.015))
+                .add_stop(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0));
+                frame.fill(&chassis, Fill::from(Gradient::Linear(glass_sheen)));
             }
 
             if !minimal {

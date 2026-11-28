@@ -5,9 +5,9 @@
 use airglow_core::config::{ACCENT_SWATCHES, DesignId, RigStyle, UI_SCALE_PRESETS};
 use airglow_core::effects::{EffectId, HARMONIES};
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    Space, button, column, container, mouse_area, row, text, text_input,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Element, Length, Padding};
 
 use crate::canvas_ambient::{UiIcon, icon_canvas};
 use crate::theme::{self, DesignTokens};
@@ -592,19 +592,33 @@ pub fn view_command_palette<'a>(
 
     let modal_w = if app.compact_window { 404.0 } else { 640.0 };
     let top_pad = if app.compact_window { 24.0 } else { 68.0 };
+    let modal_inner = container(
+        column![
+            search_bar,
+            divider,
+            theme::styled_scrollable(
+                container(list_col)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
+            .height(Length::Fixed(list_height)),
+            footer,
+        ]
+        .spacing(10),
+    )
+    .padding(16)
+    .width(Length::Fixed(modal_w))
+    .style(theme::palette_modal_style(t));
+
     let modal_card = mouse_area(
-        container(
-            column![
-                search_bar,
-                divider,
-                scrollable(list_col).height(Length::Fixed(list_height)),
-                footer,
-            ]
-            .spacing(10),
-        )
-        .padding(16)
-        .width(Length::Fixed(modal_w))
-        .style(theme::palette_modal_style(t)),
+        theme::shadow_wrap(modal_inner, t, 18.0, theme::modal_shadow(t))
+            .width(Length::Fixed(modal_w)),
     )
     .on_press(Message::Noop);
 
@@ -701,40 +715,43 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
         }
     });
 
-    let modal_card = mouse_area(
-        container(
-            column![
-                row![
-                    container(icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 18.0))
-                        .padding(7)
-                        .style(theme::chip_style(t, Some(p.brass))),
-                    column![
-                        text("Keyboard Shortcuts")
-                            .size(20)
-                            .font(theme::display_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
-                        text("Instant hands-on-keyboard control & HiDPI viewport zoom across Airglow.")
-                            .size(11.5)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    button(text("ESC").size(10.5).font(mono))
-                        .padding([5, 11])
-                        .style(theme::shortcut_badge_btn(t, false))
-                        .on_press(Message::ToggleShortcuts),
+    let modal_inner = container(
+        column![
+            row![
+                container(icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 18.0))
+                    .padding(7)
+                    .style(theme::chip_style(t, Some(p.brass))),
+                column![
+                    text("Keyboard Shortcuts")
+                        .size(20)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(p.ink)),
+                    text("Instant hands-on-keyboard control & HiDPI viewport zoom across Airglow.")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
                 ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                divider,
-                row![left_col, right_col].spacing(14),
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("ESC").size(10.5).font(mono))
+                    .padding([5, 11])
+                    .style(theme::shortcut_badge_btn(t, false))
+                    .on_press(Message::ToggleShortcuts),
             ]
-            .spacing(14),
-        )
-        .padding(20)
-        .width(Length::Fixed(650.0))
-        .style(theme::palette_modal_style(t)),
+            .spacing(10)
+            .align_y(Alignment::Center),
+            divider,
+            row![left_col, right_col].spacing(14),
+        ]
+        .spacing(14),
+    )
+    .padding(20)
+    .width(Length::Fixed(650.0))
+    .style(theme::palette_modal_style(t));
+
+    let modal_card = mouse_area(
+        theme::shadow_wrap(modal_inner, t, 18.0, theme::modal_shadow(t))
+            .width(Length::Fixed(650.0)),
     )
     .on_press(Message::Noop);
 
@@ -1061,17 +1078,17 @@ pub fn view_toast_overlay<'a>(
     message: &'a str,
     accent: u32,
     t: DesignTokens,
-    font: iced::Font,
+    _font: iced::Font,
 ) -> Element<'a, Message> {
-    let pill = container(
+    let pill_inner = container(
         row![
             status_dot(accent, 8.0),
             text(message)
                 .size(12.5)
                 .font(theme::ui_semibold(t.design))
                 .color(theme::rgb(t.p.ink)),
-            button(text("×").size(12).font(font))
-                .padding([2, 6])
+            button(icon_canvas(UiIcon::Close, theme::rgb(t.p.ink_2), 11.5))
+                .padding([4, 5])
                 .style(theme::btn_ghost(t, false))
                 .on_press(Message::DismissToast),
         ]
@@ -1080,6 +1097,17 @@ pub fn view_toast_overlay<'a>(
     )
     .padding([9, 15])
     .style(theme::toast_pill_style(t, accent));
+
+    let pill = theme::shadow_wrap(
+        pill_inner,
+        t,
+        999.0,
+        iced::Shadow {
+            color: iced::Color::from_rgba(0.02, 0.01, 0.06, if t.p.is_light { 0.18 } else { 0.56 }),
+            offset: iced::Vector::new(0.0, 6.0),
+            blur_radius: 18.0,
+        },
+    );
 
     container(
         column![

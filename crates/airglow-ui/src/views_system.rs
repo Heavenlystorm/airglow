@@ -14,8 +14,7 @@ use airglow_core::geometry::ZoneLayout;
 use airglow_core::sensors;
 use airglow_core::updates::{GITHUB_RELEASES_WEB, UpdateStatus, current_version};
 use iced::widget::{
-    Space, button, checkbox, column, container, image, row, scrollable, slider, stack, text,
-    text_input,
+    Space, button, checkbox, column, container, image, row, slider, stack, text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Length};
 
@@ -236,13 +235,22 @@ pub fn view_fans<'a>(
             .spacing(2)
             .width(Length::Fill),
             button(
-                text(if rec_on {
-                    "■ Stop Recording"
-                } else {
-                    "● Start Recording"
-                })
-                .size(12)
-                .font(theme::ui_semibold(t.design)),
+                row![
+                    icon_canvas(
+                        if rec_on { UiIcon::Stop } else { UiIcon::Record },
+                        theme::rgb(if rec_on { p.hot } else { t.primary_ink }),
+                        12.5,
+                    ),
+                    text(if rec_on {
+                        "Stop Recording"
+                    } else {
+                        "Start Recording"
+                    })
+                    .size(12)
+                    .font(theme::ui_semibold(t.design)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             )
             .padding([7, 14])
             .style(move |th, st| {
@@ -693,40 +701,58 @@ pub fn view_fans<'a>(
         );
     }
 
-    let channels_card = container(
-        column![
-            row![
-                icon_canvas(UiIcon::Sliders, theme::rgb(t.data_secondary), 15.0),
-                text("FAN & PUMP CHANNELS")
-                    .size(11.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
-                Space::new().width(Length::Fill),
-                status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, 7.0),
-                text(if s.lhm_connected {
-                    format!("{} LHM headers", app.snapshot.lhm_channels.len())
-                } else {
-                    format!("{} rig channels", app.snapshot.fan_rpms.len())
-                })
-                .size(11)
-                .font(mono)
-                .color(theme::rgb(p.ink_3)),
+    let channels_card = theme::shadow_wrap(
+        container(
+            column![
+                row![
+                    icon_canvas(UiIcon::Sliders, theme::rgb(t.data_secondary), 15.0),
+                    text("FAN & PUMP CHANNELS")
+                        .size(11.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink_2)),
+                    Space::new().width(Length::Fill),
+                    status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, 7.0),
+                    text(if s.lhm_connected {
+                        format!("{} LHM headers", app.snapshot.lhm_channels.len())
+                    } else {
+                        format!("{} rig channels", app.snapshot.fan_rpms.len())
+                    })
+                    .size(11)
+                    .font(mono)
+                    .color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                theme::styled_scrollable(
+                    container(channels_list)
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill),
+                    t,
+                )
+                .height(Length::Fill),
             ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            scrollable(channels_list).height(Length::Fill),
-        ]
-        .spacing(10)
-        .height(Length::Fill),
-    )
-    .padding(t.pad(15))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .padding(t.pad(15))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            Some(t.data_secondary),
+            false,
+        )),
         t,
-        Some(t.data_secondary),
-        false,
-    ));
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     // Acoustic Hysteresis (0–8°C) & Safety Floor Instrument Card
     let hysteresis_card = container(
@@ -1117,16 +1143,16 @@ pub fn view_automations<'a>(
                         .spacing(4)
                         .width(Length::Fill),
                         pill_toggle(t, rule.enabled, Message::ToggleAutomation(rule.id.clone())),
-                        button(text("↑").size(12).font(font))
-                            .padding([5, 9])
+                        button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_2), 12.0))
+                            .padding([6, 8])
                             .style(theme::btn_secondary(t, false))
                             .on_press(Message::MoveAutomation(rule.id.clone(), true)),
-                        button(text("↓").size(12).font(font))
-                            .padding([5, 9])
+                        button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_2), 12.0))
+                            .padding([6, 8])
                             .style(theme::btn_secondary(t, false))
                             .on_press(Message::MoveAutomation(rule.id.clone(), false)),
-                        button(text("×").size(12).font(font))
-                            .padding([5, 9])
+                        button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 12.0))
+                            .padding([6, 8])
                             .style(theme::btn_secondary(t, false))
                             .on_press(Message::DeleteAutomation(rule.id.clone())),
                     ]
@@ -1300,7 +1326,18 @@ pub fn view_automations<'a>(
             ]
             .spacing(7)
             .align_y(Alignment::Center),
-            scrollable(rules_list).height(Length::Fill),
+            theme::styled_scrollable(
+                container(rules_list)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
+            .height(Length::Fill),
             evaluator_guard_card,
         ]
         .spacing(10)
@@ -2063,40 +2100,58 @@ pub fn view_devices<'a>(
         );
     }
 
-    let left_controllers_card = container(
-        column![
-            row![
-                icon_canvas(UiIcon::Devices, theme::rgb(p.brass_hi), 16.0),
-                text("CONNECTED RGB & FAN CONTROLLERS")
-                    .size(11.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
-                Space::new().width(Length::Fill),
-                button(
-                    row![
-                        icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.0),
-                        text("Rescan")
-                            .size(12)
-                            .font(theme::ui_semibold(t.design)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
+    let left_controllers_card = theme::shadow_wrap(
+        container(
+            column![
+                row![
+                    icon_canvas(UiIcon::Devices, theme::rgb(p.brass_hi), 16.0),
+                    text("CONNECTED RGB & FAN CONTROLLERS")
+                        .size(11.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink_2)),
+                    Space::new().width(Length::Fill),
+                    button(
+                        row![
+                            icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.0),
+                            text("Rescan")
+                                .size(12)
+                                .font(theme::ui_semibold(t.design)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 14])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::RescanHardware),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                theme::styled_scrollable(
+                    container(hw_scroll_col)
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill),
+                    t,
                 )
-                .padding([6, 14])
-                .style(theme::btn_primary(t))
-                .on_press(Message::RescanHardware),
+                .height(Length::Fill),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            scrollable(hw_scroll_col).height(Length::Fill),
-        ]
-        .spacing(11)
-        .height(Length::Fill),
+            .spacing(11)
+            .height(Length::Fill),
+        )
+        .padding(t.pad(15))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
     )
-    .padding(t.pad(15))
     .width(Length::FillPortion(6))
-    .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .height(Length::Fill);
 
     // Right Main Split (`FillPortion(5)`): Searchable Live Sensor Explorer + RGB Conflict Guard
     let q = app.sensor_search_query.trim().to_ascii_lowercase();
@@ -2315,50 +2370,68 @@ pub fn view_devices<'a>(
         }
     }
 
-    let sensor_explorer_card = container(
-        column![
-            row![
-                icon_canvas(UiIcon::Search, theme::rgb(t.data_primary), 15.0),
-                text("LIVE SENSOR EXPLORER")
-                    .size(11.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
-                Space::new().width(Length::Fill),
-                container(
-                    text(format!("{match_count} live"))
-                        .size(10.5)
-                        .font(mono)
-                        .color(theme::rgb(t.data_primary)),
+    let sensor_explorer_card = theme::shadow_wrap(
+        container(
+            column![
+                row![
+                    icon_canvas(UiIcon::Search, theme::rgb(t.data_primary), 15.0),
+                    text("LIVE SENSOR EXPLORER")
+                        .size(11.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink_2)),
+                    Space::new().width(Length::Fill),
+                    container(
+                        text(format!("{match_count} live"))
+                            .size(10.5)
+                            .font(mono)
+                            .color(theme::rgb(t.data_primary)),
+                    )
+                    .padding([2, 9])
+                    .style(theme::chip_style(t, Some(t.data_primary))),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                row![
+                    text_input(
+                        "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
+                        &app.sensor_search_query
+                    )
+                    .size(12.5)
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SensorSearchChanged)
+                    .width(Length::Fill),
+                ]
+                .align_y(Alignment::Center),
+                theme::styled_scrollable(
+                    container(sensor_rows)
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill),
+                    t,
                 )
-                .padding([2, 9])
-                .style(theme::chip_style(t, Some(t.data_primary))),
+                .height(Length::Fill),
             ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            row![
-                text_input(
-                    "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
-                    &app.sensor_search_query
-                )
-                .size(12.5)
-                .style(theme::text_input_style(t))
-                .on_input(Message::SensorSearchChanged)
-                .width(Length::Fill),
-            ]
-            .align_y(Alignment::Center),
-            scrollable(sensor_rows).height(Length::Fill),
-        ]
-        .spacing(10)
-        .height(Length::Fill),
-    )
-    .padding(t.pad(15))
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(
+            .spacing(10)
+            .height(Length::Fill),
+        )
+        .padding(t.pad(15))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            Some(t.data_primary),
+            false,
+        )),
         t,
-        Some(t.data_primary),
-        false,
-    ));
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
 
     // RGB Conflict Guard Card anchored at bottom of Right column
     let conflict_guard_card: Element<'a, Message> =
@@ -2934,11 +3007,18 @@ pub fn view_settings<'a>(
             .style(theme::well_style(t)),
         );
 
-    let sidebar = container(nav_col.height(Length::Fill))
-        .padding(t.pad(12))
-        .width(Length::Fixed(230.0))
-        .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    let sidebar = theme::shadow_wrap(
+        container(nav_col.height(Length::Fill))
+            .padding(t.pad(12))
+            .width(Length::Fixed(230.0))
+            .height(Length::Fill)
+            .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
+    )
+    .width(Length::Fixed(230.0))
+    .height(Length::Fill);
 
     let content: Element<'a, Message> = match app.settings_section {
         SettingsSection::Appearance => view_settings_appearance(app, t, font),
@@ -2950,10 +3030,17 @@ pub fn view_settings<'a>(
     };
 
     let right_pane = container(
-        scrollable(
+        theme::styled_scrollable(
             container(content)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
                 .max_width(1480.0)
                 .width(Length::Fill),
+            t,
         )
         .height(Length::Fill),
     )
@@ -2983,19 +3070,29 @@ fn view_settings_appearance<'a>(
     let appr = &app.snapshot.config.appearance;
 
     let dusk_bg: Element<'a, Message> = if let Some(dusk) = &app.dusk_art {
-        image(dusk)
-            .content_fit(ContentFit::Cover)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        row![
+            Space::new().width(Length::Fill),
+            container(
+                image(dusk)
+                    .content_fit(ContentFit::Contain)
+                    .width(Length::Fixed(310.0))
+                    .height(Length::Fixed(96.0)),
+            )
+            .padding(iced::Padding {
+                top: 2.0,
+                right: 4.0,
+                bottom: 2.0,
+                left: 0.0,
+            }),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_y(Alignment::Center)
+        .into()
     } else {
-        container(Space::new().width(Length::Fill).height(Length::Fill))
+        Space::new()
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| iced::widget::container::Style {
-                background: Some(iced::Background::Color(theme::rgb(0x1b1528))),
-                ..Default::default()
-            })
             .into()
     };
     let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
@@ -3061,22 +3158,28 @@ fn view_settings_appearance<'a>(
         );
     }
 
-    let hero_banner = container(
-        stack![
-            dusk_bg,
-            scrim,
-            particles,
-            container(banner_row)
-                .padding([12, 20])
-                .width(Length::Fill)
-                .height(Length::Fill),
-        ]
+    let hero_banner = theme::shadow_wrap(
+        container(
+            stack![
+                dusk_bg,
+                scrim,
+                particles,
+                container(banner_row)
+                    .padding([12, 20])
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fixed(96.0)),
+        )
         .width(Length::Fill)
-        .height(Length::Fixed(96.0)),
+        .clip(true)
+        .style(theme::hero_panel_style(t)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, true),
     )
-    .width(Length::Fill)
-    .clip(true)
-    .style(theme::hero_panel_style(t));
+    .width(Length::Fill);
 
     // 2-Column Bento Row: Live Accent Override (left) | Saved Studio Looks (right)
     let mut accent_rows = column![].spacing(7);
@@ -3214,7 +3317,7 @@ fn view_settings_appearance<'a>(
 
             let mut top_row = row![
                 color_dot(dot_rgb, 10.0),
-                text(truncate_str(&look.name, 16))
+                text(truncate_str(&look.name, 22))
                     .size(12)
                     .font(theme::ui_semibold(t.design))
                     .width(Length::Fill),
@@ -3251,8 +3354,8 @@ fn view_settings_appearance<'a>(
                 r = r.push(
                     row![
                         card_btn,
-                        button(text("×").size(11).font(font))
-                            .padding([7, 8])
+                        button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 11.0))
+                            .padding([7, 7])
                             .style(theme::btn_secondary(t, false))
                             .on_press(Message::DeleteLook(look.id.clone())),
                     ]
@@ -3743,11 +3846,21 @@ fn view_settings_updates<'a>(
                     ]
                     .align_y(Alignment::Center),
                     container(
-                        scrollable(
-                            text(notes_text)
-                                .size(11.5)
-                                .font(font)
-                                .color(theme::rgb(p.ink_2)),
+                        theme::styled_scrollable(
+                            container(
+                                text(notes_text)
+                                    .size(11.5)
+                                    .font(font)
+                                    .color(theme::rgb(p.ink_2)),
+                            )
+                            .padding(iced::Padding {
+                                top: 0.0,
+                                right: 12.0,
+                                bottom: 0.0,
+                                left: 0.0,
+                            })
+                            .width(Length::Fill),
+                            t,
                         )
                         .height(Length::Fixed(110.0)),
                     )

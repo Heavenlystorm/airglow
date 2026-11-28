@@ -305,8 +305,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     .add_stop(0.0, rgb(p.well))
                     .add_stop(1.0, mix_color(rgb(p.well), rgb(p.ground), 0.25))
             };
+            let scope_rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { 11.0 });
             frame.fill(
-                &Path::rectangle(Point::ORIGIN, bounds.size()),
+                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), scope_rad),
                 Fill::from(Gradient::Linear(scope_bg)),
             );
 

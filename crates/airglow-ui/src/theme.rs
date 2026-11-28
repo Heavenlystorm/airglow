@@ -9,8 +9,8 @@ use airglow_core::config::{DesignId, DesignPalette};
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::theme::Palette;
-use iced::widget::{button, checkbox, container, slider, text_input};
-use iced::{Background, Border, Color, Font, Gradient, Radians, Shadow, Theme, Vector, font};
+use iced::widget::{button, checkbox, container, scrollable, slider, text_input};
+use iced::{Background, Border, Color, Element, Font, Gradient, Radians, Shadow, Theme, Vector, font};
 
 /// 150-degree diagonal gradient angle (top-left -> bottom-right) for dimensional card surfaces.
 const DIAG_150_RAD: f32 = 5.0 * PI / 6.0;
@@ -329,6 +329,204 @@ pub fn darken(hex: u32, amt: f32) -> Color {
     mix_color(rgb(hex), Color::BLACK, amt)
 }
 
+/// Composites a foreground tint at `alpha` over an opaque `surface` color, returning an
+/// **opaque** (`a = 1.0`) color. Required in `iced_wgpu` 0.14 because both `solid.wgsl` and
+/// `gradient.wgsl` `mix()` the quad fill with premultiplied `border_color`, so any translucent
+/// border punches a dark hollow cutout seam around cards, pills, and buttons.
+pub fn opaque_over(surface: Color, fg: Color, alpha: f32) -> Color {
+    let c = mix_color(surface, fg, alpha.clamp(0.0, 1.0));
+    Color { a: 1.0, ..c }
+}
+
+/// Crisp pre-composited opaque hairline border color over `surface` (subtle white rim on dark
+/// designs, subtle warm ink rim on light designs).
+pub fn surface_hairline(surface: Color, is_light: bool, alpha: f32) -> Color {
+    let tint = if is_light {
+        Color::from_rgb(0.11, 0.11, 0.09)
+    } else {
+        Color::WHITE
+    };
+    opaque_over(surface, tint, alpha)
+}
+
+/// Representative opaque mid-tone surface color for cards in design `t`.
+pub fn card_surface_mid(t: DesignTokens) -> Color {
+    if t.p.is_light {
+        rgb(t.p.panel)
+    } else if t.is_firefly() {
+        rgb(0x2a233a)
+    } else {
+        rgb(t.p.panel)
+    }
+}
+
+pub fn panel_radius_for(t: DesignTokens) -> f32 {
+    panel_radius(t)
+}
+
+/// Standard grounded SDF shadow for elevated cards and Bento tiles.
+pub fn card_shadow(t: DesignTokens, hero: bool) -> Shadow {
+    if t.design == DesignId::Contrast {
+        return Shadow::default();
+    }
+    if t.p.is_light {
+        Shadow {
+            color: Color::from_rgba(0.18, 0.14, 0.09, if hero { 0.15 } else { 0.11 }),
+            offset: Vector::new(0.0, if hero { 5.0 } else { 3.0 }),
+            blur_radius: if hero { 16.0 } else { 12.0 },
+        }
+    } else {
+        Shadow {
+            color: Color::from_rgba(0.02, 0.01, 0.05, if hero { 0.46 } else { 0.36 }),
+            offset: Vector::new(0.0, if hero { 6.0 } else { 4.0 }),
+            blur_radius: if hero { 18.0 } else { 13.0 },
+        }
+    }
+}
+
+/// Deep elevation SDF shadow for floating modals (Command Palette, Keyboard Shortcuts).
+pub fn modal_shadow(t: DesignTokens) -> Shadow {
+    if t.design == DesignId::Contrast {
+        return Shadow::default();
+    }
+    Shadow {
+        color: Color::from_rgba(0.02, 0.01, 0.06, if t.p.is_light { 0.24 } else { 0.68 }),
+        offset: Vector::new(0.0, 14.0),
+        blur_radius: 36.0,
+    }
+}
+
+/// Wraps a gradient card, modal, or toast in a zero-padding solid-backed shadow shell so
+/// `iced_wgpu`'s `solid.wgsl` renders genuine GPU SDF drop shadows behind gradient surfaces
+/// (`gradient.wgsl` does not render shadows).
+pub fn shadow_wrap<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    t: DesignTokens,
+    radius: f32,
+    shadow: Shadow,
+) -> container::Container<'a, Message> {
+    let base = card_surface_mid(t);
+    let r = if t.p.square_corners { 0.0 } else { radius };
+    let eff_shadow = if t.design == DesignId::Contrast {
+        Shadow::default()
+    } else {
+        shadow
+    };
+    container(content).style(move |_| container::Style {
+        background: Some(Background::Color(base)),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: Radius::from(r),
+        },
+        shadow: eff_shadow,
+        snap: true,
+        ..Default::default()
+    })
+}
+
+/// Slim, unobtrusive 6px vertical scrollbar geometry so scrollers never crowd content.
+pub fn slim_scrollbar() -> scrollable::Scrollbar {
+    scrollable::Scrollbar::new()
+        .width(6)
+        .scroller_width(6)
+        .margin(2)
+}
+
+/// Custom translucent-track, pill-thumb scrollbar style covering all 13 designs.
+pub fn scrollable_style(
+    t: DesignTokens,
+) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+    move |_, status| {
+        let p = t.p;
+        let radius = if p.square_corners { 0.0 } else { 999.0 };
+        let (v_hovered, v_dragged, h_hovered, h_dragged) = match status {
+            scrollable::Status::Active { .. } => (false, false, false, false),
+            scrollable::Status::Hovered {
+                is_vertical_scrollbar_hovered,
+                is_horizontal_scrollbar_hovered,
+                ..
+            } => (
+                is_vertical_scrollbar_hovered,
+                false,
+                is_horizontal_scrollbar_hovered,
+                false,
+            ),
+            scrollable::Status::Dragged {
+                is_vertical_scrollbar_dragged,
+                is_horizontal_scrollbar_dragged,
+                ..
+            } => (
+                false,
+                is_vertical_scrollbar_dragged,
+                false,
+                is_horizontal_scrollbar_dragged,
+            ),
+        };
+
+        let make_rail = |hovered: bool, dragged: bool| {
+            let thumb_col = if t.design == DesignId::Contrast {
+                if dragged || hovered {
+                    rgb(p.brass)
+                } else {
+                    rgb(p.line)
+                }
+            } else if dragged {
+                rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.86)
+            } else if hovered {
+                rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.62)
+            } else if p.is_light {
+                rgba(p.ink_2, 0.24)
+            } else {
+                rgba(p.ink_3, 0.30)
+            };
+            scrollable::Rail {
+                background: None,
+                border: Border::default(),
+                scroller: scrollable::Scroller {
+                    background: Background::Color(thumb_col),
+                    border: Border {
+                        color: Color::TRANSPARENT,
+                        width: 0.0,
+                        radius: Radius::from(radius),
+                    },
+                },
+            }
+        };
+
+        scrollable::Style {
+            container: container::Style::default(),
+            vertical_rail: make_rail(v_hovered, v_dragged),
+            horizontal_rail: make_rail(h_hovered, h_dragged),
+            gap: None,
+            auto_scroll: scrollable::AutoScroll {
+                background: Background::Color(card_surface_mid(t)),
+                border: Border {
+                    color: surface_hairline(card_surface_mid(t), p.is_light, 0.22),
+                    width: 1.0,
+                    radius: Radius::from(999.0),
+                },
+                shadow: Shadow {
+                    color: Color::from_rgba(0.0, 0.0, 0.0, 0.35),
+                    offset: Vector::ZERO,
+                    blur_radius: 4.0,
+                },
+                icon: rgb(p.ink_2),
+            },
+        }
+    }
+}
+
+/// Drop-in replacement for bare `scrollable(content)` with slim pill thumb & theme-matched styling.
+pub fn styled_scrollable<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    t: DesignTokens,
+) -> scrollable::Scrollable<'a, Message> {
+    scrollable(content)
+        .direction(scrollable::Direction::Vertical(slim_scrollbar()))
+        .style(scrollable_style(t))
+}
+
 pub fn ui_font(design: DesignId) -> Font {
     match design {
         DesignId::Firefly | DesignId::Kiln | DesignId::Lumen | DesignId::Spore => {
@@ -346,8 +544,9 @@ pub fn ui_font(design: DesignId) -> Font {
 
 pub fn display_font(design: DesignId) -> Font {
     match design {
-        DesignId::Firefly | DesignId::Kiln | DesignId::Lumen => Font::with_name("Georgia"),
-        DesignId::Spore => Font::with_name("Cambria"),
+        DesignId::Firefly | DesignId::Kiln | DesignId::Lumen | DesignId::Spore => {
+            Font::with_name("Segoe UI")
+        }
         DesignId::Ascii | DesignId::Amber | DesignId::Rim => Font::with_name("Consolas"),
         _ => Font::with_name("Bahnschrift"),
     }
@@ -452,7 +651,7 @@ fn build_diagonal_card_style(
         0.018
     };
 
-    let background = if p.is_light {
+    let (background, surface_mid) = if p.is_light {
         let mut tl = mix_color(rgb(p.raised), Color::WHITE, if hovered { 0.78 } else { 0.58 });
         let mut mid = if hovered {
             lighten(p.panel, 0.24)
@@ -466,12 +665,15 @@ fn build_diagonal_card_style(
             mid = mix_color(mid, tc, 0.02);
             br = mix_color(br, tc, tint_amt_br * 0.80);
         }
-        Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(DIAG_150_RAD))
-                .add_stop(0.0, tl)
-                .add_stop(0.46, mid)
-                .add_stop(1.0, br),
-        ))
+        (
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(DIAG_150_RAD))
+                    .add_stop(0.0, tl)
+                    .add_stop(0.46, mid)
+                    .add_stop(1.0, br),
+            )),
+            mid,
+        )
     } else {
         let (base_hi, base_mid, base_ground) = if t.is_firefly() {
             (
@@ -518,40 +720,39 @@ fn build_diagonal_card_style(
             br = mix_color(br, rgb(t.pink_rose), 0.05);
         }
 
-        Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(DIAG_150_RAD))
-                .add_stop(0.0, tl)
-                .add_stop(0.48, mid)
-                .add_stop(1.0, br),
-        ))
+        (
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(DIAG_150_RAD))
+                    .add_stop(0.0, tl)
+                    .add_stop(0.48, mid)
+                    .add_stop(1.0, br),
+            )),
+            mid,
+        )
     };
 
     let border_col = if p.is_light {
-        let base = Color::from_rgba(0.11, 0.11, 0.09, if hovered { 0.23 } else { 0.135 });
+        let base = surface_hairline(surface_mid, true, if hovered { 0.22 } else { 0.13 });
         if let Some(hex) = tint_hex {
-            mix_color(base, rgba(hex, if hovered { 0.50 } else { 0.26 }), 0.40)
+            opaque_over(base, rgb(hex), if hovered { 0.34 } else { 0.18 })
         } else if hero_boost {
-            mix_color(base, rgba(p.brass, 0.48), 0.44)
+            opaque_over(base, rgb(p.brass), 0.28)
         } else {
             base
         }
     } else {
         let base_alpha = if hovered {
-            0.205
+            0.19
         } else if hero_boost {
-            0.155
+            0.15
         } else {
             0.105
         };
-        let base = Color::from_rgba(1.0, 1.0, 1.0, base_alpha);
+        let base = surface_hairline(surface_mid, false, base_alpha);
         if let Some(hex) = tint_hex {
-            mix_color(
-                base,
-                rgba(hex, if hovered { 0.58 } else { 0.34 }),
-                if hovered { 0.44 } else { 0.24 },
-            )
+            opaque_over(base, rgb(hex), if hovered { 0.34 } else { 0.16 })
         } else if hero_boost {
-            mix_color(base, rgba(p.brass_hi, 0.48), 0.38)
+            opaque_over(base, rgb(p.brass_hi), 0.26)
         } else {
             base
         }
@@ -607,7 +808,7 @@ fn build_diagonal_card_style(
         background: Some(background),
         border: Border {
             color: border_col,
-            width: if hero_boost { 1.15 } else { 1.0 },
+            width: 1.0,
             radius: Radius::from(radius),
         },
         text_color: Some(rgb(p.ink)),
@@ -668,7 +869,7 @@ fn build_tactile_secondary_btn(
                     blur_radius: 8.0,
                 }
             };
-            (top, bot, rgba(p.brass, 0.68), sh, rgb(p.brass))
+            (top, bot, opaque_over(top, rgb(p.brass), 0.65), sh, rgb(p.brass))
         } else {
             let hi_base = if t.is_firefly() {
                 rgb(0x4b3b5d)
@@ -686,7 +887,7 @@ fn build_tactile_secondary_btn(
                 (
                     top,
                     bot,
-                    rgba(p.brass_hi, 0.58),
+                    opaque_over(bot, rgb(p.brass_hi), 0.56),
                     Shadow {
                         color: rgba(p.brass, 0.14),
                         offset: Vector::new(0.0, 1.0),
@@ -701,14 +902,11 @@ fn build_tactile_secondary_btn(
                     if is_hovered { 0.14 } else { 0.09 },
                 );
                 let bot = mix_color(lo_base, rgb(p.brass), if is_hovered { 0.20 } else { 0.14 });
-                let edge = mix_color(rgb(p.brass_hi), Color::WHITE, 0.24);
+                let edge = mix_color(rgb(p.brass_hi), Color::WHITE, 0.22);
                 (
                     top,
                     bot,
-                    Color {
-                        a: if is_hovered { 0.80 } else { 0.64 },
-                        ..edge
-                    },
+                    opaque_over(mix_color(top, bot, 0.5), edge, if is_hovered { 0.78 } else { 0.62 }),
                     Shadow {
                         color: rgba(p.brass, if is_hovered { 0.30 } else { 0.22 }),
                         offset: Vector::new(0.0, if is_hovered { 3.0 } else { 2.0 }),
@@ -728,7 +926,7 @@ fn build_tactile_secondary_btn(
             text_color: txt,
             border: Border {
                 color: border_c,
-                width: 1.15,
+                width: 1.0,
                 radius: Radius::from(radius),
             },
             shadow,
@@ -739,18 +937,14 @@ fn build_tactile_secondary_btn(
     // Inactive states: Pressed -> Hovered -> Resting (glass-metal bevel or subtle ghost pill)
     if is_pressed {
         let (top, bot, border_c) = if p.is_light {
-            (
-                darken(p.well, 0.06),
-                rgb(p.panel),
-                Color::from_rgba(0.11, 0.11, 0.09, 0.20),
-            )
+            let t_c = darken(p.well, 0.06);
+            let b_c = rgb(p.panel);
+            (t_c, b_c, surface_hairline(b_c, true, 0.20))
         } else {
             let well_c = if t.is_firefly() { 0x1a1526 } else { p.well };
-            (
-                darken(well_c, 0.18),
-                mix_color(rgb(p.panel), rgb(p.ground), 0.22),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.10),
-            )
+            let t_c = darken(well_c, 0.18);
+            let b_c = mix_color(rgb(p.panel), rgb(p.ground), 0.22);
+            (t_c, b_c, surface_hairline(b_c, false, 0.11))
         };
         return button::Style {
             background: Some(Background::Gradient(Gradient::Linear(
@@ -771,14 +965,13 @@ fn build_tactile_secondary_btn(
 
     if is_hovered {
         let (top, bot, border_c, shadow) = if p.is_light {
+            let t_c = Color::WHITE;
+            let b_c = lighten(p.panel, 0.18);
+            let base = surface_hairline(b_c, true, 0.22);
             (
-                Color::WHITE,
-                lighten(p.panel, 0.18),
-                mix_color(
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.24),
-                    rgba(p.brass, 0.42),
-                    0.28,
-                ),
+                t_c,
+                b_c,
+                opaque_over(base, rgb(p.brass), 0.26),
                 Shadow {
                     color: Color::from_rgba(0.20, 0.16, 0.10, 0.13),
                     offset: Vector::new(0.0, 3.0),
@@ -793,11 +986,9 @@ fn build_tactile_secondary_btn(
             };
             let top = mix_color(panel_hi, Color::WHITE, 0.14);
             let bot = mix_color(rgb(p.panel), rgb(p.ground), 0.20);
-            let border_c = mix_color(
-                Color::from_rgba(1.0, 1.0, 1.0, 0.26),
-                rgba(p.brass_hi, 0.52),
-                0.28,
-            );
+            let mid = mix_color(top, bot, 0.5);
+            let base = surface_hairline(mid, false, 0.24);
+            let border_c = opaque_over(base, rgb(p.brass_hi), 0.26);
             (
                 top,
                 bot,
@@ -827,19 +1018,16 @@ fn build_tactile_secondary_btn(
     }
 
     if subtle_ghost_rest {
+        let card_mid = card_surface_mid(t);
         let (top, bot, border_c) = if p.is_light {
-            (
-                rgba(p.raised, 0.62),
-                rgba(p.well, 0.40),
-                Color::from_rgba(0.11, 0.11, 0.09, 0.095),
-            )
+            let t_c = opaque_over(card_mid, rgb(p.raised), 0.65);
+            let b_c = opaque_over(card_mid, rgb(p.well), 0.42);
+            (t_c, b_c, surface_hairline(mix_color(t_c, b_c, 0.5), true, 0.11))
         } else {
             let hi = if t.is_firefly() { 0x3c324e } else { p.raised };
-            (
-                rgba(hi, 0.42),
-                rgba(p.well, 0.30),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.085),
-            )
+            let t_c = opaque_over(card_mid, rgb(hi), 0.45);
+            let b_c = opaque_over(card_mid, rgb(p.well), 0.34);
+            (t_c, b_c, surface_hairline(mix_color(t_c, b_c, 0.5), false, 0.10))
         };
         return button::Style {
             background: Some(Background::Gradient(Gradient::Linear(
@@ -864,10 +1052,12 @@ fn build_tactile_secondary_btn(
 
     // Standard tactile secondary / pill resting bevel
     let (top, bot, border_c, shadow) = if p.is_light {
+        let t_c = mix_color(rgb(p.raised), Color::WHITE, 0.65);
+        let b_c = mix_color(rgb(p.panel), rgb(p.well), 0.32);
         (
-            mix_color(rgb(p.raised), Color::WHITE, 0.65),
-            mix_color(rgb(p.panel), rgb(p.well), 0.32),
-            Color::from_rgba(0.11, 0.11, 0.09, 0.15),
+            t_c,
+            b_c,
+            surface_hairline(mix_color(t_c, b_c, 0.5), true, 0.16),
             Shadow {
                 color: Color::from_rgba(0.20, 0.16, 0.10, 0.10),
                 offset: Vector::new(0.0, 2.0),
@@ -885,7 +1075,7 @@ fn build_tactile_secondary_btn(
         (
             top,
             bot,
-            Color::from_rgba(1.0, 1.0, 1.0, 0.135),
+            surface_hairline(mix_color(top, bot, 0.5), false, 0.14),
             Shadow {
                 color: Color::from_rgba(0.02, 0.01, 0.05, 0.36),
                 offset: Vector::new(0.0, 2.0),
@@ -930,61 +1120,45 @@ pub fn window_ground_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Sty
     }
 }
 
-/// Full-bleed frosted glass-plum top appbar with subtle sheen and crisp hairline separation.
+/// Full-bleed frosted glass-plum top appbar with subtle sheen (paired directly with `HeaderGlowCanvas`).
 pub fn appbar_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
         let bg = if t.is_firefly() {
             Background::Gradient(Gradient::Linear(
                 Linear::new(Radians(FRAC_PI_2))
-                    .add_stop(0.0, rgba(0x231b31, 0.84))
-                    .add_stop(0.5, rgba(0x1e172b, 0.80))
-                    .add_stop(1.0, rgba(0x1b1427, 0.84)),
+                    .add_stop(0.0, rgba(0x231b31, 0.92))
+                    .add_stop(0.5, rgba(0x1e172b, 0.89))
+                    .add_stop(1.0, rgba(0x1b1427, 0.92)),
             ))
         } else if t.design == DesignId::Contrast {
             Background::Color(rgb(p.panel))
         } else if p.is_light {
             Background::Gradient(Gradient::Linear(
                 Linear::new(Radians(PI))
-                    .add_stop(0.0, rgba(0xf9f7f2, 0.90))
-                    .add_stop(1.0, rgba(0xf1ede3, 0.86)),
+                    .add_stop(0.0, rgba(0xf9f7f2, 0.95))
+                    .add_stop(1.0, rgba(0xf1ede3, 0.92)),
             ))
         } else {
             Background::Gradient(Gradient::Linear(
                 Linear::new(Radians(PI))
-                    .add_stop(0.0, Color { a: 0.86, ..lighten(p.panel, 0.045) })
-                    .add_stop(1.0, rgba(p.panel, 0.82)),
+                    .add_stop(0.0, Color { a: 0.92, ..lighten(p.panel, 0.045) })
+                    .add_stop(1.0, rgba(p.panel, 0.89)),
             ))
-        };
-        let border_col = if t.design == DesignId::Contrast {
-            rgb(p.line)
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.12)
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.08)
         };
         container::Style {
             background: Some(bg),
             text_color: Some(rgb(p.ink)),
             border: Border {
-                color: border_col,
-                width: 1.0,
+                color: if t.design == DesignId::Contrast {
+                    rgb(p.line)
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: if t.design == DesignId::Contrast { 1.0 } else { 0.0 },
                 radius: Radius::from(0.0),
             },
-            shadow: if t.design == DesignId::Contrast {
-                Shadow::default()
-            } else {
-                Shadow {
-                    color: Color::from_rgba(
-                        0.02,
-                        0.01,
-                        0.05,
-                        if p.is_light { 0.07 } else { 0.28 },
-                    ),
-                    offset: Vector::new(0.0, 4.0),
-                    blur_radius: 14.0,
-                }
-            },
+            shadow: Shadow::default(),
             snap: true,
         }
     }
@@ -996,30 +1170,40 @@ pub fn nav_dock_style(tokens: DesignTokens) -> impl Fn(&Theme) -> container::Sty
         let p = tokens.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
 
-        let bg = if tokens.design == DesignId::Contrast {
-            Background::Color(rgb(p.well))
+        let (bg, dock_mid) = if tokens.design == DesignId::Contrast {
+            (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, rgba(0xd7d1c5, 0.90))
-                    .add_stop(1.0, rgba(0xe5e0d5, 0.92)),
-            ))
+            let t_c = rgb(0xdad4c8);
+            let b_c = rgb(0xe7e2d7);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, t_c)
+                        .add_stop(1.0, b_c),
+                )),
+                mix_color(t_c, b_c, 0.5),
+            )
         } else {
-            let top_hex = if tokens.is_firefly() { 0x14101f } else { p.well };
+            let top_hex = if tokens.is_firefly() { 0x151120 } else { p.well };
             let bot_hex = if tokens.is_firefly() { 0x1d172c } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color { a: 0.88, ..darken(top_hex, 0.16) })
-                    .add_stop(1.0, rgba(bot_hex, 0.84)),
-            ))
+            let t_c = darken(top_hex, 0.14);
+            let b_c = rgb(bot_hex);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, t_c)
+                        .add_stop(1.0, b_c),
+                )),
+                mix_color(t_c, b_c, 0.5),
+            )
         };
 
         let border_col = if tokens.design == DesignId::Contrast {
             rgb(p.line)
         } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.14)
+            surface_hairline(dock_mid, true, 0.16)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.105)
+            surface_hairline(dock_mid, false, 0.115)
         };
 
         container::Style {
@@ -1091,7 +1275,7 @@ pub fn nav_tab_style(
                             .add_stop(0.0, top)
                             .add_stop(1.0, bot),
                     )),
-                    rgba(p.brass, 0.52),
+                    opaque_over(mix_color(top, bot, 0.5), rgb(p.brass), 0.54),
                     Shadow {
                         color: Color::from_rgba(0.20, 0.15, 0.08, 0.14),
                         offset: Vector::new(0.0, 2.0),
@@ -1124,14 +1308,14 @@ pub fn nav_tab_style(
                 } else {
                     mix_color(lo_base, rgb(p.brass), 0.11)
                 };
-                let edge = mix_color(rgb(p.brass_hi), Color::WHITE, 0.26);
+                let edge = mix_color(rgb(p.brass_hi), Color::WHITE, 0.24);
                 (
                     Background::Gradient(Gradient::Linear(
                         Linear::new(Radians(PI))
                             .add_stop(0.0, top)
                             .add_stop(1.0, bot),
                     )),
-                    Color { a: 0.62, ..edge },
+                    opaque_over(mix_color(top, bot, 0.5), edge, 0.62),
                     Shadow {
                         color: rgba(p.brass, if is_pressed { 0.14 } else if is_hovered { 0.30 } else { 0.23 }),
                         offset: Vector::new(0.0, if is_pressed { 1.0 } else { 2.0 }),
@@ -1146,7 +1330,7 @@ pub fn nav_tab_style(
                 text_color: txt,
                 border: Border {
                     color: border_c,
-                    width: 1.05,
+                    width: 1.0,
                     radius: Radius::from(radius),
                 },
                 shadow,
@@ -1155,19 +1339,18 @@ pub fn nav_tab_style(
         }
 
         if is_pressed {
+            let fill = if p.is_light {
+                rgb(p.well)
+            } else if tokens.is_firefly() {
+                rgb(0x221b31)
+            } else {
+                rgb(p.well)
+            };
             return button::Style {
-                background: Some(Background::Color(if p.is_light {
-                    rgba(p.well, 0.85)
-                } else {
-                    rgba(p.well, 0.72)
-                })),
+                background: Some(Background::Color(fill)),
                 text_color: rgb(p.ink),
                 border: Border {
-                    color: if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.12)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.09)
-                    },
+                    color: surface_hairline(fill, p.is_light, 0.12),
                     width: 1.0,
                     radius: Radius::from(radius),
                 },
@@ -1177,25 +1360,28 @@ pub fn nav_tab_style(
         }
 
         if is_hovered {
-            let bg = if p.is_light {
-                Background::Color(rgba(0xffffff, 0.72))
+            let (bg, mid) = if p.is_light {
+                let c = opaque_over(rgb(p.well), Color::WHITE, 0.72);
+                (Background::Color(c), c)
             } else {
+                let dock = if tokens.is_firefly() { rgb(0x1a1427) } else { rgb(p.well) };
                 let hi = if tokens.is_firefly() { 0x3f3353 } else { p.raised };
-                Background::Gradient(Gradient::Linear(
-                    Linear::new(Radians(PI))
-                        .add_stop(0.0, rgba(hi, 0.72))
-                        .add_stop(1.0, rgba(p.panel, 0.48)),
-                ))
+                let t_c = opaque_over(dock, rgb(hi), 0.78);
+                let b_c = opaque_over(dock, rgb(p.panel), 0.55);
+                (
+                    Background::Gradient(Gradient::Linear(
+                        Linear::new(Radians(PI))
+                            .add_stop(0.0, t_c)
+                            .add_stop(1.0, b_c),
+                    )),
+                    mix_color(t_c, b_c, 0.5),
+                )
             };
             return button::Style {
                 background: Some(bg),
                 text_color: rgb(p.ink),
                 border: Border {
-                    color: if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.12)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.13)
-                    },
+                    color: surface_hairline(mid, p.is_light, 0.14),
                     width: 1.0,
                     radius: Radius::from(radius),
                 },
@@ -1222,29 +1408,44 @@ pub fn nav_tab_style(
 pub fn brand_badge_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
-        let bg = if t.is_firefly() {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, mix_color(rgb(0x473756), rgb(p.brass_hi), 0.16))
-                    .add_stop(1.0, rgb(0x2c2238)),
-            ))
+        let (bg, mid) = if t.is_firefly() {
+            let t_c = mix_color(rgb(0x473756), rgb(p.brass_hi), 0.16);
+            let b_c = rgb(0x2c2238);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, t_c)
+                        .add_stop(1.0, b_c),
+                )),
+                mix_color(t_c, b_c, 0.5),
+            )
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color::WHITE)
-                    .add_stop(1.0, rgb(p.panel)),
-            ))
+            let t_c = Color::WHITE;
+            let b_c = rgb(p.panel);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, t_c)
+                        .add_stop(1.0, b_c),
+                )),
+                mix_color(t_c, b_c, 0.5),
+            )
         } else {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, mix_color(rgb(p.raised), rgb(p.brass_hi), 0.14))
-                    .add_stop(1.0, mix_color(rgb(p.panel), rgb(p.ground), 0.30)),
-            ))
+            let t_c = mix_color(rgb(p.raised), rgb(p.brass_hi), 0.14);
+            let b_c = mix_color(rgb(p.panel), rgb(p.ground), 0.30);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, t_c)
+                        .add_stop(1.0, b_c),
+                )),
+                mix_color(t_c, b_c, 0.5),
+            )
         };
         container::Style {
             background: Some(bg),
             border: Border {
-                color: rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.46),
+                color: opaque_over(mid, rgb(if p.is_light { p.brass } else { p.brass_hi }), 0.48),
                 width: 1.0,
                 radius: Radius::from(if p.square_corners { 0.0 } else { 11.0 }),
             },
@@ -1324,8 +1525,12 @@ pub fn editing_tile_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
         let radius = if p.square_corners { 0.0 } else { 16.0 };
         let mut style = build_diagonal_card_style(t, Some(p.brass), true, radius, false);
         style.border = Border {
-            color: rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.82),
-            width: if t.design == DesignId::Contrast { 2.2 } else { 1.6 },
+            color: opaque_over(
+                card_surface_mid(t),
+                rgb(if p.is_light { p.brass } else { p.brass_hi }),
+                0.84,
+            ),
+            width: if t.design == DesignId::Contrast { 2.0 } else { 1.5 },
             radius: Radius::from(radius),
         };
         if t.design != DesignId::Contrast {
@@ -1366,15 +1571,17 @@ pub fn settings_nav_item_style(
                     Shadow::default(),
                 )
             } else if p.is_light {
+                let top = mix_color(Color::WHITE, rgb(p.brass), 0.10);
+                let bot = opaque_over(rgb(p.panel), rgb(p.brass), 0.14);
                 (
                     Background::Gradient(Gradient::Linear(
                         Linear::new(Radians(PI))
-                            .add_stop(0.0, mix_color(Color::WHITE, rgb(p.brass), 0.10))
-                            .add_stop(1.0, rgba(p.brass, 0.14)),
+                            .add_stop(0.0, top)
+                            .add_stop(1.0, bot),
                     )),
                     rgb(p.brass),
-                    rgba(p.brass, 0.58),
-                    1.15,
+                    opaque_over(mix_color(top, bot, 0.5), rgb(p.brass), 0.58),
+                    1.0,
                     Shadow {
                         color: rgba(p.brass, 0.14),
                         offset: Vector::new(0.0, 2.0),
@@ -1384,15 +1591,17 @@ pub fn settings_nav_item_style(
             } else {
                 let hi = if t.is_firefly() { 0x4c3a5c } else { p.raised };
                 let lo = if t.is_firefly() { 0x352845 } else { p.panel };
+                let top = mix_color(rgb(hi), rgb(p.brass_hi), 0.22);
+                let bot = mix_color(rgb(lo), rgb(t.pink_rose), 0.12);
                 (
                     Background::Gradient(Gradient::Linear(
                         Linear::new(Radians(PI))
-                            .add_stop(0.0, mix_color(rgb(hi), rgb(p.brass_hi), 0.22))
-                            .add_stop(1.0, mix_color(rgb(lo), rgb(t.pink_rose), 0.12)),
+                            .add_stop(0.0, top)
+                            .add_stop(1.0, bot),
                     )),
                     rgb(p.brass_hi),
-                    rgba(p.brass_hi, 0.60),
-                    1.15,
+                    opaque_over(mix_color(top, bot, 0.5), rgb(p.brass_hi), 0.62),
+                    1.0,
                     Shadow {
                         color: rgba(p.brass, 0.22),
                         offset: Vector::new(0.0, 2.0),
@@ -1401,28 +1610,35 @@ pub fn settings_nav_item_style(
                 )
             }
         } else if is_hovered || is_pressed {
-            let bg = if p.is_light {
-                Background::Gradient(Gradient::Linear(
-                    Linear::new(Radians(PI))
-                        .add_stop(0.0, Color::WHITE)
-                        .add_stop(1.0, rgb(p.panel)),
-                ))
+            let base_surface = card_surface_mid(t);
+            let (bg, mid) = if p.is_light {
+                let top = Color::WHITE;
+                let bot = rgb(p.panel);
+                (
+                    Background::Gradient(Gradient::Linear(
+                        Linear::new(Radians(PI))
+                            .add_stop(0.0, top)
+                            .add_stop(1.0, bot),
+                    )),
+                    mix_color(top, bot, 0.5),
+                )
             } else {
                 let hi = if t.is_firefly() { 0x3e3250 } else { p.raised };
-                Background::Gradient(Gradient::Linear(
-                    Linear::new(Radians(PI))
-                        .add_stop(0.0, rgba(hi, if is_pressed { 0.55 } else { 0.78 }))
-                        .add_stop(1.0, rgba(p.panel, 0.52)),
-                ))
+                let top = opaque_over(base_surface, rgb(hi), if is_pressed { 0.55 } else { 0.80 });
+                let bot = opaque_over(base_surface, rgb(p.panel), 0.56);
+                (
+                    Background::Gradient(Gradient::Linear(
+                        Linear::new(Radians(PI))
+                            .add_stop(0.0, top)
+                            .add_stop(1.0, bot),
+                    )),
+                    mix_color(top, bot, 0.5),
+                )
             };
             (
                 bg,
                 rgb(p.ink),
-                if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.16)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.15)
-                },
+                surface_hairline(mid, p.is_light, 0.16),
                 1.0,
                 Shadow::default(),
             )
@@ -1454,21 +1670,31 @@ pub fn settings_nav_item_style(
 pub fn well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
-        let bg = if t.design == DesignId::Contrast {
-            Background::Color(rgb(p.well))
+        let (bg, mid) = if t.design == DesignId::Contrast {
+            (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(p.well, 0.05))
-                    .add_stop(1.0, lighten(p.well, 0.12)),
-            ))
+            let top = darken(p.well, 0.05);
+            let bot = lighten(p.well, 0.12);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let base = if t.is_firefly() { 0x1b1627 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(base, 0.20))
-                    .add_stop(1.0, rgb(base)),
-            ))
+            let top = darken(base, 0.20);
+            let bot = rgb(base);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         let r = if p.square_corners {
             0.0
@@ -1482,10 +1708,8 @@ pub fn well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
             border: Border {
                 color: if t.design == DesignId::Contrast {
                     rgb(p.line)
-                } else if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.13)
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    surface_hairline(mid, p.is_light, if p.is_light { 0.14 } else { 0.095 })
                 },
                 width: if t.design == DesignId::Contrast { 2.0 } else { 1.0 },
                 radius: Radius::from(r),
@@ -1502,27 +1726,36 @@ pub fn bento_stage_well_style(t: DesignTokens) -> impl Fn(&Theme) -> container::
     move |_| {
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 12.0 };
-        let bg = if t.is_firefly() {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(DIAG_150_RAD))
-                    .add_stop(0.0, rgb(0x161221))
-                    .add_stop(1.0, rgb(0x100d19)),
-            ))
+        let (bg, mid) = if t.is_firefly() {
+            let top = rgb(0x161221);
+            let bot = rgb(0x100d19);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(DIAG_150_RAD))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else if p.is_light {
-            Background::Color(darken(p.well, 0.04))
+            let c = darken(p.well, 0.04);
+            (Background::Color(c), c)
         } else {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(DIAG_150_RAD))
-                    .add_stop(0.0, darken(p.well, 0.18))
-                    .add_stop(1.0, darken(p.well, 0.34)),
-            ))
+            let top = darken(p.well, 0.18);
+            let bot = darken(p.well, 0.34);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(DIAG_150_RAD))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         let border_col = if t.design == DesignId::Contrast {
             rgb(p.line)
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.11)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.075)
+            surface_hairline(mid, p.is_light, if p.is_light { 0.13 } else { 0.095 })
         };
         container::Style {
             background: Some(bg),
@@ -1543,29 +1776,35 @@ pub fn ambient_pill_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
     move |_| {
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
-        let bg = if t.design == DesignId::Contrast {
-            Background::Color(rgb(p.well))
+        let (bg, mid) = if t.design == DesignId::Contrast {
+            (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color::WHITE)
-                    .add_stop(1.0, rgb(p.well)),
-            ))
+            let top = Color::WHITE;
+            let bot = rgb(p.well);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
-            let top = if t.is_firefly() { 0x2a223b } else { p.raised };
-            let bot = if t.is_firefly() { 0x1b1628 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, rgba(top, 0.88))
-                    .add_stop(1.0, rgba(bot, 0.90)),
-            ))
+            let top = if t.is_firefly() { rgb(0x2a223b) } else { rgb(p.raised) };
+            let bot = if t.is_firefly() { rgb(0x1b1628) } else { rgb(p.well) };
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         let border_col = if t.design == DesignId::Contrast {
             rgb(p.line)
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.14)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+            surface_hairline(mid, p.is_light, if p.is_light { 0.16 } else { 0.13 })
         };
         container::Style {
             background: Some(bg),
@@ -1603,28 +1842,36 @@ pub fn segmented_track_style(tokens: DesignTokens) -> impl Fn(&Theme) -> contain
     move |_| {
         let p = tokens.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
-        let bg = if tokens.design == DesignId::Contrast {
-            Background::Color(rgb(p.well))
+        let (bg, mid) = if tokens.design == DesignId::Contrast {
+            (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(p.well, 0.06))
-                    .add_stop(1.0, rgb(p.well)),
-            ))
+            let top = darken(p.well, 0.06);
+            let bot = rgb(p.well);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let base = if tokens.is_firefly() { 0x191426 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(base, 0.18))
-                    .add_stop(1.0, lighten(base, 0.02)),
-            ))
+            let top = darken(base, 0.18);
+            let bot = lighten(base, 0.02);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         let border_col = if tokens.design == DesignId::Contrast {
             rgb(p.line)
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.15)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+            surface_hairline(mid, p.is_light, if p.is_light { 0.15 } else { 0.11 })
         };
         container::Style {
             background: Some(bg),
@@ -1681,7 +1928,7 @@ pub fn segmented_pill_style(
                             .add_stop(0.0, top)
                             .add_stop(1.0, bot),
                     )),
-                    rgba(p.brass, 0.54),
+                    opaque_over(mix_color(top, bot, 0.5), rgb(p.brass), 0.56),
                     Shadow {
                         color: Color::from_rgba(0.18, 0.14, 0.08, 0.15),
                         offset: Vector::new(0.0, 2.0),
@@ -1717,7 +1964,7 @@ pub fn segmented_pill_style(
                             .add_stop(0.0, top)
                             .add_stop(1.0, bot),
                     )),
-                    Color { a: 0.62, ..edge },
+                    opaque_over(mix_color(top, bot, 0.5), edge, 0.62),
                     Shadow {
                         color: rgba(p.brass, if is_pressed { 0.12 } else { 0.24 }),
                         offset: Vector::new(0.0, if is_pressed { 1.0 } else { 2.0 }),
@@ -1732,7 +1979,7 @@ pub fn segmented_pill_style(
                 text_color: txt,
                 border: Border {
                     color: border_c,
-                    width: 1.05,
+                    width: 1.0,
                     radius: Radius::from(radius),
                 },
                 shadow,
@@ -1741,21 +1988,24 @@ pub fn segmented_pill_style(
         }
 
         if is_hovered || is_pressed {
-            let bg = if p.is_light {
-                Background::Color(rgba(0xffffff, if is_pressed { 0.45 } else { 0.72 }))
+            let track_mid = if p.is_light {
+                rgb(p.well)
+            } else if tokens.is_firefly() {
+                rgb(0x181325)
+            } else {
+                rgb(p.well)
+            };
+            let fill = if p.is_light {
+                opaque_over(track_mid, Color::WHITE, if is_pressed { 0.45 } else { 0.72 })
             } else {
                 let hi = if tokens.is_firefly() { 0x3b304e } else { p.raised };
-                Background::Color(rgba(hi, if is_pressed { 0.45 } else { 0.65 }))
+                opaque_over(track_mid, rgb(hi), if is_pressed { 0.48 } else { 0.68 })
             };
             return button::Style {
-                background: Some(bg),
+                background: Some(Background::Color(fill)),
                 text_color: rgb(p.ink),
                 border: Border {
-                    color: if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.10)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.10)
-                    },
+                    color: surface_hairline(fill, p.is_light, 0.12),
                     width: 1.0,
                     radius: Radius::from(radius),
                 },
@@ -1794,16 +2044,19 @@ pub fn segmented_item_btn(
 pub fn banner_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        let base = card_surface_mid(t);
+        let left = opaque_over(base, rgb(accent), if p.is_light { 0.18 } else { 0.22 });
+        let right = opaque_over(base, rgb(accent), if p.is_light { 0.08 } else { 0.10 });
         let bg = Background::Gradient(Gradient::Linear(
             Linear::new(Radians(FRAC_PI_2))
-                .add_stop(0.0, rgba(accent, if p.is_light { 0.16 } else { 0.20 }))
-                .add_stop(1.0, rgba(accent, if p.is_light { 0.07 } else { 0.09 })),
+                .add_stop(0.0, left)
+                .add_stop(1.0, right),
         ));
         container::Style {
             background: Some(bg),
             border: Border {
-                color: rgba(accent, 0.68),
-                width: 1.2,
+                color: opaque_over(left, rgb(accent), 0.62),
+                width: 1.0,
                 radius: Radius::from(if p.square_corners { 0.0 } else { 12.0 }),
             },
             text_color: Some(rgb(p.ink)),
@@ -1829,8 +2082,12 @@ pub fn active_card_box(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> cont
         let p = t.p;
         let mut style = build_diagonal_card_style(t, Some(p.brass), true, panel_radius(t), false);
         style.border = Border {
-            color: rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.72),
-            width: 1.4,
+            color: opaque_over(
+                card_surface_mid(t),
+                rgb(if p.is_light { p.brass } else { p.brass_hi }),
+                0.76,
+            ),
+            width: 1.5,
             radius: Radius::from(panel_radius(t)),
         };
         if t.design != DesignId::Contrast {
@@ -1871,16 +2128,26 @@ pub fn chip_style(t: DesignTokens, accent: Option<u32>) -> impl Fn(&Theme) -> co
     move |_| {
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
+        let base = card_surface_mid(t);
         let (bg, border_c, txt_c) = match accent {
-            Some(c) => (
-                Background::Gradient(Gradient::Linear(
-                    Linear::new(Radians(PI))
-                        .add_stop(0.0, rgba(c, if p.is_light { 0.18 } else { 0.24 }))
-                        .add_stop(1.0, rgba(c, if p.is_light { 0.10 } else { 0.13 })),
-                )),
-                rgba(c, 0.56),
-                rgb(if p.is_light { mix_hex(c, 0x1a1612, 0.25) } else { mix_hex(c, 0xffffff, 0.22) }),
-            ),
+            Some(c) => {
+                let top = opaque_over(base, rgb(c), if p.is_light { 0.16 } else { 0.22 });
+                let bot = opaque_over(base, rgb(c), if p.is_light { 0.09 } else { 0.13 });
+                let mid = mix_color(top, bot, 0.5);
+                (
+                    Background::Gradient(Gradient::Linear(
+                        Linear::new(Radians(PI))
+                            .add_stop(0.0, top)
+                            .add_stop(1.0, bot),
+                    )),
+                    opaque_over(mid, rgb(c), if p.is_light { 0.48 } else { 0.52 }),
+                    rgb(if p.is_light {
+                        mix_hex(c, 0x1a1612, 0.28)
+                    } else {
+                        mix_hex(c, 0xffffff, 0.22)
+                    }),
+                )
+            }
             None => {
                 let top = if p.is_light {
                     Color::WHITE
@@ -1896,17 +2163,14 @@ pub fn chip_style(t: DesignTokens, accent: Option<u32>) -> impl Fn(&Theme) -> co
                 } else {
                     rgb(p.well)
                 };
+                let mid = mix_color(top, bot, 0.5);
                 (
                     Background::Gradient(Gradient::Linear(
                         Linear::new(Radians(PI))
                             .add_stop(0.0, top)
                             .add_stop(1.0, bot),
                     )),
-                    if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.14)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.12)
-                    },
+                    surface_hairline(mid, p.is_light, if p.is_light { 0.16 } else { 0.14 }),
                     rgb(p.ink_2),
                 )
             }
@@ -1965,10 +2229,7 @@ pub fn btn_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button
                 mix_color(accent, Color::BLACK, 0.18),
                 mix_color(accent, Color::BLACK, 0.06),
                 mix_color(accent_hi, accent, 0.55),
-                Color {
-                    a: 0.75,
-                    ..mix_color(accent_hi, Color::WHITE, 0.20)
-                },
+                mix_color(accent_hi, Color::WHITE, 0.18),
                 Shadow {
                     color: rgba(p.brass, 0.18),
                     offset: Vector::new(0.0, 1.0),
@@ -2001,21 +2262,29 @@ pub fn btn_primary(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button
             )
         };
 
-        let alpha = if is_disabled { 0.48 } else { 1.0 };
+        let base_mid = card_surface_mid(t);
+        let eff_top = if is_disabled { opaque_over(base_mid, top, 0.48) } else { top };
+        let eff_mid = if is_disabled { opaque_over(base_mid, mid, 0.48) } else { mid };
+        let eff_bot = if is_disabled { opaque_over(base_mid, bot, 0.48) } else { bot };
+        let eff_border = if is_disabled {
+            opaque_over(base_mid, border_col, 0.48)
+        } else {
+            border_col
+        };
 
         button::Style {
             background: Some(Background::Gradient(Gradient::Linear(
                 Linear::new(Radians(PI))
-                    .add_stop(0.0, Color { a: alpha, ..top })
-                    .add_stop(0.48, Color { a: alpha, ..mid })
-                    .add_stop(1.0, Color { a: alpha, ..bot }),
+                    .add_stop(0.0, eff_top)
+                    .add_stop(0.48, eff_mid)
+                    .add_stop(1.0, eff_bot),
             ))),
             text_color: Color {
                 a: if is_disabled { 0.55 } else { 1.0 },
                 ..rgb(t.primary_ink)
             },
             border: Border {
-                color: Color { a: alpha, ..border_col },
+                color: eff_border,
                 width: 1.0,
                 radius: Radius::from(radius),
             },
@@ -2053,22 +2322,24 @@ pub fn btn_danger(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button:
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
         let hot = rgb(p.hot);
+        let base = card_surface_mid(t);
         let (top, bot) = if is_pressed {
             (
-                rgba(p.hot, 0.20),
-                rgba(p.hot, 0.32),
+                opaque_over(base, hot, 0.22),
+                opaque_over(base, hot, 0.34),
             )
         } else if is_hovered {
             (
-                mix_color(rgba(p.hot, 0.36), Color::WHITE, 0.12),
-                rgba(p.hot, 0.22),
+                opaque_over(base, mix_color(hot, Color::WHITE, 0.14), 0.38),
+                opaque_over(base, hot, 0.24),
             )
         } else {
             (
-                mix_color(rgba(p.hot, 0.26), Color::WHITE, 0.08),
-                rgba(p.hot, 0.14),
+                opaque_over(base, mix_color(hot, Color::WHITE, 0.08), 0.26),
+                opaque_over(base, hot, 0.15),
             )
         };
+        let mid = mix_color(top, bot, 0.5);
         button::Style {
             background: Some(Background::Gradient(Gradient::Linear(
                 Linear::new(Radians(PI))
@@ -2081,7 +2352,7 @@ pub fn btn_danger(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button:
                 hot
             },
             border: Border {
-                color: rgba(p.hot, if is_hovered { 0.85 } else { 0.62 }),
+                color: opaque_over(mid, hot, if is_hovered { 0.85 } else { 0.58 }),
                 width: 1.0,
                 radius: Radius::from(t.ctl_radius()),
             },
@@ -2134,23 +2405,15 @@ pub fn card_button(
             radius,
             active,
         );
+        let mid = card_surface_mid(t);
 
-        let border_col = if active {
-            rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.86)
+        let border_col = if t.design == DesignId::Contrast {
+            if active { rgb(p.brass) } else { rgb(p.line) }
+        } else if active {
+            opaque_over(mid, rgb(if p.is_light { p.brass } else { p.brass_hi }), 0.86)
         } else if is_hovered {
-            if p.is_light {
-                mix_color(
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.24),
-                    rgba(p.brass, 0.45),
-                    0.35,
-                )
-            } else {
-                mix_color(
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.24),
-                    rgba(t.pink_rose, 0.55),
-                    0.35,
-                )
-            }
+            let base = surface_hairline(mid, p.is_light, 0.24);
+            opaque_over(base, rgb(if p.is_light { p.brass } else { t.pink_rose }), 0.30)
         } else {
             card.border.color
         };
@@ -2184,7 +2447,7 @@ pub fn card_button(
                 width: if t.design == DesignId::Contrast {
                     2.0
                 } else if active {
-                    1.45
+                    1.5
                 } else {
                     1.0
                 },
@@ -2245,7 +2508,8 @@ pub fn toggle_track_btn(
         let is_pressed = matches!(status, button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 999.0 };
 
-        let bg = if on {
+        let base = card_surface_mid(t);
+        let (bg, mid) = if on {
             let left = if t.is_firefly() {
                 mix_color(rgb(t.pink_rose), rgb(p.brass), 0.35)
             } else {
@@ -2256,24 +2520,39 @@ pub fn toggle_track_btn(
             } else {
                 rgb(p.brass_hi)
             };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(FRAC_PI_2))
-                    .add_stop(0.0, Color { a: if p.is_light { 0.85 } else { 0.72 }, ..left })
-                    .add_stop(1.0, Color { a: if p.is_light { 0.92 } else { 0.86 }, ..right }),
-            ))
+            let l_op = opaque_over(base, left, if p.is_light { 0.88 } else { 0.78 });
+            let r_op = opaque_over(base, right, if p.is_light { 0.94 } else { 0.90 });
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(FRAC_PI_2))
+                        .add_stop(0.0, l_op)
+                        .add_stop(1.0, r_op),
+                )),
+                mix_color(l_op, r_op, 0.5),
+            )
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(p.well, 0.08))
-                    .add_stop(1.0, rgb(if is_hovered { p.raised } else { p.well })),
-            ))
+            let top = darken(p.well, 0.08);
+            let bot = rgb(if is_hovered { p.raised } else { p.well });
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
-            let base = if t.is_firefly() { 0x1b1528 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(base, 0.22))
-                    .add_stop(1.0, if is_hovered { lighten(base, 0.08) } else { rgb(base) }),
-            ))
+            let w_hex = if t.is_firefly() { 0x1b1528 } else { p.well };
+            let top = darken(w_hex, 0.22);
+            let bot = if is_hovered { lighten(w_hex, 0.08) } else { rgb(w_hex) };
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
 
         button::Style {
@@ -2281,13 +2560,11 @@ pub fn toggle_track_btn(
             text_color: Color::TRANSPARENT,
             border: Border {
                 color: if on {
-                    mix_color(rgb(p.brass_hi), Color::WHITE, 0.28)
-                } else if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.18)
+                    mix_color(rgb(p.brass_hi), Color::WHITE, 0.26)
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, if is_hovered { 0.22 } else { 0.13 })
+                    surface_hairline(mid, p.is_light, if is_hovered { 0.24 } else { 0.16 })
                 },
-                width: 1.15,
+                width: 1.0,
                 radius: Radius::from(radius),
             },
             shadow: if on && !is_pressed && t.design != DesignId::Contrast {
@@ -2309,18 +2586,28 @@ pub fn toggle_knob_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> contai
     move |_| {
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 999.0 };
-        let bg = if on {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color::WHITE)
-                    .add_stop(1.0, mix_color(rgb(p.brass_hi), Color::WHITE, 0.62)),
-            ))
+        let (bg, knob_mid) = if on {
+            let top = Color::WHITE;
+            let bot = mix_color(rgb(p.brass_hi), Color::WHITE, 0.62);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, lighten(p.ink_2, 0.22))
-                    .add_stop(1.0, rgb(p.ink_3)),
-            ))
+            let top = lighten(p.ink_2, 0.22);
+            let bot = rgb(p.ink_3);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         container::Style {
             background: Some(bg),
@@ -2328,7 +2615,7 @@ pub fn toggle_knob_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> contai
                 color: if on {
                     mix_color(rgb(p.brass_hi), Color::WHITE, 0.45)
                 } else {
-                    rgba(p.ground, 0.45)
+                    opaque_over(knob_mid, rgb(p.ground), 0.38)
                 },
                 width: 1.0,
                 radius: Radius::from(radius),
@@ -2346,6 +2633,7 @@ pub fn toggle_knob_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> contai
                     blur_radius: 5.0,
                 }
             },
+            snap: true,
             ..Default::default()
         }
     }
@@ -2376,12 +2664,10 @@ pub fn swatch_btn(
                     Color::WHITE
                 } else if hovered {
                     mix_color(c, Color::WHITE, 0.55)
-                } else if t.p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.22)
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.22)
+                    surface_hairline(c, t.p.is_light, 0.24)
                 },
-                width: if selected { 2.2 } else { 1.1 },
+                width: if selected { 2.0 } else { 1.0 },
                 radius: Radius::from(if t.p.square_corners { 0.0 } else { 999.0 }),
             },
             shadow: if selected || hovered {
@@ -2428,19 +2714,29 @@ pub fn slider_style(t: DesignTokens) -> impl Fn(&Theme, slider::Status) -> slide
             ))
         };
 
-        let inactive_rail = if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(p.well, 0.08))
-                    .add_stop(1.0, rgb(p.well)),
-            ))
+        let (inactive_rail, well_mid) = if p.is_light {
+            let top = darken(p.well, 0.08);
+            let bot = rgb(p.well);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let well_hex = if t.is_firefly() { 0x191426 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(well_hex, 0.24))
-                    .add_stop(1.0, lighten(well_hex, 0.03)),
-            ))
+            let top = darken(well_hex, 0.24);
+            let bot = lighten(well_hex, 0.03);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
 
         let thumb_bg = if t.design == DesignId::Contrast {
@@ -2467,10 +2763,8 @@ pub fn slider_style(t: DesignTokens) -> impl Fn(&Theme, slider::Status) -> slide
                 border: Border {
                     color: if t.design == DesignId::Contrast {
                         rgb(p.line)
-                    } else if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.15)
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+                        surface_hairline(well_mid, p.is_light, if p.is_light { 0.16 } else { 0.12 })
                     },
                     width: 1.0,
                     radius: Radius::from(if p.square_corners { 0.0 } else { 999.0 }),
@@ -2488,7 +2782,7 @@ pub fn slider_style(t: DesignTokens) -> impl Fn(&Theme, slider::Status) -> slide
                     }
                 },
                 background: thumb_bg,
-                border_width: if active { 2.2 } else { 1.8 },
+                border_width: if active { 2.0 } else { 1.5 },
                 border_color: if p.is_light {
                     rgb(p.brass)
                 } else {
@@ -2506,37 +2800,41 @@ pub fn text_input_style(t: DesignTokens) -> impl Fn(&Theme, text_input::Status) 
         let focused = matches!(status, text_input::Status::Focused { .. });
         let hovered = matches!(status, text_input::Status::Hovered);
 
-        let bg = if t.design == DesignId::Contrast {
-            Background::Color(rgb(p.well))
+        let (bg, mid) = if t.design == DesignId::Contrast {
+            (Background::Color(rgb(p.well)), rgb(p.well))
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, if focused { Color::WHITE } else { darken(p.well, 0.03) })
-                    .add_stop(1.0, if focused { Color::WHITE } else { lighten(p.panel, 0.30) }),
-            ))
+            let top = if focused { Color::WHITE } else { darken(p.well, 0.03) };
+            let bot = if focused { Color::WHITE } else { lighten(p.panel, 0.30) };
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let well_hex = if t.is_firefly() { 0x1a1527 } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, darken(well_hex, if focused { 0.10 } else { 0.20 }))
-                    .add_stop(1.0, if focused { lighten(well_hex, 0.05) } else { rgb(well_hex) }),
-            ))
+            let top = darken(well_hex, if focused { 0.10 } else { 0.20 });
+            let bot = if focused { lighten(well_hex, 0.05) } else { rgb(well_hex) };
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
 
         let border_col = if focused {
             rgb(if p.is_light { p.brass } else { p.brass_hi })
-        } else if hovered {
-            if p.is_light {
-                Color::from_rgba(0.11, 0.11, 0.09, 0.26)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.24)
-            }
         } else if t.design == DesignId::Contrast {
             rgb(p.line)
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.15)
+        } else if hovered {
+            surface_hairline(mid, p.is_light, 0.26)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+            surface_hairline(mid, p.is_light, if p.is_light { 0.16 } else { 0.13 })
         };
 
         text_input::Style {
@@ -2568,28 +2866,40 @@ pub fn checkbox_style(t: DesignTokens) -> impl Fn(&Theme, checkbox::Status) -> c
             checkbox::Status::Disabled { is_checked } => (is_checked, false),
         };
 
-        let bg = if is_checked {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(
-                        0.0,
-                        mix_color(rgb(p.brass_hi), Color::WHITE, if hovered { 0.26 } else { 0.16 }),
-                    )
-                    .add_stop(1.0, rgb(p.brass)),
-            ))
+        let (bg, mid) = if is_checked {
+            let top = mix_color(rgb(p.brass_hi), Color::WHITE, if hovered { 0.26 } else { 0.16 });
+            let bot = rgb(p.brass);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, if hovered { Color::WHITE } else { darken(p.well, 0.04) })
-                    .add_stop(1.0, rgb(if hovered { p.raised } else { p.well })),
-            ))
+            let top = if hovered { Color::WHITE } else { darken(p.well, 0.04) };
+            let bot = rgb(if hovered { p.raised } else { p.well });
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let base = if t.is_firefly() { 0x1d172b } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, if hovered { lighten(p.raised, 0.06) } else { darken(base, 0.16) })
-                    .add_stop(1.0, rgb(if hovered { p.panel } else { base })),
-            ))
+            let top = if hovered { lighten(p.raised, 0.06) } else { darken(base, 0.16) };
+            let bot = rgb(if hovered { p.panel } else { base });
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
 
         checkbox::Style {
@@ -2599,14 +2909,12 @@ pub fn checkbox_style(t: DesignTokens) -> impl Fn(&Theme, checkbox::Status) -> c
                 color: if is_checked {
                     mix_color(rgb(p.brass_hi), Color::WHITE, 0.35)
                 } else if hovered {
-                    rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.72)
-                } else if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.22)
+                    opaque_over(mid, rgb(if p.is_light { p.brass } else { p.brass_hi }), 0.72)
                 } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.18)
+                    surface_hairline(mid, p.is_light, if p.is_light { 0.22 } else { 0.19 })
                 },
-                width: 1.2,
-                radius: Radius::from(if p.square_corners { 0.0 } else { 5.5 }),
+                width: 1.0,
+                radius: Radius::from(if p.square_corners { 0.0 } else { 5.0 }),
             },
             text_color: Some(rgb(p.ink)),
         }
@@ -2634,20 +2942,19 @@ pub fn palette_modal_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Sty
         let p = t.p;
         let radius = if p.square_corners { 0.0 } else { 18.0 };
         let mut style = build_diagonal_card_style(t, Some(p.brass), false, radius, true);
+        let mid = card_surface_mid(t);
         style.border = Border {
-            color: if t.is_firefly() {
-                rgba(t.pink_rose, 0.56)
+            color: if t.design == DesignId::Contrast {
+                rgb(p.brass)
+            } else if t.is_firefly() {
+                opaque_over(mid, rgb(t.pink_rose), 0.52)
             } else {
-                rgba(p.brass_hi, 0.58)
+                opaque_over(mid, rgb(p.brass_hi), 0.54)
             },
-            width: 1.35,
+            width: if t.design == DesignId::Contrast { 2.0 } else { 1.0 },
             radius: Radius::from(radius),
         };
-        style.shadow = Shadow {
-            color: Color::from_rgba(0.03, 0.01, 0.07, if p.is_light { 0.24 } else { 0.72 }),
-            offset: Vector::new(0.0, 16.0),
-            blur_radius: 38.0,
-        };
+        style.shadow = modal_shadow(t);
         style
     }
 }
@@ -2661,31 +2968,33 @@ pub fn palette_row_btn(
         let p = t.p;
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 10.0 };
+        let base = card_surface_mid(t);
         let (bg, border_c, txt) = if selected {
+            let left = opaque_over(base, rgb(p.brass), 0.24);
+            let right = opaque_over(
+                base,
+                rgb(if t.is_firefly() { t.pink_rose } else { p.brass_hi }),
+                0.14,
+            );
             (
                 Background::Gradient(Gradient::Linear(
                     Linear::new(Radians(FRAC_PI_2))
-                        .add_stop(0.0, rgba(p.brass, 0.26))
-                        .add_stop(
-                            1.0,
-                            rgba(if t.is_firefly() { t.pink_rose } else { p.brass_hi }, 0.14),
-                        ),
+                        .add_stop(0.0, left)
+                        .add_stop(1.0, right),
                 )),
-                rgba(p.brass_hi, 0.62),
+                opaque_over(mix_color(left, right, 0.5), rgb(p.brass_hi), 0.62),
                 rgb(p.ink),
             )
         } else if hovered {
+            let top = opaque_over(base, rgb(p.raised), 0.78);
+            let bot = opaque_over(base, rgb(p.panel), 0.56);
             (
                 Background::Gradient(Gradient::Linear(
                     Linear::new(Radians(PI))
-                        .add_stop(0.0, rgba(p.raised, 0.78))
-                        .add_stop(1.0, rgba(p.panel, 0.56)),
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
                 )),
-                if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.15)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                },
+                surface_hairline(mix_color(top, bot, 0.5), p.is_light, 0.15),
                 rgb(p.ink),
             )
         } else {
@@ -2737,10 +3046,13 @@ pub fn drawer_panel_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
         let p = t.p;
         let radius = panel_radius(t);
         let mut style = build_diagonal_card_style(t, Some(p.brass), false, radius, true);
-        style.border.color = if t.is_firefly() {
-            rgba(t.pink_rose, 0.50)
+        let mid = card_surface_mid(t);
+        style.border.color = if t.design == DesignId::Contrast {
+            rgb(p.brass)
+        } else if t.is_firefly() {
+            opaque_over(mid, rgb(t.pink_rose), 0.48)
         } else {
-            rgba(p.brass, 0.54)
+            opaque_over(mid, rgb(p.brass), 0.50)
         };
         style
     }
@@ -2750,26 +3062,36 @@ pub fn drawer_panel_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
 pub fn toast_pill_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
-        let bg = if p.is_light {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color::WHITE)
-                    .add_stop(1.0, rgb(p.panel)),
-            ))
+        let (bg, mid) = if p.is_light {
+            let top = Color::WHITE;
+            let bot = rgb(p.panel);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         } else {
             let hi = if t.is_firefly() { 0x3f3050 } else { p.raised };
             let lo = if t.is_firefly() { 0x281f36 } else { p.panel };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, mix_color(rgb(hi), rgb(accent), 0.12))
-                    .add_stop(1.0, rgb(lo)),
-            ))
+            let top = mix_color(rgb(hi), rgb(accent), 0.12);
+            let bot = rgb(lo);
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         container::Style {
             background: Some(bg),
             border: Border {
-                color: rgba(accent, 0.78),
-                width: 1.3,
+                color: opaque_over(mid, rgb(accent), 0.78),
+                width: 1.0,
                 radius: Radius::from(if p.square_corners { 0.0 } else { 999.0 }),
             },
             text_color: Some(rgb(p.ink)),
@@ -2817,7 +3139,11 @@ pub fn profile_card_frame(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> c
         );
         if active {
             style.border = Border {
-                color: rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.85),
+                color: opaque_over(
+                    card_surface_mid(t),
+                    rgb(if p.is_light { p.brass } else { p.brass_hi }),
+                    0.85,
+                ),
                 width: if t.design == DesignId::Contrast { 2.0 } else { 1.5 },
                 radius: Radius::from(radius),
             };
@@ -2866,19 +3192,16 @@ pub fn bento_profile_card_btn(
             radius,
             active,
         );
+        let mid = card_surface_mid(t);
 
-        let border_col = if active {
-            rgba(if p.is_light { p.brass } else { p.brass_hi }, 0.86)
+        let border_col = if t.design == DesignId::Contrast {
+            if active { rgb(p.brass) } else { rgb(p.line) }
+        } else if active {
+            opaque_over(mid, rgb(if p.is_light { p.brass } else { p.brass_hi }), 0.86)
         } else if is_hovered {
-            if p.is_light {
-                Color::from_rgba(0.11, 0.11, 0.09, 0.24)
-            } else {
-                Color::from_rgba(1.0, 1.0, 1.0, 0.22)
-            }
-        } else if p.is_light {
-            Color::from_rgba(0.11, 0.11, 0.09, 0.12)
+            surface_hairline(mid, p.is_light, 0.24)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+            surface_hairline(mid, p.is_light, if p.is_light { 0.13 } else { 0.11 })
         };
 
         button::Style {
@@ -2889,7 +3212,7 @@ pub fn bento_profile_card_btn(
                 width: if t.design == DesignId::Contrast {
                     2.0
                 } else if active {
-                    1.45
+                    1.5
                 } else {
                     1.0
                 },
@@ -2924,25 +3247,25 @@ pub fn bento_profile_card_btn(
 pub fn activity_strip_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
-        let bg = if p.is_light {
-            Background::Color(rgba(p.well, 0.86))
+        let (bg, mid) = if p.is_light {
+            let c = rgb(p.well);
+            (Background::Color(c), c)
         } else {
-            let top = if t.is_firefly() { 0x261f36 } else { p.panel };
-            let bot = if t.is_firefly() { 0x1d172b } else { p.well };
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, rgba(top, 0.86))
-                    .add_stop(1.0, rgba(bot, 0.90)),
-            ))
+            let top = if t.is_firefly() { rgb(0x261f36) } else { rgb(p.panel) };
+            let bot = if t.is_firefly() { rgb(0x1d172b) } else { rgb(p.well) };
+            (
+                Background::Gradient(Gradient::Linear(
+                    Linear::new(Radians(PI))
+                        .add_stop(0.0, top)
+                        .add_stop(1.0, bot),
+                )),
+                mix_color(top, bot, 0.5),
+            )
         };
         container::Style {
             background: Some(bg),
             border: Border {
-                color: if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.12)
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.085)
-                },
+                color: surface_hairline(mid, p.is_light, if p.is_light { 0.14 } else { 0.10 }),
                 width: 1.0,
                 radius: Radius::from(if p.square_corners { 0.0 } else { 12.0 }),
             },
@@ -3065,6 +3388,43 @@ mod tests {
                 // Slider dimensions
                 let sl = slider_style(t)(&theme, slider::Status::Active);
                 assert!((sl.rail.width - 5.5).abs() < 0.01);
+
+                // Opaque borders prevent iced_wgpu premultiplied cutout seams
+                for border_alpha in [
+                    p.border.color.a,
+                    h.border.color.a,
+                    c.border.color.a,
+                    b.border.color.a,
+                    dock.border.color.a,
+                    seg_tr.border.color.a,
+                    pri_rest.border.color.a,
+                    sec_rest.border.color.a,
+                ] {
+                    assert!(
+                        (border_alpha - 1.0).abs() < 1e-4,
+                        "expected opaque border for {design:?}, got alpha {border_alpha}"
+                    );
+                }
+
+                // Custom scrollable style covers active, hovered, and dragged states cleanly
+                let sc_act = scrollable_style(t)(
+                    &theme,
+                    scrollable::Status::Active {
+                        is_horizontal_scrollbar_disabled: true,
+                        is_vertical_scrollbar_disabled: false,
+                    },
+                );
+                let sc_hov = scrollable_style(t)(
+                    &theme,
+                    scrollable::Status::Hovered {
+                        is_horizontal_scrollbar_hovered: false,
+                        is_vertical_scrollbar_hovered: true,
+                        is_horizontal_scrollbar_disabled: true,
+                        is_vertical_scrollbar_disabled: false,
+                    },
+                );
+                assert!(sc_act.vertical_rail.background.is_none());
+                assert!(sc_hov.vertical_rail.background.is_none());
             }
         }
     }

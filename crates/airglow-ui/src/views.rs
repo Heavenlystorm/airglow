@@ -8,14 +8,13 @@ use airglow_core::config::{
 use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind};
 use airglow_core::sensors;
 use iced::widget::{
-    Space, button, checkbox, column, container, image, row, scrollable, slider, stack, text,
-    text_input,
+    Space, button, checkbox, column, container, image, row, slider, stack, text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use crate::bento_grid::{BentoGrid, BentoSpec};
 use crate::canvas_ambient::{AudioVisualizerCanvas, FireflyParticlesCanvas, UiIcon, icon_canvas};
-use crate::canvas_colorwheel::{ColorWheelCanvas, ColorWheelMessage};
+use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view};
 use crate::canvas_stage::CaseStageCanvas;
 use crate::canvas_widgets::{
     BarMeterCanvas, EffectThumbCanvas, MiniFanCurveCanvas, PowerGraphCanvas, RadialGaugeCanvas,
@@ -331,10 +330,11 @@ fn view_overview_masthead<'a>(
         format!("{active_zones} zones online")
     };
 
-    let manage_lbl = if app.workspaces_bar_open && !app.edit_tiles_mode {
-        "Hide workspaces ▴"
+    let ws_expanded = app.workspaces_bar_open && !app.edit_tiles_mode;
+    let manage_lbl = if ws_expanded {
+        "Hide workspaces"
     } else {
-        "Workspaces ▾"
+        "Workspaces"
     };
 
     let title_stack = column![
@@ -360,9 +360,22 @@ fn view_overview_masthead<'a>(
                 .font(font)
                 .color(theme::rgba(p.ink_3, 0.55)),
             button(
-                text(manage_lbl)
-                    .size(13)
-                    .font(theme::ui_semibold(t.design)),
+                row![
+                    text(manage_lbl)
+                        .size(13)
+                        .font(theme::ui_semibold(t.design)),
+                    icon_canvas(
+                        if ws_expanded {
+                            UiIcon::ChevronUp
+                        } else {
+                            UiIcon::ChevronDown
+                        },
+                        theme::rgb(p.ink_2),
+                        12.5,
+                    ),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
             )
             .padding([1, 4])
             .style(theme::btn_frameless(t))
@@ -795,7 +808,18 @@ fn view_add_tile_catalog<'a>(
 
             column![
                 search_bar,
-                scrollable(list).height(Length::Fixed(210.0)),
+                theme::styled_scrollable(
+                    container(list)
+                        .padding(Padding {
+                            top: 0.0,
+                            right: 12.0,
+                            bottom: 0.0,
+                            left: 0.0,
+                        })
+                        .width(Length::Fill),
+                    t,
+                )
+                .height(Length::Fixed(210.0)),
             ]
             .spacing(8)
             .into()
@@ -848,8 +872,8 @@ fn tile_customize_overlay<'a>(
     }
 
     pills = pills.push(
-        button(text("✕").size(10).font(font))
-            .padding([2, 7])
+        button(icon_canvas(UiIcon::Close, theme::rgb(t.p.hot), 10.5))
+            .padding([4, 6])
             .style(theme::btn_danger(t))
             .on_press(Message::RemoveOverviewTile(id)),
     );
@@ -881,12 +905,22 @@ fn wrap_tile<'a>(
         .height(Length::Fill)
         .clip(true);
 
-    if app.edit_tiles_mode {
+    let styled_card: Element<'a, Message> = if app.edit_tiles_mode {
         card.style(theme::editing_tile_style(t)).into()
     } else {
         card.style(theme::rich_instrument_card_style(t, None, false))
             .into()
-    }
+    };
+
+    theme::shadow_wrap(
+        styled_card,
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, app.edit_tiles_mode),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 
 fn bento_hero_number<'a>(
@@ -1022,9 +1056,10 @@ fn render_lighting_tile<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 12.0),
-                        text("Open Lighting ↗")
+                        text("Open Lighting")
                             .size(11.5)
                             .font(theme::ui_semibold(t.design)),
+                        icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.0),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
@@ -1628,10 +1663,19 @@ fn render_hardware_tile<'a>(
             .font(font)
             .color(theme::rgb(p.ink_3))
             .width(Length::Fill),
-            button(text("Devices ↗").size(12).font(theme::ui_semibold(t.design)))
-                .padding([2, 4])
-                .style(theme::btn_frameless(t))
-                .on_press(Message::SelectTab(crate::Tab::Devices)),
+            button(
+                row![
+                    text("Devices")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                    icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 4])
+            .style(theme::btn_frameless(t))
+            .on_press(Message::SelectTab(crate::Tab::Devices)),
         ]
         .align_y(Alignment::Center),
     ]
@@ -1665,10 +1709,19 @@ fn render_desk_display_tile<'a>(
 
     if !app.edit_tiles_mode {
         head = head.push(
-            button(text("Mini-Mode ↗").size(12).font(theme::ui_semibold(t.design)))
-                .padding([2, 4])
-                .style(theme::btn_frameless(t))
-                .on_press(Message::ToggleCompactMode),
+            button(
+                row![
+                    text("Mini-Mode")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                    icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([2, 4])
+            .style(theme::btn_frameless(t))
+            .on_press(Message::ToggleCompactMode),
         );
     }
 
@@ -1919,14 +1972,14 @@ fn throughput_range_parts(samples: &[f32]) -> (String, String) {
     }
     let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
     let max = samples.iter().copied().fold(0.0_f32, f32::max);
-    let fmt_rate = |bps: f32| -> String {
-        let (n, u) = split_throughput(Some(bps));
-        format!("{n} {u}")
+    let (min_n, min_u) = split_throughput(Some(min));
+    let (max_n, max_u) = split_throughput(Some(max));
+    let range = if min_u == max_u {
+        format!("{min_n}–{max_n} {max_u}")
+    } else {
+        format!("{min_n}{min_u}–{max_n}{max_u}")
     };
-    (
-        format!("{}–{}", fmt_rate(min), fmt_rate(max)),
-        " over 10 min".to_string(),
-    )
+    (range, " over 10 min".to_string())
 }
 
 fn extract_sensor_data<'a>(
@@ -2542,7 +2595,7 @@ fn render_sensor_tile<'a>(
             ]
             .spacing(3);
 
-            if d.samples.len() >= 2 {
+            if !d.samples.is_empty() {
                 let spark = iced::widget::canvas(SparklineCanvas {
                     samples: d.samples,
                     min_val: d.min_v,
@@ -3242,8 +3295,64 @@ pub fn view_compact_companion<'a>(
         .into()
 }
 
+/// Crisp 1px opaque surface hairline divider for Studio sections.
+fn studio_hairline<'a>(t: DesignTokens) -> Element<'a, Message> {
+    container(Space::new().width(Length::Fill).height(1))
+        .width(Length::Fill)
+        .style(move |_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(
+                if t.design == airglow_core::config::DesignId::Contrast {
+                    theme::rgb(t.p.line)
+                } else {
+                    theme::surface_hairline(
+                        theme::card_surface_mid(t),
+                        t.p.is_light,
+                        if t.p.is_light { 0.14 } else { 0.10 },
+                    )
+                },
+            )),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Tactile pill-badged slider with semantic mono readout chip for Studio controls.
+#[allow(clippy::too_many_arguments)]
+fn studio_pill_slider<'a>(
+    t: DesignTokens,
+    label: &'a str,
+    value_label: String,
+    min: u16,
+    max: u16,
+    value: u16,
+    accent: Option<u32>,
+    on_change: impl Fn(u16) -> Message + 'a,
+) -> Element<'a, Message> {
+    let p = t.p;
+    column![
+        row![
+            text(label)
+                .size(12)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.ink_2)),
+            Space::new().width(Length::Fill),
+            container(text(value_label).size(11).font(theme::mono_font()))
+                .padding([2, 9])
+                .style(theme::chip_style(t, Some(accent.unwrap_or(p.brass)))),
+        ]
+        .align_y(Alignment::Center),
+        slider(min as f32..=max as f32, value as f32, move |v| {
+            on_change(v.round() as u16)
+        })
+        .style(theme::slider_style(t)),
+    ]
+    .spacing(5)
+    .width(Length::Fill)
+    .into()
+}
+
 /// Full-height widescreen Studio Layer Mode workbench (`Length::Fill` width & height,
-/// 3 fluid columns: Layers & Saved Effects | Full-Height Live Rig + 24-Band EQ + Harmonies | Inspector).
+/// 3 fluid columns: Unified Layers/Library Rail | Hero Live Rig + EQ + Palette Strip | Layer Inspector).
 pub fn view_studio<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -3254,9 +3363,16 @@ pub fn view_studio<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
     let stack_cfg = &app.snapshot.config.scene.studio_stack;
     let is_live = app.snapshot.config.scene.effect == EffectId::Studio;
+    let accent_ink = if p.is_light { p.brass } else { p.brass_hi };
 
     let can_undo = !app.studio_undo.is_empty();
     let can_redo = !app.studio_redo.is_empty();
+
+    let scene_title = if stack_cfg.name.trim().is_empty() {
+        "Studio"
+    } else {
+        stack_cfg.name.as_str()
+    };
 
     let mut speed_mult_row = row![].spacing(2);
     for (mult, label) in [(0.5_f32, "0.5×"), (1.0_f32, "1×"), (2.0_f32, "2×")] {
@@ -3272,355 +3388,523 @@ pub fn view_studio<'a>(
     let undo_btn = if can_undo {
         button(
             row![
-                icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.5),
+                icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.0),
                 text("Undo").size(12).font(font),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
         )
-        .padding([6, 12])
-        .style(theme::btn_secondary(t, false))
+        .padding([5, 11])
+        .style(theme::btn_ghost(t, false))
         .on_press(Message::StudioUndo)
     } else {
         button(
             row![
-                icon_canvas(UiIcon::Reset, theme::rgb(p.ink_3), 12.5),
+                icon_canvas(UiIcon::Reset, theme::rgb(p.ink_3), 12.0),
                 text("Undo").size(12).font(font).color(theme::rgb(p.ink_3)),
             ]
             .spacing(5)
             .align_y(Alignment::Center),
         )
-        .padding([6, 12])
-        .style(theme::btn_secondary(t, false))
+        .padding([5, 11])
+        .style(theme::btn_ghost(t, false))
     };
 
     let redo_btn = if can_redo {
         button(text("Redo").size(12).font(font))
-            .padding([6, 12])
-            .style(theme::btn_secondary(t, false))
+            .padding([5, 11])
+            .style(theme::btn_ghost(t, false))
             .on_press(Message::StudioRedo)
     } else {
         button(text("Redo").size(12).font(font).color(theme::rgb(p.ink_3)))
-            .padding([6, 12])
-            .style(theme::btn_secondary(t, false))
+            .padding([5, 11])
+            .style(theme::btn_ghost(t, false))
     };
 
-    let top_bar = container(
-        row![
+    let top_bar = theme::shadow_wrap(
+        container(
             row![
-                icon_canvas(UiIcon::Studio, theme::rgb(p.brass_hi), 18.0),
-                text(format!("Studio · {}", stack_cfg.name))
-                    .size(19)
-                    .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(p.ink)),
-            ]
-            .spacing(9)
-            .align_y(Alignment::Center),
-            Space::new().width(8),
-            button(
                 row![
-                    icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 13.0),
-                    text("Surprise me")
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
+                    icon_canvas(UiIcon::Studio, theme::rgb(accent_ink), 17.5),
+                    text(scene_title)
+                        .size(18)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(p.ink)),
                 ]
-                .spacing(6)
+                .spacing(9)
                 .align_y(Alignment::Center),
-            )
-            .padding([6, 13])
-            .style(theme::btn_secondary(t, false))
-            .on_press(Message::StudioSurpriseMe),
-            undo_btn,
-            redo_btn,
-            Space::new().width(Length::Fill),
-            row![
-                pill_toggle(
-                    t,
-                    app.snapshot.studio_test_beat,
-                    Message::ToggleStudioTestBeat(!app.snapshot.studio_test_beat),
-                ),
-                text("Test beat")
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_2)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            button(
-                text(if app.snapshot.studio_paused {
-                    "Play"
-                } else {
-                    "Pause"
-                })
-                .size(12)
-                .font(font),
-            )
-            .padding([6, 12])
-            .style(theme::btn_secondary(t, app.snapshot.studio_paused))
-            .on_press(Message::ToggleStudioPaused),
-            container(speed_mult_row)
-                .padding(2)
-                .style(theme::segmented_track_style(t)),
-            button(
+                Space::new().width(6),
+                undo_btn,
+                redo_btn,
+                button(
+                    row![
+                        icon_canvas(UiIcon::Sparkle, theme::rgb(accent_ink), 13.0),
+                        text("Surprise me")
+                            .size(12)
+                            .font(theme::ui_semibold(t.design)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::StudioSurpriseMe),
+                Space::new().width(Length::Fill),
                 row![
-                    icon_canvas(
-                        if is_live {
-                            UiIcon::Check
-                        } else {
-                            UiIcon::Lighting
-                        },
-                        theme::rgb(t.primary_ink),
-                        13.5,
+                    pill_toggle(
+                        t,
+                        app.snapshot.studio_test_beat,
+                        Message::ToggleStudioTestBeat(!app.snapshot.studio_test_beat),
                     ),
-                    text(if is_live {
-                        "Live on lights"
+                    text("Test beat")
+                        .size(12)
+                        .font(font)
+                        .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+                button(
+                    text(if app.snapshot.studio_paused {
+                        "Play"
                     } else {
-                        "Use on my lights"
+                        "Pause"
                     })
                     .size(12)
                     .font(theme::ui_semibold(t.design)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([7, 15])
-            .style(theme::btn_primary(t))
-            .on_press(Message::SelectEffect(EffectId::Studio)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([11, 16])
-    .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
-
-    // Left column: Layer stack + Add Layer + Saved Studio Library (fills 100% height)
-    let mut layer_cards = column![].spacing(6);
-
-    for layer in &stack_cfg.layers {
-        let selected = app.selected_layer == Some(layer.id);
-        let mut toggled = layer.clone();
-        toggled.enabled = !toggled.enabled;
-
-        let meta = if layer.react > 0 {
-            format!(
-                "{}% · {} · ♪{}%",
-                layer.opacity,
-                layer.blend.label(),
-                layer.react
-            )
-        } else {
-            format!("{}% · {}", layer.opacity, layer.blend.label())
-        };
-
-        layer_cards = layer_cards.push(
-            row![
+                )
+                .padding([6, 13])
+                .style(theme::btn_ghost(t, app.snapshot.studio_paused))
+                .on_press(Message::ToggleStudioPaused),
+                container(speed_mult_row)
+                    .padding(2)
+                    .style(theme::segmented_track_style(t)),
                 button(
                     row![
-                        color_dot(layer.color, 11.0),
+                        icon_canvas(
+                            if is_live {
+                                UiIcon::Check
+                            } else {
+                                UiIcon::Lighting
+                            },
+                            theme::rgb(t.primary_ink),
+                            13.5,
+                        ),
+                        text(if is_live {
+                            "Live on lights"
+                        } else {
+                            "Use on my lights"
+                        })
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 15])
+                .style(theme::btn_primary(t))
+                .on_press(Message::SelectEffect(EffectId::Studio)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
+    )
+    .width(Length::Fill);
+
+    // -----------------------------------------------------------------------
+    // 1. UNIFIED CALM LEFT RAIL (`FillPortion(4)`)
+    // -----------------------------------------------------------------------
+    let left_tab = app.studio_left_tab.min(1);
+    let switcher = container(
+        row![
+            button(
+                container(
+                    text(format!("Layers ({})", stack_cfg.layers.len()))
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .center_x(Length::Fill),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::segmented_pill_style(t, left_tab == 0))
+            .on_press(Message::SetStudioLeftTab(0)),
+            button(
+                container(
+                    text(format!("Library ({})", app.snapshot.config.studio_effects.len()))
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .center_x(Length::Fill),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::segmented_pill_style(t, left_tab == 1))
+            .on_press(Message::SetStudioLeftTab(1)),
+        ]
+        .spacing(3),
+    )
+    .padding(3)
+    .width(Length::Fill)
+    .style(theme::segmented_track_style(t));
+
+    let effective_selected_id = app
+        .selected_layer
+        .and_then(|id| {
+            stack_cfg
+                .layers
+                .iter()
+                .find(|l| l.id == id)
+                .map(|l| l.id)
+        })
+        .or_else(|| stack_cfg.layers.first().map(|l| l.id));
+
+    let left_body: Element<'_, Message> = if left_tab == 0 {
+        let mut layer_cards = column![].spacing(7);
+        let layer_count = stack_cfg.layers.len();
+
+        for (idx, layer) in stack_cfg.layers.iter().enumerate() {
+            let selected = effective_selected_id == Some(layer.id);
+            let mut toggled = layer.clone();
+            toggled.enabled = !toggled.enabled;
+
+            let meta = if layer.react > 0 {
+                format!(
+                    "{}% · {} · ♪{}%",
+                    layer.opacity,
+                    layer.blend.label(),
+                    layer.react
+                )
+            } else {
+                format!("{}% · {}", layer.opacity, layer.blend.label())
+            };
+
+            let main_row = row![
+                button(
+                    row![
+                        color_dot(layer.color, 10.5),
                         column![
                             text(layer.kind.label())
                                 .size(12.5)
-                                .font(theme::ui_semibold(t.design)),
+                                .font(theme::ui_semibold(t.design))
+                                .color(theme::rgb(if layer.enabled { p.ink } else { p.ink_3 })),
                             text(meta)
                                 .size(10.5)
-                                .font(font)
+                                .font(theme::mono_font())
                                 .color(theme::rgb(p.ink_3)),
                         ]
-                        .spacing(1),
+                        .spacing(2),
                         Space::new().width(Length::Fill),
                     ]
-                    .spacing(8)
+                    .spacing(9)
                     .align_y(Alignment::Center),
                 )
+                .padding(0)
                 .width(Length::Fill)
-                .padding([8, 10])
-                .style(theme::card_button(t, selected))
+                .style(theme::btn_frameless(t))
                 .on_press(Message::SelectLayer(layer.id)),
-                button(text(if layer.enabled { "On" } else { "Off" }).size(10.5).font(font))
-                    .padding([8, 9])
-                    .style(theme::btn_secondary(t, layer.enabled))
-                    .on_press(Message::UpdateSelectedLayer(toggled)),
-                button(text("↑").size(10.5).font(font))
-                    .padding([8, 7])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::MoveLayer(layer.id, true)),
-                button(text("↓").size(10.5).font(font))
-                    .padding([8, 7])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::MoveLayer(layer.id, false)),
-                button(text("×").size(10.5).font(font))
-                    .padding([8, 8])
-                    .style(theme::btn_danger(t))
-                    .on_press(Message::RemoveLayer(layer.id)),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        );
-    }
-
-    let add_row = |kinds: &[LayerKind]| {
-        let mut r = row![].spacing(5);
-        for &kind in kinds {
-            r = r.push(
                 button(
-                    container(text(format!("+ {}", kind.label())).size(10.5).font(font))
-                        .center_x(Length::Fill),
+                    text(if layer.enabled { "On" } else { "Off" })
+                        .size(10.5)
+                        .font(theme::ui_semibold(t.design)),
                 )
-                .padding([6, 6])
-                .width(Length::Fill)
-                .style(theme::btn_secondary(t, false))
-                .on_press(Message::AddLayer(kind)),
+                .padding([4, 10])
+                .style(theme::btn_ghost(t, layer.enabled))
+                .on_press(Message::UpdateSelectedLayer(toggled)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+            let card_inner: Element<'_, Message> = if selected {
+                let can_up = idx > 0;
+                let can_down = idx + 1 < layer_count;
+                let up_btn = if can_up {
+                    button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_2), 11.0))
+                        .padding([4, 9])
+                        .style(theme::btn_ghost(t, false))
+                        .on_press(Message::MoveLayer(layer.id, true))
+                } else {
+                    button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_3), 11.0))
+                        .padding([4, 9])
+                        .style(theme::btn_ghost(t, false))
+                };
+                let down_btn = if can_down {
+                    button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_2), 11.0))
+                        .padding([4, 9])
+                        .style(theme::btn_ghost(t, false))
+                        .on_press(Message::MoveLayer(layer.id, false))
+                } else {
+                    button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_3), 11.0))
+                        .padding([4, 9])
+                        .style(theme::btn_ghost(t, false))
+                };
+                let del_btn = button(icon_canvas(UiIcon::Close, theme::rgb(p.hot), 11.0))
+                    .padding([4, 9])
+                    .style(theme::btn_ghost(t, false))
+                    .on_press(Message::RemoveLayer(layer.id));
+
+                let action_strip = row![
+                    text("Top draws over bottom")
+                        .size(10)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                    Space::new().width(Length::Fill),
+                    up_btn,
+                    down_btn,
+                    del_btn,
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center);
+
+                column![main_row, studio_hairline(t), action_strip]
+                    .spacing(7)
+                    .into()
+            } else {
+                main_row.into()
+            };
+
+            layer_cards = layer_cards.push(
+                container(card_inner)
+                    .padding([8, 11])
+                    .width(Length::Fill)
+                    .style(theme::profile_card_frame(t, selected)),
             );
         }
-        r
-    };
 
-    let add_visual_1 = add_row(&[
-        LayerKind::Gradient,
-        LayerKind::Plasma,
-        LayerKind::Sparkles,
-        LayerKind::Comet,
-    ]);
-    let add_visual_2 = add_row(&[
-        LayerKind::Chase,
-        LayerKind::Scanner,
-        LayerKind::Wave,
-        LayerKind::Rainbow,
-    ]);
-    let add_visual_3 = add_row(&[LayerKind::Solid, LayerKind::Breathing]);
-    let add_music = add_row(&[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass]);
+        if stack_cfg.layers.is_empty() {
+            layer_cards = layer_cards.push(
+                container(
+                    text("No layers yet. Pick a visual or music layer below.")
+                        .size(12)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                )
+                .padding([18, 8])
+                .center_x(Length::Fill),
+            );
+        }
 
-    let layers_card = container(
+        let add_chip_row = |kinds: &[LayerKind], pad_cols: usize| {
+            let mut r = row![].spacing(5);
+            for &kind in kinds {
+                r = r.push(
+                    button(
+                        container(text(format!("+ {}", kind.label())).size(10.5).font(font))
+                            .center_x(Length::Fill),
+                    )
+                    .padding([5, 6])
+                    .width(Length::Fill)
+                    .style(theme::btn_ghost(t, false))
+                    .on_press(Message::AddLayer(kind)),
+                );
+            }
+            for _ in 0..pad_cols {
+                r = r.push(Space::new().width(Length::Fill));
+            }
+            r
+        };
+
+        let add_visual_1 = add_chip_row(
+            &[
+                LayerKind::Gradient,
+                LayerKind::Plasma,
+                LayerKind::Sparkles,
+                LayerKind::Comet,
+            ],
+            0,
+        );
+        let add_visual_2 = add_chip_row(
+            &[
+                LayerKind::Chase,
+                LayerKind::Scanner,
+                LayerKind::Wave,
+                LayerKind::Rainbow,
+            ],
+            0,
+        );
+        let add_visual_3 = add_chip_row(&[LayerKind::Solid, LayerKind::Breathing], 2);
+        let add_music = add_chip_row(&[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass], 0);
+
         column![
-            row![
-                text("LAYERS (TOP DRAWS OVER BOTTOM)")
-                    .size(11)
+            theme::styled_scrollable(
+                container(layer_cards)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
+            .height(Length::Fill),
+            studio_hairline(t),
+            column![
+                text("VISUAL")
+                    .size(10)
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(p.ink_3)),
-                Space::new().width(Length::Fill),
+                add_visual_1,
+                add_visual_2,
+                add_visual_3,
+                Space::new().height(2),
+                text("MUSIC")
+                    .size(10)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(if p.is_light { p.brass } else { t.pink_rose })),
+                add_music,
+            ]
+            .spacing(5),
+        ]
+        .spacing(10)
+        .height(Length::Fill)
+        .into()
+    } else {
+        let mut saved_list = column![].spacing(7);
+        for saved in &app.snapshot.config.studio_effects {
+            let active = app.snapshot.config.scene.active_studio_effect.as_deref()
+                == Some(saved.id.as_str());
+            let dot_a = saved
+                .stack
+                .layers
+                .first()
+                .map(|l| l.color)
+                .unwrap_or([165, 222, 206]);
+            let dot_b = saved
+                .stack
+                .layers
+                .get(1)
+                .map(|l| l.color)
+                .or_else(|| saved.stack.layers.first().map(|l| l.secondary))
+                .unwrap_or([244, 143, 177]);
+
+            saved_list = saved_list.push(
                 container(
-                    text(format!("{} active", stack_cfg.layers.len()))
-                        .size(10.5)
-                        .font(theme::mono_font())
-                        .color(theme::rgb(p.brass_hi)),
-                )
-                .padding([2, 8])
-                .style(theme::chip_style(t, Some(p.brass))),
-            ]
-            .align_y(Alignment::Center),
-            scrollable(layer_cards).height(Length::Fill),
-            text("ADD VISUAL LAYER")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
-            add_visual_1,
-            add_visual_2,
-            add_visual_3,
-            text("ADD MUSIC LAYER")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.pink_rose)),
-            add_music,
-        ]
-        .spacing(6)
-        .height(Length::Fill),
-    )
-    .padding(t.pad(14))
-    .width(Length::Fill)
-    .height(Length::FillPortion(6))
-    .style(theme::rich_instrument_card_style(t, Some(t.data_secondary), false));
-
-    let mut saved_list = column![].spacing(6);
-    for saved in &app.snapshot.config.studio_effects {
-        let active = app.snapshot.config.scene.active_studio_effect.as_deref()
-            == Some(saved.id.as_str());
-        let dot_rgb = saved
-            .stack
-            .layers
-            .first()
-            .map(|l| l.color)
-            .unwrap_or([165, 222, 206]);
-        saved_list = saved_list.push(
-            row![
-                button(
                     row![
-                        color_dot(dot_rgb, 9.0),
-                        text(&saved.name).size(12).font(if active {
-                            theme::ui_semibold(t.design)
-                        } else {
-                            font
-                        }),
-                        Space::new().width(Length::Fill),
-                        text(format!("{}L", saved.stack.layers.len()))
-                            .size(10.5)
-                            .font(theme::mono_font())
-                            .color(theme::rgb(p.ink_3)),
+                        button(
+                            row![
+                                row![color_dot(dot_a, 8.5), color_dot(dot_b, 8.5)]
+                                    .spacing(3)
+                                    .align_y(Alignment::Center),
+                                text(&saved.name)
+                                    .size(12.5)
+                                    .font(if active {
+                                        theme::ui_semibold(t.design)
+                                    } else {
+                                        font
+                                    })
+                                    .color(theme::rgb(p.ink)),
+                                Space::new().width(Length::Fill),
+                                container(
+                                    text(format!("{}L", saved.stack.layers.len()))
+                                        .size(10)
+                                        .font(theme::mono_font()),
+                                )
+                                .padding([2, 7])
+                                .style(theme::chip_style(t, None)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        )
+                        .padding(0)
+                        .width(Length::Fill)
+                        .style(theme::btn_frameless(t))
+                        .on_press(Message::LoadStudioEffect(saved.id.clone())),
+                        button(text("Dup").size(10.5).font(font))
+                            .padding([4, 9])
+                            .style(theme::btn_ghost(t, false))
+                            .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
+                        button(icon_canvas(UiIcon::Close, theme::rgb(p.hot), 11.0))
+                            .padding([4, 8])
+                            .style(theme::btn_ghost(t, false))
+                            .on_press(Message::DeleteStudioEffect(saved.id.clone())),
                     ]
-                    .spacing(7)
+                    .spacing(6)
                     .align_y(Alignment::Center),
                 )
-                .padding([7, 10])
+                .padding([8, 11])
                 .width(Length::Fill)
-                .style(theme::card_button(t, active))
-                .on_press(Message::LoadStudioEffect(saved.id.clone())),
-                button(text("Dup").size(10.5).font(font))
-                    .padding([7, 9])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
-                button(text("×").size(10.5).font(font))
-                    .padding([7, 9])
-                    .style(theme::btn_danger(t))
-                    .on_press(Message::DeleteStudioEffect(saved.id.clone())),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        );
-    }
+                .style(theme::profile_card_frame(t, active)),
+            );
+        }
 
-    let library_card = container(
         column![
-            text("SAVED STUDIO EFFECTS")
-                .size(11)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
-            row![
-                text_input("Effect name", &app.studio_save_name)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::StudioSaveNameChanged)
-                    .width(Length::Fill),
-                button(
-                    row![
-                        icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 12.0),
-                        text("Save")
-                            .size(11.5)
-                            .font(theme::ui_semibold(t.design)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 13])
-                .style(theme::btn_primary(t))
-                .on_press(Message::SaveStudioEffect),
+            column![
+                text("SAVE CURRENT LOOK")
+                    .size(10)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink_3)),
+                row![
+                    text_input("Effect name", &app.studio_save_name)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::StudioSaveNameChanged)
+                        .width(Length::Fill),
+                    button(
+                        row![
+                            icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 12.0),
+                            text("Save")
+                                .size(11.5)
+                                .font(theme::ui_semibold(t.design)),
+                        ]
+                        .spacing(5)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 13])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::SaveStudioEffect),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
             ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            scrollable(saved_list).height(Length::Fill),
+            .spacing(6),
+            studio_hairline(t),
+            theme::styled_scrollable(
+                container(saved_list)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
+            .height(Length::Fill),
         ]
-        .spacing(8)
-        .height(Length::Fill),
+        .spacing(10)
+        .height(Length::Fill)
+        .into()
+    };
+
+    let left_panel = theme::shadow_wrap(
+        container(
+            column![switcher, left_body]
+                .spacing(12)
+                .height(Length::Fill),
+        )
+        .padding(t.pad(14))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            Some(t.data_secondary),
+            false,
+        )),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
     )
-    .padding(t.pad(14))
-    .width(Length::Fill)
-    .height(Length::FillPortion(4))
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false));
+    .width(Length::FillPortion(4))
+    .height(Length::Fill);
 
-    let left_panel = column![layers_card, library_card]
-        .spacing(t.sp(12))
-        .width(Length::FillPortion(4))
-        .height(Length::Fill);
-
-    // Center: Full-Height Real-Rig Live Studio Preview + 24-Band EQ + Colour Harmonies
+    // -----------------------------------------------------------------------
+    // 2. HERO CENTER STAGE (`FillPortion(6)`)
+    // -----------------------------------------------------------------------
     let preview_frames = if !app.snapshot.studio_preview_frames.is_empty()
         && app.snapshot.effective_scene.effect != EffectId::Studio
     {
@@ -3678,110 +3962,125 @@ pub fn view_studio<'a>(
         active: audio_active,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(58.0));
+    .height(Length::Fixed(44.0));
 
-    let mut studio_harmonies = column![].spacing(6);
-    for (row_idx, chunk) in HARMONIES.chunks(2).enumerate() {
-        let mut r = row![].spacing(6);
+    let mut palette_strip = column![].spacing(5);
+    for (row_idx, chunk) in HARMONIES.chunks(5).enumerate() {
+        let mut r = row![].spacing(5);
         for (col_idx, h) in chunk.iter().enumerate() {
-            let idx = row_idx * 2 + col_idx;
+            let idx = row_idx * 5 + col_idx;
             r = r.push(
                 button(
-                    row![
-                        color_dot(h.colors[0], 8.0),
-                        color_dot(h.colors[1], 8.0),
-                        color_dot(h.colors[2], 8.0),
-                        text(h.name).size(11.5).font(font),
+                    column![
+                        row![
+                            color_dot(h.colors[0], 6.5),
+                            color_dot(h.colors[1], 6.5),
+                            color_dot(h.colors[2], 6.5),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
+                        text(h.name)
+                            .size(10.5)
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.ink)),
                     ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
+                    .spacing(4)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
                 )
-                .padding([6, 10])
+                .padding([5, 6])
                 .width(Length::Fill)
                 .style(theme::card_button(t, false))
                 .on_press(Message::ApplyHarmony(idx)),
             );
         }
-        studio_harmonies = studio_harmonies.push(r);
+        palette_strip = palette_strip.push(r);
     }
 
-    let center_panel = container(
-        column![
-            row![
-                text(format!(
-                    "{:.0} fps · {active_zones} zones · {total_leds} LEDs",
-                    app.snapshot.fps
-                ))
-                .size(11.5)
-                .font(theme::mono_font())
-                .color(theme::rgb(p.ink_3)),
-                Space::new().width(Length::Fill),
-                container(
-                    text(if is_live {
-                        "Live on rig"
-                    } else if app.snapshot.studio_test_beat {
-                        "Test beat active"
-                    } else {
-                        "Real-rig preview"
-                    })
-                    .size(11)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(if is_live || app.snapshot.studio_test_beat {
-                        t.pink_rose
-                    } else {
-                        t.data_primary
-                    })),
-                )
-                .padding([3, 9])
-                .style(theme::chip_style(
-                    t,
-                    Some(if is_live || app.snapshot.studio_test_beat {
-                        t.pink_rose
-                    } else {
-                        t.data_primary
-                    }),
-                )),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            container(stage_el)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .style(theme::bento_stage_well_style(t)),
-            container(audio_eq)
-                .padding([6, 8])
-                .style(theme::well_style(t)),
-            labeled_slider(
-                t,
-                font,
-                "Master speed (all layers)",
-                format!("{}%", stack_cfg.master_speed),
-                10,
-                200,
-                stack_cfg.master_speed as u16,
-                Message::SetStudioMasterSpeed,
-            ),
-            text("ONE-CLICK COLOUR HARMONIES")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.pink_rose)),
-            studio_harmonies,
-        ]
-        .spacing(9)
-        .height(Length::Fill),
-    )
-    .padding(t.pad(15))
-    .width(Length::FillPortion(5))
-    .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.data_primary), false));
+    let status_accent = if is_live || app.snapshot.studio_test_beat {
+        if p.is_light { p.brass } else { t.pink_rose }
+    } else {
+        t.data_primary
+    };
 
-    // Right: Layer inspector (scrollable inside full-height container)
-    let inspector_body: Element<'_, Message> = if let Some(layer) = app
-        .selected_layer
+    let center_panel = theme::shadow_wrap(
+        container(
+            column![
+                row![
+                    text(format!(
+                        "{:.0} fps · {active_zones} zones · {total_leds} LEDs",
+                        app.snapshot.fps
+                    ))
+                    .size(11.5)
+                    .font(theme::mono_font())
+                    .color(theme::rgb(p.ink_3)),
+                    Space::new().width(Length::Fill),
+                    container(
+                        text(if is_live {
+                            "Live on rig"
+                        } else if app.snapshot.studio_test_beat {
+                            "Test beat active"
+                        } else {
+                            "Real-rig preview"
+                        })
+                        .size(11)
+                        .font(theme::ui_semibold(t.design)),
+                    )
+                    .padding([3, 10])
+                    .style(theme::chip_style(t, Some(status_accent))),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                container(stage_el)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .clip(true)
+                    .style(theme::bento_stage_well_style(t)),
+                container(audio_eq)
+                    .padding([5, 8])
+                    .style(theme::well_style(t)),
+                studio_pill_slider(
+                    t,
+                    "Master speed (all layers)",
+                    format!("{}%", stack_cfg.master_speed),
+                    10,
+                    200,
+                    stack_cfg.master_speed as u16,
+                    Some(accent_ink),
+                    Message::SetStudioMasterSpeed,
+                ),
+                column![
+                    text("COLOUR PALETTES")
+                        .size(10)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink_3)),
+                    palette_strip,
+                ]
+                .spacing(5),
+            ]
+            .spacing(9)
+            .height(Length::Fill),
+        )
+        .padding(t.pad(15))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(theme::hero_panel_style(t)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, true),
+    )
+    .width(Length::FillPortion(6))
+    .height(Length::Fill);
+
+    // -----------------------------------------------------------------------
+    // 3. REFINED RIGHT LAYER INSPECTOR (`FillPortion(4)`)
+    // -----------------------------------------------------------------------
+    let inspector_body: Element<'_, Message> = if let Some(layer) = effective_selected_id
         .and_then(|id| stack_cfg.layers.iter().find(|l| l.id == id))
-        .or_else(|| stack_cfg.layers.first())
     {
+        let mut toggled_layer = layer.clone();
+        toggled_layer.enabled = !toggled_layer.enabled;
+
         let mut blend_row = row![].spacing(2);
         for b in BlendMode::ALL {
             let mut next = layer.clone();
@@ -3795,16 +4094,8 @@ pub fn view_studio<'a>(
             );
         }
 
-        let studio_wheel = Element::from(
-            iced::widget::canvas(ColorWheelCanvas {
-                rgb: layer.color,
-                palette: p,
-                accent_override: t.accent_override,
-            })
-            .width(Length::Fixed(122.0))
-            .height(Length::Fixed(122.0)),
-        )
-        .map(|msg| match msg {
+        let studio_wheel = color_wheel_view(layer.color, p, t.accent_override, 140.0)
+            .map(|msg| match msg {
             ColorWheelMessage::PickRgb(rgb) => Message::StudioColorPicked(rgb),
         });
 
@@ -3813,10 +4104,10 @@ pub fn view_studio<'a>(
             let mut next = layer.clone();
             next.color = *col;
             swatches_primary_a = swatches_primary_a.push(
-                button(Space::new().width(16).height(16))
+                button(Space::new().width(18).height(18))
                     .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
                     .style(theme::swatch_btn(*col, layer.color == *col, t))
                     .on_press(Message::UpdateSelectedLayer(next)),
             );
@@ -3826,10 +4117,10 @@ pub fn view_studio<'a>(
             let mut next = layer.clone();
             next.color = *col;
             swatches_primary_b = swatches_primary_b.push(
-                button(Space::new().width(16).height(16))
+                button(Space::new().width(18).height(18))
                     .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0))
                     .style(theme::swatch_btn(*col, layer.color == *col, t))
                     .on_press(Message::UpdateSelectedLayer(next)),
             );
@@ -3840,10 +4131,10 @@ pub fn view_studio<'a>(
             let mut next = layer.clone();
             next.secondary = *col;
             swatches_secondary = swatches_secondary.push(
-                button(Space::new().width(16).height(16))
+                button(Space::new().width(17).height(17))
                     .padding(0)
-                    .width(Length::Fixed(20.0))
-                    .height(Length::Fixed(20.0))
+                    .width(Length::Fixed(21.0))
+                    .height(Length::Fixed(21.0))
                     .style(theme::swatch_btn(*col, layer.secondary == *col, t))
                     .on_press(Message::UpdateSelectedLayer(next)),
             );
@@ -3852,123 +4143,185 @@ pub fn view_studio<'a>(
         let mut rev_next = layer.clone();
         rev_next.reverse = !rev_next.reverse;
 
-        scrollable(
+        let section_header_blend = column![
+            row![
+                color_dot(layer.color, 11.5),
+                text(layer.kind.label())
+                    .size(17)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
+                pill_toggle(
+                    t,
+                    layer.enabled,
+                    Message::UpdateSelectedLayer(toggled_layer),
+                ),
+            ]
+            .spacing(9)
+            .align_y(Alignment::Center),
             column![
-                row![
-                    text(format!("LAYER · {}", layer.kind.label().to_uppercase()))
-                        .size(12)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.brass_hi)),
-                    Space::new().width(Length::Fill),
-                    color_dot(layer.color, 10.0),
-                ]
-                .align_y(Alignment::Center),
-                text("Blend mode").size(12).font(font),
+                text("BLEND MODE")
+                    .size(10)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink_3)),
                 container(blend_row)
                     .padding(3)
                     .width(Length::Fill)
                     .style(theme::segmented_track_style(t)),
-                text("Primary colour").size(12).font(font),
-                row![
-                    studio_wheel,
-                    column![
-                        row![
-                            color_dot(layer.color, 13.0),
-                            text_input("#F48FB1", &app.studio_hex_draft)
-                                .size(12)
-                                .font(theme::mono_font())
-                                .style(theme::text_input_style(t))
-                                .on_input(Message::StudioHexDraftChanged)
-                                .width(Length::Fill),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        swatches_primary_a,
-                        swatches_primary_b,
+            ]
+            .spacing(6),
+        ]
+        .spacing(10);
+
+        let section_colour = column![
+            text("PRIMARY COLOUR")
+                .size(10)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.ink_3)),
+            row![
+                studio_wheel,
+                column![
+                    row![
+                        color_dot(layer.color, 13.0),
+                        text_input("#F48FB1", &app.studio_hex_draft)
+                            .size(12)
+                            .font(theme::mono_font())
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::StudioHexDraftChanged)
+                            .width(Length::Fill),
                     ]
                     .spacing(7)
-                    .width(Length::Fill),
+                    .align_y(Alignment::Center),
+                    swatches_primary_a,
+                    swatches_primary_b,
                 ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                text("Secondary colour").size(12).font(font),
-                swatches_secondary,
-                labeled_slider(
-                    t,
-                    font,
-                    "Opacity",
-                    format!("{}%", layer.opacity),
-                    0,
-                    100,
-                    layer.opacity as u16,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.opacity = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                labeled_slider(
-                    t,
-                    font,
-                    "Speed",
-                    format!("{}", layer.speed),
-                    0,
-                    100,
-                    layer.speed as u16,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.speed = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                labeled_slider(
-                    t,
-                    font,
-                    "Scale / Tail",
-                    format!("{}", layer.scale),
-                    5,
-                    100,
-                    layer.scale as u16,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.scale = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                labeled_slider(
-                    t,
-                    font,
-                    "Direction",
-                    format!("{}°", layer.angle),
-                    0,
-                    359,
-                    layer.angle,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.angle = v;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                labeled_slider(
-                    t,
-                    font,
-                    "Music reactivity",
-                    format!("{}%", layer.react),
-                    0,
-                    100,
-                    layer.react as u16,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.react = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                checkbox(layer.reverse)
-                    .label("Reverse direction")
-                    .style(theme::checkbox_style(t))
-                    .on_toggle(move |_| Message::UpdateSelectedLayer(rev_next.clone())),
+                .spacing(8)
+                .width(Length::Fill),
             ]
-            .spacing(10),
+            .spacing(12)
+            .align_y(Alignment::Center),
+            container(
+                column![
+                    row![
+                        color_dot(layer.secondary, 9.5),
+                        text("Secondary colour")
+                            .size(11.5)
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.ink_2)),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                    swatches_secondary,
+                ]
+                .spacing(7),
+            )
+            .padding([9, 11])
+            .width(Length::Fill)
+            .style(theme::well_style(t)),
+        ]
+        .spacing(9);
+
+        let section_motion_audio = column![
+            text("MOTION & AUDIO")
+                .size(10)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.ink_3)),
+            studio_pill_slider(
+                t,
+                "Opacity",
+                format!("{}%", layer.opacity),
+                0,
+                100,
+                layer.opacity as u16,
+                Some(accent_ink),
+                |v| {
+                    let mut n = layer.clone();
+                    n.opacity = v as u8;
+                    Message::UpdateSelectedLayer(n)
+                },
+            ),
+            studio_pill_slider(
+                t,
+                "Speed",
+                format!("{}%", layer.speed),
+                0,
+                100,
+                layer.speed as u16,
+                Some(t.data_primary),
+                |v| {
+                    let mut n = layer.clone();
+                    n.speed = v as u8;
+                    Message::UpdateSelectedLayer(n)
+                },
+            ),
+            studio_pill_slider(
+                t,
+                "Scale / Tail",
+                format!("{}%", layer.scale),
+                5,
+                100,
+                layer.scale as u16,
+                Some(p.brass),
+                |v| {
+                    let mut n = layer.clone();
+                    n.scale = v as u8;
+                    Message::UpdateSelectedLayer(n)
+                },
+            ),
+            studio_pill_slider(
+                t,
+                "Direction",
+                format!("{}°", layer.angle),
+                0,
+                359,
+                layer.angle,
+                Some(t.data_secondary),
+                |v| {
+                    let mut n = layer.clone();
+                    n.angle = v;
+                    Message::UpdateSelectedLayer(n)
+                },
+            ),
+            studio_pill_slider(
+                t,
+                "Music reactivity",
+                format!("{}%", layer.react),
+                0,
+                100,
+                layer.react as u16,
+                Some(if p.is_light { p.brass } else { t.pink_rose }),
+                |v| {
+                    let mut n = layer.clone();
+                    n.react = v as u8;
+                    Message::UpdateSelectedLayer(n)
+                },
+            ),
+            checkbox(layer.reverse)
+                .label("Reverse direction")
+                .style(theme::checkbox_style(t))
+                .on_toggle(move |_| Message::UpdateSelectedLayer(rev_next.clone())),
+        ]
+        .spacing(9);
+
+        theme::styled_scrollable(
+            container(
+                column![
+                    section_header_blend,
+                    studio_hairline(t),
+                    section_colour,
+                    studio_hairline(t),
+                    section_motion_audio,
+                ]
+                .spacing(12),
+            )
+            .padding(Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill),
+            t,
         )
         .height(Length::Fill)
         .into()
@@ -3984,11 +4337,18 @@ pub fn view_studio<'a>(
         .into()
     };
 
-    let right_panel = container(inspector_body)
-        .padding(t.pad(15))
-        .width(Length::FillPortion(4))
-        .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    let right_panel = theme::shadow_wrap(
+        container(inspector_body)
+            .padding(t.pad(15))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        t,
+        theme::panel_radius_for(t),
+        theme::card_shadow(t, false),
+    )
+    .width(Length::FillPortion(4))
+    .height(Length::Fill);
 
     container(
         column![

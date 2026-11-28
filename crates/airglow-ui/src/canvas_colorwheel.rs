@@ -1,21 +1,57 @@
-//! Interactive GPU-rendered HSV Color Wheel (`ColorWheelCanvas`) with cached smooth
-//! 72-wedge Hue-Saturation disc, recessed plum-glass bezel, glowing selector puck,
-//! and responsive click-and-drag RGB picking.
+//! Interactive GPU-rendered HSV Color Wheel (`ColorWheelCanvas`) backed by a cached
+//! pixel-perfect 256×256 anti-aliased RGBA Hue-Saturation texture, recessed plum-glass bezel,
+//! glowing selector puck, and responsive click-and-drag RGB picking.
 
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
 
 use airglow_core::config::DesignPalette;
 use airglow_core::effects::hsv_to_rgb;
 use iced::mouse;
 use iced::widget::canvas::{
-    self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, Path, Stroke, gradient, path::Arc,
+    self, Action, Event, Frame, Geometry, LineCap, Path, Stroke, path::Arc,
 };
-use iced::{Color, Point, Rectangle, Renderer, Theme};
+use iced::widget::{container, image, stack};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
 
 use crate::theme::{rgb, rgba};
+
+/// Lazily builds a single `256×256` supersampled, anti-aliased RGBA Hue-Saturation disc texture
+/// shared across all `ColorWheelCanvas` instances (zero polygonal wedge seams, 1 GPU quad).
+fn hsv_wheel_handle() -> &'static image::Handle {
+    static HANDLE: OnceLock<image::Handle> = OnceLock::new();
+    HANDLE.get_or_init(|| {
+        const DIM: u32 = 256;
+        let mut pixels = vec![0u8; (DIM * DIM * 4) as usize];
+        let center = (DIM as f32 - 1.0) * 0.5;
+        let radius = center - 1.5;
+
+        for y in 0..DIM {
+            for x in 0..DIM {
+                let dx = x as f32 - center;
+                let dy = y as f32 - center;
+                let dist = dx.hypot(dy);
+                let edge_alpha = (radius + 0.75 - dist).clamp(0.0, 1.0);
+                if edge_alpha <= 0.001 {
+                    continue;
+                }
+                let sat = (dist / radius).clamp(0.0, 1.0);
+                // Smooth gentle saturation curve matching visual perception without hard center spot
+                let hue = (dy.atan2(dx) / (2.0 * PI)).rem_euclid(1.0);
+                let [r, g, b] = hsv_to_rgb(hue, sat, 1.0);
+                let idx = ((y * DIM + x) * 4) as usize;
+                pixels[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+                pixels[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+                pixels[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+                pixels[idx + 3] = (edge_alpha * 255.0).round() as u8;
+            }
+        }
+        image::Handle::from_rgba(DIM, DIM, pixels)
+    })
+}
 
 #[derive(Debug, Clone)]
 pub enum ColorWheelMessage {
@@ -28,6 +64,105 @@ pub struct ColorWheelCanvas {
     pub accent_override: Option<[u8; 3]>,
 }
 
+struct ColorWheelBezel {
+    palette: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+}
+
+#[derive(Default)]
+struct BezelState {
+    cache: canvas::Cache,
+    key: Cell<u64>,
+}
+
+impl<Message> canvas::Program<Message> for ColorWheelBezel {
+    type State = BezelState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let (center, radius) = wheel_geometry(bounds);
+        let p = self.palette;
+        let firefly = is_firefly_palette(p);
+        let accent = resolve_accent(p, self.accent_override);
+
+        let key = cache_key(bounds, p, self.accent_override);
+        if state.key.get() != key {
+            state.cache.clear();
+            state.key.set(key);
+        }
+
+        let bezel = state.cache.draw(renderer, bounds.size(), |frame| {
+            frame.fill(
+                &Path::circle(Point::new(center.x, center.y + 1.5), radius + 5.2),
+                Color::from_rgba(0.02, 0.01, 0.05, 0.42),
+            );
+            let bezel_col = if firefly {
+                Color::from_rgb8(24, 19, 36)
+            } else {
+                rgb(p.well)
+            };
+            frame.fill(&Path::circle(center, radius + 4.5), bezel_col);
+            frame.stroke(
+                &Path::circle(center, radius + 4.5),
+                Stroke::default()
+                    .with_color(Color { a: 0.40, ..accent })
+                    .with_width(1.1),
+            );
+        });
+        vec![bezel]
+    }
+}
+
+/// Complete layered HSV Color Wheel widget:
+/// Layer 0: Cached recessed plum/glass bezel
+/// Layer 1: Cached pixel-perfect 256×256 smooth anti-aliased RGBA HSV disc
+/// Layer 2: Interactive `ColorWheelCanvas` (glass catchlight, outer halo & glowing selector puck ALWAYS on top)
+pub fn color_wheel_view<'a>(
+    rgb: [u8; 3],
+    palette: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+    size: f32,
+) -> Element<'a, ColorWheelMessage> {
+    let radius = (size * 0.5 - 11.5).max(16.0);
+    let disc_d = radius * 2.0;
+
+    let bezel = iced::widget::canvas(ColorWheelBezel {
+        palette,
+        accent_override,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size));
+
+    let disc = container(
+        image(hsv_wheel_handle())
+            .width(Length::Fixed(disc_d))
+            .height(Length::Fixed(disc_d)),
+    )
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size))
+    .center_x(Length::Fixed(size))
+    .center_y(Length::Fixed(size));
+
+    let overlay = iced::widget::canvas(ColorWheelCanvas {
+        rgb,
+        palette,
+        accent_override,
+    })
+    .width(Length::Fixed(size))
+    .height(Length::Fixed(size));
+
+    stack![bezel, disc, overlay]
+        .width(Length::Fixed(size))
+        .height(Length::Fixed(size))
+        .into()
+}
+
 #[derive(Default)]
 pub struct ColorWheelState {
     dragging: bool,
@@ -37,16 +172,6 @@ pub struct ColorWheelState {
 
 fn is_firefly_palette(p: DesignPalette) -> bool {
     p.ground == 0x221d30 || p.radius_panel >= 15.0
-}
-
-fn mix_color(a: Color, b: Color, t: f32) -> Color {
-    let t = t.clamp(0.0, 1.0);
-    Color {
-        r: a.r + (b.r - a.r) * t,
-        g: a.g + (b.g - a.g) * t,
-        b: a.b + (b.b - a.b) * t,
-        a: a.a + (b.a - a.a) * t,
-    }
 }
 
 fn resolve_accent(p: DesignPalette, accent_override: Option<[u8; 3]>) -> Color {
@@ -169,10 +294,9 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
     ) -> Vec<Geometry> {
         let (center, radius) = wheel_geometry(bounds);
         let p = self.palette;
-        let firefly = is_firefly_palette(p);
-        let accent = resolve_accent(p, self.accent_override);
 
-        // Layer 1 (CACHED): Recessed plum bezel + silky 72-wedge Hue-Saturation radial disc
+        // Layer 1 (CACHED): Crisp optical rim + inner specular bevel + top-left glass catchlight
+        // (Rendered ABOVE the smooth 256×256 HSV disc layer in `color_wheel_view`.)
         let key = cache_key(bounds, p, self.accent_override);
         if state.wheel_key.get() != key {
             state.wheel_cache.clear();
@@ -180,79 +304,22 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         }
 
         let static_wheel = state.wheel_cache.draw(renderer, bounds.size(), |frame| {
-            // Soft outer recessed bezel ring
-            frame.fill(
-                &Path::circle(Point::new(center.x, center.y + 1.5), radius + 5.2),
-                Color::from_rgba(0.02, 0.01, 0.05, 0.42),
-            );
-            let bezel_col = if firefly {
-                Color::from_rgb8(24, 19, 36)
-            } else {
-                rgb(p.well)
-            };
-            frame.fill(&Path::circle(center, radius + 4.5), bezel_col);
             frame.stroke(
-                &Path::circle(center, radius + 4.5),
+                &Path::circle(center, radius - 0.2),
                 Stroke::default()
-                    .with_color(Color { a: 0.40, ..accent })
-                    .with_width(1.1),
-            );
-
-            // 72 overlapping linear-gradient wedges for silky continuous Hue + Saturation
-            const WEDGES: usize = 72;
-            let step = (2.0 * PI) / WEDGES as f32;
-            let overlap = 0.014_f32;
-            for i in 0..WEDGES {
-                let a0 = i as f32 * step;
-                let a1 = a0 + step + overlap;
-                let a_mid = a0 + step * 0.5;
-                let hue = (a_mid / (2.0 * PI)).rem_euclid(1.0);
-                let [r, g, b] = hsv_to_rgb(hue, 1.0, 1.0);
-                let rim_col = Color::from_rgb(r, g, b);
-
-                let p0 = Point::new(center.x + a0.cos() * radius, center.y + a0.sin() * radius);
-                let p1 = Point::new(center.x + a1.cos() * radius, center.y + a1.sin() * radius);
-                let p_mid = Point::new(
-                    center.x + a_mid.cos() * radius,
-                    center.y + a_mid.sin() * radius,
-                );
-
-                let wedge = Path::new(|pb| {
-                    pb.move_to(center);
-                    pb.line_to(p0);
-                    pb.line_to(p1);
-                    pb.close();
-                });
-                let grad = gradient::Linear::new(center, p_mid)
-                    .add_stop(0.0, Color::WHITE)
-                    .add_stop(0.24, mix_color(Color::WHITE, rim_col, 0.28))
-                    .add_stop(1.0, rim_col);
-                frame.fill(&wedge, Fill::from(Gradient::Linear(grad)));
-            }
-
-            // Soft white center blend cap to hide wedge apexes cleanly
-            frame.fill(
-                &Path::circle(center, (radius * 0.08).max(2.5)),
-                Color::from_rgba(1.0, 1.0, 1.0, 0.92),
-            );
-
-            // Crisp dark outer disc lip + 1px inner specular bevel ring + top-left glass catchlight
-            frame.stroke(
-                &Path::circle(center, radius),
-                Stroke::default()
-                    .with_color(Color::from_rgba(0.05, 0.03, 0.10, 0.58))
-                    .with_width(1.6),
+                    .with_color(Color::from_rgba(0.05, 0.03, 0.10, 0.44))
+                    .with_width(1.2),
             );
             frame.stroke(
-                &Path::circle(center, radius - 0.9),
+                &Path::circle(center, radius - 1.1),
                 Stroke::default()
                     .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.24))
-                    .with_width(1.0),
+                    .with_width(0.9),
             );
             let catchlight = Path::new(|b| {
                 b.arc(Arc {
                     center,
-                    radius: radius - 1.1,
+                    radius: radius - 1.3,
                     start_angle: iced::Radians(205.0_f32.to_radians()),
                     end_angle: iced::Radians(310.0_f32.to_radians()),
                 });
@@ -260,7 +327,7 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             frame.stroke(
                 &catchlight,
                 Stroke::default()
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.44))
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.46))
                     .with_width(1.1)
                     .with_line_cap(LineCap::Round),
             );
