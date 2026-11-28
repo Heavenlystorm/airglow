@@ -1661,7 +1661,7 @@ mod tests {
 
     #[test]
     fn build_backdrop_handle_sizes_and_contrast_black() {
-        assert_eq!(DesignId::ALL.len(), 13);
+        assert_eq!(DesignId::ALL.len(), 14);
         for &design in &DesignId::ALL {
             let rgba = build_backdrop_rgba(design, None);
             assert_eq!(rgba.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
@@ -1701,7 +1701,7 @@ mod tests {
 
     #[test]
     fn ui_icon_canvas_constructs_all_variants() {
-        assert_eq!(UiIcon::ALL.len(), 27);
+        assert_eq!(UiIcon::ALL.len(), 28);
         for &icon in &UiIcon::ALL {
             let _el: Element<'static, ()> = icon_canvas(icon, Color::WHITE, 15.0);
         }

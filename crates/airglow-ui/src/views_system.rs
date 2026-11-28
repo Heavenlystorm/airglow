@@ -3023,7 +3023,7 @@ fn view_settings_appearance<'a>(
                 text("Appearance")
                     .size(24)
                     .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(if t.borderless { p.ink } else { 0xfff4e4 })),
+                    .color(theme::rgb(if t.is_firefly() { 0xfff4e4 } else { p.ink })),
                 Space::new().width(8),
                 container(
                     text(format!(
@@ -3041,7 +3041,7 @@ fn view_settings_appearance<'a>(
             text("Pick a design, an accent colour and how the rig is drawn. Saved looks keep combinations you like.")
                 .size(12.5)
                 .font(font)
-                .color(theme::rgb(if t.borderless { p.ink_2 } else { 0xe2d4df })),
+                .color(theme::rgb(if t.is_firefly() { 0xe2d4df } else { p.ink_2 })),
         ]
         .spacing(4)
         .width(Length::Fill),
@@ -3057,7 +3057,7 @@ fn view_settings_appearance<'a>(
         );
     }
 
-    let hero_banner: Element<'a, Message> = if t.borderless {
+    let hero_banner: Element<'a, Message> = if !t.is_firefly() {
         container(banner_row).padding([2, 4]).width(Length::Fill).into()
     } else {
         theme::shadow_wrap(

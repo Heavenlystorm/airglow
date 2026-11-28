@@ -1073,17 +1073,17 @@ pub fn view_lighting<'a>(
     .width(Length::Fill);
 
     // Airy Unified Effect Inspector Card: 156px ColorWheel + #HEX + 2×6 curated swatches + Swap + pill sliders
-    let mut swatches_col = column![].spacing(7);
-    for chunk in CURATED_SWATCHES.chunks(6) {
-        let mut sr = row![].spacing(7);
-        for &col in chunk {
+    // Swatches wrap onto as many rows as the inspector width allows (narrow windows).
+    let mut swatch_row = row![].spacing(7);
+    {
+        for &col in CURATED_SWATCHES.iter() {
             let selected = active_params.color == col;
             let mut next = active_params.clone();
             next.color = col;
             if let Some(first) = next.colors.first_mut() {
                 *first = col;
             }
-            sr = sr.push(
+            swatch_row = swatch_row.push(
                 button(Space::new().width(23).height(23))
                     .padding(0)
                     .width(Length::Fixed(23.0))
@@ -1092,8 +1092,8 @@ pub fn view_lighting<'a>(
                     .on_press(Message::UpdateSceneParams(next)),
             );
         }
-        swatches_col = swatches_col.push(sr);
     }
+    let swatches_col = swatch_row.wrap().vertical_spacing(7);
 
     let color_wheel_el = color_wheel_view(active_params.color, p, t.accent_override, 156.0)
         .map(|msg| match msg {
@@ -1118,7 +1118,7 @@ pub fn view_lighting<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            text("Curated jewel swatches")
+            text("Swatches")
                 .size(11)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -1142,7 +1142,7 @@ pub fn view_lighting<'a>(
     );
 
     let secondary_row: Option<Element<'_, Message>> = if is_multi_color {
-        let mut sec_swatches = row![].spacing(7).align_y(Alignment::Center);
+        let mut sec_swatches = row![].spacing(7);
         for &col in CURATED_SWATCHES.iter().take(9) {
             let selected = active_params.secondary == col;
             let mut next = active_params.clone();
@@ -1185,7 +1185,7 @@ pub fn view_lighting<'a>(
                     ]
                     .spacing(7)
                     .align_y(Alignment::Center),
-                    sec_swatches,
+                    sec_swatches.wrap().vertical_spacing(7),
                 ]
                 .spacing(7),
             )

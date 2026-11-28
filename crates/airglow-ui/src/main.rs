@@ -1545,7 +1545,7 @@ impl AirglowApp {
                         if self.focus_timer_secs <= secs_elapsed {
                             self.focus_timer_secs = 0;
                             self.focus_timer_running = false;
-                            self.show_toast("Focus session complete!", self.current_accent_hex());
+                            self.show_toast("Focus session complete", self.current_accent_hex());
                         } else {
                             self.focus_timer_secs -= secs_elapsed;
                         }
