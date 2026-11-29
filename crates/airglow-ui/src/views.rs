@@ -1699,12 +1699,20 @@ fn render_power_draw_tile<'a>(
         .map(|v| format!("{v:.0}"))
         .unwrap_or_else(|| "—".to_string());
 
-    // Legend keys mirror the colours PowerGraphCanvas picks (it uses its dusk pair for any
-    // palette with the Firefly ground or a panel radius of 15 or more, which includes Aurora),
-    // so each key matches the line it names.
-    let dusk_graph = p.ground == 0x221d30 || p.radius_panel >= 15.0;
-    let cpu_col = if dusk_graph { 0xa5dece } else { p.brass_hi };
-    let gpu_col = if dusk_graph {
+    // Legend keys mirror the colours PowerGraphCanvas picks: Aurora draws CPU in the live
+    // accent and GPU in a pale lilac; Firefly-style palettes use their dusk pair.
+    let aurora_graph = p.ground == 0x08070e && !p.is_light;
+    let dusk_graph = !aurora_graph && (p.ground == 0x221d30 || p.radius_panel >= 15.0);
+    let cpu_col = if dusk_graph {
+        0xa5dece
+    } else if aurora_graph {
+        p.brass
+    } else {
+        p.brass_hi
+    };
+    let gpu_col = if aurora_graph {
+        theme::mix_hex(p.ink_2, 0xc9b8ff, 0.45)
+    } else if dusk_graph {
         match t.accent_override {
             Some(ov) => theme::mix_hex(theme::rgb_arr_to_hex(ov), 0xd7c3f5, 0.35),
             None => 0xd1b9f0,
