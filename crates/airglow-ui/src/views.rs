@@ -63,6 +63,248 @@ pub fn thermal_temp_color(temp_c: Option<f32>, t: DesignTokens, normal: u32) -> 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Aurora glass helpers. Each one returns the existing theme style outside glass, so every
+// other design renders exactly as before.
+// ---------------------------------------------------------------------------
+
+/// Geist Medium: tile titles and section headings.
+fn ui_medium(t: DesignTokens) -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..theme::ui_font(t.design)
+    }
+}
+
+/// Height of the title band on glass tiles; header action buttons fit inside it, so titles
+/// share one baseline across the grid whether or not a tile has actions.
+const GLASS_TITLE_BAND: f32 = 22.0;
+
+/// Tile title. On glass it steps back (Geist Medium, secondary ink) so the reading leads.
+fn tile_title<'a>(label: String, legacy_size: f32, t: DesignTokens) -> Element<'a, Message> {
+    if t.glass {
+        container(
+            text(label)
+                .size(13.5)
+                .font(ui_medium(t))
+                .color(theme::rgb(t.p.ink_2)),
+        )
+        .height(Length::Fixed(GLASS_TITLE_BAND))
+        .align_y(iced::alignment::Vertical::Center)
+        .into()
+    } else {
+        text(label)
+            .size(legacy_size)
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink))
+            .into()
+    }
+}
+
+/// Quiet secondary line used on glass where other designs show a badge.
+fn glass_meta<'a>(label: String, t: DesignTokens) -> Element<'a, Message> {
+    text(label)
+        .size(12)
+        .font(theme::ui_font(t.design))
+        .color(theme::rgb(t.p.ink_3))
+        .into()
+}
+
+fn glass_plate(fill: iced::Color, edge: f32, radius: f32) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(iced::Background::Color(fill)),
+        border: if edge > 0.0 {
+            theme::glass_edge(edge, radius)
+        } else {
+            iced::Border {
+                radius: iced::border::Radius::from(radius),
+                ..Default::default()
+            }
+        },
+        ..Default::default()
+    }
+}
+
+/// Glass plate on Aurora, `fallback` on every other design.
+fn glass_or<F>(
+    t: DesignTokens,
+    glass: iced::widget::container::Style,
+    fallback: F,
+) -> impl Fn(&iced::Theme) -> iced::widget::container::Style
+where
+    F: Fn(&iced::Theme) -> iced::widget::container::Style,
+{
+    move |th| if t.glass { glass } else { fallback(th) }
+}
+
+fn glass_quiet_style(t: DesignTokens, active: bool, status: button::Status) -> button::Style {
+    let p = t.p;
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
+    let disabled = matches!(status, button::Status::Disabled);
+    let bg = if pressed {
+        theme::glass_shade(0.20)
+    } else if hovered {
+        theme::glass_fill(0.10)
+    } else if active {
+        theme::glass_fill(0.075)
+    } else {
+        iced::Color::TRANSPARENT
+    };
+    let edge = if hovered {
+        0.14
+    } else if active {
+        0.10
+    } else {
+        0.0
+    };
+    button::Style {
+        background: Some(iced::Background::Color(bg)),
+        text_color: theme::rgb(if disabled {
+            p.ink_3
+        } else if hovered || active {
+            p.ink
+        } else {
+            p.ink_2
+        }),
+        border: if edge > 0.0 {
+            theme::glass_edge(edge, 999.0)
+        } else {
+            iced::Border {
+                radius: iced::border::Radius::from(999.0),
+                ..Default::default()
+            }
+        },
+        shadow: iced::Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Tile header action: transparent until hovered on glass, the masthead pill elsewhere.
+fn tile_action_btn(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let fallback = theme::masthead_pill_btn(t, active);
+    move |th, status| {
+        if t.glass {
+            glass_quiet_style(t, active, status)
+        } else {
+            fallback(th, status)
+        }
+    }
+}
+
+/// Catalog "add" action: secondary on glass (many on screen at once), primary elsewhere.
+fn catalog_add_btn(t: DesignTokens) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let primary = theme::btn_primary(t);
+    let secondary = theme::btn_secondary(t, false);
+    move |th, status| {
+        if t.glass {
+            secondary(th, status)
+        } else {
+            primary(th, status)
+        }
+    }
+}
+
+/// Small text toggle (layer on/off): quiet on glass, ghost pill elsewhere.
+fn quiet_toggle_btn(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let fallback = theme::btn_ghost(t, active);
+    move |th, status| {
+        if t.glass {
+            let mut s = glass_quiet_style(t, false, status);
+            if active && !matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                s.text_color = theme::rgb(t.p.ink);
+            } else if !active {
+                s.text_color = theme::rgb(t.p.ink_3);
+            }
+            s
+        } else {
+            fallback(th, status)
+        }
+    }
+}
+
+/// Frosted card button (profile and harmony cards). The selected card takes the one accent.
+fn glass_card_btn(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let fallback = theme::bento_profile_card_btn(t, active);
+    move |th, status| {
+        if !t.glass {
+            return fallback(th, status);
+        }
+        let p = t.p;
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let radius = 14.0;
+        let bg = if pressed {
+            theme::glass_shade(0.16)
+        } else if active {
+            theme::rgba(p.brass, if hovered { 0.20 } else { 0.15 })
+        } else if hovered {
+            theme::glass_fill(0.10)
+        } else {
+            theme::glass_fill(0.045)
+        };
+        let border = if active {
+            iced::Border {
+                color: theme::rgba(p.brass_hi, 0.72),
+                width: 1.5,
+                radius: iced::border::Radius::from(radius),
+            }
+        } else {
+            theme::glass_edge(if hovered { 0.18 } else { 0.08 }, radius)
+        };
+        button::Style {
+            background: Some(iced::Background::Color(bg)),
+            text_color: theme::rgb(p.ink),
+            border,
+            shadow: iced::Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Frosted list row (Studio layers and saved looks). Selection reads as a brighter pane with a
+/// soft accent edge instead of a heavy frame.
+fn glass_row_frame(
+    t: DesignTokens,
+    selected: bool,
+) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
+    let fallback = theme::profile_card_frame(t, selected);
+    move |th| {
+        if !t.glass {
+            return fallback(th);
+        }
+        let p = t.p;
+        let radius = 12.0;
+        iced::widget::container::Style {
+            background: Some(iced::Background::Color(if selected {
+                theme::glass_fill(0.10)
+            } else {
+                theme::glass_fill(0.035)
+            })),
+            border: if selected {
+                iced::Border {
+                    color: theme::rgba(p.brass_hi, 0.50),
+                    width: 1.0,
+                    radius: iced::border::Radius::from(radius),
+                }
+            } else {
+                theme::glass_edge(0.06, radius)
+            },
+            text_color: Some(theme::rgb(p.ink)),
+            ..Default::default()
+        }
+    }
+}
+
 pub fn pill_toggle<'a>(t: DesignTokens, on: bool, on_press: Message) -> Element<'a, Message> {
     let knob = container(Space::new().width(16).height(16)).style(theme::toggle_knob_style(t, on));
     let track_inner = if on {
@@ -339,7 +581,13 @@ fn view_overview_masthead<'a>(
 
     let title_stack = column![
         text(ws_name)
-            .size(if t.borderless { 28 } else { 32 })
+            .size(if t.glass {
+                30
+            } else if t.borderless {
+                28
+            } else {
+                32
+            })
             .font(if t.borderless {
                 theme::ui_semibold(t.design)
             } else {
@@ -353,7 +601,7 @@ fn view_overview_masthead<'a>(
                 } else {
                     p.warm
                 },
-                7.0
+                if t.glass { 6.0 } else { 7.0 }
             ),
             text(zones_label)
                 .size(13)
@@ -365,16 +613,18 @@ fn view_overview_masthead<'a>(
                 .color(theme::rgba(p.ink_3, 0.55)),
             button(
                 row![
-                    text(manage_lbl)
-                        .size(13)
-                        .font(theme::ui_semibold(t.design)),
+                    text(manage_lbl).size(13).font(if t.glass {
+                        ui_medium(t)
+                    } else {
+                        theme::ui_semibold(t.design)
+                    }),
                     icon_canvas(
                         if ws_expanded {
                             UiIcon::ChevronUp
                         } else {
                             UiIcon::ChevronDown
                         },
-                        theme::rgb(p.ink_2),
+                        theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 }),
                         12.5,
                     ),
                 ]
@@ -388,7 +638,7 @@ fn view_overview_masthead<'a>(
         .spacing(8)
         .align_y(Alignment::Center),
     ]
-    .spacing(2);
+    .spacing(if t.glass { 4 } else { 2 });
 
     let left_cluster: Element<'a, Message> = if t.is_firefly()
         && let Some(moth) = &app.moth_art
@@ -412,18 +662,26 @@ fn view_overview_masthead<'a>(
         None => "Control center".to_string(),
     };
 
+    // On glass the icons stay neutral; the live accent belongs to the lighting controls.
+    let pill_icon_hi = if t.glass { p.ink_2 } else { p.brass_hi };
+    let pill_label_font = if t.glass {
+        ui_medium(t)
+    } else {
+        theme::ui_semibold(t.design)
+    };
+
     let right_pills: Element<'a, Message> = if app.edit_tiles_mode {
         row![
             button(
                 row![
-                    icon_canvas(UiIcon::Plus, theme::rgb(p.brass_hi), 13.5),
+                    icon_canvas(UiIcon::Plus, theme::rgb(pill_icon_hi), 13.5),
                     text(if app.add_tile_open {
                         "Add tile ✓"
                     } else {
                         "Add tile"
                     })
                     .size(12.5)
-                    .font(theme::ui_semibold(t.design)),
+                    .font(pill_label_font),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -479,9 +737,7 @@ fn view_overview_masthead<'a>(
                         theme::rgb(if app.customize_open { p.brass_hi } else { p.ink_2 }),
                         14.0,
                     ),
-                    text(ctl_label)
-                        .size(12.5)
-                        .font(theme::ui_semibold(t.design)),
+                    text(ctl_label).size(12.5).font(pill_label_font),
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
@@ -491,10 +747,8 @@ fn view_overview_masthead<'a>(
             .on_press(Message::ToggleCustomizeDrawer),
             button(
                 row![
-                    icon_canvas(UiIcon::Customize, theme::rgb(p.brass_hi), 14.0),
-                    text("Customize")
-                        .size(12.5)
-                        .font(theme::ui_semibold(t.design)),
+                    icon_canvas(UiIcon::Customize, theme::rgb(pill_icon_hi), 14.0),
+                    text("Customize").size(12.5).font(pill_label_font),
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
@@ -513,7 +767,16 @@ fn view_overview_masthead<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
     )
-    .padding([2, 2])
+    .padding(if t.glass {
+        Padding {
+            top: 2.0,
+            right: 2.0,
+            bottom: 4.0,
+            left: 4.0,
+        }
+    } else {
+        Padding::from([2, 2])
+    })
     .width(Length::Fill)
     .into()
 }
@@ -545,7 +808,7 @@ fn view_add_tile_catalog<'a>(
                 ))
                 .on_press(Message::SetAddTileTab(AddTileTab::Sensors)),
             button(
-                text(format!("Live Sensors ({lhm_count} LHM)"))
+                text(format!("Live sensors ({lhm_count} LHM)"))
                     .size(11.5)
                     .font(font),
             )
@@ -609,10 +872,18 @@ fn view_add_tile_catalog<'a>(
                                         text(span_lbl)
                                             .size(10)
                                             .font(mono)
-                                            .color(theme::rgb(p.brass_hi)),
+                                            .color(theme::rgb(if t.glass {
+                                                p.ink_3
+                                            } else {
+                                                p.brass_hi
+                                            })),
                                     )
                                     .padding([2, 6])
-                                    .style(theme::chip_style(t, Some(p.brass))),
+                                    .style(glass_or(
+                                        t,
+                                        glass_plate(theme::glass_fill(0.06), 0.0, 6.0),
+                                        theme::chip_style(t, Some(p.brass)),
+                                    )),
                                 ]
                                 .align_y(Alignment::Center),
                                 text(kind.description())
@@ -627,7 +898,7 @@ fn view_add_tile_catalog<'a>(
                                             .font(theme::ui_semibold(t.design)),
                                     )
                                     .padding([4, 11])
-                                    .style(theme::btn_primary(t))
+                                    .style(catalog_add_btn(t))
                                     .on_press(Message::AddOverviewTile(kind.clone())),
                                 ],
                             ]
@@ -664,7 +935,11 @@ fn view_add_tile_catalog<'a>(
                                     text(live_preview)
                                         .size(11.5)
                                         .font(mono)
-                                        .color(theme::rgb(t.data_primary)),
+                                        .color(theme::rgb(if t.glass {
+                                            p.ink_2
+                                        } else {
+                                            t.data_primary
+                                        })),
                                 ]
                                 .align_y(Alignment::Center),
                                 text(kind.description())
@@ -731,10 +1006,14 @@ fn view_add_tile_catalog<'a>(
                     text(format!("{total_matches} match(es)"))
                         .size(11)
                         .font(mono)
-                        .color(theme::rgb(t.data_primary)),
+                        .color(theme::rgb(if t.glass { p.ink_3 } else { t.data_primary })),
                 )
                 .padding([5, 10])
-                .style(theme::chip_style(t, Some(t.data_primary))),
+                .style(glass_or(
+                    t,
+                    glass_plate(iced::Color::TRANSPARENT, 0.0, 8.0),
+                    theme::chip_style(t, Some(t.data_primary)),
+                )),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -785,14 +1064,18 @@ fn view_add_tile_catalog<'a>(
                                     text(val_str)
                                         .size(12)
                                         .font(mono)
-                                        .color(theme::rgb(p.brass_hi)),
+                                        .color(theme::rgb(if t.glass {
+                                            p.ink_2
+                                        } else {
+                                            p.brass_hi
+                                        })),
                                     button(
                                         text("+ Pin")
                                             .size(10.5)
                                             .font(theme::ui_semibold(t.design)),
                                     )
                                     .padding([4, 9])
-                                    .style(theme::btn_primary(t))
+                                    .style(catalog_add_btn(t))
                                     .on_press(Message::AddOverviewTile(kind)),
                                 ]
                                 .spacing(8)
@@ -903,8 +1186,15 @@ fn wrap_tile<'a>(
         inner
     };
 
+    // Glass tiles breathe with 16px all round once rows are tall enough; short rows keep the
+    // 14px top and bottom so meters and curves still get their room.
+    let roomy_rows = compute_bento_row_height(app.window_size.height) >= 200.0;
     let card = container(content)
-        .padding([t.pad(14), t.pad(16)])
+        .padding(if t.glass && roomy_rows {
+            Padding::from(t.pad(16))
+        } else {
+            Padding::from([t.pad(14), t.pad(16)])
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
@@ -936,14 +1226,16 @@ fn bento_hero_number<'a>(
     unit_col: u32,
     t: DesignTokens,
 ) -> Element<'a, Message> {
-    let val_font = theme::ui_font(t.design);
+    // Big readings in Geist Light (Consolas on the retro designs); the unit stays Regular.
+    let num_font = theme::numeral_light(t.design);
+    let unit_font = theme::ui_font(t.design);
     let mut r = row![
         text(num.to_string())
             .size(num_size)
-            .font(val_font)
+            .font(num_font)
             .color(theme::rgb(num_col)),
     ]
-    .spacing(5)
+    .spacing(if t.glass { 4 } else { 5 })
     .align_y(Alignment::End);
 
     if !unit.is_empty() {
@@ -952,7 +1244,7 @@ fn bento_hero_number<'a>(
             container(
                 text(unit.to_string())
                     .size(unit_size)
-                    .font(val_font)
+                    .font(unit_font)
                     .color(theme::rgb(unit_col)),
             )
             .padding(Padding {
@@ -1001,14 +1293,15 @@ fn render_lighting_tile<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
 
     let mut header = row![
-        text("Lighting canvas")
-            .size(15)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Lighting canvas".to_string(), 15.0, t),
         Space::new().width(Length::Fill),
     ]
-    .spacing(8)
+    .spacing(if t.glass { 4 } else { 8 })
     .align_y(Alignment::Center);
+
+    // Header actions: quiet text buttons on glass so the stage and the power toggle lead.
+    let action_size = if t.glass { 12.0 } else { 11.5 };
+    let action_pad = if t.glass { [3, 10] } else { [4, 10] };
 
     if !app.edit_tiles_mode {
         header = header
@@ -1018,7 +1311,13 @@ fn render_lighting_tile<'a>(
                         icon_canvas(
                             UiIcon::Sparkle,
                             theme::rgb(if appr.overview_stage_animated {
-                                if p.is_light { p.brass } else { p.brass_hi }
+                                if t.glass {
+                                    p.ink
+                                } else if p.is_light {
+                                    p.brass
+                                } else {
+                                    p.brass_hi
+                                }
                             } else {
                                 p.ink_3
                             }),
@@ -1029,8 +1328,8 @@ fn render_lighting_tile<'a>(
                         } else {
                             "Off"
                         })
-                        .size(11.5)
-                        .font(if appr.overview_stage_animated {
+                        .size(action_size)
+                        .font(if appr.overview_stage_animated && !t.glass {
                             theme::ui_semibold(t.design)
                         } else {
                             font
@@ -1039,37 +1338,43 @@ fn render_lighting_tile<'a>(
                     .spacing(5)
                     .align_y(Alignment::Center),
                 )
-                .padding([4, 10])
-                .style(theme::masthead_pill_btn(t, appr.overview_stage_animated))
+                .padding(action_pad)
+                .style(tile_action_btn(t, appr.overview_stage_animated))
                 .on_press(Message::ToggleOverviewStageAnimation),
             )
             .push(
                 button(
                     row![
                         icon_canvas(UiIcon::Expand, theme::rgb(p.ink_2), 12.0),
-                        text("Theater").size(11.5).font(font),
+                        text("Theater").size(action_size).font(font),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
                 )
-                .padding([4, 10])
-                .style(theme::masthead_pill_btn(t, false))
+                .padding(action_pad)
+                .style(tile_action_btn(t, false))
                 .on_press(Message::ToggleTheaterRig),
             )
             .push(
                 button(
                     row![
-                        icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 12.0),
-                        text("Open lighting")
-                            .size(11.5)
-                            .font(theme::ui_semibold(t.design)),
+                        icon_canvas(
+                            UiIcon::Lighting,
+                            theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi }),
+                            12.0
+                        ),
+                        text("Open lighting").size(action_size).font(if t.glass {
+                            ui_medium(t)
+                        } else {
+                            theme::ui_semibold(t.design)
+                        }),
                         icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.0),
                     ]
                     .spacing(5)
                     .align_y(Alignment::Center),
                 )
-                .padding([4, 11])
-                .style(theme::masthead_pill_btn(t, false))
+                .padding(if t.glass { [3, 10] } else { [4, 11] })
+                .style(tile_action_btn(t, false))
                 .on_press(Message::SelectTab(crate::Tab::Lighting)),
             );
     }
@@ -1139,14 +1444,18 @@ fn render_lighting_tile<'a>(
     let brightness_stack = column![
         row![
             text("Brightness")
-                .size(11.5)
+                .size(if t.glass { 12.0 } else { 11.5 })
                 .font(font)
-                .color(theme::rgb(p.ink_2)),
+                .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
             Space::new().width(Length::Fill),
             text(format!("{brightness}%"))
-                .size(11.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink)),
+                .size(if t.glass { 12.0 } else { 11.5 })
+                .font(if t.glass {
+                    theme::mono_font()
+                } else {
+                    theme::ui_semibold(t.design)
+                })
+                .color(theme::rgb(if t.glass { p.ink_2 } else { p.ink })),
         ]
         .align_y(Alignment::Center),
         slider(0.0..=100.0, brightness as f32, |v| {
@@ -1155,30 +1464,34 @@ fn render_lighting_tile<'a>(
         .style(theme::slider_style(t))
         .width(Length::Fixed(slider_w)),
     ]
-    .spacing(3)
+    .spacing(if t.glass { 6 } else { 3 })
     .width(Length::Fixed(slider_w));
 
     let bottom_bar = row![
         column![
             text(truncate_str(&active_effect_title, 24))
-                .size(14)
-                .font(theme::ui_semibold(t.design))
+                .size(if t.glass { 16.0 } else { 14.0 })
+                .font(if t.glass {
+                    ui_medium(t)
+                } else {
+                    theme::ui_semibold(t.design)
+                })
                 .color(theme::rgb(p.ink)),
             text(truncate_str(&profile_subtitle, 30))
                 .size(12)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
         ]
-        .spacing(1)
+        .spacing(if t.glass { 2 } else { 1 })
         .width(Length::Fill),
         brightness_stack,
         pill_toggle(t, eff.on, Message::TogglePower),
     ]
-    .spacing(12)
+    .spacing(if t.glass { 16 } else { 12 })
     .align_y(Alignment::Center);
 
     let inner = column![header, stage_well, bottom_bar]
-        .spacing(10)
+        .spacing(if t.glass { 12 } else { 10 })
         .height(Length::Fill);
 
     wrap_tile(app, tile, inner.into(), t, font)
@@ -1242,10 +1555,7 @@ fn render_profiles_tile<'a>(
     };
 
     let mut header = row![
-        text("Profiles")
-            .size(14.5)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Profiles".to_string(), 14.5, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -1254,21 +1564,31 @@ fn render_profiles_tile<'a>(
         header = header.push(
             button(
                 row![
-                    icon_canvas(UiIcon::Sliders, theme::rgb(p.brass_hi), 12.0),
+                    icon_canvas(
+                        UiIcon::Sliders,
+                        theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi }),
+                        12.0
+                    ),
                     text("Edit profiles")
-                        .size(11.5)
-                        .font(theme::ui_semibold(t.design)),
+                        .size(if t.glass { 12.0 } else { 11.5 })
+                        .font(if t.glass {
+                            ui_medium(t)
+                        } else {
+                            theme::ui_semibold(t.design)
+                        }),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
-            .padding([4, 10])
-            .style(theme::masthead_pill_btn(t, false))
+            .padding(if t.glass { [3, 10] } else { [4, 10] })
+            .style(tile_action_btn(t, false))
             .on_press(Message::SelectTab(crate::Tab::Lighting)),
         );
     }
 
-    let mut cards_row = row![].spacing(8).height(Length::Fill);
+    let mut cards_row = row![]
+        .spacing(if t.glass { 10 } else { 8 })
+        .height(Length::Fill);
     for preset in app.snapshot.config.presets.iter().take(max_cards) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
         let (c1, c2) = profile_preview_colors(preset);
@@ -1300,21 +1620,42 @@ fn render_profiles_tile<'a>(
             truncate_str(preset.effect.label(), 14)
         };
 
+        let name_col = if t.glass {
+            p.ink
+        } else if active {
+            p.brass_hi
+        } else {
+            p.ink
+        };
         let card_inner = column![
             swatch,
             column![
                 text(truncate_str(&preset.name, 14))
-                    .size(12.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(if active { p.brass_hi } else { p.ink })),
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        ui_medium(t)
+                    } else {
+                        theme::ui_semibold(t.design)
+                    })
+                    .color(theme::rgb(name_col)),
                 text(effect_sub)
-                    .size(11)
+                    .size(if t.glass { 11.5 } else { 11.0 })
                     .font(font)
-                    .color(theme::rgb(p.ink_3)),
+                    .color(theme::rgb(if t.glass && active { p.ink_2 } else { p.ink_3 })),
             ]
-            .spacing(1),
+            .spacing(if t.glass { 2 } else { 1 })
+            .padding(if t.glass {
+                Padding {
+                    top: 0.0,
+                    right: 2.0,
+                    bottom: 0.0,
+                    left: 2.0,
+                }
+            } else {
+                Padding::ZERO
+            }),
         ]
-        .spacing(7)
+        .spacing(if t.glass { 8 } else { 7 })
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -1323,13 +1664,13 @@ fn render_profiles_tile<'a>(
                 .padding([8, 8])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(theme::bento_profile_card_btn(t, active))
+                .style(glass_card_btn(t, active))
                 .on_press(Message::ApplyPreset(preset.id.clone())),
         );
     }
 
     let inner = column![header, cards_row]
-        .spacing(10)
+        .spacing(if t.glass { 12 } else { 10 })
         .height(Length::Fill);
 
     wrap_tile(app, tile, inner.into(), t, font)
@@ -1358,13 +1699,16 @@ fn render_power_draw_tile<'a>(
         .map(|v| format!("{v:.0}"))
         .unwrap_or_else(|| "—".to_string());
 
-    let cpu_col = if t.is_firefly() {
-        0xa5dece
-    } else {
-        p.brass_hi
-    };
-    let gpu_col = if t.is_firefly() {
-        0xd1b9f0
+    // Legend keys mirror the colours PowerGraphCanvas picks (it uses its dusk pair for any
+    // palette with the Firefly ground or a panel radius of 15 or more, which includes Aurora),
+    // so each key matches the line it names.
+    let dusk_graph = p.ground == 0x221d30 || p.radius_panel >= 15.0;
+    let cpu_col = if dusk_graph { 0xa5dece } else { p.brass_hi };
+    let gpu_col = if dusk_graph {
+        match t.accent_override {
+            Some(ov) => theme::mix_hex(theme::rgb_arr_to_hex(ov), 0xd7c3f5, 0.35),
+            None => 0xd1b9f0,
+        }
     } else {
         p.ink_2
     };
@@ -1394,38 +1738,60 @@ fn render_power_draw_tile<'a>(
     .spacing(3)
     .align_y(Alignment::Center);
 
-    let legend_row = row![
+    let legend_row = if t.glass {
+        // Glass: two light readings with a quiet legend key, like the other hero numbers.
+        let reading = |key: Element<'a, Message>, label: &'static str, val: String| {
+            row![
+                key,
+                text(label)
+                    .size(12.5)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+                bento_hero_number(&val, "W", 28.0, 13.0, p.ink, p.ink_3, t),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+        };
         row![
-            dash_swatch(cpu_col),
-            text("CPU power")
-                .size(12)
-                .font(font)
-                .color(theme::rgb(p.ink_3)),
-            text(cpu_w_str)
-                .size(20)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink)),
-            text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
+            reading(dash_swatch(cpu_col), "CPU", cpu_w_str),
+            reading(dashed_gpu_swatch.into(), "GPU", gpu_w_str),
         ]
-        .spacing(5)
-        .align_y(Alignment::Center),
+        .spacing(28)
+        .align_y(Alignment::Center)
+    } else {
         row![
-            dashed_gpu_swatch,
-            text("GPU power")
-                .size(12)
-                .font(font)
-                .color(theme::rgb(p.ink_3)),
-            text(gpu_w_str)
-                .size(20)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink)),
-            text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
+            row![
+                dash_swatch(cpu_col),
+                text("CPU power")
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+                text(cpu_w_str)
+                    .size(20)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+            row![
+                dashed_gpu_swatch,
+                text("GPU power")
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+                text(gpu_w_str)
+                    .size(20)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
         ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(16)
-    .align_y(Alignment::Center);
+        .spacing(16)
+        .align_y(Alignment::Center)
+    };
 
     let chart = iced::widget::canvas(PowerGraphCanvas {
         cpu_w: &app.snapshot.cpu_power_history,
@@ -1439,14 +1805,8 @@ fn render_power_draw_tile<'a>(
     .height(Length::Fill);
 
     let inner = column![
-        column![
-            text("CPU + GPU power")
-                .size(14)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink)),
-            legend_row,
-        ]
-        .spacing(4),
+        column![tile_title("CPU + GPU power".to_string(), 14.0, t), legend_row,]
+            .spacing(if t.glass { 2 } else { 4 }),
         chart,
     ]
     .spacing(6)
@@ -1484,10 +1844,12 @@ fn render_fans_tile<'a>(
         );
     }
 
+    let fans_word = |n: usize| if n == 1 { "fan" } else { "fans" };
     let rpm_badge = if !app.snapshot.fan_rpms.is_empty() {
         let sum: u32 = app.snapshot.fan_rpms.iter().map(|(_, r)| *r as u32).sum();
-        let avg = sum / app.snapshot.fan_rpms.len() as u32;
-        format!("{avg} rpm · {} fans", app.snapshot.fan_rpms.len())
+        let n = app.snapshot.fan_rpms.len();
+        let avg = sum / n as u32;
+        format!("{avg} rpm · {n} {}", fans_word(n))
     } else if !app.snapshot.lhm_channels.is_empty() {
         let rpms: Vec<u16> = app
             .snapshot
@@ -1499,55 +1861,64 @@ fn render_fans_tile<'a>(
             format!("{} channels", app.snapshot.lhm_channels.len())
         } else {
             let avg = rpms.iter().map(|&r| r as u32).sum::<u32>() / rpms.len() as u32;
-            format!("{avg} rpm · {} fans", rpms.len())
+            format!("{avg} rpm · {} {}", rpms.len(), fans_word(rpms.len()))
         }
     } else {
         "Quiet curve".to_string()
     };
 
     let mut head = row![
-        text("Case fans")
-            .size(14.5)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Case fans".to_string(), 14.5, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
 
+    // Glass: the curve already shows in the segmented control, so the header carries the
+    // fan speed as a quiet line instead of a second coloured badge.
     if !app.edit_tiles_mode {
-        head = head.push(
-            container(
-                text(cap_first(&app.snapshot.effective_curve))
-                    .size(10.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ok)),
-            )
-            .padding([2, 8])
-            .style(theme::chip_style(t, Some(p.ok))),
-        );
+        if t.glass {
+            head = head.push(glass_meta(rpm_badge.clone(), t));
+        } else {
+            head = head.push(
+                container(
+                    text(cap_first(&app.snapshot.effective_curve))
+                        .size(10.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ok)),
+                )
+                .padding([2, 8])
+                .style(theme::chip_style(t, Some(p.ok))),
+            );
+        }
     }
 
-    let num_sz = if tile_h >= 200.0 { 38.0 } else { 32.0 };
-    let unit_sz = if tile_h >= 200.0 { 16.0 } else { 14.0 };
+    // Keep the mini curve above the 54px it needs for its axis labels.
+    let (num_sz, unit_sz) = match (t.glass, tile_h >= 200.0) {
+        (true, true) => (40.0, 16.0),
+        (true, false) => (32.0, 14.0),
+        (false, true) => (38.0, 16.0),
+        (false, false) => (32.0, 14.0),
+    };
 
-    let stat_row = row![
-        bento_hero_number(
-            &app.snapshot.fan_duty.to_string(),
-            "%",
-            num_sz,
-            unit_sz,
-            p.ink,
-            p.ink_3,
-            t,
-        ),
-        Space::new().width(Length::Fill),
-        text(rpm_badge)
-            .size(11.5)
-            .font(mono)
-            .color(theme::rgb(p.ink_2)),
-    ]
+    let mut stat_row = row![bento_hero_number(
+        &app.snapshot.fan_duty.to_string(),
+        "%",
+        num_sz,
+        unit_sz,
+        p.ink,
+        p.ink_3,
+        t,
+    ),]
     .spacing(6)
     .align_y(Alignment::End);
+    if !t.glass {
+        stat_row = stat_row.push(Space::new().width(Length::Fill)).push(
+            text(rpm_badge)
+                .size(11.5)
+                .font(mono)
+                .color(theme::rgb(p.ink_2)),
+        );
+    }
 
     let curve_pts: Vec<(f32, f32)> = app
         .snapshot
@@ -1597,10 +1968,7 @@ fn render_hardware_tile<'a>(
     let s = &app.snapshot.sensors;
 
     let mut head = row![
-        text("Hardware & telemetry")
-            .size(14)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Hardware & telemetry".to_string(), 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -1610,49 +1978,83 @@ fn render_hardware_tile<'a>(
             row![
                 status_dot(if s.lhm_connected { p.ok } else { p.warm }, 6.5),
                 text(if s.lhm_connected {
-                    "LHM Live"
+                    "LHM live"
                 } else {
                     "Demo fallback"
                 })
-                .size(11.5)
+                .size(if t.glass { 12.0 } else { 11.5 })
                 .font(font)
-                .color(theme::rgb(if s.lhm_connected { p.ok } else { p.warm })),
+                .color(theme::rgb(if t.glass {
+                    p.ink_3
+                } else if s.lhm_connected {
+                    p.ok
+                } else {
+                    p.warm
+                })),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         );
     }
 
-    let inner = column![
-        head,
-        Space::new().height(Length::Fill),
+    let hid_count = app.snapshot.hid_devices.len();
+    let orgb_count = app.snapshot.openrgb.controller_count;
+    let zone_count = app
+        .snapshot
+        .config
+        .zones
+        .iter()
+        .filter(|z| z.enabled)
+        .count();
+
+    let stats: Element<'a, Message> = if t.glass {
+        // Three light readings over quiet labels: one ink, no competing colours.
+        let stat = |n: usize, label: &'static str| {
+            column![
+                text(n.to_string())
+                    .size(32)
+                    .font(theme::numeral_light(t.design))
+                    .color(theme::rgb(p.ink)),
+                text(label)
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(0)
+            .width(Length::Fill)
+        };
         row![
-            text(format!("{} USB HID", app.snapshot.hid_devices.len()))
+            stat(hid_count, "USB HID"),
+            stat(orgb_count as usize, "OpenRGB"),
+            stat(zone_count, "Zones"),
+        ]
+        .spacing(16)
+        .align_y(Alignment::End)
+        .into()
+    } else {
+        row![
+            text(format!("{hid_count} USB HID"))
                 .size(22)
                 .font(theme::ui_semibold(t.design)),
             Space::new().width(14),
-            text(format!(
-                "{} OpenRGB",
-                app.snapshot.openrgb.controller_count
-            ))
-            .size(22)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(t.data_secondary)),
+            text(format!("{orgb_count} OpenRGB"))
+                .size(22)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.data_secondary)),
             Space::new().width(14),
-            text(format!(
-                "{} zones",
-                app.snapshot
-                    .config
-                    .zones
-                    .iter()
-                    .filter(|z| z.enabled)
-                    .count()
-            ))
-            .size(22)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.brass_hi)),
+            text(format!("{zone_count} zones"))
+                .size(22)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.brass_hi)),
         ]
-        .align_y(Alignment::Center),
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let inner = column![
+        head,
+        Space::new().height(Length::Fill),
+        stats,
         Space::new().height(Length::Fill),
         row![
             text(truncate_str(
@@ -1703,30 +2105,34 @@ fn render_desk_display_tile<'a>(
     let fs = app.focus_timer_secs % 60;
 
     let mut head = row![
-        text("Desk display")
-            .size(14)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Desk display".to_string(), 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
 
     if !app.edit_tiles_mode {
-        head = head.push(
-            button(
-                row![
-                    text("Mini-Mode")
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
-                    icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.5),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
-            .padding([2, 4])
-            .style(theme::btn_frameless(t))
-            .on_press(Message::ToggleCompactMode),
-        );
+        let label = text("Mini mode").size(12).font(if t.glass {
+            ui_medium(t)
+        } else {
+            theme::ui_semibold(t.design)
+        });
+        let content = row![
+            label,
+            icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.5),
+        ]
+        .spacing(4)
+        .align_y(Alignment::Center);
+        head = head.push(if t.glass {
+            button(content)
+                .padding([3, 10])
+                .style(tile_action_btn(t, false))
+                .on_press(Message::ToggleCompactMode)
+        } else {
+            button(content)
+                .padding([2, 4])
+                .style(theme::btn_frameless(t))
+                .on_press(Message::ToggleCompactMode)
+        });
     }
 
     let inner = column![
@@ -1735,8 +2141,8 @@ fn render_desk_display_tile<'a>(
         row![
             column![
                 text(&app.clock_hhmm)
-                    .size(38)
-                    .font(theme::ui_font(t.design))
+                    .size(if t.glass { 44 } else { 38 })
+                    .font(theme::numeral_light(t.design))
                     .color(theme::rgb(p.ink)),
                 text(&app.clock_date)
                     .size(12)
@@ -1840,7 +2246,7 @@ fn render_lookbook_tile<'a>(
             )
             .padding([5, 9])
             .width(Length::Fill)
-            .style(theme::bento_profile_card_btn(t, false))
+            .style(glass_card_btn(t, false))
             .on_press(Message::ApplyHarmony(idx)),
         );
     }
@@ -1868,21 +2274,30 @@ fn render_lookbook_tile<'a>(
     }
 
     let mut head = row![
-        text("Lookbook")
-            .size(14)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(p.ink)),
+        tile_title("Lookbook".to_string(), 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
 
     if !app.edit_tiles_mode {
-        head = head.push(
+        head = head.push(if t.glass {
+            button(
+                row![
+                    text("Studio").size(12).font(ui_medium(t)),
+                    icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 11.5),
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            )
+            .padding([3, 10])
+            .style(tile_action_btn(t, false))
+            .on_press(Message::SelectTab(crate::Tab::Studio))
+        } else {
             button(text("Studio ↗").size(12).font(theme::ui_semibold(t.design)))
                 .padding([2, 4])
                 .style(theme::btn_frameless(t))
-                .on_press(Message::SelectTab(crate::Tab::Studio)),
-        );
+                .on_press(Message::SelectTab(crate::Tab::Studio))
+        });
     }
 
     let inner = column![
@@ -1892,7 +2307,7 @@ fn render_lookbook_tile<'a>(
         fx_row,
         Space::new().height(Length::Fill),
     ]
-    .spacing(7)
+    .spacing(if t.glass { 8 } else { 7 })
     .height(Length::Fill);
 
     wrap_tile(app, tile, inner.into(), t, font)
@@ -2392,10 +2807,20 @@ fn render_sensor_tile<'a>(
     };
     let spacious = tile_h >= 200.0;
 
-    let title_el = text(truncate_str(&d.title, if span >= 2 { 36 } else { 24 }))
-        .size(14.5)
-        .font(theme::ui_semibold(t.design))
-        .color(theme::rgb(p.ink));
+    let title_el = tile_title(
+        truncate_str(&d.title, if span >= 2 { 36 } else { 24 }),
+        14.5,
+        t,
+    );
+
+    // Glass: readings get Geist Light at a generous size with a small muted unit; badges
+    // become quiet lines so the gauge, bar or sparkline is the card's only accent.
+    let (gauge_num, gauge_unit) = match (t.glass, spacious) {
+        (true, true) => (52.0, 18.0),
+        (true, false) => (44.0, 16.0),
+        (false, true) => (54.0, 20.0),
+        (false, false) => (44.0, 17.0),
+    };
 
     let body: Element<'a, Message> = match effective_style {
         TileStyle::Gauge => {
@@ -2410,43 +2835,55 @@ fn render_sensor_tile<'a>(
             .width(Length::Fixed(gauge_sz))
             .height(Length::Fixed(gauge_sz));
 
-            let num_sz = if spacious { 54.0 } else { 44.0 };
-            let unit_sz = if spacious { 20.0 } else { 17.0 };
+            let (num_sz, unit_sz) = (gauge_num, gauge_unit);
 
             let mut left_col = column![
                 title_el,
                 bento_hero_number(&d.num, &d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
             ]
-            .spacing(3)
+            .spacing(if t.glass { 2 } else { 3 })
             .width(Length::FillPortion(6))
             .height(Length::Fill);
 
             if !d.trail_sub.is_empty() {
-                left_col = left_col.push(
-                    container(
-                        text(truncate_str(&d.trail_sub, 20))
-                            .size(10.5)
-                            .font(font)
-                            .color(theme::rgb(p.ink_2)),
-                    )
-                    .padding([3, 8])
-                    .style(theme::chip_style(t, None)),
-                );
+                if t.glass {
+                    left_col = left_col.push(glass_meta(truncate_str(&d.trail_sub, 22), t));
+                } else {
+                    left_col = left_col.push(
+                        container(
+                            text(truncate_str(&d.trail_sub, 20))
+                                .size(10.5)
+                                .font(font)
+                                .color(theme::rgb(p.ink_2)),
+                        )
+                        .padding([3, 8])
+                        .style(theme::chip_style(t, None)),
+                    );
+                }
             }
 
             left_col = left_col.push(Space::new().height(Length::Fill));
 
             if let Some(sec) = &d.right_meta {
-                left_col = left_col.push(
-                    container(
+                if t.glass {
+                    left_col = left_col.push(
                         text(sec.clone())
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(accent)),
-                    )
-                    .padding([3, 8])
-                    .style(theme::chip_style(t, Some(accent))),
-                );
+                            .size(12)
+                            .font(font)
+                            .color(theme::rgb(p.ink_2)),
+                    );
+                } else {
+                    left_col = left_col.push(
+                        container(
+                            text(sec.clone())
+                                .size(11)
+                                .font(mono)
+                                .color(theme::rgb(accent)),
+                        )
+                        .padding([3, 8])
+                        .style(theme::chip_style(t, Some(accent))),
+                    );
+                }
             } else if !d.lead_sub.is_empty() {
                 left_col = left_col.push(render_sensor_subtitle(&d.lead_sub, "", t, font));
             }
@@ -2464,8 +2901,12 @@ fn render_sensor_tile<'a>(
                 .into()
         }
         TileStyle::Bar => {
-            let num_sz = if spacious { 50.0 } else { 40.0 };
-            let unit_sz = if spacious { 19.0 } else { 16.0 };
+            let (num_sz, unit_sz) = match (t.glass, spacious) {
+                (true, true) => (52.0, 18.0),
+                (true, false) => (40.0, 15.0),
+                (false, true) => (50.0, 19.0),
+                (false, false) => (40.0, 16.0),
+            };
 
             let mut top_row = row![
                 column![
@@ -2480,16 +2921,25 @@ fn render_sensor_tile<'a>(
             if !app.edit_tiles_mode
                 && let Some(rm) = &d.right_meta
             {
-                top_row = top_row.push(
-                    container(
-                        text(rm.clone())
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(accent)),
-                    )
-                    .padding([3, 9])
-                    .style(theme::chip_style(t, Some(accent))),
-                );
+                if t.glass {
+                    // Sit the meta on the title's baseline band.
+                    top_row = top_row.push(
+                        container(glass_meta(rm.clone(), t))
+                            .height(Length::Fixed(GLASS_TITLE_BAND))
+                            .align_y(iced::alignment::Vertical::Center),
+                    );
+                } else {
+                    top_row = top_row.push(
+                        container(
+                            text(rm.clone())
+                                .size(11)
+                                .font(mono)
+                                .color(theme::rgb(accent)),
+                        )
+                        .padding([3, 9])
+                        .style(theme::chip_style(t, Some(accent))),
+                    );
+                }
             }
 
             let bar = iced::widget::canvas(BarMeterCanvas {
@@ -2511,19 +2961,24 @@ fn render_sensor_tile<'a>(
             let footer_right = d.trail_sub.clone();
             let footer_row = row![
                 text(truncate_str(&footer_left, 18))
-                    .size(11.5)
+                    .size(if t.glass { 12.0 } else { 11.5 })
                     .font(font)
                     .color(theme::rgb(p.ink_2)),
                 Space::new().width(Length::Fill),
                 text(truncate_str(&footer_right, 20))
-                    .size(11.5)
-                    .font(mono)
+                    .size(if t.glass { 12.0 } else { 11.5 })
+                    .font(if t.glass { font } else { mono })
                     .color(theme::rgb(p.ink_3)),
             ]
             .align_y(Alignment::Center);
 
+            // Short tiles keep the meter above the 18px it needs for its segmented look.
             column![top_row, bar, footer_row]
-                .spacing(6)
+                .spacing(match (t.glass, spacious) {
+                    (true, true) => 8,
+                    (true, false) => 5,
+                    _ => 6,
+                })
                 .height(Length::Fill)
                 .into()
         }
@@ -2549,7 +3004,11 @@ fn render_sensor_tile<'a>(
                         Element::from(
                             text(format!("{} {}", d.num, d.unit))
                                 .size(15)
-                                .font(theme::ui_semibold(t.design))
+                                .font(if t.glass {
+                                    ui_medium(t)
+                                } else {
+                                    theme::ui_semibold(t.design)
+                                })
                                 .color(theme::rgb(d.value_col)),
                         )
                     } else {
@@ -2565,8 +3024,12 @@ fn render_sensor_tile<'a>(
             .into()
         }
         TileStyle::Number | TileStyle::Auto => {
-            let num_sz = if spacious { 52.0 } else { 42.0 };
-            let unit_sz = if spacious { 20.0 } else { 17.0 };
+            let (num_sz, unit_sz) = match (t.glass, spacious) {
+                (true, true) => (56.0, 18.0),
+                (true, false) => (46.0, 16.0),
+                (false, true) => (52.0, 20.0),
+                (false, false) => (42.0, 17.0),
+            };
 
             let badge_txt = if !d.lead_sub.is_empty() {
                 Some(d.lead_sub.clone())
@@ -2581,23 +3044,27 @@ fn render_sensor_tile<'a>(
             if !app.edit_tiles_mode
                 && let Some(badge) = badge_txt
             {
-                head_row = head_row.push(
-                    container(
-                        text(truncate_str(&badge, 18))
-                            .size(10.5)
-                            .font(mono)
-                            .color(theme::rgb(accent)),
-                    )
-                    .padding([2, 8])
-                    .style(theme::chip_style(t, Some(accent))),
-                );
+                if t.glass {
+                    head_row = head_row.push(glass_meta(truncate_str(&badge, 22), t));
+                } else {
+                    head_row = head_row.push(
+                        container(
+                            text(truncate_str(&badge, 18))
+                                .size(10.5)
+                                .font(mono)
+                                .color(theme::rgb(accent)),
+                        )
+                        .padding([2, 8])
+                        .style(theme::chip_style(t, Some(accent))),
+                    );
+                }
             }
 
             let top_stack = column![
                 head_row,
                 bento_hero_number(&d.num, &d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
             ]
-            .spacing(3);
+            .spacing(if t.glass { 0 } else { 3 });
 
             if !d.samples.is_empty() {
                 let spark = iced::widget::canvas(SparklineCanvas {
@@ -2639,11 +3106,12 @@ pub fn view_overview<'a>(
     font: iced::Font,
 ) -> Element<'a, Message> {
     let p = t.p;
-    let grid_gap = 14.0_f32;
+    // Glass keeps the 8/16 rhythm: 16px gutters between panes and sections.
+    let grid_gap = if t.glass { 16.0_f32 } else { 14.0_f32 };
     let cols: usize = if app.window_size.width >= 960.0 { 4 } else { 2 };
     let row_h = compute_bento_row_height(app.window_size.height);
 
-    let mut page = column![].spacing(14);
+    let mut page = column![].spacing(if t.glass { 16 } else { 14 });
     if let Some(conflict_banner) = view_conflict_banner(app, t, font) {
         page = page.push(conflict_banner);
     }
@@ -2667,12 +3135,12 @@ pub fn view_overview<'a>(
                     text("This workspace has no tiles yet.")
                         .size(16)
                         .font(theme::ui_semibold(t.design)),
-                    text("Click \"✦ Customize\" and \"+ Add tile\" above to pin Lighting, Profiles, or live sensors.")
+                    text("Click Customize, then Add tile, to pin lighting, profiles or live sensors.")
                         .size(12.5)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
                     button(
-                        text("+ Open Tile Catalog")
+                        text("Open tile catalog")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                     )
@@ -2704,7 +3172,15 @@ pub fn view_overview<'a>(
             children.push(view_overview_tile(app, tile, eff_span, tile_h, t, font));
         }
 
-        let tile_radius = if p.square_corners { 0.0 } else { 16.0 };
+        // Hover and resize frames trace the tile's own corner: borderless tiles use the panel
+        // radius, the editing frame and the other designs keep 16.
+        let tile_radius = if p.square_corners {
+            0.0
+        } else if t.borderless && !app.edit_tiles_mode {
+            theme::panel_radius_for(t)
+        } else {
+            16.0
+        };
         let accent_col = theme::rgb(if p.is_light { p.brass } else { p.brass_hi });
 
         let bento = BentoGrid::new(
@@ -2719,7 +3195,8 @@ pub fn view_overview<'a>(
             tile_radius,
             Message::ReorderOverviewTile,
             Message::ResizeOverviewTile,
-        );
+        )
+        .glass(t.glass);
         page = page.push(bento);
     }
 
@@ -2746,20 +3223,55 @@ pub fn view_theater_rig<'a>(
     };
 
     let hud_pill = |label: &'static str, val: String, col: u32| {
-        container(
-            row![
-                status_dot(col, 7.0),
-                text(label).size(11).font(font).color(theme::rgb(p.ink_3)),
-                text(val)
-                    .size(16)
-                    .font(mono)
-                    .color(theme::rgb(col)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
+        if t.glass {
+            // Glass HUD: muted label over a light reading; colour only when a part runs hot.
+            container(
+                row![
+                    text(label)
+                        .size(12)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                    text(val)
+                        .size(20)
+                        .font(theme::numeral_light(t.design))
+                        .color(theme::rgb(col)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 16])
+            .style(theme::ambient_pill_style(t))
+        } else {
+            container(
+                row![
+                    status_dot(col, 7.0),
+                    text(label).size(11).font(font).color(theme::rgb(p.ink_3)),
+                    text(val)
+                        .size(16)
+                        .font(mono)
+                        .color(theme::rgb(col)),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14])
+            .style(theme::ambient_pill_style(t))
+        }
+    };
+    let (cpu_hud, gpu_hud, power_hud, fans_hud) = if t.glass {
+        (
+            thermal_temp_color(s.cpu_temp, t, p.ink),
+            thermal_temp_color(s.gpu_temp, t, p.ink),
+            p.ink,
+            p.ink,
         )
-        .padding([7, 14])
-        .style(theme::ambient_pill_style(t))
+    } else {
+        (
+            thermal_temp_color(s.cpu_temp, t, t.data_primary),
+            thermal_temp_color(s.gpu_temp, t, t.data_secondary),
+            p.brass_hi,
+            p.ok,
+        )
     };
 
     let power_str = s
@@ -2781,53 +3293,87 @@ pub fn view_theater_rig<'a>(
     theater_brand = theater_brand.push(
         column![
             text("Theater")
-                .size(10)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.brass_hi)),
+                .size(if t.glass { 12 } else { 10 })
+                .font(if t.glass {
+                    ui_medium(t)
+                } else {
+                    theme::ui_semibold(t.design)
+                })
+                .color(theme::rgb(if t.glass { p.ink_3 } else { p.brass_hi })),
             text(active_effect_title)
-                .size(18)
+                .size(if t.glass { 22 } else { 18 })
                 .font(theme::display_semibold(t.design))
                 .color(theme::rgb(p.ink)),
         ]
-        .spacing(1),
+        .spacing(if t.glass { 0 } else { 1 }),
     );
+
+    let (fullscreen_btn, exit_btn) = if t.glass {
+        (
+            button(
+                row![
+                    icon_canvas(UiIcon::Expand, theme::rgb(p.ink_2), 12.0),
+                    text(if app.is_fullscreen {
+                        "Exit F11"
+                    } else {
+                        "Fullscreen"
+                    })
+                    .size(12)
+                    .font(font),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 14])
+            .style(theme::btn_secondary(t, app.is_fullscreen))
+            .on_press(Message::ToggleFullscreen),
+            button(
+                row![
+                    icon_canvas(UiIcon::Close, theme::rgb(t.primary_ink), 11.0),
+                    text("Exit theater").size(12).font(ui_medium(t)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 16])
+            .style(theme::btn_primary(t))
+            .on_press(Message::ToggleTheaterRig),
+        )
+    } else {
+        (
+            button(
+                text(if app.is_fullscreen {
+                    "Exit F11"
+                } else {
+                    "⛶ Fullscreen"
+                })
+                .size(11.5)
+                .font(font),
+            )
+            .padding([6, 12])
+            .style(theme::btn_secondary(t, app.is_fullscreen))
+            .on_press(Message::ToggleFullscreen),
+            button(
+                text("✕ Exit theater")
+                    .size(11.5)
+                    .font(theme::ui_semibold(t.design)),
+            )
+            .padding([6, 14])
+            .style(theme::btn_primary(t))
+            .on_press(Message::ToggleTheaterRig),
+        )
+    };
 
     let top_hud = row![
         theater_brand,
         Space::new().width(Length::Fill),
-        hud_pill(
-            "CPU",
-            sensors::format_temp(s.cpu_temp, unit),
-            thermal_temp_color(s.cpu_temp, t, t.data_primary),
-        ),
-        hud_pill(
-            "GPU",
-            sensors::format_temp(s.gpu_temp, unit),
-            thermal_temp_color(s.gpu_temp, t, t.data_secondary),
-        ),
-        hud_pill("Power", power_str, p.brass_hi),
-        hud_pill("FANS", format!("{}%", app.snapshot.fan_duty), p.ok),
+        hud_pill("CPU", sensors::format_temp(s.cpu_temp, unit), cpu_hud),
+        hud_pill("GPU", sensors::format_temp(s.gpu_temp, unit), gpu_hud),
+        hud_pill("Power", power_str, power_hud),
+        hud_pill("Fans", format!("{}%", app.snapshot.fan_duty), fans_hud),
         Space::new().width(Length::Fill),
-        button(
-            text(if app.is_fullscreen {
-                "Exit F11"
-            } else {
-                "⛶ Fullscreen"
-            })
-            .size(11.5)
-            .font(font),
-        )
-        .padding([6, 12])
-        .style(theme::btn_secondary(t, app.is_fullscreen))
-        .on_press(Message::ToggleFullscreen),
-        button(
-            text("✕ Exit Theater")
-                .size(11.5)
-                .font(theme::ui_semibold(t.design)),
-        )
-        .padding([6, 14])
-        .style(theme::btn_primary(t))
-        .on_press(Message::ToggleTheaterRig),
+        fullscreen_btn,
+        exit_btn,
     ]
     .spacing(10)
     .align_y(Alignment::Center);
@@ -2965,25 +3511,40 @@ pub fn view_compact_companion<'a>(
 
     let cpu_str = sensors::format_temp(s.cpu_temp, unit);
     let gpu_str = sensors::format_temp(s.gpu_temp, unit);
-    let cpu_col = thermal_temp_color(s.cpu_temp, t, t.data_primary);
-    let gpu_col = thermal_temp_color(s.gpu_temp, t, t.data_secondary);
+    // Glass keeps the readings in ink and only colours a part that runs hot.
+    let cpu_col = thermal_temp_color(
+        s.cpu_temp,
+        t,
+        if t.glass { p.ink } else { t.data_primary },
+    );
+    let gpu_col = thermal_temp_color(
+        s.gpu_temp,
+        t,
+        if t.glass { p.ink } else { t.data_secondary },
+    );
+    let (lbl_sz, val_sz) = if t.glass { (10.5, 11.5) } else { (9.5, 11.0) };
 
     let temp_pill = container(
         row![
-            text("CPU").size(9.5).font(font).color(theme::rgb(p.ink_3)),
-            text(cpu_str).size(11).font(mono).color(theme::rgb(cpu_col)),
+            text("CPU").size(lbl_sz).font(font).color(theme::rgb(p.ink_3)),
+            text(cpu_str).size(val_sz).font(mono).color(theme::rgb(cpu_col)),
             Space::new().width(5),
-            text("GPU").size(9.5).font(font).color(theme::rgb(p.ink_3)),
-            text(gpu_str).size(11).font(mono).color(theme::rgb(gpu_col)),
+            text("GPU").size(lbl_sz).font(font).color(theme::rgb(p.ink_3)),
+            text(gpu_str).size(val_sz).font(mono).color(theme::rgb(gpu_col)),
         ]
         .spacing(4)
         .align_y(Alignment::Center),
     )
-    .padding([4, 8])
+    .padding(if t.glass { [5, 10] } else { [4, 8] })
     .style(theme::ambient_pill_style(t));
 
+    let expand_glyph: Element<'a, Message> = if t.glass {
+        icon_canvas(UiIcon::Expand, theme::rgb(p.ink_2), 12.0)
+    } else {
+        text("⤢").size(13).font(font).into()
+    };
     let expand_btn = button(
-        container(text("⤢").size(13).font(font))
+        container(expand_glyph)
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -2993,8 +3554,17 @@ pub fn view_compact_companion<'a>(
     .style(theme::pill_action_btn(t, false))
     .on_press(Message::ToggleCompactMode);
 
+    let power_glyph: Element<'a, Message> = if t.glass {
+        icon_canvas(
+            UiIcon::Power,
+            theme::rgb(if power_on { t.primary_ink } else { p.ink_2 }),
+            13.0,
+        )
+    } else {
+        text(if power_on { "⏻" } else { "○" }).size(13).font(font).into()
+    };
     let power_btn = button(
-        container(text(if power_on { "⏻" } else { "○" }).size(13).font(font))
+        container(power_glyph)
             .center_x(Length::Fill)
             .center_y(Length::Fill),
     )
@@ -3088,7 +3658,11 @@ pub fn view_compact_companion<'a>(
         container(header_fg)
             .width(Length::Fill)
             .height(Length::Fixed(50.0))
-            .style(theme::appbar_style(t))
+            .style(glass_or(
+                t,
+                glass_plate(theme::glass_shade(0.30), 0.0, 0.0),
+                theme::appbar_style(t),
+            ))
             .into()
     };
 
@@ -3150,8 +3724,12 @@ pub fn view_compact_companion<'a>(
                 }),
             row![
                 text(truncate_str(&active_effect_title, 16))
-                    .size(12.5)
-                    .font(theme::display_semibold(t.design))
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        ui_medium(t)
+                    } else {
+                        theme::display_semibold(t.design)
+                    })
                     .color(theme::rgb(p.ink)),
                 Space::new().width(8),
                 slider(
@@ -3187,13 +3765,23 @@ pub fn view_compact_companion<'a>(
                 column![
                     color_dot(dot_col, 7.5),
                     text(short_name)
-                        .size(10)
+                        .size(if t.glass { 10.5 } else { 10.0 })
                         .font(if active {
-                            theme::ui_semibold(t.design)
+                            if t.glass {
+                                ui_medium(t)
+                            } else {
+                                theme::ui_semibold(t.design)
+                            }
                         } else {
                             font
                         })
-                        .color(theme::rgb(if active { p.brass_hi } else { p.ink_2 })),
+                        .color(theme::rgb(if t.glass {
+                            if active { p.ink } else { p.ink_2 }
+                        } else if active {
+                            p.brass_hi
+                        } else {
+                            p.ink_2
+                        })),
                 ]
                 .spacing(4)
                 .align_x(Alignment::Center)
@@ -3229,7 +3817,7 @@ pub fn view_compact_companion<'a>(
             text(format!("{}%", app.snapshot.fan_duty))
                 .size(11.5)
                 .font(mono)
-                .color(theme::rgb(t.data_primary))
+                .color(theme::rgb(if t.glass { p.ink_2 } else { t.data_primary }))
                 .width(Length::Fixed(32.0)),
             container(curve_seg)
                 .padding(2)
@@ -3271,7 +3859,7 @@ pub fn view_compact_companion<'a>(
             text(format!("Power {power_str}"))
                 .size(10.5)
                 .font(mono)
-                .color(theme::rgb(p.brass_hi)),
+                .color(theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi })),
             text("·").size(10.5).font(font).color(theme::rgb(p.ink_3)),
             text(format!("{active_zones} zones · {total_leds} LEDs"))
                 .size(10.5)
@@ -3283,7 +3871,7 @@ pub fn view_compact_companion<'a>(
                     text("⌘")
                         .size(10.5)
                         .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.brass_hi)),
+                        .color(theme::rgb(if t.glass { p.ink_3 } else { p.brass_hi })),
                     text("Ctrl+K").size(10).font(mono),
                 ]
                 .spacing(4)
@@ -3296,13 +3884,17 @@ pub fn view_compact_companion<'a>(
         .spacing(6)
         .align_y(Alignment::Center),
     )
-    .padding([5, 10])
+    .padding(if t.glass { [6, 12] } else { [5, 10] })
     .width(Length::Fill)
-    .style(theme::activity_strip_style(t));
+    .style(glass_or(
+        t,
+        glass_plate(theme::glass_fill(0.045), 0.08, 12.0),
+        theme::activity_strip_style(t),
+    ));
 
     let body = container(
         column![rig_card, profile_chips, bottom_bar, compact_footer]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .width(Length::Fill),
     )
     .padding([8, 10])
@@ -3322,7 +3914,10 @@ fn studio_hairline<'a>(t: DesignTokens) -> Element<'a, Message> {
         .width(Length::Fill)
         .style(move |_| iced::widget::container::Style {
             background: Some(iced::Background::Color(
-                if t.design == airglow_core::config::DesignId::Contrast {
+                if t.glass {
+                    // A light seam in the glass instead of an opaque grey rule.
+                    theme::glass_fill(0.08)
+                } else if t.design == airglow_core::config::DesignId::Contrast {
                     theme::rgb(t.p.line)
                 } else {
                     theme::surface_hairline(
@@ -3350,16 +3945,31 @@ fn studio_pill_slider<'a>(
     on_change: impl Fn(u16) -> Message + 'a,
 ) -> Element<'a, Message> {
     let p = t.p;
+    // Glass: plain label and an aligned figure; the slider fill is the only accent.
+    let value_el: Element<'a, Message> = if t.glass {
+        text(value_label)
+            .size(12)
+            .font(theme::mono_font())
+            .color(theme::rgb(p.ink_2))
+            .into()
+    } else {
+        container(text(value_label).size(11).font(theme::mono_font()))
+            .padding([2, 9])
+            .style(theme::chip_style(t, Some(accent.unwrap_or(p.brass))))
+            .into()
+    };
     column![
         row![
             text(label)
-                .size(12)
-                .font(theme::ui_semibold(t.design))
+                .size(if t.glass { 12.5 } else { 12.0 })
+                .font(if t.glass {
+                    theme::ui_font(t.design)
+                } else {
+                    theme::ui_semibold(t.design)
+                })
                 .color(theme::rgb(p.ink_2)),
             Space::new().width(Length::Fill),
-            container(text(value_label).size(11).font(theme::mono_font()))
-                .padding([2, 9])
-                .style(theme::chip_style(t, Some(accent.unwrap_or(p.brass)))),
+            value_el,
         ]
         .align_y(Alignment::Center),
         slider(min as f32..=max as f32, value as f32, move |v| {
@@ -3367,9 +3977,25 @@ fn studio_pill_slider<'a>(
         })
         .style(theme::slider_style(t)),
     ]
-    .spacing(5)
+    .spacing(if t.glass { 8 } else { 5 })
     .width(Length::Fill)
     .into()
+}
+
+/// Studio section heading: Geist Medium, sentence case. Glass reads one size up so the
+/// inspector has a clear rhythm; other designs keep their small caption labels.
+fn studio_caption<'a>(label: &'a str, t: DesignTokens) -> iced::widget::Text<'a> {
+    if t.glass {
+        text(label)
+            .size(12.5)
+            .font(ui_medium(t))
+            .color(theme::rgb(t.p.ink_2))
+    } else {
+        text(label)
+            .size(10)
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink_3))
+    }
 }
 
 /// Full-height widescreen Studio Layer Mode workbench (`Length::Fill` width & height,
@@ -3385,6 +4011,30 @@ pub fn view_studio<'a>(
     let stack_cfg = &app.snapshot.config.scene.studio_stack;
     let is_live = app.snapshot.config.scene.effect == EffectId::Studio;
     let accent_ink = if p.is_light { p.brass } else { p.brass_hi };
+    // Glass: chrome icons stay neutral; the accent is kept for the live action and sliders.
+    let chrome_icon = if t.glass { p.ink_2 } else { accent_ink };
+    // Glass panels share one neutral frost instead of three different tints.
+    let panel_tint = |legacy: u32| if t.glass { None } else { Some(legacy) };
+    let medium_or_semibold = if t.glass {
+        ui_medium(t)
+    } else {
+        theme::ui_semibold(t.design)
+    };
+
+    // Width breakpoints for the three columns (the side rails are 4/14 of the content each).
+    let win_w = app.window_size.width;
+    // The roomier glass header only where the bar has the width for it.
+    let roomy_bar = t.glass && win_w >= 1300.0;
+    // Add-layer chips per row, so "+ Breathing" never breaks across two lines.
+    let chip_cols: usize = if win_w >= 1580.0 {
+        4
+    } else if win_w >= 1280.0 {
+        3
+    } else {
+        2
+    };
+    // Below this the inspector is too narrow for the wheel and swatches side by side.
+    let stack_colour_picker = win_w < 1560.0;
 
     let can_undo = !app.studio_undo.is_empty();
     let can_redo = !app.studio_redo.is_empty();
@@ -3446,23 +4096,21 @@ pub fn view_studio<'a>(
         container(
             row![
                 row![
-                    icon_canvas(UiIcon::Studio, theme::rgb(accent_ink), 17.5),
+                    icon_canvas(UiIcon::Studio, theme::rgb(chrome_icon), 17.5),
                     text(scene_title)
-                        .size(18)
+                        .size(if roomy_bar { 20 } else { 18 })
                         .font(theme::display_semibold(t.design))
                         .color(theme::rgb(p.ink)),
                 ]
-                .spacing(9)
+                .spacing(if roomy_bar { 10 } else { 9 })
                 .align_y(Alignment::Center),
-                Space::new().width(6),
+                Space::new().width(if roomy_bar { 8 } else { 6 }),
                 undo_btn,
                 redo_btn,
                 button(
                     row![
-                        icon_canvas(UiIcon::Sparkle, theme::rgb(accent_ink), 13.0),
-                        text("Surprise me")
-                            .size(12)
-                            .font(theme::ui_semibold(t.design)),
+                        icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0),
+                        text("Surprise me").size(12).font(medium_or_semibold),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -3491,7 +4139,7 @@ pub fn view_studio<'a>(
                         "Pause"
                     })
                     .size(12)
-                    .font(theme::ui_semibold(t.design)),
+                    .font(medium_or_semibold),
                 )
                 .padding([6, 13])
                 .style(theme::btn_ghost(t, app.snapshot.studio_paused))
@@ -3516,7 +4164,7 @@ pub fn view_studio<'a>(
                             "Use on my lights"
                         })
                         .size(12)
-                        .font(theme::ui_semibold(t.design)),
+                        .font(medium_or_semibold),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -3528,9 +4176,9 @@ pub fn view_studio<'a>(
             .spacing(8)
             .align_y(Alignment::Center),
         )
-        .padding([10, 16])
+        .padding(if t.glass { [12, 16] } else { [10, 16] })
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        .style(theme::rich_instrument_card_style(t, panel_tint(p.brass), false)),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -3586,7 +4234,7 @@ pub fn view_studio<'a>(
         .or_else(|| stack_cfg.layers.first().map(|l| l.id));
 
     let left_body: Element<'_, Message> = if left_tab == 0 {
-        let mut layer_cards = column![].spacing(7);
+        let mut layer_cards = column![].spacing(if t.glass { 8 } else { 7 });
         let layer_count = stack_cfg.layers.len();
 
         for (idx, layer) in stack_cfg.layers.iter().enumerate() {
@@ -3611,18 +4259,18 @@ pub fn view_studio<'a>(
                         color_dot(layer.color, 10.5),
                         column![
                             text(layer.kind.label())
-                                .size(12.5)
-                                .font(theme::ui_semibold(t.design))
+                                .size(if t.glass { 13.0 } else { 12.5 })
+                                .font(medium_or_semibold)
                                 .color(theme::rgb(if layer.enabled { p.ink } else { p.ink_3 })),
                             text(meta)
-                                .size(10.5)
-                                .font(theme::mono_font())
+                                .size(if t.glass { 11.5 } else { 10.5 })
+                                .font(if t.glass { font } else { theme::mono_font() })
                                 .color(theme::rgb(p.ink_3)),
                         ]
                         .spacing(2),
                         Space::new().width(Length::Fill),
                     ]
-                    .spacing(9)
+                    .spacing(if t.glass { 10 } else { 9 })
                     .align_y(Alignment::Center),
                 )
                 .padding(0)
@@ -3631,11 +4279,11 @@ pub fn view_studio<'a>(
                 .on_press(Message::SelectLayer(layer.id)),
                 button(
                     text(if layer.enabled { "On" } else { "Off" })
-                        .size(10.5)
-                        .font(theme::ui_semibold(t.design)),
+                        .size(if t.glass { 11.5 } else { 10.5 })
+                        .font(medium_or_semibold),
                 )
                 .padding([4, 10])
-                .style(theme::btn_ghost(t, layer.enabled))
+                .style(quiet_toggle_btn(t, layer.enabled))
                 .on_press(Message::UpdateSelectedLayer(toggled)),
             ]
             .spacing(8)
@@ -3669,12 +4317,14 @@ pub fn view_studio<'a>(
                     .style(theme::btn_ghost(t, false))
                     .on_press(Message::RemoveLayer(layer.id));
 
+                // The hint takes the leftover width (and wraps when narrow) so the move and
+                // delete buttons always stay visible.
                 let action_strip = row![
                     text("Top draws over bottom")
-                        .size(10)
+                        .size(if t.glass { 11.5 } else { 10.0 })
                         .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                    Space::new().width(Length::Fill),
+                        .color(theme::rgb(p.ink_3))
+                        .width(Length::Fill),
                     up_btn,
                     down_btn,
                     del_btn,
@@ -3683,7 +4333,7 @@ pub fn view_studio<'a>(
                 .align_y(Alignment::Center);
 
                 column![main_row, studio_hairline(t), action_strip]
-                    .spacing(7)
+                    .spacing(if t.glass { 8 } else { 7 })
                     .into()
             } else {
                 main_row.into()
@@ -3691,9 +4341,9 @@ pub fn view_studio<'a>(
 
             layer_cards = layer_cards.push(
                 container(card_inner)
-                    .padding([8, 11])
+                    .padding(if t.glass { [10, 12] } else { [8, 11] })
                     .width(Length::Fill)
-                    .style(theme::profile_card_frame(t, selected)),
+                    .style(glass_row_frame(t, selected)),
             );
         }
 
@@ -3715,8 +4365,12 @@ pub fn view_studio<'a>(
             for &kind in kinds {
                 r = r.push(
                     button(
-                        container(text(format!("+ {}", kind.label())).size(10.5).font(font))
-                            .center_x(Length::Fill),
+                        container(
+                            text(format!("+ {}", kind.label()))
+                                .size(if t.glass { 11.5 } else { 10.5 })
+                                .font(font),
+                        )
+                        .center_x(Length::Fill),
                     )
                     .padding([5, 6])
                     .width(Length::Fill)
@@ -3730,26 +4384,34 @@ pub fn view_studio<'a>(
             r
         };
 
-        let add_visual_1 = add_chip_row(
+        let chip_row_gap = if t.glass { 4 } else { 5 };
+        let add_chip_grid = |kinds: &[LayerKind], cols: usize| {
+            let mut grid = column![].spacing(chip_row_gap);
+            for chunk in kinds.chunks(cols) {
+                grid = grid.push(add_chip_row(chunk, cols - chunk.len()));
+            }
+            grid
+        };
+
+        let add_visual = add_chip_grid(
             &[
                 LayerKind::Gradient,
                 LayerKind::Plasma,
                 LayerKind::Sparkles,
                 LayerKind::Comet,
-            ],
-            0,
-        );
-        let add_visual_2 = add_chip_row(
-            &[
                 LayerKind::Chase,
                 LayerKind::Scanner,
                 LayerKind::Wave,
                 LayerKind::Rainbow,
+                LayerKind::Solid,
+                LayerKind::Breathing,
             ],
-            0,
+            chip_cols,
         );
-        let add_visual_3 = add_chip_row(&[LayerKind::Solid, LayerKind::Breathing], 2);
-        let add_music = add_chip_row(&[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass], 0);
+        let add_music = add_chip_grid(
+            &[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass],
+            chip_cols.min(3),
+        );
 
         column![
             theme::styled_scrollable(
@@ -3766,21 +4428,20 @@ pub fn view_studio<'a>(
             .height(Length::Fill),
             studio_hairline(t),
             column![
-                text("Visual")
-                    .size(10)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_3)),
-                add_visual_1,
-                add_visual_2,
-                add_visual_3,
-                Space::new().height(2),
-                text("Music")
-                    .size(10)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(if p.is_light { p.brass } else { t.pink_rose })),
+                studio_caption("Visual", t),
+                add_visual,
+                Space::new().height(if t.glass { 6 } else { 2 }),
+                if t.glass {
+                    studio_caption("Music", t)
+                } else {
+                    text("Music")
+                        .size(10)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(if p.is_light { p.brass } else { t.pink_rose }))
+                },
                 add_music,
             ]
-            .spacing(5),
+            .spacing(chip_row_gap),
         ]
         .spacing(10)
         .height(Length::Fill)
@@ -3813,9 +4474,9 @@ pub fn view_studio<'a>(
                                     .spacing(3)
                                     .align_y(Alignment::Center),
                                 text(&saved.name)
-                                    .size(12.5)
+                                    .size(if t.glass { 13.0 } else { 12.5 })
                                     .font(if active {
-                                        theme::ui_semibold(t.design)
+                                        medium_or_semibold
                                     } else {
                                         font
                                     })
@@ -3823,11 +4484,16 @@ pub fn view_studio<'a>(
                                 Space::new().width(Length::Fill),
                                 container(
                                     text(format!("{}L", saved.stack.layers.len()))
-                                        .size(10)
-                                        .font(theme::mono_font()),
+                                        .size(if t.glass { 11.0 } else { 10.0 })
+                                        .font(theme::mono_font())
+                                        .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
                                 )
                                 .padding([2, 7])
-                                .style(theme::chip_style(t, None)),
+                                .style(glass_or(
+                                    t,
+                                    glass_plate(iced::Color::TRANSPARENT, 0.0, 6.0),
+                                    theme::chip_style(t, None),
+                                )),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
@@ -3836,7 +4502,7 @@ pub fn view_studio<'a>(
                         .width(Length::Fill)
                         .style(theme::btn_frameless(t))
                         .on_press(Message::LoadStudioEffect(saved.id.clone())),
-                        button(text("Dup").size(10.5).font(font))
+                        button(text("Dup").size(if t.glass { 11.5 } else { 10.5 }).font(font))
                             .padding([4, 9])
                             .style(theme::btn_ghost(t, false))
                             .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
@@ -3848,9 +4514,9 @@ pub fn view_studio<'a>(
                     .spacing(6)
                     .align_y(Alignment::Center),
                 )
-                .padding([8, 11])
+                .padding(if t.glass { [10, 12] } else { [8, 11] })
                 .width(Length::Fill)
-                .style(theme::profile_card_frame(t, active)),
+                .style(glass_row_frame(t, active)),
             );
         }
 
@@ -3858,7 +4524,7 @@ pub fn view_studio<'a>(
             column![
                 text("Save this look")
                     .size(13.5)
-                    .font(theme::ui_semibold(t.design))
+                    .font(medium_or_semibold)
                     .color(theme::rgb(t.p.ink)),
                 row![
                     text_input("Effect name", &app.studio_save_name)
@@ -3908,12 +4574,12 @@ pub fn view_studio<'a>(
                 .spacing(12)
                 .height(Length::Fill),
         )
-        .padding(t.pad(14))
+        .padding(t.pad(if t.glass { 16 } else { 14 }))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::rich_instrument_card_style(
             t,
-            Some(t.data_secondary),
+            panel_tint(t.data_secondary),
             false,
         )),
         t,
@@ -3985,9 +4651,9 @@ pub fn view_studio<'a>(
     .width(Length::Fill)
     .height(Length::Fixed(44.0));
 
-    let mut palette_strip = column![].spacing(5);
+    let mut palette_strip = column![].spacing(if t.glass { 6 } else { 5 });
     for (row_idx, chunk) in HARMONIES.chunks(5).enumerate() {
-        let mut r = row![].spacing(5);
+        let mut r = row![].spacing(if t.glass { 6 } else { 5 });
         for (col_idx, h) in chunk.iter().enumerate() {
             let idx = row_idx * 5 + col_idx;
             r = r.push(
@@ -4002,14 +4668,14 @@ pub fn view_studio<'a>(
                         .align_y(Alignment::Center),
                         text(h.name)
                             .size(10.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
+                            .font(medium_or_semibold)
+                            .color(theme::rgb(if t.glass { p.ink_2 } else { p.ink })),
                     ]
-                    .spacing(4)
+                    .spacing(if t.glass { 5 } else { 4 })
                     .align_x(Alignment::Center)
                     .width(Length::Fill),
                 )
-                .padding([5, 6])
+                .padding(if t.glass { [7, 4] } else { [5, 6] })
                 .width(Length::Fill)
                 .style(theme::card_button(t, false))
                 .on_press(Message::ApplyHarmony(idx)),
@@ -4024,6 +4690,36 @@ pub fn view_studio<'a>(
         t.data_primary
     };
 
+    let status_label = if is_live {
+        "Live on rig"
+    } else if app.snapshot.studio_test_beat {
+        "Test beat active"
+    } else {
+        "Real-rig preview"
+    };
+    // Glass: a status light and a quiet label instead of a tinted badge.
+    let status_el: Element<'_, Message> = if t.glass {
+        row![
+            status_dot(status_accent, 6.0),
+            text(status_label)
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_2)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        container(
+            text(status_label)
+                .size(11)
+                .font(theme::ui_semibold(t.design)),
+        )
+        .padding([3, 10])
+        .style(theme::chip_style(t, Some(status_accent)))
+        .into()
+    };
+
     let center_panel = theme::shadow_wrap(
         container(
             column![
@@ -4036,19 +4732,7 @@ pub fn view_studio<'a>(
                     .font(theme::mono_font())
                     .color(theme::rgb(p.ink_3)),
                     Space::new().width(Length::Fill),
-                    container(
-                        text(if is_live {
-                            "Live on rig"
-                        } else if app.snapshot.studio_test_beat {
-                            "Test beat active"
-                        } else {
-                            "Real-rig preview"
-                        })
-                        .size(11)
-                        .font(theme::ui_semibold(t.design)),
-                    )
-                    .padding([3, 10])
-                    .style(theme::chip_style(t, Some(status_accent))),
+                    status_el,
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -4073,16 +4757,16 @@ pub fn view_studio<'a>(
                 column![
                     text("Colour palettes")
                         .size(13.5)
-                        .font(theme::ui_semibold(t.design))
+                        .font(medium_or_semibold)
                         .color(theme::rgb(t.p.ink)),
                     palette_strip,
                 ]
-                .spacing(5),
+                .spacing(if t.glass { 8 } else { 5 }),
             ]
-            .spacing(9)
+            .spacing(if t.glass { 12 } else { 9 })
             .height(Length::Fill),
         )
-        .padding(t.pad(15))
+        .padding(t.pad(if t.glass { 16 } else { 15 }))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::hero_panel_style(t)),
@@ -4108,7 +4792,7 @@ pub fn view_studio<'a>(
             next.blend = b;
             blend_row = blend_row.push(
                 button(container(text(b.label()).size(11).font(font)).center_x(Length::Fill))
-                    .padding([5, 6])
+                    .padding(if stack_colour_picker { [5, 2] } else { [5, 6] })
                     .width(Length::Fill)
                     .style(theme::segmented_pill_style(t, layer.blend == b))
                     .on_press(Message::UpdateSelectedLayer(next)),
@@ -4147,18 +4831,24 @@ pub fn view_studio<'a>(
             );
         }
 
-        let mut swatches_secondary = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().take(9) {
-            let mut next = layer.clone();
-            next.secondary = *col;
-            swatches_secondary = swatches_secondary.push(
-                button(Space::new().width(17).height(17))
-                    .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
-                    .style(theme::swatch_btn(*col, layer.secondary == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
-            );
+        // Nine secondary swatches in one row, or five and four when the inspector is narrow.
+        let secondary_per_row = if stack_colour_picker { 5 } else { 9 };
+        let mut swatches_secondary = column![].spacing(6);
+        for chunk in CURATED_SWATCHES[..9].chunks(secondary_per_row) {
+            let mut r = row![].spacing(6);
+            for col in chunk {
+                let mut next = layer.clone();
+                next.secondary = *col;
+                r = r.push(
+                    button(Space::new().width(17).height(17))
+                        .padding(0)
+                        .width(Length::Fixed(21.0))
+                        .height(Length::Fixed(21.0))
+                        .style(theme::swatch_btn(*col, layer.secondary == *col, t))
+                        .on_press(Message::UpdateSelectedLayer(next)),
+                );
+            }
+            swatches_secondary = swatches_secondary.push(r);
         }
 
         let mut rev_next = layer.clone();
@@ -4168,7 +4858,7 @@ pub fn view_studio<'a>(
             row![
                 color_dot(layer.color, 11.5),
                 text(layer.kind.label())
-                    .size(17)
+                    .size(if t.glass { 20 } else { 17 })
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
                 Space::new().width(Length::Fill),
@@ -4178,74 +4868,86 @@ pub fn view_studio<'a>(
                     Message::UpdateSelectedLayer(toggled_layer),
                 ),
             ]
-            .spacing(9)
+            .spacing(if t.glass { 10 } else { 9 })
             .align_y(Alignment::Center),
             column![
-                text("Blend mode")
-                    .size(10)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_3)),
+                studio_caption("Blend mode", t),
                 container(blend_row)
                     .padding(3)
                     .width(Length::Fill)
                     .style(theme::segmented_track_style(t)),
             ]
-            .spacing(6),
+            .spacing(if t.glass { 8 } else { 6 }),
         ]
-        .spacing(10);
+        .spacing(if t.glass { 16 } else { 10 });
 
-        let section_colour = column![
-            text("Primary colour")
-                .size(10)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
+        let hex_row = row![
+            color_dot(layer.color, 13.0),
+            text_input("#F48FB1", &app.studio_hex_draft)
+                .size(12)
+                .font(theme::mono_font())
+                .style(theme::text_input_style(t))
+                .on_input(Message::StudioHexDraftChanged)
+                .width(Length::Fill),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+        // Side by side when the inspector is wide enough; otherwise the wheel sits above the
+        // hex field and swatches so nothing gets squeezed.
+        let colour_picker: Element<'_, Message> = if stack_colour_picker {
+            column![
+                container(studio_wheel).center_x(Length::Fill),
+                hex_row,
+                swatches_primary_a,
+                swatches_primary_b,
+            ]
+            .spacing(10)
+            .width(Length::Fill)
+            .into()
+        } else {
             row![
                 studio_wheel,
-                column![
-                    row![
-                        color_dot(layer.color, 13.0),
-                        text_input("#F48FB1", &app.studio_hex_draft)
-                            .size(12)
-                            .font(theme::mono_font())
-                            .style(theme::text_input_style(t))
-                            .on_input(Message::StudioHexDraftChanged)
-                            .width(Length::Fill),
-                    ]
-                    .spacing(7)
-                    .align_y(Alignment::Center),
-                    swatches_primary_a,
-                    swatches_primary_b,
-                ]
-                .spacing(8)
-                .width(Length::Fill),
+                column![hex_row, swatches_primary_a, swatches_primary_b]
+                    .spacing(8)
+                    .width(Length::Fill),
             ]
             .spacing(12)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let section_colour = column![
+            studio_caption("Primary colour", t),
+            colour_picker,
             container(
                 column![
                     row![
                         color_dot(layer.secondary, 9.5),
                         text("Secondary colour")
-                            .size(11.5)
-                            .font(theme::ui_semibold(t.design))
+                            .size(if t.glass { 12.0 } else { 11.5 })
+                            .font(medium_or_semibold)
                             .color(theme::rgb(p.ink_2)),
                     ]
                     .spacing(7)
                     .align_y(Alignment::Center),
                     swatches_secondary,
                 ]
-                .spacing(7),
+                .spacing(if t.glass { 10 } else { 7 }),
             )
-            .padding([9, 11])
+            .padding(if t.glass { [12, 12] } else { [9, 11] })
             .width(Length::Fill)
-            .style(theme::well_style(t)),
+            .style(glass_or(
+                t,
+                glass_plate(theme::glass_fill(0.04), 0.07, 12.0),
+                theme::well_style(t),
+            )),
         ]
-        .spacing(9);
+        .spacing(if t.glass { 12 } else { 9 });
 
         let section_motion_audio = column![
             text("Motion and audio")
                 .size(13.5)
-                .font(theme::ui_semibold(t.design))
+                .font(medium_or_semibold)
                 .color(theme::rgb(t.p.ink)),
             studio_pill_slider(
                 t,
@@ -4319,10 +5021,12 @@ pub fn view_studio<'a>(
             ),
             checkbox(layer.reverse)
                 .label("Reverse direction")
+                .text_size(12.5)
+                .font(font)
                 .style(theme::checkbox_style(t))
                 .on_toggle(move |_| Message::UpdateSelectedLayer(rev_next.clone())),
         ]
-        .spacing(9);
+        .spacing(if t.glass { 14 } else { 9 });
 
         theme::styled_scrollable(
             container(
@@ -4333,7 +5037,7 @@ pub fn view_studio<'a>(
                     studio_hairline(t),
                     section_motion_audio,
                 ]
-                .spacing(12),
+                .spacing(if t.glass { 16 } else { 12 }),
             )
             .padding(Padding {
                 top: 0.0,
@@ -4360,10 +5064,10 @@ pub fn view_studio<'a>(
 
     let right_panel = theme::shadow_wrap(
         container(inspector_body)
-            .padding(t.pad(15))
+            .padding(t.pad(if t.glass { 16 } else { 15 }))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+            .style(theme::rich_instrument_card_style(t, panel_tint(p.brass), false)),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -4375,10 +5079,10 @@ pub fn view_studio<'a>(
         column![
             top_bar,
             row![left_panel, center_panel, right_panel]
-                .spacing(t.sp(14))
+                .spacing(t.sp(if t.glass { 16 } else { 14 }))
                 .height(Length::Fill),
         ]
-        .spacing(t.sp(12))
+        .spacing(t.sp(if t.glass { 16 } else { 12 }))
         .width(Length::Fill)
         .height(Length::Fill),
     )
