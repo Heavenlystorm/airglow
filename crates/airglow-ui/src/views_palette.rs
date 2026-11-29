@@ -5,24 +5,632 @@
 //! sheets: a near-opaque tinted base that carries the shadow, under a light haze that catches
 //! the top edge. Keys render as quiet Geist Mono caps; colour is kept for the things that are
 //! colours (profiles, effects, designs, accents).
+//!
+//! Motion: sheet rows cascade in as a sheet rises, the palette's selection plate glides from
+//! row to row, and the toast's dot pops as it lands. The small motion widgets the shell and
+//! the lighting views share ([`shift`], [`glide`], [`flare_pulse`]) live here too.
 
 use std::f32::consts::PI;
+use std::time::Instant;
 
 use airglow_core::config::{ACCENT_SWATCHES, DesignId, RigStyle, UI_SCALE_PRESETS};
 use airglow_core::effects::{EffectId, HARMONIES};
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{self as adv_widget, Tree, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, overlay, renderer};
 use iced::border::Radius;
 use iced::font::Weight;
 use iced::gradient::Linear;
+use iced::mouse;
 use iced::widget::{Space, button, column, container, mouse_area, row, text, text_input};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Gradient, Length, Padding, Radians,
-    Shadow, Theme, Vector,
+    Rectangle, Shadow, Size, Theme, Transformation, Vector,
 };
 
 use crate::canvas_ambient::{UiIcon, icon_canvas};
+use crate::motion::{self, MotionLevel};
 use crate::theme::{self, DesignTokens};
 use crate::views::{color_dot, pill_toggle, preset_dot_color, status_dot, truncate_str};
 use crate::{AirglowApp, Message, Tab};
+
+// ---------------------------------------------------------------------------
+// Motion helpers shared by the shell, the palette and the lighting views
+// ---------------------------------------------------------------------------
+
+/// Content drawn moved by `offset` and scaled by `scale` about its centre, in place: same
+/// layer and clip as before, with layout and the widget tree untouched (the wrapper is
+/// transparent to both, so adding or settling it never resets widget state). Identity draws
+/// straight through, so a settled wrapper renders exactly like its content.
+pub(crate) struct Shift<'a, Message> {
+    content: Element<'a, Message>,
+    offset: Vector,
+    scale: f32,
+}
+
+/// Wraps `content` in a [`Shift`].
+pub(crate) fn shift<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    offset: Vector,
+    scale: f32,
+) -> Element<'a, Message> {
+    Element::new(Shift {
+        content: content.into(),
+        offset,
+        scale: scale.max(0.01),
+    })
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for Shift<'_, Message> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn adv_widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if self.offset == Vector::ZERO && (self.scale - 1.0).abs() < 1e-4 {
+            self.content
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+            return;
+        }
+        let b = layout.bounds();
+        let (cx, cy) = (b.x + b.width / 2.0, b.y + b.height / 2.0);
+        let tf = Transformation::translate(cx + self.offset.x, cy + self.offset.y)
+            * Transformation::scale(self.scale)
+            * Transformation::translate(-cx, -cy);
+        let inverse = tf.inverse();
+        renderer.with_transformation(tf, |renderer| {
+            self.content.as_widget().draw(
+                tree,
+                renderer,
+                theme,
+                style,
+                layout,
+                cursor * inverse,
+                &(*viewport * inverse),
+            );
+        });
+    }
+}
+
+/// Under-layer that slides its content (laid out at the top) down to `target`, easing from
+/// wherever it was last drawn. It keeps its own clock and asks for frames only while it moves,
+/// so it also follows changes the motion engine never hears about (arrowing through the
+/// palette). A fresh widget tree places the content without travel.
+pub(crate) struct Glide<'a, Message> {
+    content: Element<'a, Message>,
+    target: f32,
+    secs: f32,
+    overshoot: bool,
+}
+
+/// Wraps `content` in a [`Glide`] (`secs` 0 places it without travel).
+pub(crate) fn glide<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    target: f32,
+    secs: f32,
+    overshoot: bool,
+) -> Element<'a, Message> {
+    Element::new(Glide {
+        content: content.into(),
+        target,
+        secs,
+        overshoot,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GlideState {
+    from: f32,
+    to: f32,
+    since: Option<Instant>,
+}
+
+impl GlideState {
+    fn at(&self, now: Instant, secs: f32, overshoot: bool) -> f32 {
+        let Some(t0) = self.since else {
+            return self.to;
+        };
+        if secs <= 0.0 {
+            return self.to;
+        }
+        let p = (now.saturating_duration_since(t0).as_secs_f32() / secs).clamp(0.0, 1.0);
+        let e = if overshoot {
+            motion::ease_out_back(p)
+        } else {
+            motion::ease_out(p)
+        };
+        self.from + (self.to - self.from) * e
+    }
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for Glide<'_, Message> {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<GlideState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(GlideState {
+            from: f32::NAN,
+            to: f32::NAN,
+            since: None,
+        })
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.content)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.content));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let child = self
+            .content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        let size = limits.resolve(Length::Fill, Length::Fill, child.size());
+        layout::Node::with_children(size, vec![child])
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let now = Instant::now();
+        let st = tree.state.downcast_mut::<GlideState>();
+        if st.to.is_nan() || self.secs <= 0.0 {
+            *st = GlideState {
+                from: self.target,
+                to: self.target,
+                since: None,
+            };
+        } else if (st.to - self.target).abs() > 0.01 {
+            let current = st.at(now, self.secs, self.overshoot);
+            *st = GlideState {
+                from: current,
+                to: self.target,
+                since: Some(now),
+            };
+        }
+        if let Some(t0) = st.since {
+            if now.saturating_duration_since(t0).as_secs_f32() < self.secs {
+                shell.request_redraw();
+            } else {
+                st.since = None;
+            }
+        }
+        if let Some(child) = layout.children().next() {
+            self.content.as_widget_mut().update(
+                &mut tree.children[0],
+                event,
+                child,
+                cursor,
+                renderer,
+                clipboard,
+                shell,
+                viewport,
+            );
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let st = tree.state.downcast_ref::<GlideState>();
+        // Until `update` has seen a new target, keep drawing where the plate already is.
+        let y = if st.to.is_nan() {
+            self.target
+        } else {
+            st.at(Instant::now(), self.secs, self.overshoot)
+        };
+        let Some(child) = layout.children().next() else {
+            return;
+        };
+        renderer.with_translation(Vector::new(0.0, y), |renderer| {
+            self.content.as_widget().draw(
+                &tree.children[0],
+                renderer,
+                theme,
+                style,
+                child,
+                cursor,
+                viewport,
+            );
+        });
+    }
+}
+
+/// `base` with a decoration drawn beneath it in the same render layer (unlike a `Stack`, which
+/// clips every upper layer and would trim glows that spill past `base`). `base` sets the size
+/// and takes all input; the decoration is laid out over the same area and only sees events so
+/// it can ask for frames.
+pub(crate) struct Underlay<'a, Message> {
+    /// `[decoration, base]`, in drawing order.
+    children: [Element<'a, Message>; 2],
+}
+
+/// Wraps `base` in an [`Underlay`] with `under` beneath it.
+pub(crate) fn underlay<'a, Message: 'a>(
+    base: impl Into<Element<'a, Message>>,
+    under: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Underlay {
+        children: [under.into(), base.into()],
+    })
+}
+
+impl<Message> Widget<Message, Theme, iced::Renderer> for Underlay<'_, Message> {
+    fn size(&self) -> Size<Length> {
+        self.children[1].as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.children[1].as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let [under, base] = &mut self.children;
+        let (under_tree, base_tree) = tree.children.split_at_mut(1);
+        let base_node = base
+            .as_widget_mut()
+            .layout(&mut base_tree[0], renderer, limits);
+        let size = base_node.size();
+        let under_node = under.as_widget_mut().layout(
+            &mut under_tree[0],
+            renderer,
+            &layout::Limits::new(Size::ZERO, size),
+        );
+        layout::Node::with_children(size, vec![under_node, base_node])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn adv_widget::Operation,
+    ) {
+        if let Some(base_layout) = layout.children().nth(1) {
+            self.children[1].as_widget_mut().operate(
+                &mut tree.children[1],
+                base_layout,
+                renderer,
+                operation,
+            );
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let mut layouts = layout.children();
+        let (Some(under_layout), Some(base_layout)) = (layouts.next(), layouts.next()) else {
+            return;
+        };
+        let [under, base] = &mut self.children;
+        let (under_tree, base_tree) = tree.children.split_at_mut(1);
+        base.as_widget_mut().update(
+            &mut base_tree[0],
+            event,
+            base_layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        under.as_widget_mut().update(
+            &mut under_tree[0],
+            event,
+            under_layout,
+            mouse::Cursor::Unavailable,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        layout.children().nth(1).map_or(mouse::Interaction::None, |base_layout| {
+            self.children[1].as_widget().mouse_interaction(
+                &tree.children[1],
+                base_layout,
+                cursor,
+                viewport,
+                renderer,
+            )
+        })
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        let base_layout = layout.children().nth(1)?;
+        let [_, base] = &mut self.children;
+        base.as_widget_mut().overlay(
+            &mut tree.children[1],
+            base_layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let mut layouts = layout.children();
+        let (Some(under_layout), Some(base_layout)) = (layouts.next(), layouts.next()) else {
+            return;
+        };
+        self.children[0].as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            under_layout,
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
+        self.children[1].as_widget().draw(
+            &tree.children[1],
+            renderer,
+            theme,
+            style,
+            base_layout,
+            cursor,
+            viewport,
+        );
+    }
+}
+
+/// Linear 0 → 1 time of the latest floating layer's entrance (the engine hands it out eased).
+fn overlay_time(app: &AirglowApp) -> f32 {
+    let eased = app.motion.overlay().clamp(0.0, 1.0);
+    1.0 - (1.0 - eased).cbrt()
+}
+
+/// Drop (px) of the `index`-th of `count` sheet rows while a floating layer enters: rows
+/// follow one another up into place within the sheet's own entrance, so the cascade lands
+/// with the sheet. Full motion only; 0 once settled.
+pub(crate) fn cascade(app: &AirglowApp, index: usize, count: usize, lift: f32) -> f32 {
+    if app.motion.level != MotionLevel::Full {
+        return 0.0;
+    }
+    let t = overlay_time(app);
+    if t >= 1.0 {
+        return 0.0;
+    }
+    const SPAN: f32 = 0.5;
+    let step = if count > 1 {
+        (1.0 - SPAN) / (count - 1) as f32
+    } else {
+        0.0
+    };
+    let local = ((t - index.min(count.saturating_sub(1)) as f32 * step) / SPAN).clamp(0.0, 1.0);
+    (1.0 - motion::ease_out(local)) * lift
+}
+
+/// The lighting flare split into two envelopes: a quick `pop` (0 → 1 → 0 within the first
+/// 0.4 s, Full motion only) and a `glow` that swells at once and fades over the flare's 1.4 s
+/// (softer on Reduced). Both are 0 when nothing changed or motion is off.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FlarePulse {
+    pub pop: f32,
+    pub glow: f32,
+}
+
+pub(crate) fn flare_pulse(app: &AirglowApp) -> FlarePulse {
+    let level = app.motion.flare_level();
+    if level <= 0.0 {
+        return FlarePulse::default();
+    }
+    // The engine eases the flare as (1 - t)²; recover linear time.
+    let t = (1.0 - level.sqrt()).clamp(0.0, 1.0);
+    let glow = if t < 0.08 {
+        motion::ease_out(t / 0.08)
+    } else {
+        (1.0 - (t - 0.08) / 0.92).powi(2)
+    };
+    match app.motion.level {
+        MotionLevel::Full => FlarePulse {
+            pop: (PI * (t / 0.28).min(1.0)).sin().max(0.0),
+            glow,
+        },
+        MotionLevel::Reduced => FlarePulse {
+            pop: 0.0,
+            glow: glow * 0.6,
+        },
+        MotionLevel::Off => FlarePulse::default(),
+    }
+}
+
+/// The face (fill, edge, shadow) of a button style as a container style, for plates that
+/// travel under rows whose own fill is held back while they move.
+pub(crate) fn button_face(s: button::Style) -> container::Style {
+    container::Style {
+        background: s.background,
+        border: s.border,
+        shadow: s.shadow,
+        snap: s.snap,
+        ..Default::default()
+    }
+}
+
+/// Linear mix of two colours (`t` clamped to 0..1; the ends return `a` and `b` exactly, so
+/// settled states match the unanimated styles bit for bit).
+pub(crate) fn mix(a: Color, b: Color, t: f32) -> Color {
+    if t <= 0.0 {
+        return a;
+    }
+    if t >= 1.0 {
+        return b;
+    }
+    Color {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
 
 pub const PALETTE_INPUT_ID: &str = "airglow_command_palette_input";
 
@@ -718,6 +1326,29 @@ fn result_row_style(
     }
 }
 
+/// Palette row whose selection plate rides on the gliding layer beneath: the selected row
+/// keeps its ink but draws no fill of its own.
+fn result_row_style_bare(
+    t: DesignTokens,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = result_row_style(t, selected)(theme, status);
+        if selected {
+            let rest = result_row_style(t, false)(theme, button::Status::Active);
+            style.background = rest.background;
+            style.border = rest.border;
+            style.shadow = rest.shadow;
+        }
+        style
+    }
+}
+
+/// The selection plate that glides between palette rows.
+fn result_plate_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |theme| button_face(result_row_style(t, true)(theme, button::Status::Active))
+}
+
 /// Leading tile on a palette row.
 fn icon_tile_style(t: DesignTokens, selected: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| {
@@ -769,6 +1400,25 @@ pub fn view_command_palette<'a>(
         app.palette_selected.min(items.len() - 1)
     };
     let compact = app.compact_window;
+    // The selection plate glides between rows (with a touch of overshoot on Full); motion off
+    // keeps the plate on the selected row's own button.
+    let glide_secs = match app.motion.level {
+        MotionLevel::Full => 0.2,
+        MotionLevel::Reduced => 0.12,
+        MotionLevel::Off => 0.0,
+    };
+    let plate_glides = glide_secs > 0.0 && !items.is_empty();
+
+    let top_pad = if compact {
+        16.0
+    } else {
+        (app.window_size.height * 0.09).clamp(40.0, 96.0)
+    };
+    // Show as many rows as the window comfortably holds (search, rules, footer and margins
+    // take about 150 px).
+    let room = app.window_size.height - top_pad - 150.0 - 24.0;
+    let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(3.0) as usize).min(9);
+    let visible_rows = items.len().clamp(1, max_rows);
 
     let search_bar = row![
         icon_canvas(UiIcon::Search, theme::rgb(p.ink_3), 17.0),
@@ -851,28 +1501,45 @@ pub fn view_command_palette<'a>(
                 r = r.push(keycap(t, "↵"));
             }
 
-            list_col = list_col.push(
-                button(container(r).center_y(Length::Fill))
-                    .padding([0, 10])
-                    .width(Length::Fill)
-                    .height(Length::Fixed(ROW_H))
-                    .style(result_row_style(t, selected))
-                    .on_press(Message::PaletteExecuteIndex(idx)),
-            );
+            let row_btn = button(container(r).center_y(Length::Fill))
+                .padding([0, 10])
+                .width(Length::Fill)
+                .height(Length::Fixed(ROW_H));
+            let row_btn = if plate_glides {
+                row_btn.style(result_row_style_bare(t, selected))
+            } else {
+                row_btn.style(result_row_style(t, selected))
+            };
+            list_col = list_col.push(shift(
+                row_btn.on_press(Message::PaletteExecuteIndex(idx)),
+                Vector::new(0.0, cascade(app, idx, visible_rows, 10.0)),
+                1.0,
+            ));
         }
     }
+    let list: Element<'a, Message> = if plate_glides {
+        let plate = container(Space::new())
+            .width(Length::Fill)
+            .height(Length::Fixed(ROW_H))
+            .style(result_plate_style(t));
+        let plate = glide(
+            plate,
+            sel_idx as f32 * (ROW_H + ROW_GAP),
+            glide_secs,
+            app.motion.level == MotionLevel::Full,
+        );
+        // The plate rides its row through the entrance cascade too.
+        let plate = shift(
+            plate,
+            Vector::new(0.0, cascade(app, sel_idx, visible_rows, 10.0)),
+            1.0,
+        );
+        underlay(list_col, plate)
+    } else {
+        list_col.into()
+    };
 
     let modal_w = if compact { 404.0 } else { 640.0 };
-    let top_pad = if compact {
-        16.0
-    } else {
-        (app.window_size.height * 0.09).clamp(40.0, 96.0)
-    };
-    // Show as many rows as the window comfortably holds (search, rules, footer and margins
-    // take about 150 px).
-    let room = app.window_size.height - top_pad - 150.0 - 24.0;
-    let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(3.0) as usize).min(9);
-    let visible_rows = items.len().clamp(1, max_rows);
     let scrolls = items.len() > visible_rows;
     let list_height = if items.is_empty() {
         76.0
@@ -920,7 +1587,7 @@ pub fn view_command_palette<'a>(
             sheet_rule(t),
             container(
                 theme::styled_scrollable(
-                    container(list_col)
+                    container(list)
                         .padding(Padding {
                             top: 0.0,
                             right: if scrolls { 10.0 } else { 0.0 },
@@ -993,12 +1660,38 @@ const SHORTCUTS_GLOBAL: &[(&[&str], &str)] = &[
     (&["Ctrl", "Alt", "Shift", "A"], "Open Airglow"),
 ];
 
+/// Keyboard shortcuts sheet, settled (no entrance cascade). See [`view_shortcuts_sheet`].
 pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a, Message> {
+    shortcuts_sheet(None, t, font)
+}
+
+/// Keyboard shortcuts sheet whose rows cascade in, column by column, as the sheet rises.
+/// Same sheet as [`view_shortcuts_modal`]; main.rs switches to this one to get the motion.
+#[allow(dead_code)]
+pub fn view_shortcuts_sheet<'a>(
+    app: &AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    shortcuts_sheet(Some(app), t, font)
+}
+
+fn shortcuts_sheet<'a>(
+    app: Option<&AirglowApp>,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
     let p = t.p;
     let med = medium(t);
+    // Rows in each column follow one another up into place.
+    let rows_per_col = SHORTCUTS_WINDOW
+        .len()
+        .max(SHORTCUTS_SEARCH.len() + SHORTCUTS_GLOBAL.len());
+    let lift = |i: usize| app.map_or(0.0, |app| cascade(app, i, rows_per_col, 8.0));
 
     let section = |title: &'static str,
-                   rows: &'static [(&'static [&'static str], &'static str)]| {
+                   rows: &'static [(&'static [&'static str], &'static str)],
+                   first: usize| {
         let mut col = column![
             container(text(title).size(12).font(med).color(theme::rgb(p.ink_3))).padding(Padding {
                 top: 0.0,
@@ -1013,7 +1706,7 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
             if i > 0 {
                 col = col.push(sheet_rule(t));
             }
-            col = col.push(
+            col = col.push(shift(
                 container(
                     row![
                         text(*desc)
@@ -1028,15 +1721,17 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
                 )
                 .padding([7, 0])
                 .width(Length::Fill),
-            );
+                Vector::new(0.0, lift(first + i)),
+                1.0,
+            ));
         }
         col
     };
 
-    let left_col = section("Navigation and window", SHORTCUTS_WINDOW);
+    let left_col = section("Navigation and window", SHORTCUTS_WINDOW, 0);
     let right_col = column![
-        section("Search and Studio", SHORTCUTS_SEARCH),
-        section("Anywhere in Windows", SHORTCUTS_GLOBAL),
+        section("Search and Studio", SHORTCUTS_SEARCH, 0),
+        section("Anywhere in Windows", SHORTCUTS_GLOBAL, SHORTCUTS_SEARCH.len()),
     ]
     .spacing(20)
     .width(Length::Fill);
@@ -1369,15 +2064,77 @@ pub fn view_customize_drawer<'a>(
     .into()
 }
 
-/// Floating bottom-right toast (auto-fades after 3.5 s). Glass: a small frosted sheet.
+/// Floating bottom-right toast (auto-fades after 3.5 s), settled. See [`view_toast`].
 pub fn view_toast_overlay<'a>(
+    message: &'a str,
+    accent: u32,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    toast(None, message, accent, t, font)
+}
+
+/// Floating toast whose accent dot pops and flashes its glow as the toast lands. Same toast
+/// as [`view_toast_overlay`]; main.rs switches to this one to get the motion.
+#[allow(dead_code)]
+pub fn view_toast<'a>(
+    app: &AirglowApp,
+    message: &'a str,
+    accent: u32,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    toast(Some(app), message, accent, t, font)
+}
+
+/// The toast's accent dot with an extra glow (`glow` 0 matches `status_dot(accent, 8.0)`).
+fn toast_dot<'a>(accent: u32, glow: f32) -> Element<'a, Message> {
+    let c = theme::rgb(accent);
+    container(Space::new().width(8.0).height(8.0))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(c)),
+            border: Border {
+                radius: Radius::from(999.0),
+                ..Default::default()
+            },
+            shadow: Shadow {
+                color: Color {
+                    a: 0.55 + 0.4 * glow,
+                    ..c
+                },
+                offset: Vector::ZERO,
+                blur_radius: 6.0 + 12.0 * glow,
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+fn toast<'a>(
+    app: Option<&AirglowApp>,
     message: &'a str,
     accent: u32,
     t: DesignTokens,
     _font: iced::Font,
 ) -> Element<'a, Message> {
+    // Landing: the dot swells past full size and settles while its glow flashes and fades.
+    let landing = app
+        .filter(|app| app.motion.level == MotionLevel::Full)
+        .map(overlay_time)
+        .filter(|&t| t < 1.0);
+    let dot = match landing {
+        Some(lt) => {
+            let bump = (PI * lt).sin();
+            shift(
+                toast_dot(accent, bump),
+                Vector::ZERO,
+                0.6 + 0.4 * motion::ease_out(lt) + 0.55 * bump,
+            )
+        }
+        None => status_dot(accent, 8.0),
+    };
     let content = row![
-        status_dot(accent, 8.0),
+        dot,
         text(message)
             .size(13)
             .font(if t.glass {

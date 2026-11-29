@@ -7,6 +7,12 @@
 //! frosted pill with a glowing accent bar, Settings sections hang off a fine guide line, and the
 //! footer gathers the readouts (Geist Light numerals) and the lights switch into one frosted
 //! module. Every other design keeps the theme's shared row, button and well styles.
+//!
+//! Motion (every design, following the Motion setting): on navigation the active plate and
+//! its accent bar travel from the previous destination to the new one (rail and nested
+//! Settings sections too) while the two rows cross-fade their ink; the profile avatar blooms
+//! when the lighting changes; readouts glide between samples. Settled, everything renders
+//! exactly as the static styles.
 
 use std::f32::consts::PI;
 
@@ -22,9 +28,12 @@ use iced::{
 
 use crate::canvas_ambient::{UiIcon, icon_canvas};
 use crate::canvas_widgets::BrandMarkCanvas;
+use crate::motion::MotionLevel;
 use crate::theme::{self, DesignTokens};
 use crate::views;
-use crate::views_palette::{self, keycap};
+use crate::views_palette::{
+    self, FlarePulse, button_face, cascade, flare_pulse, keycap, mix, shift, underlay,
+};
 use crate::{AirglowApp, Message, SettingsSection, Tab};
 
 /// Full sidebar width (logical px).
@@ -38,6 +47,167 @@ pub const AUTO_RAIL_BELOW: f32 = 1180.0;
 const ROW_R: f32 = 9.0;
 /// The caller anchors the profile menu just under the switcher; this opens a small gap.
 const MENU_NUDGE: f32 = 4.0;
+
+/// Destination row in the full sidebar: 8 px above and below a 13.5 px label (line height
+/// 1.3). Rows and group labels are fixed to their natural heights so a travelling indicator
+/// lands exactly on its row.
+const NAV_ROW_H: f32 = 16.0 + 13.5 * 1.3;
+const NAV_GAP: f32 = 2.0;
+/// Rail destination button and the gap between rail items.
+const RAIL_BTN_W: f32 = 40.0;
+const RAIL_BTN_H: f32 = 38.0;
+const RAIL_GAP: f32 = 4.0;
+/// Settings section row on glass and the lit stretch of guide beside the active one.
+const SEC_ROW_H: f32 = 28.0;
+const SEC_GUIDE_ON_H: f32 = 18.0;
+
+/// Group label above a sidebar group: top padding, a 6 px foot and an 11 px label.
+fn group_label_h(group: usize) -> f32 {
+    (if group == 0 { 14.0 } else { 18.0 }) + 6.0 + 11.0 * 1.3
+}
+
+/// Hairline between rail groups (glass pads it 4 px above and below).
+fn rail_rule_h(glass: bool) -> f32 {
+    if glass { 9.0 } else { 1.0 }
+}
+
+/// Top of `tab`'s row inside the full sidebar's navigation column.
+fn sidebar_row_top(tab: Tab) -> f32 {
+    let mut y = 0.0;
+    for (gi, (_, tabs)) in GROUPS.iter().enumerate() {
+        y += group_label_h(gi) + NAV_GAP;
+        for &t in tabs.iter() {
+            if t == tab {
+                return y;
+            }
+            y += NAV_ROW_H + NAV_GAP;
+        }
+    }
+    y
+}
+
+/// Top of `tab`'s button inside the rail's navigation column.
+fn rail_row_top(tab: Tab, glass: bool) -> f32 {
+    let mut y = 0.0;
+    for (gi, (_, tabs)) in GROUPS.iter().enumerate() {
+        if gi > 0 {
+            y += rail_rule_h(glass) + RAIL_GAP;
+        }
+        for &t in tabs.iter() {
+            if t == tab {
+                return y;
+            }
+            y += RAIL_BTN_H + RAIL_GAP;
+        }
+    }
+    y
+}
+
+/// An indicator travelling between two navigation slots, read off the motion engine.
+#[derive(Debug, Clone, Copy)]
+struct Travel<T> {
+    from: T,
+    to: T,
+    /// Eased position from 0 (at `from`) to 1 (at `to`); overshoots a touch on Full.
+    at: f32,
+    /// Eased progress without overshoot, for envelopes.
+    p: f32,
+}
+
+impl<T: PartialEq + Copy> Travel<T> {
+    /// How lit `slot` is: the destination brightens as the indicator arrives, the source dims.
+    fn lit(&self, slot: T) -> f32 {
+        let a = self.at.clamp(0.0, 1.0);
+        if slot == self.to {
+            a
+        } else if slot == self.from {
+            1.0 - a
+        } else {
+            0.0
+        }
+    }
+
+    /// The moving indicator stretches a little mid-flight, more for longer trips.
+    fn stretch(&self, distance: f32) -> f32 {
+        let p = self.p.clamp(0.0, 1.0);
+        (distance.abs() * 0.12).min(10.0) * 4.0 * p * (1.0 - p)
+    }
+
+    /// Position between two slot offsets. The engine's landing overshoot scales with the trip,
+    /// so it is eased into at most a few pixels: long trips settle with the same small bounce
+    /// as short ones.
+    fn between(&self, from: f32, to: f32) -> f32 {
+        const MAX_OVERSHOOT: f32 = 4.0;
+        let d = to - from;
+        if self.at <= 1.0 || d == 0.0 {
+            return from + d * self.at;
+        }
+        let over = (self.at - 1.0) * d.abs();
+        to + d.signum() * MAX_OVERSHOOT * (over / MAX_OVERSHOOT).tanh()
+    }
+}
+
+/// The tab indicator's trip after the latest navigation, while it is under way.
+fn tab_travel(app: &AirglowApp) -> Option<Travel<Tab>> {
+    let m = &app.motion;
+    if m.level == MotionLevel::Off {
+        return None;
+    }
+    let p = m.page();
+    if p >= 1.0 {
+        return None;
+    }
+    // Settings sections use slots from 100 up, so they never index the tab list.
+    let from = *Tab::ALL.get(m.nav_from as usize)?;
+    let to = *Tab::ALL.get(m.nav_to as usize)?;
+    if from == to || to != app.tab {
+        return None;
+    }
+    Some(Travel {
+        from,
+        to,
+        at: m.nav_glide(),
+        p,
+    })
+}
+
+/// The Settings section indicator's trip after the latest navigation, while under way.
+fn section_travel(app: &AirglowApp) -> Option<Travel<SettingsSection>> {
+    let m = &app.motion;
+    if m.level == MotionLevel::Off || app.tab != Tab::Settings {
+        return None;
+    }
+    let p = m.page();
+    if p >= 1.0 {
+        return None;
+    }
+    let section = |slot: u16| {
+        slot.checked_sub(100)
+            .and_then(|i| SettingsSection::ALL.get(i as usize).copied())
+    };
+    let from = section(m.nav_from)?;
+    let to = section(m.nav_to)?;
+    if from == to || to != app.settings_section {
+        return None;
+    }
+    Some(Travel {
+        from,
+        to,
+        at: m.nav_glide(),
+        p,
+    })
+}
+
+/// Sidebar readings glide between samples. The engine replays a count-up from zero on every
+/// page entrance (its last stagger slot lands just after that count-up); the sidebar stays
+/// put across pages, so it shows the raw reading until the count-up has run.
+fn glided(app: &AirglowApp, key: &str, raw: f32) -> f32 {
+    if app.motion.stagger(12) < 1.0 {
+        raw
+    } else {
+        app.motion.value(key, raw)
+    }
+}
 
 /// Navigation groups, in sidebar order.
 pub const GROUPS: [(&str, &[Tab]); 3] = [
@@ -247,6 +417,126 @@ fn nav_bar_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Sty
     }
 }
 
+/// Destination row while its plate may be travelling: `plate` draws the row's own active
+/// plate; `lit` blends the ink between rest (0) and active (1). `plate == (lit == 1)` is
+/// exactly `nav_row_style`.
+fn nav_row_style_lit(
+    t: DesignTokens,
+    plate: bool,
+    lit: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let on = nav_row_style(t, true)(theme, status);
+        let off = nav_row_style(t, false)(theme, status);
+        let mut style = if plate { on } else { off };
+        style.text_color = mix(off.text_color, on.text_color, lit);
+        style
+    }
+}
+
+/// The active plate on its own, for the layer that carries it between rows.
+fn nav_plate_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |theme| button_face(nav_row_style(t, true)(theme, button::Status::Active))
+}
+
+/// Settings section row with its ink blended between rest (0) and active (1).
+fn sub_item_style_lit(
+    t: DesignTokens,
+    lit: f32,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let on = theme::sidebar_sub_item_style(t, true)(theme, status);
+        let mut style = theme::sidebar_sub_item_style(t, false)(theme, status);
+        style.text_color = mix(style.text_color, on.text_color, lit);
+        style
+    }
+}
+
+/// The active plate and accent bar in flight between two full-sidebar rows, drawn under the
+/// rows (empty when nothing travels).
+fn sidebar_indicator<'a>(t: DesignTokens, travel: Option<Travel<Tab>>) -> Element<'a, Message> {
+    let Some(tr) = travel else {
+        return Space::new().into();
+    };
+    let (y0, y1) = (sidebar_row_top(tr.from), sidebar_row_top(tr.to));
+    let s = tr.stretch(y1 - y0);
+    let bar = container(Space::new())
+        .width(Length::Fixed(3.0))
+        .height(Length::Fixed(if t.glass { 14.0 } else { 16.0 } + s * 0.8))
+        .style(nav_bar_style(t, true));
+    let plate = container(row![bar])
+        .padding(Padding {
+            top: 0.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 4.0,
+        })
+        .width(Length::Fill)
+        .center_y(Length::Fixed(NAV_ROW_H + s))
+        .style(nav_plate_style(t));
+    column![
+        Space::new().height(Length::Fixed((tr.between(y0, y1) - s / 2.0).max(0.0))),
+        plate,
+    ]
+    .width(Length::Fill)
+    .into()
+}
+
+/// The active plate in flight between two rail buttons (empty when nothing travels).
+fn rail_indicator<'a>(
+    t: DesignTokens,
+    travel: Option<Travel<Tab>>,
+) -> Element<'a, Message> {
+    let Some(tr) = travel else {
+        return Space::new().into();
+    };
+    let (y0, y1) = (rail_row_top(tr.from, t.glass), rail_row_top(tr.to, t.glass));
+    let s = tr.stretch(y1 - y0);
+    column![
+        Space::new().height(Length::Fixed((tr.between(y0, y1) - s / 2.0).max(0.0))),
+        container(Space::new())
+            .width(Length::Fixed(RAIL_BTN_W))
+            .height(Length::Fixed(RAIL_BTN_H + s))
+            .style(nav_plate_style(t)),
+    ]
+    .width(Length::Fill)
+    .align_x(Alignment::Center)
+    .into()
+}
+
+/// The lit stretch of guide in flight between two Settings sections (glass; empty when
+/// nothing travels). Drawn over the dim guide line.
+fn section_indicator<'a>(
+    t: DesignTokens,
+    travel: Option<Travel<SettingsSection>>,
+) -> Element<'a, Message> {
+    let Some(tr) = travel else {
+        return Space::new().into();
+    };
+    let top = |sec: SettingsSection| {
+        SettingsSection::ALL
+            .iter()
+            .position(|x| *x == sec)
+            .unwrap_or(0) as f32
+            * SEC_ROW_H
+    };
+    let (y0, y1) = (top(tr.from), top(tr.to));
+    let s = tr.stretch(y1 - y0);
+    let y = tr.between(y0, y1) + (SEC_ROW_H - SEC_GUIDE_ON_H) / 2.0 - s / 2.0;
+    column![
+        Space::new().height(Length::Fixed(y.max(0.0))),
+        row![
+            // The lit guide sits on the icon's centre line (x = 26), 2 px wide.
+            Space::new().width(Length::Fixed(25.0)),
+            container(Space::new())
+                .width(Length::Fixed(2.0))
+                .height(Length::Fixed(SEC_GUIDE_ON_H + s))
+                .style(guide_style(t, true)),
+        ],
+    ]
+    .into()
+}
+
 /// Guide line that Settings sections hang from (glass only).
 fn guide_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Style {
     move |_| {
@@ -359,21 +649,35 @@ fn peek_glow_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
-/// Profile avatar: a small tile washed in the profile's colour with a glowing core.
-fn profile_avatar<'a>(t: DesignTokens, c: [u8; 3], size: f32) -> Element<'a, Message> {
+/// Profile avatar: a small tile washed in the profile's colour with a glowing core. When the
+/// lighting changes it blooms: the core pops and the tile flushes and glows in the new colour,
+/// then settles (`FlarePulse::default()` is the resting avatar).
+fn profile_avatar<'a>(
+    t: DesignTokens,
+    c: [u8; 3],
+    size: f32,
+    pulse: FlarePulse,
+) -> Element<'a, Message> {
     let col = Color::from_rgb8(c[0], c[1], c[2]);
     let radius = if t.p.square_corners {
         0.0
     } else {
         (size * 0.32).round()
     };
+    let glow = pulse.glow;
     let (top, bot) = if t.p.is_light {
-        (0.22, 0.10)
+        (0.22 + 0.20 * glow, 0.10 + 0.12 * glow)
     } else {
-        (0.30, 0.10)
+        (0.30 + 0.24 * glow, 0.10 + 0.14 * glow)
     };
     let glass = t.glass;
-    container(views::color_dot(c, (size * 0.32).round()))
+    let core = views::color_dot(c, (size * 0.32).round());
+    let core = if pulse.pop > 0.0 {
+        shift(core, Vector::ZERO, 1.0 + 0.5 * pulse.pop)
+    } else {
+        core
+    };
+    container(core)
         .center_x(Length::Fixed(size))
         .center_y(Length::Fixed(size))
         .style(move |_| container::Style {
@@ -385,14 +689,32 @@ fn profile_avatar<'a>(t: DesignTokens, c: [u8; 3], size: f32) -> Element<'a, Mes
             border: if glass {
                 Border {
                     color: Color {
-                        a: 0.34,
+                        a: 0.34 + 0.40 * glow,
                         ..theme::mix_color(col, Color::WHITE, 0.35)
                     },
                     width: 1.0,
                     radius: Radius::from(radius),
                 }
+            } else if glow > 0.0 {
+                Border {
+                    color: Color { a: 0.55 * glow, ..col },
+                    width: 1.0,
+                    radius: Radius::from(radius),
+                }
             } else {
                 flat(radius)
+            },
+            shadow: if glow > 0.0 {
+                Shadow {
+                    color: Color {
+                        a: 0.65 * glow,
+                        ..col
+                    },
+                    offset: Vector::ZERO,
+                    blur_radius: 4.0 + 14.0 * glow,
+                }
+            } else {
+                Shadow::default()
             },
             ..Default::default()
         })
@@ -416,34 +738,39 @@ fn readouts(app: &AirglowApp, t: DesignTokens) -> Vec<Readout> {
     } else {
         pins.iter().map(String::as_str).collect()
     };
+    let cpu_temp = s.cpu_temp.map(|v| glided(app, "cpu_temp", v));
+    let gpu_temp = s.gpu_temp.map(|v| glided(app, "gpu_temp", v));
     for pin in pins {
         match pin {
             "cpu_temp" => out.push(Readout {
                 label: "CPU",
-                value: sensors::format_temp(s.cpu_temp, unit),
-                color: views::thermal_temp_color(s.cpu_temp, t, p.ink),
+                value: sensors::format_temp(cpu_temp, unit),
+                color: views::thermal_temp_color(cpu_temp, t, p.ink),
             }),
             "gpu_temp" => out.push(Readout {
                 label: "GPU",
-                value: sensors::format_temp(s.gpu_temp, unit),
-                color: views::thermal_temp_color(s.gpu_temp, t, p.ink),
+                value: sensors::format_temp(gpu_temp, unit),
+                color: views::thermal_temp_color(gpu_temp, t, p.ink),
             }),
             "total_power" => out.push(Readout {
                 label: "Power",
                 value: s
                     .total_power_w
-                    .map(|v| format!("{v:.0} W"))
+                    .map(|v| format!("{:.0} W", glided(app, "total_power", v)))
                     .unwrap_or_else(|| "—".to_string()),
                 color: p.ink,
             }),
             "fan_duty" => out.push(Readout {
                 label: "Fans",
-                value: format!("{}%", app.snapshot.fan_duty),
+                value: format!(
+                    "{:.0}%",
+                    glided(app, "fan_duty", app.snapshot.fan_duty as f32)
+                ),
                 color: p.ink,
             }),
             "ram_load" => out.push(Readout {
                 label: "Memory",
-                value: format!("{:.0}%", s.ram_load),
+                value: format!("{:.0}%", glided(app, "ram_load", s.ram_load)),
                 color: p.ink,
             }),
             _ => {}
@@ -645,7 +972,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     let (prof_name, prof_sub, prof_dot) = active_profile(app);
     let profile_btn = button(
         row![
-            profile_avatar(t, prof_dot, 30.0),
+            profile_avatar(t, prof_dot, 30.0, flare_pulse(app)),
             column![
                 text(views::truncate_str(&prof_name, 18))
                     .size(13)
@@ -705,22 +1032,27 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     .on_press(Message::ToggleCommandPalette);
 
     // Navigation groups. Group labels sit on the icon column, quiet and small.
-    let mut nav = column![].spacing(2);
+    let mut nav = column![].spacing(NAV_GAP);
     let upd = update_available(app);
+    // After a tab change the plate and its bar travel on a layer under the rows; meanwhile
+    // the rows hold back their own plate and cross-fade their ink.
+    let travel = tab_travel(app);
     for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
         nav = nav.push(
-            container(text(*group).size(11).font(med).color(theme::rgb(p.ink_3))).padding(
-                Padding {
+            container(text(*group).size(11).font(med).color(theme::rgb(p.ink_3)))
+                .padding(Padding {
                     top: if gi == 0 { 14.0 } else { 18.0 },
                     right: 10.0,
                     bottom: 6.0,
                     left: 16.0,
-                },
-            ),
+                })
+                .height(Length::Fixed(group_label_h(gi))),
         );
         for &tab in tabs.iter() {
             let active = app.tab == tab;
-            let icon_col = theme::rgb(if active { accent_ink(t) } else { p.ink_3 });
+            let plate = active && travel.is_none();
+            let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
+            let icon_col = mix(theme::rgb(p.ink_3), theme::rgb(accent_ink(t)), lit);
             let label_font = if !active {
                 font
             } else if glass {
@@ -732,7 +1064,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                 container(Space::new())
                     .width(Length::Fixed(3.0))
                     .height(Length::Fixed(if glass { 14.0 } else { 16.0 }))
-                    .style(nav_bar_style(t, active)),
+                    .style(nav_bar_style(t, plate)),
                 icon_canvas(tab_icon(tab), icon_col, 16.0),
                 text(tab.label()).size(13.5).font(label_font),
                 Space::new().width(Length::Fill),
@@ -751,7 +1083,8 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                         left: 4.0,
                     })
                     .width(Length::Fill)
-                    .style(nav_row_style(t, active))
+                    .height(Length::Fixed(NAV_ROW_H))
+                    .style(nav_row_style_lit(t, plate, lit))
                     .on_press(Message::SelectTab(tab)),
             );
 
@@ -802,7 +1135,8 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         profile_btn,
         Space::new().height(8),
         search_btn,
-        theme::styled_scrollable(nav, t).height(Length::Fill),
+        theme::styled_scrollable(underlay(nav, sidebar_indicator(t, travel)), t)
+            .height(Length::Fill),
         Space::new().height(if glass { 10 } else { 0 }),
         footer,
     ]
@@ -832,16 +1166,21 @@ fn settings_sections<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let med = medium(t);
+    // After a section change the lit stretch of guide travels down (or up) the line while
+    // the two labels cross-fade; other designs cross-fade the labels alone.
+    let travel = section_travel(app);
     let mut col = column![].spacing(0);
     for sec in SettingsSection::ALL {
         let sec_active = app.settings_section == sec;
+        let lit = travel.map_or(if sec_active { 1.0 } else { 0.0 }, |tr| tr.lit(sec));
         if t.glass {
+            let lit_guide = sec_active && travel.is_none();
             let mut label =
                 text(sec.short_label())
                     .size(12.5)
                     .font(if sec_active { med } else { font });
-            if sec_active {
-                label = label.color(theme::rgb(p.ink));
+            if lit > 0.0 {
+                label = label.color(mix(theme::rgb(p.ink_2), theme::rgb(p.ink), lit));
             }
             let mut sec_row =
                 row![label, Space::new().width(Length::Fill)].align_y(Alignment::Center);
@@ -850,16 +1189,20 @@ fn settings_sections<'a>(
             }
             // The guide sits on the icon's centre line (x = 26); labels line up with the
             // destination labels above (x = 41).
-            let guide_w = if sec_active { 2.0 } else { 1.0 };
+            let guide_w = if lit_guide { 2.0 } else { 1.0 };
             col = col.push(
                 row![
                     Space::new().width(Length::Fixed(26.0 - guide_w / 2.0)),
                     container(Space::new())
                         .width(Length::Fixed(guide_w))
-                        .height(Length::Fixed(if sec_active { 18.0 } else { 28.0 }))
-                        .style(guide_style(t, sec_active)),
+                        .height(Length::Fixed(if lit_guide {
+                            SEC_GUIDE_ON_H
+                        } else {
+                            SEC_ROW_H
+                        }))
+                        .style(guide_style(t, lit_guide)),
                     Space::new().width(Length::Fixed(5.0 - guide_w / 2.0)),
-                    button(container(sec_row).center_y(Length::Fixed(28.0)))
+                    button(container(sec_row).center_y(Length::Fixed(SEC_ROW_H)))
                         .padding(Padding {
                             top: 0.0,
                             right: 10.0,
@@ -894,13 +1237,13 @@ fn settings_sections<'a>(
                         left: 41.0,
                     })
                     .width(Length::Fill)
-                    .style(theme::sidebar_sub_item_style(t, sec_active))
+                    .style(sub_item_style_lit(t, lit))
                     .on_press(Message::SelectSettingsSection(sec)),
             );
         }
     }
     if t.glass {
-        container(col)
+        container(stack![col].push(section_indicator(t, travel)))
             .padding(Padding {
                 top: 2.0,
                 right: 0.0,
@@ -937,7 +1280,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
     let (_, _, prof_dot) = active_profile(app);
     let profile = hint(
         button(
-            container(profile_avatar(t, prof_dot, 26.0))
+            container(profile_avatar(t, prof_dot, 26.0, flare_pulse(app)))
                 .center_x(Length::Fill)
                 .center_y(Length::Fill),
         )
@@ -968,9 +1311,11 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
     );
 
     let mut nav = column![]
-        .spacing(4)
+        .spacing(RAIL_GAP)
         .width(Length::Fill)
         .align_x(Alignment::Center);
+    // Same travelling plate as the full sidebar, on a layer under the buttons.
+    let travel = tab_travel(app);
     for (gi, (_, tabs)) in GROUPS.iter().enumerate() {
         if gi > 0 {
             nav = nav.push(
@@ -985,13 +1330,13 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         }
         for &tab in tabs.iter() {
             let active = app.tab == tab;
-            let icon_col = theme::rgb(if active {
-                accent_ink(t)
-            } else if glass {
-                p.ink_3
-            } else {
-                p.ink_2
-            });
+            let plate = active && travel.is_none();
+            let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
+            let icon_col = mix(
+                theme::rgb(if glass { p.ink_3 } else { p.ink_2 }),
+                theme::rgb(accent_ink(t)),
+                lit,
+            );
             let mut glyph: Element<'a, Message> =
                 container(icon_canvas(tab_icon(tab), icon_col, 17.0))
                     .center_x(Length::Fill)
@@ -1008,10 +1353,10 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
             }
             nav = nav.push(hint(
                 button(glyph)
-                    .width(Length::Fixed(40.0))
-                    .height(Length::Fixed(38.0))
+                    .width(Length::Fixed(RAIL_BTN_W))
+                    .height(Length::Fixed(RAIL_BTN_H))
                     .padding(0)
-                    .style(nav_row_style(t, active))
+                    .style(nav_row_style_lit(t, plate, lit))
                     .on_press(Message::SelectTab(tab)),
                 tab.label(),
                 t,
@@ -1022,11 +1367,12 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
 
     let s = &app.snapshot.sensors;
     let unit = app.snapshot.config.settings.temp_unit;
-    let cpu = text(sensors::format_temp(s.cpu_temp, unit))
+    let cpu_temp = s.cpu_temp.map(|v| glided(app, "cpu_temp", v));
+    let cpu = text(sensors::format_temp(cpu_temp, unit))
         .size(if glass { 14.0 } else { 12.5 })
         .font(theme::numeral_light(t.design))
         .color(theme::rgb(views::thermal_temp_color(
-            s.cpu_temp,
+            cpu_temp,
             t,
             if glass { p.ink } else { p.ink_2 },
         )));
@@ -1064,7 +1410,8 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         Space::new().height(6),
         search,
         Space::new().height(10),
-        theme::styled_scrollable(nav, t).height(Length::Fill),
+        theme::styled_scrollable(underlay(nav, rail_indicator(t, travel)), t)
+            .height(Length::Fill),
         Space::new().height(6),
         cpu,
         Space::new().height(10),
@@ -1102,10 +1449,16 @@ pub fn view_profile_menu<'a>(
     let cfg = &app.snapshot.config;
 
     let mut list = column![].spacing(2);
-    for pr in &cfg.presets {
+    let count = cfg.presets.len();
+    for (i, pr) in cfg.presets.iter().enumerate() {
         let active = cfg.active_preset.as_deref() == Some(pr.id.as_str());
         let mut r = row![
-            profile_avatar(t, views::preset_dot_color(pr.effect, pr.params.color), 26.0),
+            profile_avatar(
+                t,
+                views::preset_dot_color(pr.effect, pr.params.color),
+                26.0,
+                FlarePulse::default(),
+            ),
             column![
                 text(views::truncate_str(&pr.name, 24))
                     .size(13)
@@ -1123,7 +1476,8 @@ pub fn view_profile_menu<'a>(
         if active {
             r = r.push(icon_canvas(UiIcon::Check, theme::rgb(accent_ink(t)), 13.0));
         }
-        list = list.push(
+        // Rows follow one another down out of the switcher as the menu opens.
+        list = list.push(shift(
             button(r)
                 .padding(Padding {
                     top: 6.0,
@@ -1134,7 +1488,9 @@ pub fn view_profile_menu<'a>(
                 .width(Length::Fill)
                 .style(nav_row_style(t, active))
                 .on_press(Message::ApplyPreset(pr.id.clone())),
-        );
+            Vector::new(0.0, -cascade(app, i, count, 6.0)),
+            1.0,
+        ));
     }
 
     let manage = button(

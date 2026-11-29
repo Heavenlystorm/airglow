@@ -1,12 +1,18 @@
 //! Interactive GPU-rendered HSV Color Wheel (`ColorWheelCanvas`) backed by a cached
 //! pixel-perfect 256×256 anti-aliased RGBA Hue-Saturation texture, recessed plum-glass bezel,
 //! glowing selector puck, and responsive click-and-drag RGB picking.
+//!
+//! With motion, the puck slides to a colour picked elsewhere (a swatch, the hex field, a
+//! profile) instead of jumping: it lifts a little while it travels, blends its fill from the
+//! old colour to the new one and lands with a small overshoot. Dragging on the wheel itself
+//! always tracks the pointer directly.
 
 use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 use airglow_core::config::{DesignId, DesignPalette};
 use airglow_core::effects::hsv_to_rgb;
@@ -15,8 +21,9 @@ use iced::widget::canvas::{
     self, Action, Event, Frame, Geometry, LineCap, Path, Stroke, path::Arc,
 };
 use iced::widget::{container, image, stack};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme, window};
 
+use crate::motion::{self, MotionLevel};
 use crate::theme::{rgb, rgba};
 
 /// Lazily builds a single `256×256` supersampled, anti-aliased RGBA Hue-Saturation disc texture
@@ -62,6 +69,81 @@ pub struct ColorWheelCanvas {
     pub rgb: [u8; 3],
     pub palette: DesignPalette,
     pub accent_override: Option<[u8; 3]>,
+    /// How long the puck takes to slide to a new colour (0: it jumps).
+    pub knob_secs: f32,
+    /// Land with a small overshoot (Full motion).
+    pub knob_overshoot: bool,
+}
+
+/// Puck travel kept in the canvas state: where it set off from (offset from the centre as a
+/// fraction of the usable radius, and its fill), the colour it is headed for and when it left
+/// (`None` once it has landed).
+#[derive(Debug, Clone, Copy)]
+struct Knob {
+    from: (f32, f32),
+    from_col: Color,
+    to: [u8; 3],
+    since: Option<Instant>,
+}
+
+/// Puck offset from the centre for `c`, as a fraction of the usable radius.
+fn knob_offset(c: [u8; 3]) -> (f32, f32) {
+    let (h, s, _v) = rgb_to_hsv(c);
+    let angle = h * 2.0 * PI;
+    (angle.cos() * s, angle.sin() * s)
+}
+
+fn rgb_color(c: [u8; 3]) -> Color {
+    Color::from_rgb8(c[0], c[1], c[2])
+}
+
+impl Knob {
+    fn resting(c: [u8; 3]) -> Self {
+        Self {
+            from: knob_offset(c),
+            from_col: rgb_color(c),
+            to: c,
+            since: None,
+        }
+    }
+
+    /// Linear travel progress (1 once landed).
+    fn progress(&self, now: Instant, secs: f32) -> f32 {
+        match self.since {
+            Some(t0) if secs > 0.0 => {
+                (now.saturating_duration_since(t0).as_secs_f32() / secs).clamp(0.0, 1.0)
+            }
+            _ => 1.0,
+        }
+    }
+
+    /// Offset, fill and lift (0..1, highest mid-flight) of the puck at `now`.
+    fn at(&self, now: Instant, secs: f32, overshoot: bool) -> ((f32, f32), Color, f32) {
+        let p = self.progress(now, secs);
+        let to = knob_offset(self.to);
+        let to_col = rgb_color(self.to);
+        if p >= 1.0 {
+            return (to, to_col, 0.0);
+        }
+        let e = if overshoot {
+            motion::ease_out_back(p)
+        } else {
+            motion::ease_out(p)
+        };
+        let pos = (
+            self.from.0 + (to.0 - self.from.0) * e,
+            self.from.1 + (to.1 - self.from.1) * e,
+        );
+        // The puck shows the colour it is passing over (brightness blending from the old
+        // colour to the new), rather than a muddy mix of the two ends.
+        let value = |c: Color| c.r.max(c.g).max(c.b);
+        let v = value(self.from_col) + (value(to_col) - value(self.from_col)) * motion::ease_out(p);
+        let hue = (pos.1.atan2(pos.0) / (2.0 * PI)).rem_euclid(1.0);
+        let sat = pos.0.hypot(pos.1).min(1.0);
+        let [r, g, b] = hsv_to_rgb(hue, sat, v.clamp(0.0, 1.0));
+        let col = Color::from_rgb(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+        (pos, col, (PI * p).sin())
+    }
 }
 
 struct ColorWheelBezel {
@@ -142,11 +224,42 @@ impl<Message> canvas::Program<Message> for ColorWheelBezel {
 /// Layer 0: Cached recessed plum/glass bezel
 /// Layer 1: Cached pixel-perfect 256×256 smooth anti-aliased RGBA HSV disc
 /// Layer 2: Interactive `ColorWheelCanvas` (glass catchlight, outer halo & glowing selector puck ALWAYS on top)
+///
+/// The puck jumps to new colours; [`color_wheel_view_eased`] slides it.
 pub fn color_wheel_view<'a>(
     rgb: [u8; 3],
     palette: DesignPalette,
     accent_override: Option<[u8; 3]>,
     size: f32,
+) -> Element<'a, ColorWheelMessage> {
+    wheel(rgb, palette, accent_override, size, 0.0, false)
+}
+
+/// [`color_wheel_view`] whose puck slides to a colour picked elsewhere, following the Motion
+/// setting (a quick glide with a small landing overshoot on Full, a shorter plain ease on
+/// Reduced, a jump when off).
+pub fn color_wheel_view_eased<'a>(
+    rgb: [u8; 3],
+    palette: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+    size: f32,
+    level: MotionLevel,
+) -> Element<'a, ColorWheelMessage> {
+    let (secs, overshoot) = match level {
+        MotionLevel::Full => (0.38, true),
+        MotionLevel::Reduced => (0.2, false),
+        MotionLevel::Off => (0.0, false),
+    };
+    wheel(rgb, palette, accent_override, size, secs, overshoot)
+}
+
+fn wheel<'a>(
+    rgb: [u8; 3],
+    palette: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+    size: f32,
+    knob_secs: f32,
+    knob_overshoot: bool,
 ) -> Element<'a, ColorWheelMessage> {
     let radius = (size * 0.5 - 11.5).max(16.0);
     let disc_d = radius * 2.0;
@@ -172,6 +285,8 @@ pub fn color_wheel_view<'a>(
         rgb,
         palette,
         accent_override,
+        knob_secs,
+        knob_overshoot,
     })
     .width(Length::Fixed(size))
     .height(Length::Fixed(size));
@@ -187,6 +302,7 @@ pub struct ColorWheelState {
     dragging: bool,
     wheel_cache: canvas::Cache,
     wheel_key: Cell<u64>,
+    knob: Option<Knob>,
 }
 
 /// Aurora's frosted glass. The wheel only receives the palette, so match Aurora's fixed
@@ -278,6 +394,33 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         let (center, radius) = wheel_geometry(bounds);
 
         match event {
+            // Every frame starts here: notice a new colour and keep frames coming while the
+            // puck travels. Picks from dragging on the wheel follow the pointer at once.
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                let now = Instant::now();
+                let knob = match state.knob {
+                    Some(k) if k.to == self.rgb => k,
+                    Some(k) if !state.dragging && self.knob_secs > 0.0 => {
+                        let (from, from_col, _) = k.at(now, self.knob_secs, self.knob_overshoot);
+                        Knob {
+                            from,
+                            from_col,
+                            to: self.rgb,
+                            since: Some(now),
+                        }
+                    }
+                    _ => Knob::resting(self.rgb),
+                };
+                let travelling = knob.progress(now, self.knob_secs) < 1.0;
+                state.knob = Some(if travelling {
+                    knob
+                } else {
+                    Knob { since: None, ..knob }
+                });
+                if travelling {
+                    return Some(Action::request_redraw());
+                }
+            }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
                 let dist = ((pos.x - center.x).powi(2) + (pos.y - center.y).powi(2)).sqrt();
@@ -368,14 +511,29 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
 
         // Layer 2 (DYNAMIC): Soft 4-ring luminous jewel halo + crisp white-rimmed selector puck
         let mut frame = Frame::new(renderer, bounds.size());
-        let current_col = Color::from_rgb8(self.rgb[0], self.rgb[1], self.rgb[2]);
-        let (h, s, _v) = rgb_to_hsv(self.rgb);
-        let angle = h * 2.0 * PI;
-        let dist = s * (radius - 2.0);
-        let puck = Point::new(
-            center.x + angle.cos() * dist,
-            center.y + angle.sin() * dist,
-        );
+        // A travelling puck (or one whose new colour `update` hasn't seen yet) is drawn where
+        // it is; a resting one exactly as before.
+        let travel = state
+            .knob
+            .filter(|k| self.knob_secs > 0.0 && (k.since.is_some() || k.to != self.rgb));
+        let (current_col, puck, lift) = match travel {
+            Some(k) => {
+                let ((ox, oy), col, lift) =
+                    k.at(Instant::now(), self.knob_secs, self.knob_overshoot);
+                let reach = radius - 2.0;
+                (col, Point::new(center.x + ox * reach, center.y + oy * reach), lift)
+            }
+            None => {
+                let (h, s, _v) = rgb_to_hsv(self.rgb);
+                let angle = h * 2.0 * PI;
+                let dist = s * (radius - 2.0);
+                (
+                    Color::from_rgb8(self.rgb[0], self.rgb[1], self.rgb[2]),
+                    Point::new(center.x + angle.cos() * dist, center.y + angle.sin() * dist),
+                    0.0,
+                )
+            }
+        };
 
         // Soft outer ambient jewel halo fading outward over 4 concentric rings (subtler on light themes)
         // Glass: a gentler, more even glow that starts just outside the light-edged bezel.
@@ -407,7 +565,8 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             );
         }
 
-        let puck_r = if state.dragging { 8.2 } else { 6.8 };
+        // In flight the puck lifts: a touch larger, its shadow dropping further and softer.
+        let puck_r = if state.dragging { 8.2 } else { 6.8 } + 1.4 * lift;
         if state.dragging {
             frame.fill(
                 &Path::circle(puck, puck_r + 5.5),
@@ -419,8 +578,13 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         }
         // Soft drop shadow beneath selector puck
         frame.fill(
-            &Path::circle(Point::new(puck.x, puck.y + 1.4), puck_r + 1.8),
-            Color::from_rgba(0.0, 0.0, 0.0, if glass { 0.38 } else { 0.48 }),
+            &Path::circle(Point::new(puck.x, puck.y + 1.4 + 2.2 * lift), puck_r + 1.8),
+            Color::from_rgba(
+                0.0,
+                0.0,
+                0.0,
+                (if glass { 0.38 } else { 0.48 }) * (1.0 - 0.35 * lift),
+            ),
         );
         // Selected RGB fill + crisp dark outer hairline + white ring
         frame.fill(&Path::circle(puck, puck_r), current_col);
