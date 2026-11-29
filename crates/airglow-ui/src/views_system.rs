@@ -4200,6 +4200,17 @@ fn view_settings_appearance<'a>(
         );
     }
 
+    let mut motion_seg = row![].spacing(3);
+    for pref in airglow_core::config::MotionPref::ALL {
+        let active = appr.motion == pref;
+        motion_seg = motion_seg.push(
+            button(text(pref.label()).size(11.5).font(font))
+                .padding([5, 11])
+                .style(theme::segmented_pill_style(t, active))
+                .on_press(Message::SetMotion(pref)),
+        );
+    }
+
     let perf_body: Element<'a, Message> = if t.glass {
         // Glass: a settings list. Label and hint on the left, the control on the right.
         let setting = |title: &'static str, hint: &'static str, control: Element<'a, Message>| {
@@ -4257,6 +4268,15 @@ fn view_settings_appearance<'a>(
                     "Interface scale",
                     "Auto scales 2560×1440 to 1.25× and 4K to 1.50×.",
                     container(scale_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t))
+                        .into(),
+                ),
+                hairline(),
+                setting(
+                    "Motion",
+                    "Page transitions, chart animations and the living backdrop. Match Windows follows its Animation effects switch.",
+                    container(motion_seg)
                         .padding(3)
                         .style(theme::segmented_track_style(t))
                         .into(),
@@ -4356,6 +4376,15 @@ fn view_settings_appearance<'a>(
                     .style(theme::segmented_track_style(t)),
             ]
             .spacing(12)
+            .align_y(Alignment::Center),
+            row![
+                text("Motion:").size(12).font(font),
+                container(motion_seg)
+                    .padding(3)
+                    .style(theme::segmented_track_style(t)),
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(8)
             .align_y(Alignment::Center),
             row![
                 text("UI frame rate:").size(12).font(font),
