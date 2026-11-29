@@ -30,16 +30,255 @@ pub struct PowerGraphState {
     static_key: Cell<u64>,
     curves_cache: canvas::Cache,
     curves_key: Cell<u64>,
+    heads_cache: canvas::Cache,
+    heads_key: Cell<u64>,
+    probe_cache: canvas::Cache,
+    probe_key: Cell<u64>,
+    cpu_glide: GlideTracker,
+    gpu_glide: GlideTracker,
+}
+
+/// Sparkline layers: grid (static), body (redrawn when samples change or the glide steps) and
+/// tail + live head (cheap, redrawn every frame only while gliding or pulsing).
+#[derive(Default)]
+pub struct SparklineState {
+    grid: canvas::Cache,
+    grid_key: Cell<u64>,
+    body: canvas::Cache,
+    body_key: Cell<u64>,
+    head: canvas::Cache,
+    head_key: Cell<u64>,
+    glide: GlideTracker,
 }
 
 #[derive(Default)]
 pub struct MiniFanCurveState {
     static_cache: canvas::Cache,
     static_key: Cell<u64>,
+    curve_cache: canvas::Cache,
+    curve_key: Cell<u64>,
     probe_cache: canvas::Cache,
     probe_key: Cell<u64>,
     fan_cache: canvas::Cache,
     fan_key: Cell<u64>,
+}
+
+// ---------------------------------------------------------------------------
+// Motion for live instruments. Views compute a `ChartMotion` from the app's motion clock and
+// wrap a canvas with `.moving(m)`; the plain canvas draws the settled state, so every other
+// caller renders exactly as before. Animated layers key their caches on the motion values,
+// static layers (grids, labels) never do, so nothing re-tessellates once motion settles.
+// ---------------------------------------------------------------------------
+
+/// Animation state handed to a live instrument for one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChartMotion {
+    /// Draw-in progress of the (first) series, eased 0 → 1.
+    pub reveal: f32,
+    /// Draw-in progress of a second series (dual graphs), eased 0 → 1.
+    pub reveal_b: f32,
+    /// Phase between telemetry samples (0 right after one arrived → 1); graphs glide by one
+    /// sample step over it. 1 holds the graph still.
+    pub phase: f32,
+    /// Ambient clock in seconds for the live-dot pulse, when ambient motion is allowed.
+    pub pulse: Option<f32>,
+    /// Extra sweep on gauges for the entrance overshoot, in percent points.
+    pub overshoot: f32,
+}
+
+impl ChartMotion {
+    pub const SETTLED: Self = Self {
+        reveal: 1.0,
+        reveal_b: 1.0,
+        phase: 1.0,
+        pulse: None,
+        overshoot: 0.0,
+    };
+}
+
+impl Default for ChartMotion {
+    fn default() -> Self {
+        Self::SETTLED
+    }
+}
+
+/// A canvas program drawn with motion (see `ChartMotion`).
+pub struct Moving<P> {
+    inner: P,
+    motion: ChartMotion,
+}
+
+/// Remembers the last sample set a live graph drew, to tell a filling history (new samples
+/// appended, the x scale compresses) from a full one (oldest sample dropped, it scrolls).
+#[derive(Default)]
+struct GlideTracker {
+    key: Cell<u64>,
+    len: Cell<usize>,
+    growing: Cell<bool>,
+}
+
+impl GlideTracker {
+    fn observe(&self, key: u64, len: usize) -> bool {
+        if self.key.get() != key {
+            let prev = self.len.get();
+            self.growing.set(prev != 0 && len > prev);
+            self.len.set(len);
+            self.key.set(key);
+        }
+        self.growing.get()
+    }
+}
+
+fn hash_samples(samples: &[f32], h: &mut DefaultHasher) {
+    samples.len().hash(h);
+    for &v in samples {
+        ((v * 10.0).round().clamp(-1e6, 1e6) as i32).hash(h);
+    }
+}
+
+/// Quantizes a glide phase so the graph body moves in steps of at most half a pixel (the
+/// body re-tessellates only a few times per sample; the head glides every frame).
+fn quantize_phase(phase: f32, n: usize, width: f32) -> f32 {
+    if phase >= 0.999 || n < 3 {
+        return 1.0;
+    }
+    let step_px = width / (n - 1) as f32;
+    let steps = (step_px / 0.5).ceil().clamp(1.0, 24.0);
+    ((phase.clamp(0.0, 1.0) * steps).floor() / steps).min(1.0)
+}
+
+/// Lays out a live series: every sample but the newest forms the body (x positions glided by
+/// `body_phase`); the head sits on the right edge, rising from the previous reading to the
+/// newest as `phase` runs 0 → 1. `reveal` < 1 cuts the line at that fraction of the width,
+/// with the head riding the cut like a pen. `None` when nothing is visible yet.
+#[allow(clippy::too_many_arguments)]
+fn layout_live_series(
+    ys: &[f32],
+    left: f32,
+    width: f32,
+    phase: f32,
+    body_phase: f32,
+    growing: bool,
+    reveal: f32,
+) -> Option<(Vec<Point>, Point)> {
+    let n = ys.len();
+    if n < 2 || reveal <= 0.001 {
+        return None;
+    }
+    let right = left + width;
+    let ph = if n < 3 { 1.0 } else { phase.clamp(0.0, 1.0) };
+    let bph = if n < 3 { 1.0 } else { body_phase.clamp(0.0, 1.0) };
+    let x_at = |i: usize| -> f32 {
+        if bph >= 0.999 {
+            left + i as f32 / (n - 1) as f32 * width
+        } else if growing {
+            left + i as f32 * width / ((n - 2) as f32 + bph)
+        } else {
+            left + (i as f32 + 1.0 - bph) * width / (n - 1) as f32
+        }
+    };
+    let mut body: Vec<Point> = (0..n - 1).map(|i| Point::new(x_at(i), ys[i])).collect();
+    let head = Point::new(right, ys[n - 2] + (ys[n - 1] - ys[n - 2]) * ph);
+    while body.len() > 1 && body.last().is_some_and(|p| p.x > head.x - 0.35) {
+        body.pop();
+    }
+    if body.len() == 1 && body[0].x > head.x - 0.35 {
+        body.clear();
+    }
+
+    if reveal >= 0.999 {
+        return Some((body, head));
+    }
+
+    let cut = left + width * reveal.clamp(0.0, 1.0);
+    let mut kept: Vec<Point> = Vec::with_capacity(body.len());
+    let mut prev: Option<Point> = None;
+    for pt in body.iter().copied().chain(std::iter::once(head)) {
+        if pt.x <= cut {
+            kept.push(pt);
+            prev = Some(pt);
+            continue;
+        }
+        let tip = match prev {
+            Some(a) => {
+                let f = ((cut - a.x) / (pt.x - a.x).max(1e-3)).clamp(0.0, 1.0);
+                Point::new(cut, a.y + (pt.y - a.y) * f)
+            }
+            None => Point::new(cut, pt.y),
+        };
+        return Some((kept, tip));
+    }
+    let tip = kept.pop().unwrap_or(head);
+    Some((kept, tip))
+}
+
+/// Tail segment of a live series, from the body's last point to the head, leaving the body
+/// with the body's own end tangent so the two pieces join smoothly. `None` when too short.
+fn live_tail_path(body: &[Point], head: Point, close_bottom_y: Option<f32>) -> Option<Path> {
+    let p0 = *body.last()?;
+    let dx = head.x - p0.x;
+    if dx < 0.25 {
+        return None;
+    }
+    let chord = (head.y - p0.y) / dx;
+    let m0 = if body.len() >= 2 {
+        let a = body[body.len() - 2];
+        (p0.y - a.y) / (p0.x - a.x).max(0.001)
+    } else {
+        chord
+    };
+    let c0 = Point::new(p0.x + dx / 3.0, p0.y + m0 * dx / 3.0);
+    let c1 = Point::new(head.x - dx / 3.0, head.y - chord * dx / 3.0);
+    Some(Path::new(|b| {
+        if let Some(by) = close_bottom_y {
+            b.move_to(Point::new(p0.x, by));
+            b.line_to(p0);
+        } else {
+            b.move_to(p0);
+        }
+        b.bezier_curve_to(c0, c1, head);
+        if let Some(by) = close_bottom_y {
+            b.line_to(Point::new(head.x, by));
+            b.close();
+        }
+    }))
+}
+
+/// Breathing level (0..1) of a live dot on the ambient clock.
+fn breath(t: f32) -> f32 {
+    0.5 + 0.5 * (t * std::f32::consts::TAU / 2.4).sin()
+}
+
+/// Soft ring that leaves a live head when a new sample lands: (radius scale, alpha) or `None`
+/// once it has faded.
+fn sample_ripple(phase: f32) -> Option<(f32, f32)> {
+    let k = phase / 0.42;
+    if !(0.0..1.0).contains(&k) {
+        return None;
+    }
+    let ease = 1.0 - (1.0 - k).powi(3);
+    Some((1.5 + 2.6 * ease, (1.0 - k).powi(2)))
+}
+
+/// Draws the pulse decoration around a live head: a breathing glow and a ripple for each new
+/// sample. Only called while ambient motion is allowed.
+fn draw_live_pulse(frame: &mut Frame, head: Point, head_r: f32, col: Color, t: f32, phase: f32) {
+    let s = breath(t);
+    frame.fill(
+        &Path::circle(head, head_r * (2.3 + 0.9 * s)),
+        Color {
+            a: 0.05 + 0.07 * s,
+            ..col
+        },
+    );
+    if let Some((scale, a)) = sample_ripple(phase) {
+        frame.stroke(
+            &Path::circle(head, head_r * scale),
+            Stroke::default()
+                .with_color(Color { a: 0.42 * a, ..col })
+                .with_width(1.0),
+        );
+    }
 }
 
 fn hash_palette_visuals(p: DesignPalette, h: &mut DefaultHasher) {
@@ -82,19 +321,39 @@ fn glass_label_font() -> iced::Font {
 /// Frosted readout pill for glass charts: smoky translucent body, faint top sheen, hairline
 /// light edge and a soft contact shadow.
 fn glass_pill(frame: &mut Frame, origin: Point, size: Size, radius: f32, edge: Color) {
+    glass_pill_faded(frame, origin, size, radius, edge, 1.0);
+}
+
+/// `glass_pill` at partial opacity (entrances).
+fn glass_pill_faded(
+    frame: &mut Frame,
+    origin: Point,
+    size: Size,
+    radius: f32,
+    edge: Color,
+    alpha: f32,
+) {
     let rad = iced::border::Radius::from(radius);
     frame.fill(
         &Path::rounded_rectangle(Point::new(origin.x, origin.y + 1.5), size, rad),
-        Color::from_rgba(0.0, 0.0, 0.02, 0.22),
+        Color::from_rgba(0.0, 0.0, 0.02, 0.22 * alpha),
     );
     let body = Path::rounded_rectangle(origin, size, rad);
-    frame.fill(&body, Color::from_rgba(0.035, 0.03, 0.06, 0.78));
+    frame.fill(&body, Color::from_rgba(0.035, 0.03, 0.06, 0.78 * alpha));
     let sheen = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
-        .add_stop(0.0, glass_fill(0.10))
-        .add_stop(0.5, glass_fill(0.03))
+        .add_stop(0.0, glass_fill(0.10 * alpha))
+        .add_stop(0.5, glass_fill(0.03 * alpha))
         .add_stop(1.0, glass_fill(0.0));
     frame.fill(&body, Fill::from(Gradient::Linear(sheen)));
-    frame.stroke(&body, Stroke::default().with_color(edge).with_width(1.0));
+    frame.stroke(
+        &body,
+        Stroke::default()
+            .with_color(Color {
+                a: edge.a * alpha,
+                ..edge
+            })
+            .with_width(1.0),
+    );
 }
 
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
@@ -1038,16 +1297,21 @@ pub struct SparklineCanvas<'a> {
     pub show_halo: bool,
 }
 
-impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
-    type State = CachedLayerState;
+impl<'a> SparklineCanvas<'a> {
+    /// Draws with motion: left-to-right draw-in, a glide between samples and a live-dot pulse.
+    pub fn moving(self, motion: ChartMotion) -> Moving<Self> {
+        Moving {
+            inner: self,
+            motion,
+        }
+    }
 
-    fn draw(
+    fn draw_with(
         &self,
-        state: &Self::State,
+        state: &SparklineState,
         renderer: &Renderer,
-        _theme: &Theme,
         bounds: Rectangle,
-        _cursor: mouse::Cursor,
+        motion: ChartMotion,
     ) -> Vec<Geometry> {
         let w = bounds.width.max(8.0);
         let h = bounds.height.max(8.0);
@@ -1057,6 +1321,7 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
         let plot_bottom = (h - 1.5).max(pad_top + 4.0);
         let plot_w = (w - pad_l - pad_r).max(6.0);
         let plot_h = (plot_bottom - pad_top).max(4.0);
+        let right_x = pad_l + plot_w;
         let stroke_col = resolve_semantic_or_accent(self.color, self.palette, self.accent_override);
         let glow = if !self.show_halo {
             0.0
@@ -1066,121 +1331,172 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
             0.88
         };
         let glass = is_aurora_palette(self.palette);
-
-        let render_sparkline = |frame: &mut Frame| {
-        // 1. Soft ambient radial wash in the bottom-right corner when halos are enabled
-        if self.show_halo && !self.palette.square_corners && w >= 48.0 && h >= 22.0 {
-            fill_radial_glow(
-                frame,
-                Point::new(w * 0.83, h * 0.86),
-                w.min(h * 2.4) * 0.64,
-                stroke_col,
-                if self.palette.is_light { 0.065 } else { 0.13 },
-                5,
-            );
-        }
-
-        // 2. Two subtle horizontal dotted reference gridlines (25% and 75% height) + quiet baseline
-        let dotted_col = if self.palette.is_light {
-            Color::from_rgba(0.12, 0.12, 0.10, 0.11)
+        let scale_h = (h / 48.0).clamp(0.82, 1.65);
+        let stroke_w = if glass {
+            (1.6 * scale_h.sqrt()).clamp(1.5, 2.1)
         } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.075)
+            (1.85 * scale_h.sqrt()).clamp(1.6, 2.6)
         };
-        let base_col = if self.palette.is_light {
-            Color::from_rgba(0.12, 0.12, 0.10, 0.10)
-        } else {
-            Color::from_rgba(1.0, 1.0, 1.0, 0.06)
-        };
-        if plot_h >= 18.0 {
-            for frac in [0.25_f32, 0.75] {
-                let gy = pad_top + plot_h * frac;
-                if glass {
-                    // Glass: whisper-quiet solid light hairlines instead of dotted guides.
-                    frame.stroke(
-                        &Path::line(Point::new(pad_l, gy), Point::new(pad_l + plot_w, gy)),
-                        Stroke::default().with_color(glass_fill(0.05)).with_width(1.0),
-                    );
-                } else {
-                    draw_dotted_guide(frame, pad_l, pad_l + plot_w, gy, dotted_col);
-                }
+        let head_r = (2.6 * scale_h.sqrt()).clamp(2.2, 3.8);
+        let reveal = motion.reveal.clamp(0.0, 1.0);
+        // The area wash follows the line in, a beat behind it.
+        let fill_k = reveal * reveal;
+
+        // Value → y mapping: steady readings sit in the mid-band, wide excursions span the
+        // full height.
+        let n = self.samples.len();
+        let mut s_min = f32::INFINITY;
+        let mut s_max = f32::NEG_INFINITY;
+        let mut peak_idx = 0usize;
+        for (i, &v) in self.samples.iter().enumerate() {
+            s_min = s_min.min(v);
+            if v > s_max {
+                s_max = v;
+                peak_idx = i;
             }
         }
-        frame.stroke(
-            &Path::line(
-                Point::new(pad_l, plot_bottom),
-                Point::new(pad_l + plot_w, plot_bottom),
-            ),
-            Stroke::default()
-                .with_color(if glass { glass_fill(0.09) } else { base_col })
-                .with_width(1.0),
-        );
-
-        if self.samples.len() >= 2 {
-            let mut s_min = f32::INFINITY;
-            let mut s_max = f32::NEG_INFINITY;
-            for &v in self.samples {
-                s_min = s_min.min(v);
-                s_max = s_max.max(v);
-            }
-            let raw_range = (s_max - s_min).max(0.0);
+        let raw_range = (s_max - s_min).max(0.0);
+        let ys: Vec<f32> = if n >= 2 {
             let eff_min = self.min_val.min(s_min);
             let eff_max = self.max_val.max(s_max);
             let global_span = (eff_max - eff_min).max(1.0);
-            let max_i = (self.samples.len() - 1) as f32;
-
-            // Frame steady readings gracefully in the mid-band while letting wide excursions span full height
             let wide_excursion = raw_range / global_span >= 0.22;
-            let global_mid_norm = (((s_min + s_max) * 0.5 - eff_min) / global_span).clamp(0.0, 1.0);
+            let global_mid_norm =
+                (((s_min + s_max) * 0.5 - eff_min) / global_span).clamp(0.0, 1.0);
             let visual_center = 0.40 + global_mid_norm * 0.34;
             let local_span = raw_range.max(global_span * 0.12).max(2.5);
             let local_mid = (s_min + s_max) * 0.5;
-
-            let mut curve_top_y = plot_bottom;
-            let mut peak_idx = 0usize;
-            let mut peak_val = f32::NEG_INFINITY;
-
-            let pts: Vec<Point> = self
-                .samples
+            self.samples
                 .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    if v > peak_val {
-                        peak_val = v;
-                        peak_idx = i;
-                    }
-                    let x = pad_l + (i as f32 / max_i) * plot_w;
+                .map(|&v| {
                     let norm = if wide_excursion {
                         0.08 + ((v - s_min) / raw_range.max(1.0)).clamp(0.0, 1.0) * 0.82
                     } else {
                         (visual_center + ((v - local_mid) / local_span) * 0.56).clamp(0.14, 0.88)
                     };
-                    let y = pad_top + (1.0 - norm) * plot_h;
-                    curve_top_y = curve_top_y.min(y);
-                    Point::new(x, y)
+                    pad_top + (1.0 - norm) * plot_h
                 })
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let grad_top = ys
+            .iter()
+            .copied()
+            .fold(plot_bottom, f32::min)
+            .min(plot_bottom - 4.0);
 
-            // 3. Rich multi-band vertical gradient area fill (26% alpha at curve fading to 0% at bottom)
-            let area = build_smooth_curve_path(&pts, Some(plot_bottom));
-            let grad_top = curve_top_y.min(plot_bottom - 4.0);
-            let wash = gradient::Linear::new(
-                Point::new(0.0, grad_top),
-                Point::new(0.0, plot_bottom),
-            )
-            .add_stop(0.0, Color { a: if glass { 0.24 } else { 0.26 }, ..stroke_col })
-            .add_stop(0.38, Color { a: if glass { 0.075 } else { 0.15 }, ..stroke_col })
-            .add_stop(0.74, Color { a: if glass { 0.012 } else { 0.055 }, ..stroke_col })
-            .add_stop(1.0, Color { a: 0.0, ..stroke_col });
-            frame.fill(&area, Fill::from(Gradient::Linear(wash)));
+        let mut sample_hasher = DefaultHasher::new();
+        hash_samples(self.samples, &mut sample_hasher);
+        let sample_key = sample_hasher.finish();
+        let growing = state.glide.observe(sample_key, n);
+        let body_phase = quantize_phase(motion.phase, n, plot_w);
+        let layout = layout_live_series(
+            &ys,
+            pad_l,
+            plot_w,
+            motion.phase,
+            body_phase,
+            growing,
+            reveal,
+        );
 
-            // 4. Smooth monotonic cubic curve with soft multi-pass neon bloom + crisp inner filament
-            let curve = build_smooth_curve_path(&pts, None);
-            let scale_h = (h / 48.0).clamp(0.82, 1.65);
-            let stroke_w = if glass {
-                (1.6 * scale_h.sqrt()).clamp(1.5, 2.1)
+        let draw_grid = |frame: &mut Frame| {
+            // Soft ambient radial wash in the bottom-right corner when halos are enabled
+            if self.show_halo && !self.palette.square_corners && w >= 48.0 && h >= 22.0 {
+                fill_radial_glow(
+                    frame,
+                    Point::new(w * 0.83, h * 0.86),
+                    w.min(h * 2.4) * 0.64,
+                    stroke_col,
+                    if self.palette.is_light { 0.065 } else { 0.13 },
+                    5,
+                );
+            }
+
+            // Two subtle reference gridlines (25% and 75% height) + quiet baseline
+            let dotted_col = if self.palette.is_light {
+                Color::from_rgba(0.12, 0.12, 0.10, 0.11)
             } else {
-                (1.85 * scale_h.sqrt()).clamp(1.6, 2.6)
+                Color::from_rgba(1.0, 1.0, 1.0, 0.075)
             };
+            let base_col = if self.palette.is_light {
+                Color::from_rgba(0.12, 0.12, 0.10, 0.10)
+            } else {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.06)
+            };
+            if plot_h >= 18.0 {
+                for frac in [0.25_f32, 0.75] {
+                    let gy = pad_top + plot_h * frac;
+                    if glass {
+                        // Glass: whisper-quiet solid light hairlines instead of dotted guides.
+                        frame.stroke(
+                            &Path::line(Point::new(pad_l, gy), Point::new(right_x, gy)),
+                            Stroke::default().with_color(glass_fill(0.05)).with_width(1.0),
+                        );
+                    } else {
+                        draw_dotted_guide(frame, pad_l, right_x, gy, dotted_col);
+                    }
+                }
+            }
+            frame.stroke(
+                &Path::line(Point::new(pad_l, plot_bottom), Point::new(right_x, plot_bottom)),
+                Stroke::default()
+                    .with_color(if glass { glass_fill(0.09) } else { base_col })
+                    .with_width(1.0),
+            );
+        };
+
+        let wash = || {
+            gradient::Linear::new(Point::new(0.0, grad_top), Point::new(0.0, plot_bottom))
+                .add_stop(
+                    0.0,
+                    Color {
+                        a: if glass { 0.24 } else { 0.26 } * fill_k,
+                        ..stroke_col
+                    },
+                )
+                .add_stop(
+                    0.38,
+                    Color {
+                        a: if glass { 0.075 } else { 0.15 } * fill_k,
+                        ..stroke_col
+                    },
+                )
+                .add_stop(
+                    0.74,
+                    Color {
+                        a: if glass { 0.012 } else { 0.055 } * fill_k,
+                        ..stroke_col
+                    },
+                )
+                .add_stop(1.0, Color { a: 0.0, ..stroke_col })
+        };
+        let main_style = || {
+            if glass {
+                // Glass: the trace fades in from the past (left) and brightens toward "now".
+                let trace = gradient::Linear::new(Point::new(pad_l, 0.0), Point::new(right_x, 0.0))
+                    .add_stop(0.0, Color { a: 0.30, ..stroke_col })
+                    .add_stop(0.30, stroke_col)
+                    .add_stop(1.0, mix_color(stroke_col, Color::WHITE, 0.22));
+                canvas::Style::Gradient(Gradient::Linear(trace))
+            } else {
+                canvas::Style::Solid(stroke_col)
+            }
+        };
+
+        // Area wash, halo and main stroke through `pts`. `split` marks a body that a separate
+        // tail continues: its halo then ends square so the joint never doubles up.
+        let draw_series = |frame: &mut Frame, pts: &[Point], split: bool| {
+            if pts.len() < 2 {
+                return;
+            }
+            if fill_k > 0.004 {
+                let area = build_smooth_curve_path(pts, Some(plot_bottom));
+                frame.fill(&area, Fill::from(Gradient::Linear(wash())));
+            }
+
+            let curve = build_smooth_curve_path(pts, None);
             if glass && glow <= 0.05 {
                 // A single soft halo keeps the line luminous on glass without the full bloom.
                 frame.stroke(
@@ -1188,13 +1504,12 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                     Stroke {
                         style: canvas::Style::Solid(Color { a: 0.14, ..stroke_col }),
                         width: stroke_w * 3.2,
-                        line_cap: LineCap::Round,
+                        line_cap: if split { LineCap::Butt } else { LineCap::Round },
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     },
                 );
             }
-
             if glow > 0.05 {
                 for &(bw, ba) in &[
                     (9.5 * scale_h.sqrt(), 0.055_f32),
@@ -1216,31 +1531,16 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                     );
                 }
             }
-
-            let main_style = if glass {
-                // Glass: the trace fades in from the past (left) and brightens toward "now".
-                let trace = gradient::Linear::new(
-                    Point::new(pad_l, 0.0),
-                    Point::new(pad_l + plot_w, 0.0),
-                )
-                .add_stop(0.0, Color { a: 0.30, ..stroke_col })
-                .add_stop(0.30, stroke_col)
-                .add_stop(1.0, mix_color(stroke_col, Color::WHITE, 0.22));
-                canvas::Style::Gradient(Gradient::Linear(trace))
-            } else {
-                canvas::Style::Solid(stroke_col)
-            };
             frame.stroke(
                 &curve,
                 Stroke {
-                    style: main_style,
+                    style: main_style(),
                     width: stroke_w,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
                 },
             );
-
             if glow > 0.05 && !self.palette.is_light {
                 frame.stroke(
                     &curve,
@@ -1281,23 +1581,18 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                 }
             }
 
-            let head = pts[pts.len() - 1];
-
-            // 5. Subtle peak marker dot on the highest point when range > 1.5
-            // (glass skips a peak sitting on the faded left edge)
-            if raw_range > 1.5 && peak_idx + 1 < pts.len() && !(glass && peak_idx == 0) {
+            // Subtle peak marker on the highest reading (glass skips a peak sitting on the
+            // faded left edge), once the line has drawn past it.
+            if raw_range > 1.5
+                && peak_idx + 1 < n
+                && peak_idx < pts.len()
+                && !(glass && peak_idx == 0)
+            {
                 let peak_pt = pts[peak_idx];
-                if (head.x - peak_pt.x).abs() > 9.0 {
+                if (right_x - peak_pt.x).abs() > 9.0 {
                     let peak_r = (2.1 * scale_h.sqrt()).clamp(1.8, 3.2);
                     if glow > 0.05 {
-                        fill_radial_glow(
-                            frame,
-                            peak_pt,
-                            peak_r * 3.4,
-                            stroke_col,
-                            0.32 * glow,
-                            4,
-                        );
+                        fill_radial_glow(frame, peak_pt, peak_r * 3.4, stroke_col, 0.32 * glow, 4);
                     }
                     frame.stroke(
                         &Path::circle(peak_pt, peak_r + 1.3),
@@ -1311,9 +1606,9 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                     );
                 }
             }
+        };
 
-            // 6. Luminous multi-ring live head orb on the right
-            let head_r = (2.6 * scale_h.sqrt()).clamp(2.2, 3.8);
+        let draw_head = |frame: &mut Frame, head: Point| {
             if glow > 0.05 {
                 let pulse = 0.5 + 0.5 * (self.anim_t * 2.6).sin();
                 fill_radial_glow(
@@ -1344,6 +1639,8 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                         })
                         .with_width(1.05),
                 );
+            } else if let Some(t) = motion.pulse {
+                draw_live_pulse(frame, head, head_r, stroke_col, t, motion.phase);
             }
             if glass && glow <= 0.05 {
                 // Glass live head: faint accent halo ring around a bright white-hot core.
@@ -1363,45 +1660,169 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                     stroke_col
                 },
             );
-        } else {
-            let flat_y = pad_top + plot_h * 0.54;
-            frame.stroke(
-                &Path::line(Point::new(pad_l, flat_y), Point::new(pad_l + plot_w, flat_y)),
-                Stroke::default()
-                    .with_color(rgba(self.palette.line, 0.5))
-                    .with_width(1.2),
-            );
-            frame.fill(
-                &Path::circle(Point::new(pad_l + plot_w, flat_y), 2.5),
-                stroke_col,
-            );
-        }
         };
 
-        if !self.show_halo {
-            let mut hasher = DefaultHasher::new();
-            ((w * 2.0).round() as i32).hash(&mut hasher);
-            ((h * 2.0).round() as i32).hash(&mut hasher);
-            self.color.hash(&mut hasher);
-            self.min_val.to_bits().hash(&mut hasher);
-            self.max_val.to_bits().hash(&mut hasher);
-            self.accent_override.hash(&mut hasher);
-            hash_palette_visuals(self.palette, &mut hasher);
-            self.samples.len().hash(&mut hasher);
-            for &v in self.samples {
-                (v * 10.0).round().clamp(-1e6, 1e6).to_bits().hash(&mut hasher);
+        let draw_flat = |frame: &mut Frame| {
+            let flat_y = pad_top + plot_h * 0.54;
+            let end_x = pad_l + plot_w * reveal;
+            if end_x > pad_l + 0.5 {
+                frame.stroke(
+                    &Path::line(Point::new(pad_l, flat_y), Point::new(end_x, flat_y)),
+                    Stroke::default()
+                        .with_color(rgba(self.palette.line, 0.5))
+                        .with_width(1.2),
+                );
+                frame.fill(&Path::circle(Point::new(end_x, flat_y), 2.5), stroke_col);
             }
-            let key = hasher.finish();
-            if state.key.get() != key {
-                state.cache.clear();
-                state.key.set(key);
+        };
+
+        if self.show_halo {
+            // Halo charts animate every frame anyway: one live frame, one continuous line.
+            let mut frame = Frame::new(renderer, bounds.size());
+            draw_grid(&mut frame);
+            if n >= 2 {
+                if let Some((body, head)) = &layout {
+                    let mut pts = body.clone();
+                    pts.push(*head);
+                    draw_series(&mut frame, &pts, false);
+                    draw_head(&mut frame, *head);
+                }
+            } else {
+                draw_flat(&mut frame);
             }
-            return vec![state.cache.draw(renderer, bounds.size(), render_sparkline)];
+            return vec![frame.into_geometry()];
         }
 
-        let mut frame = Frame::new(renderer, bounds.size());
-        render_sparkline(&mut frame);
-        vec![frame.into_geometry()]
+        let mut style_hasher = DefaultHasher::new();
+        ((w * 2.0).round() as i32).hash(&mut style_hasher);
+        ((h * 2.0).round() as i32).hash(&mut style_hasher);
+        hash_palette_visuals(self.palette, &mut style_hasher);
+        let grid_key = style_hasher.finish();
+        self.color.hash(&mut style_hasher);
+        self.accent_override.hash(&mut style_hasher);
+        let style_key = style_hasher.finish();
+
+        if state.grid_key.get() != grid_key {
+            state.grid.clear();
+            state.grid_key.set(grid_key);
+        }
+        let grid_geom = state.grid.draw(renderer, bounds.size(), draw_grid);
+
+        // Body: everything but the newest segment. Steady between glide steps.
+        let mut body_hasher = DefaultHasher::new();
+        style_key.hash(&mut body_hasher);
+        sample_key.hash(&mut body_hasher);
+        self.min_val.to_bits().hash(&mut body_hasher);
+        self.max_val.to_bits().hash(&mut body_hasher);
+        body_phase.to_bits().hash(&mut body_hasher);
+        growing.hash(&mut body_hasher);
+        reveal.to_bits().hash(&mut body_hasher);
+        let body_key = body_hasher.finish();
+        if state.body_key.get() != body_key {
+            state.body.clear();
+            state.body_key.set(body_key);
+        }
+        let body_geom = state.body.draw(renderer, bounds.size(), |frame| {
+            if n >= 2 {
+                if let Some((body, _)) = &layout {
+                    draw_series(frame, body, true);
+                }
+            } else {
+                draw_flat(frame);
+            }
+        });
+
+        // Tail + live head: a short segment and a dot, the only layer that moves every frame
+        // while the graph glides or the head pulses.
+        let pulse_q = motion.pulse.map(|t| {
+            (
+                (breath(t) * 48.0).round() as i32,
+                sample_ripple(motion.phase).map(|(s, a)| ((s * 32.0) as i32, (a * 32.0) as i32)),
+            )
+        });
+        let mut head_hasher = DefaultHasher::new();
+        style_key.hash(&mut head_hasher);
+        pulse_q.hash(&mut head_hasher);
+        ((fill_k * 200.0).round() as i32).hash(&mut head_hasher);
+        if let Some((body, head)) = &layout {
+            for pt in body.iter().rev().take(2).chain(std::iter::once(head)) {
+                ((pt.x * 4.0).round() as i32).hash(&mut head_hasher);
+                ((pt.y * 4.0).round() as i32).hash(&mut head_hasher);
+            }
+        }
+        let head_key = head_hasher.finish();
+        if state.head_key.get() != head_key {
+            state.head.clear();
+            state.head_key.set(head_key);
+        }
+        let head_geom = state.head.draw(renderer, bounds.size(), |frame| {
+            let Some((body, head)) = &layout else {
+                return;
+            };
+            if n < 2 {
+                return;
+            }
+            if fill_k > 0.004
+                && let Some(area) = live_tail_path(body, *head, Some(plot_bottom))
+            {
+                frame.fill(&area, Fill::from(Gradient::Linear(wash())));
+            }
+            if let Some(tail) = live_tail_path(body, *head, None) {
+                if glass {
+                    frame.stroke(
+                        &tail,
+                        Stroke {
+                            style: canvas::Style::Solid(Color { a: 0.14, ..stroke_col }),
+                            width: stroke_w * 3.2,
+                            line_cap: LineCap::Butt,
+                            ..Stroke::default()
+                        },
+                    );
+                }
+                frame.stroke(
+                    &tail,
+                    Stroke {
+                        style: main_style(),
+                        width: stroke_w,
+                        line_cap: LineCap::Butt,
+                        ..Stroke::default()
+                    },
+                );
+            }
+            draw_head(frame, *head);
+        });
+
+        vec![grid_geom, body_geom, head_geom]
+    }
+}
+
+impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
+    type State = SparklineState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.draw_with(state, renderer, bounds, ChartMotion::SETTLED)
+    }
+}
+
+impl<'a, Message> canvas::Program<Message> for Moving<SparklineCanvas<'a>> {
+    type State = SparklineState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.inner.draw_with(state, renderer, bounds, self.motion)
     }
 }
 
@@ -1435,14 +1856,22 @@ fn geist_figures_width(s: &str, size: f32, light: bool) -> f32 {
 
 /// Aurora ring: a frosted lens face, translucent light track, accent arc that brightens
 /// toward a white tip, hairline minor ticks and a Geist Light reading.
-fn draw_glass_ring(frame: &mut Frame, bounds: Rectangle, percent: f32, col: Color, p: DesignPalette) {
+fn draw_glass_ring(
+    frame: &mut Frame,
+    bounds: Rectangle,
+    percent: f32,
+    arc_percent: f32,
+    col: Color,
+    p: DesignPalette,
+) {
     let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
     let size = bounds.width.min(bounds.height).max(28.0);
     let outer_r = size * 0.47;
     let start = 135.0_f32.to_radians();
     let sweep = 270.0_f32.to_radians();
     let val_pct = percent.clamp(0.0, 100.0);
-    let val_frac = val_pct / 100.0;
+    let arc_pct = arc_percent.clamp(0.0, 100.0);
+    let val_frac = arc_pct / 100.0;
     let col_hi = mix_color(col, Color::WHITE, 0.38);
 
     // Hairline minor ticks around the outside (lit ones take the accent).
@@ -1461,7 +1890,7 @@ fn draw_glass_ring(frame: &mut Frame, bounds: Rectangle, percent: f32, col: Colo
                 center.x + ca * (outer_r - len),
                 center.y + sa * (outer_r - len),
             );
-            let lit = val_pct > 0.35 && tf <= val_frac + 0.004;
+            let lit = arc_pct > 0.35 && tf <= val_frac + 0.004;
             let c = if lit {
                 Color {
                     a: if major { 0.95 } else { 0.70 },
@@ -1632,10 +2061,49 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        self.draw_with(state, renderer, bounds, 0.0)
+    }
+}
+
+impl<Message> canvas::Program<Message> for Moving<RingGaugeCanvas> {
+    type State = CachedLayerState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.inner
+            .draw_with(state, renderer, bounds, self.motion.overshoot)
+    }
+}
+
+impl RingGaugeCanvas {
+    /// Draws with motion: `ChartMotion::overshoot` carries the arc past the reading while
+    /// the entrance sweep settles; the reading itself never overshoots.
+    pub fn moving(self, motion: ChartMotion) -> Moving<Self> {
+        Moving {
+            inner: self,
+            motion,
+        }
+    }
+
+    fn draw_with(
+        &self,
+        state: &CachedLayerState,
+        renderer: &Renderer,
+        bounds: Rectangle,
+        overshoot: f32,
+    ) -> Vec<Geometry> {
+        let arc_percent = (self.percent + overshoot).clamp(0.0, 100.0);
         let mut hasher = DefaultHasher::new();
         ((bounds.width * 2.0).round() as i32).hash(&mut hasher);
         ((bounds.height * 2.0).round() as i32).hash(&mut hasher);
         ((self.percent.clamp(0.0, 100.0) * 10.0).round() as i32).hash(&mut hasher);
+        ((arc_percent * 10.0).round() as i32).hash(&mut hasher);
         self.accent.hash(&mut hasher);
         self.show_halo.hash(&mut hasher);
         self.accent_override.hash(&mut hasher);
@@ -1649,7 +2117,7 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
         if is_aurora_palette(self.palette) {
             let col = resolve_semantic_or_accent(self.accent, self.palette, self.accent_override);
-            draw_glass_ring(frame, bounds, self.percent, col, self.palette);
+            draw_glass_ring(frame, bounds, self.percent, arc_percent, col, self.palette);
             return;
         }
         let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
@@ -1675,7 +2143,8 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
         };
 
         let val_pct = self.percent.clamp(0.0, 100.0);
-        let val_frac = (val_pct / 100.0).clamp(0.0, 1.0);
+        let arc_pct = arc_percent;
+        let val_frac = (arc_pct / 100.0).clamp(0.0, 1.0);
 
         // 1. Outer arc of 28 crisp radial precision ticks
         const TICKS: usize = 28;
@@ -1712,7 +2181,7 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
                     center.x + ca * (outer_r - t_len),
                     center.y + sa * (outer_r - t_len),
                 );
-                let is_lit = val_pct > 0.35 && tf <= val_frac + 0.008;
+                let is_lit = arc_pct > 0.35 && tf <= val_frac + 0.008;
                 let tick_w = if is_major {
                     (size * 0.0135).clamp(1.15, 2.2)
                 } else {
@@ -1965,16 +2434,146 @@ pub struct PowerGraphCanvas<'a> {
     pub show_halo: bool,
 }
 
-impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
-    type State = PowerGraphState;
+/// Body of a living-light series without halos (the cached part of a glided graph): area wash,
+/// main stroke and the optional peak marker.
+#[allow(clippy::too_many_arguments)]
+fn draw_plain_series_body(
+    frame: &mut Frame,
+    body: &[Point],
+    all_ys: &[f32],
+    plot_top: f32,
+    plot_bottom: f32,
+    plot_w: f32,
+    col: Color,
+    fill_alpha: f32,
+    stroke_w: f32,
+    dashed: bool,
+    show_peak: bool,
+) {
+    if body.len() < 2 {
+        return;
+    }
+    let plot_h = (plot_bottom - plot_top).max(12.0);
+    let orb_scale = ((plot_h / 54.0).sqrt() * (plot_w / 180.0).clamp(0.75, 1.35).sqrt())
+        .clamp(0.82, 1.75);
+    if fill_alpha > 0.005 {
+        let area = build_smooth_curve_path(body, Some(plot_bottom));
+        let wash = gradient::Linear::new(Point::new(0.0, plot_top), Point::new(0.0, plot_bottom))
+            .add_stop(0.0, Color { a: fill_alpha, ..col })
+            .add_stop(0.58, Color { a: fill_alpha * 0.36, ..col })
+            .add_stop(1.0, Color { a: 0.0, ..col });
+        frame.fill(&area, Fill::from(Gradient::Linear(wash)));
+    }
+    let curve = build_smooth_curve_path(body, None);
+    let mut main_stroke = Stroke {
+        style: canvas::Style::Solid(col),
+        width: stroke_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    if dashed {
+        main_stroke.line_dash = LineDash {
+            segments: &[5.0, 4.0],
+            offset: 0,
+        };
+    }
+    frame.stroke(&curve, main_stroke);
 
-    fn draw(
+    // Peak marker on the highest reading (never the live head), once drawn past it.
+    let n = all_ys.len();
+    if show_peak && n >= 6 && plot_w >= 165.0 && plot_h >= 40.0 {
+        let mut peak_idx = 0usize;
+        let mut peak_y = f32::INFINITY;
+        for (i, &y) in all_ys.iter().enumerate() {
+            if y < peak_y {
+                peak_y = y;
+                peak_idx = i;
+            }
+        }
+        if peak_idx > 0 && peak_idx + 1 < n && peak_idx < body.len() {
+            let peak_pt = body[peak_idx];
+            let peak_r = (2.2 * orb_scale).clamp(1.8, 3.6);
+            frame.stroke(
+                &Path::circle(peak_pt, peak_r + 1.2),
+                Stroke::default()
+                    .with_color(Color { a: 0.45, ..col })
+                    .with_width(0.9),
+            );
+            frame.fill(
+                &Path::circle(peak_pt, peak_r * 0.78),
+                mix_color(col, Color::WHITE, 0.55),
+            );
+        }
+    }
+}
+
+/// Tail and live head of a living-light series without halos (redrawn while it glides).
+#[allow(clippy::too_many_arguments)]
+fn draw_plain_series_head(
+    frame: &mut Frame,
+    body: &[Point],
+    head: Point,
+    plot_top: f32,
+    plot_bottom: f32,
+    plot_w: f32,
+    col: Color,
+    fill_alpha: f32,
+    stroke_w: f32,
+    dashed: bool,
+    motion: ChartMotion,
+) {
+    let plot_h = (plot_bottom - plot_top).max(12.0);
+    let orb_scale = ((plot_h / 54.0).sqrt() * (plot_w / 180.0).clamp(0.75, 1.35).sqrt())
+        .clamp(0.82, 1.75);
+    if fill_alpha > 0.005
+        && let Some(area) = live_tail_path(body, head, Some(plot_bottom))
+    {
+        let wash = gradient::Linear::new(Point::new(0.0, plot_top), Point::new(0.0, plot_bottom))
+            .add_stop(0.0, Color { a: fill_alpha, ..col })
+            .add_stop(0.58, Color { a: fill_alpha * 0.36, ..col })
+            .add_stop(1.0, Color { a: 0.0, ..col });
+        frame.fill(&area, Fill::from(Gradient::Linear(wash)));
+    }
+    if let Some(tail) = live_tail_path(body, head, None) {
+        let mut tail_stroke = Stroke {
+            style: canvas::Style::Solid(col),
+            width: stroke_w,
+            line_cap: LineCap::Butt,
+            ..Stroke::default()
+        };
+        if dashed {
+            tail_stroke.line_dash = LineDash {
+                segments: &[5.0, 4.0],
+                offset: 0,
+            };
+        }
+        frame.stroke(&tail, tail_stroke);
+    }
+    let head_r = (2.6 * orb_scale).clamp(2.2, 4.4);
+    if let Some(t) = motion.pulse {
+        draw_live_pulse(frame, head, head_r, col, t, motion.phase);
+    }
+    frame.fill(&Path::circle(head, head_r), col);
+}
+
+impl<'a> PowerGraphCanvas<'a> {
+    /// Draws with motion: both series draw in (GPU a beat after CPU), glide between samples,
+    /// and their live heads pulse while ambient motion is allowed.
+    pub fn moving(self, motion: ChartMotion) -> Moving<Self> {
+        Moving {
+            inner: self,
+            motion,
+        }
+    }
+
+    fn draw_with(
         &self,
-        state: &Self::State,
+        state: &PowerGraphState,
         renderer: &Renderer,
-        _theme: &Theme,
         bounds: Rectangle,
         cursor: mouse::Cursor,
+        motion: ChartMotion,
     ) -> Vec<Geometry> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
@@ -2074,73 +2673,88 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
             .position_in(bounds)
             .filter(|hpos| hpos.x >= plot_left && hpos.x <= plot_left + span_w);
 
-        let render_layer2 = |frame: &mut Frame| {
-            let to_pts = |samples: &[f32]| -> Vec<Point> {
-                let max_i = (samples.len() - 1) as f32;
-                samples
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &val)| {
-                        Point::new(
-                            plot_left + (i as f32 / max_i) * span_w,
-                            plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h,
-                        )
-                    })
-                    .collect()
-            };
+        let cpu_col = if firefly {
+            Color::from_rgb8(165, 222, 206)
+        } else {
+            accent
+        };
+        let gpu_col = if firefly {
+            if let Some([r, g, b]) = self.accent_override {
+                mix_color(
+                    Color::from_rgb8(r, g, b),
+                    Color::from_rgb8(215, 195, 245),
+                    0.35,
+                )
+            } else {
+                Color::from_rgb8(209, 185, 240)
+            }
+        } else if glass {
+            // Pale aurora lilac: matches the view's ink_2 legend swatch, a touch more lit.
+            mix_color(rgb(p.ink_2), Color::from_rgb8(201, 184, 255), 0.45)
+        } else {
+            rgb(p.ink_2)
+        };
+        let glow = if !self.show_halo {
+            0.0
+        } else if p.square_corners {
+            0.35
+        } else {
+            1.0
+        };
+        let scale_h = (plot_h / 72.0).clamp(0.85, 1.75);
+        let gpu_stroke_w = (1.75 * scale_h.sqrt()).clamp(1.5, 2.5);
+        let cpu_stroke_w = (2.05 * scale_h.sqrt()).clamp(1.8, 3.0);
+        let reveal_cpu = motion.reveal.clamp(0.0, 1.0);
+        let reveal_gpu = motion.reveal_b.clamp(0.0, 1.0);
 
-            let cpu_col = if firefly {
-                Color::from_rgb8(165, 222, 206)
-            } else {
-                accent
-            };
-            let gpu_col = if firefly {
-                if let Some([r, g, b]) = self.accent_override {
-                    mix_color(
-                        Color::from_rgb8(r, g, b),
-                        Color::from_rgb8(215, 195, 245),
-                        0.35,
-                    )
-                } else {
-                    Color::from_rgb8(209, 185, 240)
-                }
-            } else if glass {
-                // Pale aurora lilac: matches the view's ink_2 legend swatch, a touch more lit.
-                mix_color(rgb(p.ink_2), Color::from_rgb8(201, 184, 255), 0.45)
-            } else {
-                rgb(p.ink_2)
-            };
-            let glow = if !self.show_halo {
-                0.0
-            } else if p.square_corners {
-                0.35
-            } else {
-                1.0
-            };
-            let scale_h = (plot_h / 72.0).clamp(0.85, 1.75);
+        let to_y = |val: f32| plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h;
+        let cpu_ys: Vec<f32> = self.cpu_w.iter().map(|&v| to_y(v)).collect();
+        let gpu_ys: Vec<f32> = self.gpu_w.iter().map(|&v| to_y(v)).collect();
+        let mut cpu_hasher = DefaultHasher::new();
+        hash_samples(self.cpu_w, &mut cpu_hasher);
+        let cpu_key = cpu_hasher.finish();
+        let mut gpu_hasher = DefaultHasher::new();
+        hash_samples(self.gpu_w, &mut gpu_hasher);
+        let gpu_key = gpu_hasher.finish();
+        let cpu_growing = state.cpu_glide.observe(cpu_key, cpu_ys.len());
+        let gpu_growing = state.gpu_glide.observe(gpu_key, gpu_ys.len());
+        let cpu_bph = quantize_phase(motion.phase, cpu_ys.len(), span_w);
+        let gpu_bph = quantize_phase(motion.phase, gpu_ys.len(), span_w);
+        let cpu_layout = layout_live_series(
+            &cpu_ys,
+            plot_left,
+            span_w,
+            motion.phase,
+            cpu_bph,
+            cpu_growing,
+            reveal_cpu,
+        );
+        let gpu_layout = layout_live_series(
+            &gpu_ys,
+            plot_left,
+            span_w,
+            motion.phase,
+            gpu_bph,
+            gpu_growing,
+            reveal_gpu,
+        );
+        let joined = |layout: &Option<(Vec<Point>, Point)>| {
+            layout.as_ref().map(|(body, head)| {
+                let mut pts = body.clone();
+                pts.push(*head);
+                pts
+            })
+        };
+        let cpu_pts = joined(&cpu_layout);
+        let gpu_pts = joined(&gpu_layout);
 
-            let gpu_pts = if self.gpu_w.len() >= 2 {
-                let pts = to_pts(self.gpu_w);
-                draw_living_light_series(
-                    frame,
-                    &pts,
-                    plot_top,
-                    plot_bottom,
-                    plot_left,
-                    span_w,
-                    gpu_col,
-                    0.15,
-                    (1.75 * scale_h.sqrt()).clamp(1.5, 2.5),
-                    true,
-                    false,
-                    self.anim_t + 2.1,
-                    glow * 0.82,
-                );
-                Some(pts)
-            } else if let Some(&val) = self.gpu_w.first() {
-                let y = plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h;
+        // A lone sample: a flat reference line at its level.
+        let draw_singles = |frame: &mut Frame| {
+            if self.gpu_w.len() == 1 && reveal_gpu > 0.001 {
+                let y = to_y(self.gpu_w[0]);
+                let end_x = plot_left + span_w * reveal_gpu;
                 frame.stroke(
-                    &Path::line(Point::new(plot_left, y), Point::new(plot_left + span_w, y)),
+                    &Path::line(Point::new(plot_left, y), Point::new(end_x, y)),
                     Stroke {
                         style: canvas::Style::Solid(Color { a: 0.55, ..gpu_col }),
                         width: 1.5,
@@ -2151,176 +2765,305 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                         ..Stroke::default()
                     },
                 );
-                frame.fill(&Path::circle(Point::new(plot_left + span_w, y), 2.5), gpu_col);
-                None
-            } else {
-                None
-            };
+                frame.fill(&Path::circle(Point::new(end_x, y), 2.5), gpu_col);
+            }
+            if self.cpu_w.len() == 1 && reveal_cpu > 0.001 {
+                let y = to_y(self.cpu_w[0]);
+                let end_x = plot_left + span_w * reveal_cpu;
+                frame.stroke(
+                    &Path::line(Point::new(plot_left, y), Point::new(end_x, y)),
+                    Stroke::default()
+                        .with_color(Color { a: 0.72, ..cpu_col })
+                        .with_width(1.8),
+                );
+                frame.fill(&Path::circle(Point::new(end_x, y), 2.8), cpu_col);
+            }
+        };
 
-            let cpu_pts = if self.cpu_w.len() >= 2 {
-                let pts = to_pts(self.cpu_w);
+        // Interactive cursor hover probe (hairline + glowing intersection dots + wattage pill)
+        let draw_probe = |frame: &mut Frame| {
+            let Some(hpos) = hover_pos else {
+                return;
+            };
+            if cpu_pts.is_none() && gpu_pts.is_none() {
+                return;
+            }
+            let frac = ((hpos.x - plot_left) / span_w).clamp(0.0, 1.0);
+            let px = plot_left + frac * span_w;
+
+            let probe_g = gradient::Linear::new(
+                Point::new(px, plot_top),
+                Point::new(px, plot_bottom),
+            )
+            .add_stop(0.0, rgba(p.ink, 0.12))
+            .add_stop(0.4, rgba(p.ink, 0.50))
+            .add_stop(1.0, rgba(p.ink, 0.14));
+            frame.stroke(
+                &Path::line(Point::new(px, plot_top), Point::new(px, plot_bottom)),
+                Stroke {
+                    style: canvas::Style::Gradient(Gradient::Linear(probe_g)),
+                    width: 1.0,
+                    ..Stroke::default()
+                },
+            );
+
+            let mut anchor_y = hpos.y;
+            if let Some(pts) = &gpu_pts
+                && let Some(pt) = sample_point_at_frac(pts, frac)
+            {
+                if self.show_halo {
+                    fill_radial_glow(frame, pt, 7.0, gpu_col, 0.50, 3);
+                }
+                frame.fill(&Path::circle(pt, 2.8), mix_color(gpu_col, Color::WHITE, 0.60));
+                anchor_y = pt.y;
+            }
+            if let Some(pts) = &cpu_pts
+                && let Some(pt) = sample_point_at_frac(pts, frac)
+            {
+                if self.show_halo {
+                    fill_radial_glow(frame, pt, 7.5, cpu_col, 0.55, 3);
+                }
+                frame.fill(&Path::circle(pt, 3.0), mix_color(cpu_col, Color::WHITE, 0.65));
+                anchor_y = anchor_y.min(pt.y);
+            }
+
+            let cv = sample_interpolated(self.cpu_w, frac);
+            let gv = sample_interpolated(self.gpu_w, frac);
+            let tip = match (cv, gv) {
+                (Some(c), Some(g)) => format!("CPU {c:.0} W · GPU {g:.0} W"),
+                (Some(c), None) => format!("CPU {c:.0} W"),
+                (None, Some(g)) => format!("GPU {g:.0} W"),
+                (None, None) => String::new(),
+            };
+            if !tip.is_empty() {
+                let pill_h = 19.0;
+                let pill_w = (tip.len() as f32 * 5.7 + 14.0).min(w - 12.0);
+                let tx = if px + 10.0 + pill_w > plot_right - 2.0 {
+                    (px - pill_w - 8.0).max(4.0)
+                } else {
+                    px + 8.0
+                };
+                let ty = (anchor_y - pill_h - 6.0)
+                    .clamp(plot_top, (plot_bottom - pill_h - 2.0).max(plot_top));
+                if glass {
+                    glass_pill(
+                        frame,
+                        Point::new(tx, ty),
+                        Size::new(pill_w, pill_h),
+                        pill_h * 0.5,
+                        glass_fill(0.16),
+                    );
+                } else {
+                    let pill = Path::rounded_rectangle(
+                        Point::new(tx, ty),
+                        Size::new(pill_w, pill_h),
+                        iced::border::Radius::from(5.5),
+                    );
+                    frame.fill(&pill, rgba(p.raised, 0.94));
+                    frame.stroke(
+                        &pill,
+                        Stroke::default()
+                            .with_color(Color { a: 0.68, ..accent })
+                            .with_width(1.0),
+                    );
+                }
+                frame.fill_text(canvas::Text {
+                    content: tip,
+                    position: Point::new(tx + 7.0, ty + 3.0),
+                    color: if glass { rgb(p.ink) } else { accent_hi },
+                    size: iced::Pixels(10.0),
+                    ..canvas::Text::default()
+                });
+            }
+        };
+
+        if glow > 0.05 {
+            // Halo graphs shimmer every frame anyway: one live frame.
+            let mut frame = Frame::new(renderer, bounds.size());
+            if let Some(pts) = &gpu_pts {
                 draw_living_light_series(
-                    frame,
-                    &pts,
+                    &mut frame,
+                    pts,
+                    plot_top,
+                    plot_bottom,
+                    plot_left,
+                    span_w,
+                    gpu_col,
+                    0.15 * reveal_gpu * reveal_gpu,
+                    gpu_stroke_w,
+                    true,
+                    false,
+                    self.anim_t + 2.1,
+                    glow * 0.82,
+                );
+            }
+            if let Some(pts) = &cpu_pts {
+                draw_living_light_series(
+                    &mut frame,
+                    pts,
                     plot_top,
                     plot_bottom,
                     plot_left,
                     span_w,
                     cpu_col,
-                    0.28,
-                    (2.05 * scale_h.sqrt()).clamp(1.8, 3.0),
+                    0.28 * reveal_cpu * reveal_cpu,
+                    cpu_stroke_w,
                     false,
                     true,
                     self.anim_t,
                     glow,
                 );
-                Some(pts)
-            } else if let Some(&val) = self.cpu_w.first() {
-                let y = plot_top + (1.0 - (val / max_w).clamp(0.0, 1.0)) * plot_h;
-                frame.stroke(
-                    &Path::line(Point::new(plot_left, y), Point::new(plot_left + span_w, y)),
-                    Stroke::default()
-                        .with_color(Color { a: 0.72, ..cpu_col })
-                        .with_width(1.8),
-                );
-                frame.fill(&Path::circle(Point::new(plot_left + span_w, y), 2.8), cpu_col);
-                None
-            } else {
-                None
-            };
-
-            // Interactive cursor hover probe (hairline + glowing intersection dots + wattage pill)
-            if let Some(hpos) = hover_pos
-                && (cpu_pts.is_some() || gpu_pts.is_some())
-            {
-                let frac = ((hpos.x - plot_left) / span_w).clamp(0.0, 1.0);
-                let px = plot_left + frac * span_w;
-
-                let probe_g = gradient::Linear::new(
-                    Point::new(px, plot_top),
-                    Point::new(px, plot_bottom),
-                )
-                .add_stop(0.0, rgba(p.ink, 0.12))
-                .add_stop(0.4, rgba(p.ink, 0.50))
-                .add_stop(1.0, rgba(p.ink, 0.14));
-                frame.stroke(
-                    &Path::line(Point::new(px, plot_top), Point::new(px, plot_bottom)),
-                    Stroke {
-                        style: canvas::Style::Gradient(Gradient::Linear(probe_g)),
-                        width: 1.0,
-                        ..Stroke::default()
-                    },
-                );
-
-                let mut anchor_y = hpos.y;
-                if let Some(pts) = &gpu_pts
-                    && let Some(pt) = sample_point_at_frac(pts, frac)
-                {
-                    if self.show_halo {
-                        fill_radial_glow(frame, pt, 7.0, gpu_col, 0.50, 3);
-                    }
-                    frame.fill(&Path::circle(pt, 2.8), mix_color(gpu_col, Color::WHITE, 0.60));
-                    anchor_y = pt.y;
-                }
-                if let Some(pts) = &cpu_pts
-                    && let Some(pt) = sample_point_at_frac(pts, frac)
-                {
-                    if self.show_halo {
-                        fill_radial_glow(frame, pt, 7.5, cpu_col, 0.55, 3);
-                    }
-                    frame.fill(&Path::circle(pt, 3.0), mix_color(cpu_col, Color::WHITE, 0.65));
-                    anchor_y = anchor_y.min(pt.y);
-                }
-
-                let cv = sample_interpolated(self.cpu_w, frac);
-                let gv = sample_interpolated(self.gpu_w, frac);
-                let tip = match (cv, gv) {
-                    (Some(c), Some(g)) => format!("CPU {c:.0} W · GPU {g:.0} W"),
-                    (Some(c), None) => format!("CPU {c:.0} W"),
-                    (None, Some(g)) => format!("GPU {g:.0} W"),
-                    (None, None) => String::new(),
-                };
-                if !tip.is_empty() {
-                    let pill_h = 19.0;
-                    let pill_w = (tip.len() as f32 * 5.7 + 14.0).min(w - 12.0);
-                    let tx = if px + 10.0 + pill_w > plot_right - 2.0 {
-                        (px - pill_w - 8.0).max(4.0)
-                    } else {
-                        px + 8.0
-                    };
-                    let ty = (anchor_y - pill_h - 6.0)
-                        .clamp(plot_top, (plot_bottom - pill_h - 2.0).max(plot_top));
-                    if glass {
-                        glass_pill(
-                            frame,
-                            Point::new(tx, ty),
-                            Size::new(pill_w, pill_h),
-                            pill_h * 0.5,
-                            glass_fill(0.16),
-                        );
-                    } else {
-                        let pill = Path::rounded_rectangle(
-                            Point::new(tx, ty),
-                            Size::new(pill_w, pill_h),
-                            iced::border::Radius::from(5.5),
-                        );
-                        frame.fill(&pill, rgba(p.raised, 0.94));
-                        frame.stroke(
-                            &pill,
-                            Stroke::default()
-                                .with_color(Color { a: 0.68, ..accent })
-                                .with_width(1.0),
-                        );
-                    }
-                    frame.fill_text(canvas::Text {
-                        content: tip,
-                        position: Point::new(tx + 7.0, ty + 3.0),
-                        color: if glass { rgb(p.ink) } else { accent_hi },
-                        size: iced::Pixels(10.0),
-                        ..canvas::Text::default()
-                    });
-                }
             }
-        };
-
-        if !self.show_halo {
-            let mut c_hasher = DefaultHasher::new();
-            ((w * 2.0).round() as i32).hash(&mut c_hasher);
-            ((h * 2.0).round() as i32).hash(&mut c_hasher);
-            (max_w as u32).hash(&mut c_hasher);
-            hash_palette_visuals(p, &mut c_hasher);
-            self.accent_override.hash(&mut c_hasher);
-            self.cpu_w.len().hash(&mut c_hasher);
-            for &v in self.cpu_w {
-                ((v * 10.0).round().clamp(-1e6, 1e6) as i32).hash(&mut c_hasher);
-            }
-            self.gpu_w.len().hash(&mut c_hasher);
-            for &v in self.gpu_w {
-                ((v * 10.0).round().clamp(-1e6, 1e6) as i32).hash(&mut c_hasher);
-            }
-            let hover_q = hover_pos.map(|hp| {
-                (
-                    (hp.x * 2.0).round() as i32,
-                    (hp.y * 2.0).round() as i32,
-                )
-            });
-            hover_q.hash(&mut c_hasher);
-            let c_key = c_hasher.finish();
-            if state.curves_key.get() != c_key {
-                state.curves_cache.clear();
-                state.curves_key.set(c_key);
-            }
-            let curves_geom = state
-                .curves_cache
-                .draw(renderer, bounds.size(), render_layer2);
-            return vec![static_geom, curves_geom];
+            draw_singles(&mut frame);
+            draw_probe(&mut frame);
+            return vec![static_geom, frame.into_geometry()];
         }
 
-        // Layer 2 (DYNAMIC when halo enabled): Curves + interactive cursor hover probe
-        let mut frame = Frame::new(renderer, bounds.size());
-        render_layer2(&mut frame);
+        // Layer 2 (CACHED): both series up to their newest segment.
+        let mut style_hasher = DefaultHasher::new();
+        ((w * 2.0).round() as i32).hash(&mut style_hasher);
+        ((h * 2.0).round() as i32).hash(&mut style_hasher);
+        (max_w as u32).hash(&mut style_hasher);
+        hash_palette_visuals(p, &mut style_hasher);
+        self.accent_override.hash(&mut style_hasher);
+        let style_key = style_hasher.finish();
 
-        vec![static_geom, frame.into_geometry()]
+        let mut c_hasher = DefaultHasher::new();
+        style_key.hash(&mut c_hasher);
+        cpu_key.hash(&mut c_hasher);
+        gpu_key.hash(&mut c_hasher);
+        cpu_bph.to_bits().hash(&mut c_hasher);
+        gpu_bph.to_bits().hash(&mut c_hasher);
+        (cpu_growing, gpu_growing).hash(&mut c_hasher);
+        reveal_cpu.to_bits().hash(&mut c_hasher);
+        reveal_gpu.to_bits().hash(&mut c_hasher);
+        let c_key = c_hasher.finish();
+        if state.curves_key.get() != c_key {
+            state.curves_cache.clear();
+            state.curves_key.set(c_key);
+        }
+        let curves_geom = state.curves_cache.draw(renderer, bounds.size(), |frame| {
+            if let Some((body, _)) = &gpu_layout {
+                draw_plain_series_body(
+                    frame,
+                    body,
+                    &gpu_ys,
+                    plot_top,
+                    plot_bottom,
+                    span_w,
+                    gpu_col,
+                    0.15 * reveal_gpu * reveal_gpu,
+                    gpu_stroke_w,
+                    true,
+                    false,
+                );
+            }
+            if let Some((body, _)) = &cpu_layout {
+                draw_plain_series_body(
+                    frame,
+                    body,
+                    &cpu_ys,
+                    plot_top,
+                    plot_bottom,
+                    span_w,
+                    cpu_col,
+                    0.28 * reveal_cpu * reveal_cpu,
+                    cpu_stroke_w,
+                    false,
+                    true,
+                );
+            }
+            draw_singles(frame);
+        });
+
+        // Layer 3: newest segments and live heads (moves only while gliding or pulsing).
+        let mut h_hasher = DefaultHasher::new();
+        style_key.hash(&mut h_hasher);
+        motion
+            .pulse
+            .map(|t| {
+                (
+                    (breath(t) * 48.0).round() as i32,
+                    sample_ripple(motion.phase)
+                        .map(|(s, a)| ((s * 32.0) as i32, (a * 32.0) as i32)),
+                )
+            })
+            .hash(&mut h_hasher);
+        ((reveal_cpu * 200.0).round() as i32).hash(&mut h_hasher);
+        ((reveal_gpu * 200.0).round() as i32).hash(&mut h_hasher);
+        for (body, head) in [&cpu_layout, &gpu_layout].into_iter().flatten() {
+            for pt in body.iter().rev().take(2).chain(std::iter::once(head)) {
+                ((pt.x * 4.0).round() as i32).hash(&mut h_hasher);
+                ((pt.y * 4.0).round() as i32).hash(&mut h_hasher);
+            }
+        }
+        let h_key = h_hasher.finish();
+        if state.heads_key.get() != h_key {
+            state.heads_cache.clear();
+            state.heads_key.set(h_key);
+        }
+        let heads_geom = state.heads_cache.draw(renderer, bounds.size(), |frame| {
+            if let Some((body, head)) = &gpu_layout {
+                draw_plain_series_head(
+                    frame,
+                    body,
+                    *head,
+                    plot_top,
+                    plot_bottom,
+                    span_w,
+                    gpu_col,
+                    0.15 * reveal_gpu * reveal_gpu,
+                    gpu_stroke_w,
+                    true,
+                    motion,
+                );
+            }
+            if let Some((body, head)) = &cpu_layout {
+                draw_plain_series_head(
+                    frame,
+                    body,
+                    *head,
+                    plot_top,
+                    plot_bottom,
+                    span_w,
+                    cpu_col,
+                    0.28 * reveal_cpu * reveal_cpu,
+                    cpu_stroke_w,
+                    false,
+                    motion,
+                );
+            }
+        });
+
+        // Layer 4: hover probe, so pointing at the graph never re-tessellates the curves.
+        let mut probe_hasher = DefaultHasher::new();
+        c_key.hash(&mut probe_hasher);
+        hover_pos
+            .map(|hp| ((hp.x * 2.0).round() as i32, (hp.y * 2.0).round() as i32))
+            .hash(&mut probe_hasher);
+        let probe_key = probe_hasher.finish();
+        if state.probe_key.get() != probe_key {
+            state.probe_cache.clear();
+            state.probe_key.set(probe_key);
+        }
+        let probe_geom = state.probe_cache.draw(renderer, bounds.size(), draw_probe);
+
+        vec![static_geom, curves_geom, heads_geom, probe_geom]
+    }
+}
+
+impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
+    type State = PowerGraphState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.draw_with(state, renderer, bounds, cursor, ChartMotion::SETTLED)
     }
 
     fn mouse_interaction(
@@ -2336,6 +3079,36 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
         } else {
             mouse::Interaction::default()
         }
+    }
+}
+
+impl<'a, Message> canvas::Program<Message> for Moving<PowerGraphCanvas<'a>> {
+    type State = PowerGraphState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.inner
+            .draw_with(state, renderer, bounds, cursor, self.motion)
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        <PowerGraphCanvas<'a> as canvas::Program<Message>>::mouse_interaction(
+            &self.inner,
+            state,
+            bounds,
+            cursor,
+        )
     }
 }
 
@@ -2856,7 +3629,46 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
+        self.draw_with(state, renderer, bounds, ChartMotion::SETTLED)
+    }
+}
+
+impl<Message> canvas::Program<Message> for Moving<MiniFanCurveCanvas> {
+    type State = MiniFanCurveState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        self.inner.draw_with(state, renderer, bounds, self.motion)
+    }
+}
+
+impl MiniFanCurveCanvas {
+    /// Draws with motion: the curve draws in left to right, its nodes pop in as the line
+    /// passes them, and the live operating point lands last.
+    pub fn moving(self, motion: ChartMotion) -> Moving<Self> {
+        Moving {
+            inner: self,
+            motion,
+        }
+    }
+
+    fn draw_with(
+        &self,
+        state: &MiniFanCurveState,
+        renderer: &Renderer,
+        bounds: Rectangle,
+        motion: ChartMotion,
+    ) -> Vec<Geometry> {
         let p = self.palette;
+        let reveal = motion.reveal.clamp(0.0, 1.0);
+        // The operating point lands once the curve is nearly drawn.
+        let probe_k = ((reveal - 0.62) / 0.38).clamp(0.0, 1.0);
         let firefly = is_firefly_palette(p);
         let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
@@ -2893,7 +3705,7 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             Point::new(pad_l + nx * plot_w, pad_t + (1.0 - ny) * plot_h)
         };
 
-        // Layer 1 (CACHED): static backdrop wash, gridlines, axis labels, and fan curve path
+        // Layer 1 (CACHED): static backdrop wash, gridlines and axis labels
         let mut hasher = DefaultHasher::new();
         ((w * 2.0).round() as i32).hash(&mut hasher);
         ((h * 2.0).round() as i32).hash(&mut hasher);
@@ -2980,7 +3792,22 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                 });
             }
         }
+        });
 
+        // Layer 1b (CACHED): the fan curve itself (redrawn only while it draws in)
+        let mut curve_hasher = DefaultHasher::new();
+        key.hash(&mut curve_hasher);
+        reveal.to_bits().hash(&mut curve_hasher);
+        let curve_key = curve_hasher.finish();
+        if state.curve_key.get() != curve_key {
+            state.curve_cache.clear();
+            state.curve_key.set(curve_key);
+        }
+        let curve_geom = state.curve_cache.draw(renderer, bounds.size(), |frame| {
+        if reveal <= 0.001 {
+            return;
+        }
+        let cut = pad_l + plot_w * reveal;
         // 2. Sanitize / sort control points & build smooth curve across 25..95°C
         let mut sorted: Vec<(f32, f32)> = if self.points.is_empty() {
             vec![(38.0, 30.0), (55.0, 42.0), (70.0, 64.0), (85.0, 96.0)]
@@ -3008,6 +3835,24 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         if screen_pts.last().is_none_or(|pt| pt.x < pad_l + plot_w - 0.5) {
             screen_pts.push(to_pt(T_MAX, last_d.max(100.0)));
         }
+        if reveal < 0.999 {
+            // Draw-in: keep the curve left of the pen and end it exactly on the pen.
+            let mut kept: Vec<Point> = Vec::with_capacity(screen_pts.len());
+            for (i, pt) in screen_pts.iter().copied().enumerate() {
+                if pt.x <= cut {
+                    kept.push(pt);
+                    continue;
+                }
+                if i > 0 {
+                    let a = screen_pts[i - 1];
+                    let f = ((cut - a.x) / (pt.x - a.x).max(1e-3)).clamp(0.0, 1.0);
+                    kept.push(Point::new(cut, a.y + (pt.y - a.y) * f));
+                }
+                break;
+            }
+            screen_pts = kept;
+        }
+        let fill_k = reveal * reveal;
 
         if screen_pts.len() >= 2 {
             let mut min_y = plot_bottom;
@@ -3021,8 +3866,8 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                 Point::new(0.0, min_y.min(plot_bottom - 4.0)),
                 Point::new(0.0, plot_bottom),
             )
-            .add_stop(0.0, Color { a: 0.28, ..curve_col })
-            .add_stop(0.45, Color { a: 0.13, ..curve_col })
+            .add_stop(0.0, Color { a: 0.28 * fill_k, ..curve_col })
+            .add_stop(0.45, Color { a: 0.13 * fill_k, ..curve_col })
             .add_stop(1.0, Color { a: 0.0, ..curve_col });
             frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
 
@@ -3087,20 +3932,28 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                 },
             );
 
-            // Crisp micro-nodes at user curve points
+            // Crisp micro-nodes at user curve points (each pops in as the pen passes it)
             if plot_w >= 110.0 {
                 for &(t_c, d_p) in &sorted {
                     let cp = to_pt(t_c, d_p);
+                    let k = if reveal >= 0.999 {
+                        1.0
+                    } else {
+                        crate::motion::ease_out_back(((cut - cp.x) / 22.0).clamp(0.0, 1.0))
+                    };
+                    if k <= 0.01 {
+                        continue;
+                    }
                     if glass {
-                        frame.fill(&Path::circle(cp, 2.6), curve_hi);
+                        frame.fill(&Path::circle(cp, 2.6 * k), curve_hi);
                         frame.stroke(
-                            &Path::circle(cp, 2.6),
+                            &Path::circle(cp, 2.6 * k),
                             Stroke::default().with_color(glass_fill(0.85)).with_width(1.0),
                         );
                     } else {
-                        frame.fill(&Path::circle(cp, 2.5), rgb(p.well));
+                        frame.fill(&Path::circle(cp, 2.5 * k), rgb(p.well));
                         frame.stroke(
-                            &Path::circle(cp, 2.3),
+                            &Path::circle(cp, 2.3 * k),
                             Stroke::default()
                                 .with_color(Color { a: 0.72, ..curve_hi })
                                 .with_width(1.1),
@@ -3131,6 +3984,7 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         self.current_temp.is_some().hash(&mut probe_hasher);
         rounded_temp.hash(&mut probe_hasher);
         rounded_duty.hash(&mut probe_hasher);
+        ((probe_k * 120.0).round() as i32).hash(&mut probe_hasher);
         self.show_halo.hash(&mut probe_hasher);
         self.accent_override.hash(&mut probe_hasher);
         hash_palette_visuals(p, &mut probe_hasher);
@@ -3141,6 +3995,11 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         }
 
         let probe_geom = state.probe_cache.draw(renderer, bounds.size(), |frame| {
+            if probe_k <= 0.001 {
+                return;
+            }
+            let fade = crate::motion::ease_out(probe_k);
+            let pop = crate::motion::ease_out_back(probe_k);
             let cross_dash = LineDash {
                 segments: &[2.5, 3.5],
                 offset: 0,
@@ -3148,7 +4007,7 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             frame.stroke(
                 &Path::line(Point::new(op_pt.x, pad_t), Point::new(op_pt.x, plot_bottom)),
                 Stroke {
-                    style: canvas::Style::Solid(Color { a: 0.48, ..op_col }),
+                    style: canvas::Style::Solid(Color { a: 0.48 * fade, ..op_col }),
                     width: 1.0,
                     line_dash: cross_dash,
                     ..Stroke::default()
@@ -3160,7 +4019,7 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                     Point::new(pad_l + plot_w, op_pt.y),
                 ),
                 Stroke {
-                    style: canvas::Style::Solid(Color { a: 0.36, ..op_col }),
+                    style: canvas::Style::Solid(Color { a: 0.36 * fade, ..op_col }),
                     width: 1.0,
                     line_dash: cross_dash,
                     ..Stroke::default()
@@ -3168,10 +4027,13 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             );
 
             if glow > 0.05 {
-                fill_radial_glow(frame, op_pt, 11.0, op_col, 0.50 * glow, 4);
+                fill_radial_glow(frame, op_pt, 11.0 * pop, op_col, 0.50 * glow * fade, 4);
             }
-            frame.fill(&Path::circle(op_pt, 3.6), op_col);
-            frame.fill(&Path::circle(op_pt, 1.7), Color::WHITE);
+            frame.fill(&Path::circle(op_pt, 3.6 * pop), Color { a: fade, ..op_col });
+            frame.fill(
+                &Path::circle(op_pt, 1.7 * pop),
+                Color::from_rgba(1.0, 1.0, 1.0, fade),
+            );
 
             // Compact live operating pill badge when room permits (avoids top-left fan emblem)
             if w >= 148.0 && h >= 48.0 {
@@ -3195,25 +4057,32 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                     (op_pt.y + 7.0).min(plot_bottom - ph - 2.0)
                 };
                 if glass {
-                    glass_pill(frame, Point::new(px, py), Size::new(pw, ph), ph * 0.5, glass_fill(0.16));
+                    glass_pill_faded(
+                        frame,
+                        Point::new(px, py),
+                        Size::new(pw, ph),
+                        ph * 0.5,
+                        glass_fill(0.16),
+                        fade,
+                    );
                 } else {
                     let pill = Path::rounded_rectangle(
                         Point::new(px, py),
                         Size::new(pw, ph),
                         iced::border::Radius::from(if p.square_corners { 0.0 } else { 4.5 }),
                     );
-                    frame.fill(&pill, rgba(p.ground, 0.90));
+                    frame.fill(&pill, rgba(p.ground, 0.90 * fade));
                     frame.stroke(
                         &pill,
                         Stroke::default()
-                            .with_color(Color { a: 0.55, ..op_col })
+                            .with_color(Color { a: 0.55 * fade, ..op_col })
                             .with_width(0.9),
                     );
                 }
                 frame.fill_text(canvas::Text {
                     content: lbl,
                     position: Point::new(px + pw * 0.5, py + ph * 0.5),
-                    color: rgb(p.ink),
+                    color: rgba(p.ink, fade),
                     size: iced::Pixels(9.5),
                     font: crate::theme::mono_font(),
                     align_x: iced::alignment::Horizontal::Center.into(),
@@ -3338,10 +4207,16 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                     })
                     .with_width(1.1),
             );
-            return vec![static_geom, probe_geom, fan_geom, pulse_frame.into_geometry()];
+            return vec![
+                static_geom,
+                curve_geom,
+                probe_geom,
+                fan_geom,
+                pulse_frame.into_geometry(),
+            ];
         }
 
-        vec![static_geom, probe_geom, fan_geom]
+        vec![static_geom, curve_geom, probe_geom, fan_geom]
     }
 }
 
@@ -4132,19 +5007,25 @@ impl EffectThumbCanvas {
             );
         }
 
-        // Crisp subtle inner edge + selected accent outline
+        // Crisp subtle inner edge + selected accent outline. On glass the frosted card around
+        // the thumbnail carries the selection ring, so a selected thumbnail only brightens its
+        // hairline instead of drawing a second ring.
+        let glass = is_aurora_palette(self.palette);
+        let ring = self.selected && !glass;
         frame.stroke(
             &bg,
             Stroke::default()
-                .with_color(if self.selected {
+                .with_color(if ring {
                     Color {
                         a: 0.90,
                         ..accent_hi
                     }
+                } else if self.selected {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.22)
                 } else {
                     Color::from_rgba(1.0, 1.0, 1.0, 0.08)
                 })
-                .with_width(if self.selected { 1.6 } else { 1.0 }),
+                .with_width(if ring { 1.6 } else { 1.0 }),
         );
     }
 }
@@ -5002,5 +5883,62 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                 .with_width(1.8),
         );
         vec![static_geom, sel_frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ys(n: usize) -> Vec<f32> {
+        (0..n).map(|i| 10.0 + i as f32).collect()
+    }
+
+    #[test]
+    fn settled_series_spans_the_plot_with_the_head_on_the_right_edge() {
+        let ys = ys(5);
+        let (body, head) = layout_live_series(&ys, 10.0, 100.0, 1.0, 1.0, false, 1.0).unwrap();
+        assert_eq!(body.len(), 4);
+        assert!((body[0].x - 10.0).abs() < 1e-4);
+        assert!((body[3].x - 85.0).abs() < 1e-4);
+        assert_eq!(head, Point::new(110.0, 14.0));
+    }
+
+    #[test]
+    fn glide_starts_where_the_previous_sample_left_off() {
+        // Full history: right after a sample the old newest reading still sits on the right
+        // edge; by the next sample the new one has arrived there.
+        let ys = ys(5);
+        let (body0, head0) = layout_live_series(&ys, 0.0, 100.0, 0.0, 0.0, false, 1.0).unwrap();
+        assert_eq!(head0, Point::new(100.0, ys[3]));
+        assert!(body0.iter().all(|p| p.x < 100.0));
+        assert!((body0[0].x - 25.0).abs() < 1e-3, "scrolled in by one step");
+        let (_, head1) = layout_live_series(&ys, 0.0, 100.0, 1.0, 1.0, false, 1.0).unwrap();
+        assert_eq!(head1, Point::new(100.0, ys[4]));
+
+        // Filling history: the x scale compresses instead of scrolling.
+        let (grow0, _) = layout_live_series(&ys, 0.0, 100.0, 0.0, 0.0, true, 1.0).unwrap();
+        assert!(grow0[0].x.abs() < 1e-4);
+        assert!((grow0[1].x - 100.0 / 3.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reveal_cuts_the_line_and_rides_the_pen() {
+        let ys = ys(5);
+        let (body, head) = layout_live_series(&ys, 0.0, 100.0, 1.0, 1.0, false, 0.5).unwrap();
+        assert!(body.iter().all(|p| p.x <= 50.0));
+        assert!((head.x - 50.0).abs() < 1e-4);
+        assert!(layout_live_series(&ys, 0.0, 100.0, 1.0, 1.0, false, 0.0).is_none());
+    }
+
+    #[test]
+    fn glide_steps_stay_under_half_a_pixel() {
+        assert_eq!(quantize_phase(1.0, 300, 280.0), 1.0);
+        // ~0.94 px per sample: two body steps per sample.
+        assert_eq!(quantize_phase(0.4, 300, 280.0), 0.0);
+        assert_eq!(quantize_phase(0.6, 300, 280.0), 0.5);
+        // Wide steps while the history fills are capped at 24 per sample.
+        let q = quantize_phase(0.51, 4, 300.0);
+        assert!((q - 12.0 / 24.0).abs() < 1e-5);
     }
 }

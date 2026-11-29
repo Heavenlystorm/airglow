@@ -1480,7 +1480,8 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
         let firefly = is_firefly_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
 
-        // Aurora (frosted glass): a smoky translucent recess instead of an opaque well.
+        // Aurora (frosted glass): the glass recess around the canvas is the trough, so the
+        // canvas stays clear and only the bars, peaks and bass wash light up inside it.
         let glass = p.ground == 0x08070e && !p.is_light;
         let r_outer = if p.square_corners {
             0.0
@@ -1494,31 +1495,25 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
             Size::new(w, h),
             iced::border::Radius::from(r_outer),
         );
-        let trough_grad = if glass {
-            gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
-                .add_stop(0.0, Color::from_rgba(0.0, 0.0, 0.02, 0.34))
-                .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.02, 0.22))
-        } else {
-            gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+        if !glass {
+            let trough_grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
                 .add_stop(
                     0.0,
                     mix_color(rgb(p.well), Color::BLACK, if p.is_light { 0.04 } else { 0.22 }),
                 )
-                .add_stop(1.0, rgb(p.well))
-        };
-        frame.fill(&trough, Fill::from(Gradient::Linear(trough_grad)));
-        frame.stroke(
-            &trough,
-            Stroke::default()
-                .with_color(if p.is_light {
-                    Color::from_rgba(0.11, 0.11, 0.09, 0.14)
-                } else if glass {
-                    Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.16 } else { 0.10 })
-                } else {
-                    Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.14 } else { 0.09 })
-                })
-                .with_width(1.0),
-        );
+                .add_stop(1.0, rgb(p.well));
+            frame.fill(&trough, Fill::from(Gradient::Linear(trough_grad)));
+            frame.stroke(
+                &trough,
+                Stroke::default()
+                    .with_color(if p.is_light {
+                        Color::from_rgba(0.11, 0.11, 0.09, 0.14)
+                    } else {
+                        Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.14 } else { 0.09 })
+                    })
+                    .with_width(1.0),
+            );
+        }
 
         let mut smooth = state.smooth.borrow_mut();
         let mut peaks = state.peaks.borrow_mut();

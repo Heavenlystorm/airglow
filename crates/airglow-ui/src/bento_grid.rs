@@ -156,6 +156,19 @@ pub fn pack_bento_2d(
     }
 }
 
+/// Reading order of packed tiles (top to bottom, then left to right): `ranks[i]` is the
+/// position of `specs[i]`. Placement depends only on spans and columns, not on pixel width.
+pub fn reading_ranks(specs: &[BentoSpec], cols: usize) -> Vec<usize> {
+    let packed = pack_bento_2d(specs, cols, 1000.0, 100.0, 0.0);
+    let mut order: Vec<usize> = (0..specs.len()).collect();
+    order.sort_by_key(|&i| (packed.placements[i].row, packed.placements[i].col));
+    let mut ranks = vec![0; specs.len()];
+    for (rank, &i) in order.iter().enumerate() {
+        ranks[i] = rank;
+    }
+    ranks
+}
+
 /// Computes target `(span, rows)` from the cursor position relative to a tile's top-left anchor.
 pub fn compute_resized_dims(
     tile_top_left: Point,
@@ -301,6 +314,12 @@ pub struct BentoGrid<'a, Message> {
     tile_radius: f32,
     /// Frosted glass tiles (Aurora): hover brightens the pane instead of drawing a ring.
     glass: bool,
+    /// Entrance progress per child (0 → 1); missing entries are settled.
+    entrance: Vec<f32>,
+    /// How far a tile rises while it enters, in logical pixels.
+    entrance_rise: f32,
+    /// Colour the entering tile fades in from (its alpha is the starting opacity of the veil).
+    entrance_veil: Color,
     on_reorder: Box<dyn Fn(String, usize) -> Message + 'a>,
     on_resize: Box<dyn Fn(String, u8, u8) -> Message + 'a>,
 }
@@ -332,6 +351,9 @@ impl<'a, Message> BentoGrid<'a, Message> {
             is_light,
             tile_radius,
             glass: false,
+            entrance: Vec::new(),
+            entrance_rise: 0.0,
+            entrance_veil: Color::TRANSPARENT,
             on_reorder: Box::new(on_reorder),
             on_resize: Box::new(on_resize),
         }
@@ -340,6 +362,15 @@ impl<'a, Message> BentoGrid<'a, Message> {
     /// Frosted glass tiles: hover lifts the pane with a soft haze and a brighter light edge.
     pub fn glass(mut self, glass: bool) -> Self {
         self.glass = glass;
+        self
+    }
+
+    /// Staggered entrance: each tile rises `rise` px into place and fades in from `veil` while
+    /// its `progress` entry runs 0 → 1. Drawing only; layout and hit-testing never move.
+    pub fn entrance(mut self, progress: Vec<f32>, rise: f32, veil: Color) -> Self {
+        self.entrance = progress;
+        self.entrance_rise = rise;
+        self.entrance_veil = veil;
         self
     }
 
@@ -885,6 +916,63 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 continue;
             }
 
+            let enter = self.entrance.get(idx).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+            if enter < 0.999 && dragged_info.is_none() {
+                // Tiles waiting their turn already sit low under the full veil, so the
+                // cascade never pops a tile into view.
+                let dy = (1.0 - enter) * self.entrance_rise;
+                let shifted = Rectangle {
+                    y: b.y + dy,
+                    ..b
+                };
+                if !shifted.intersects(viewport) {
+                    continue;
+                }
+                let local_vp = Rectangle {
+                    y: viewport.y - dy,
+                    ..*viewport
+                };
+                renderer.with_translation(Vector::new(0.0, dy), |r| {
+                    child.as_widget().draw(
+                        child_tree,
+                        r,
+                        theme,
+                        style,
+                        child_layout,
+                        mouse::Cursor::Unavailable,
+                        &local_vp,
+                    );
+                });
+                // Fade: a veil in its own layer so it sits above the tile's text and canvases.
+                let veil_a = self.entrance_veil.a * (1.0 - enter);
+                if veil_a > 0.004 {
+                    let veil_bounds = Rectangle {
+                        x: shifted.x - 1.0,
+                        y: shifted.y - 1.0,
+                        width: shifted.width + 2.0,
+                        height: shifted.height + 2.0,
+                    };
+                    renderer.with_layer(veil_bounds, |r| {
+                        r.fill_quad(
+                            Quad {
+                                bounds: shifted,
+                                border: Border {
+                                    radius: Radius::from(self.tile_radius),
+                                    ..Default::default()
+                                },
+                                shadow: Shadow::default(),
+                                snap: false,
+                            },
+                            Background::Color(Color {
+                                a: veil_a,
+                                ..self.entrance_veil
+                            }),
+                        );
+                    });
+                }
+                continue;
+            }
+
             if b.intersects(viewport) {
                 let child_cursor = if dragged_info.is_some() {
                     mouse::Cursor::Unavailable
@@ -1096,6 +1184,20 @@ mod tests {
                 (expected_col, 3)
             );
         }
+    }
+
+    #[test]
+    fn reading_ranks_follow_rows_then_columns() {
+        // A small tile listed after a wide one can pack into an earlier row.
+        let specs = vec![
+            BentoSpec::new("lighting", 2, 2),
+            BentoSpec::new("profiles", 4, 1),
+            BentoSpec::new("cpu", 1, 1),
+            BentoSpec::new("gpu", 1, 1),
+        ];
+        // lighting (0,0), cpu (2,0), gpu (3,0), profiles (0,2)
+        assert_eq!(reading_ranks(&specs, 4), vec![0, 3, 1, 2]);
+        assert!(reading_ranks(&[], 4).is_empty());
     }
 
     #[test]
