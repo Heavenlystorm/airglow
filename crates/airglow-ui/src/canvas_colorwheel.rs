@@ -8,7 +8,7 @@ use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
-use airglow_core::config::DesignPalette;
+use airglow_core::config::{DesignId, DesignPalette};
 use airglow_core::effects::hsv_to_rgb;
 use iced::mouse;
 use iced::widget::canvas::{
@@ -98,6 +98,25 @@ impl<Message> canvas::Program<Message> for ColorWheelBezel {
         }
 
         let bezel = state.cache.draw(renderer, bounds.size(), |frame| {
+            if is_glass_palette(p) {
+                // Frosted glass: a soft contact shadow, a smoky translucent recess ring that
+                // lets the backdrop glow through, and a hairline of light on its outer edge.
+                frame.fill(
+                    &Path::circle(Point::new(center.x, center.y + 2.0), radius + 5.5),
+                    Color::from_rgba(0.0, 0.0, 0.02, 0.22),
+                );
+                frame.fill(
+                    &Path::circle(center, radius + 4.5),
+                    Color::from_rgba(0.0, 0.0, 0.02, 0.26),
+                );
+                frame.stroke(
+                    &Path::circle(center, radius + 4.5),
+                    Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.22))
+                        .with_width(1.0),
+                );
+                return;
+            }
             frame.fill(
                 &Path::circle(Point::new(center.x, center.y + 1.5), radius + 5.2),
                 Color::from_rgba(0.02, 0.01, 0.05, 0.42),
@@ -170,8 +189,15 @@ pub struct ColorWheelState {
     wheel_key: Cell<u64>,
 }
 
+/// Aurora's frosted glass. The wheel only receives the palette, so match Aurora's fixed
+/// surface tones (the live accent only ever changes `brass` / `brass_hi`).
+fn is_glass_palette(p: DesignPalette) -> bool {
+    let a = DesignId::Aurora.palette();
+    p.ground == a.ground && p.panel == a.panel && p.well == a.well
+}
+
 fn is_firefly_palette(p: DesignPalette) -> bool {
-    p.ground == 0x221d30 || p.radius_panel >= 15.0
+    !is_glass_palette(p) && (p.ground == 0x221d30 || p.radius_panel >= 15.0)
 }
 
 fn resolve_accent(p: DesignPalette, accent_override: Option<[u8; 3]>) -> Color {
@@ -303,17 +329,24 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             state.wheel_key.set(key);
         }
 
+        let glass = is_glass_palette(p);
         let static_wheel = state.wheel_cache.draw(renderer, bounds.size(), |frame| {
+            // Glass: a lighter seam and a brighter bevel so the disc reads as set into frost.
             frame.stroke(
                 &Path::circle(center, radius - 0.2),
                 Stroke::default()
-                    .with_color(Color::from_rgba(0.05, 0.03, 0.10, 0.44))
+                    .with_color(Color::from_rgba(
+                        0.05,
+                        0.03,
+                        0.10,
+                        if glass { 0.30 } else { 0.44 },
+                    ))
                     .with_width(1.2),
             );
             frame.stroke(
                 &Path::circle(center, radius - 1.1),
                 Stroke::default()
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.24))
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, if glass { 0.30 } else { 0.24 }))
                     .with_width(0.9),
             );
             let catchlight = Path::new(|b| {
@@ -327,7 +360,7 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             frame.stroke(
                 &catchlight,
                 Stroke::default()
-                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.46))
+                    .with_color(Color::from_rgba(1.0, 1.0, 1.0, if glass { 0.40 } else { 0.46 }))
                     .with_width(1.1)
                     .with_line_cap(LineCap::Round),
             );
@@ -345,13 +378,24 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         );
 
         // Soft outer ambient jewel halo fading outward over 4 concentric rings (subtler on light themes)
+        // Glass: a gentler, more even glow that starts just outside the light-edged bezel.
         let halo_scale = if p.is_light { 0.56 } else { 1.0 };
-        for &(dr, w_ring, base_a) in &[
-            (5.1_f32, 2.3_f32, 0.30_f32),
-            (6.8, 2.1, 0.20),
-            (8.4, 1.9, 0.11),
-            (10.0, 1.6, 0.05),
-        ] {
+        let halo_rings: &[(f32, f32, f32)] = if glass {
+            &[
+                (5.6, 1.8, 0.20),
+                (7.1, 1.8, 0.13),
+                (8.6, 1.8, 0.075),
+                (10.1, 1.8, 0.035),
+            ]
+        } else {
+            &[
+                (5.1, 2.3, 0.30),
+                (6.8, 2.1, 0.20),
+                (8.4, 1.9, 0.11),
+                (10.0, 1.6, 0.05),
+            ]
+        };
+        for &(dr, w_ring, base_a) in halo_rings {
             frame.stroke(
                 &Path::circle(center, radius + dr),
                 Stroke::default()
@@ -376,7 +420,7 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         // Soft drop shadow beneath selector puck
         frame.fill(
             &Path::circle(Point::new(puck.x, puck.y + 1.4), puck_r + 1.8),
-            Color::from_rgba(0.0, 0.0, 0.0, 0.48),
+            Color::from_rgba(0.0, 0.0, 0.0, if glass { 0.38 } else { 0.48 }),
         );
         // Selected RGB fill + crisp dark outer hairline + white ring
         frame.fill(&Path::circle(puck, puck_r), current_col);
