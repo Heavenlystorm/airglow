@@ -24,8 +24,244 @@ use crate::views::{
 };
 use crate::{AirglowApp, Message};
 
+/// Geist Medium: quiet labels and captions that still need a little presence.
+fn ui_medium(design: DesignId) -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Medium,
+        ..theme::ui_font(design)
+    }
+}
+
+/// Radius and selection-ring width of the frosted gallery tiles.
+const GLASS_TILE_R: f32 = 14.0;
+const GLASS_TILE_RING: f32 = 2.0;
+
+/// Frosted media tile (glass only): a faint haze at rest, a brighter top-lit sheet on hover
+/// so the tile reads as lifted, and a crisp ring in the live accent when selected.
+fn glass_tile_btn(
+    t: DesignTokens,
+    active: bool,
+    radius: f32,
+    ring: f32,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let p = t.p;
+        let hovered = matches!(status, button::Status::Hovered);
+        let pressed = matches!(status, button::Status::Pressed);
+        let background = if pressed {
+            Background::Color(theme::glass_shade(0.18))
+        } else if active {
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(std::f32::consts::PI))
+                    .add_stop(0.0, theme::rgba(p.brass, if hovered { 0.22 } else { 0.17 }))
+                    .add_stop(1.0, theme::rgba(p.brass, if hovered { 0.12 } else { 0.08 })),
+            ))
+        } else if hovered {
+            Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(std::f32::consts::PI))
+                    .add_stop(0.0, theme::glass_fill(0.15))
+                    .add_stop(1.0, theme::glass_fill(0.07)),
+            ))
+        } else {
+            Background::Color(theme::glass_fill(0.04))
+        };
+        let border = if active {
+            Border {
+                color: theme::rgb(p.brass_hi),
+                width: ring,
+                radius: Radius::from(radius),
+            }
+        } else {
+            theme::glass_edge(if hovered { 0.26 } else { 0.075 }, radius)
+        };
+        button::Style {
+            background: Some(background),
+            text_color: theme::rgb(p.ink),
+            border,
+            shadow: iced::Shadow::default(),
+            snap: true,
+        }
+    }
+}
+
+/// Soft smoky recess on glass (secondary colour tray, status strip): darker than the card,
+/// no hard rim, so it sinks into the frost instead of sitting on it as a patch.
+fn glass_recess(alpha: f32) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
+    move |_| iced::widget::container::Style {
+        background: Some(Background::Color(theme::glass_shade(alpha))),
+        border: theme::glass_edge(0.04, 12.0),
+        ..Default::default()
+    }
+}
+
+/// Swatch grid in fixed rows of `per_row` (glass inspector): even rows instead of a ragged wrap.
+fn glass_swatch_grid<'a>(
+    t: DesignTokens,
+    colors: &[[u8; 3]],
+    current: [u8; 3],
+    size: f32,
+    gap: f32,
+    per_row: usize,
+    on_pick: impl Fn([u8; 3]) -> Message,
+) -> Element<'a, Message> {
+    let mut grid = column![].spacing(gap);
+    for chunk in colors.chunks(per_row.max(1)) {
+        let mut r = row![].spacing(gap);
+        for &col in chunk {
+            r = r.push(
+                button(Space::new().width(size).height(size))
+                    .padding(0)
+                    .width(Length::Fixed(size))
+                    .height(Length::Fixed(size))
+                    .style(theme::swatch_btn(col, current == col, t))
+                    .on_press(on_pick(col)),
+            );
+        }
+        grid = grid.push(r);
+    }
+    grid.into()
+}
+
+/// Glass colour studio: the wheel beside its hex field and an even swatch grid (two rows of
+/// six). Narrow inspectors shrink the wheel and fold the swatches into three rows of four,
+/// so the block keeps the wheel's height instead of growing the panel.
+fn glass_color_picker<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    params: &airglow_core::effects::SceneParams,
+    inner_w: f32,
+) -> Element<'a, Message> {
+    let pick = |col: [u8; 3]| {
+        let mut next = params.clone();
+        next.color = col;
+        if let Some(first) = next.colors.first_mut() {
+            *first = col;
+        }
+        Message::UpdateSceneParams(next)
+    };
+    let wide = inner_w >= 156.0 + 20.0 + (6.0 * 24.0 + 5.0 * 8.0);
+    let (wheel_d, sw, gap, per_row, col_gap) = if wide {
+        (156.0, 24.0, 8.0, 6, 20.0)
+    } else {
+        let grid_w = 4.0 * 22.0 + 3.0 * 6.0;
+        let wheel = (inner_w - 14.0 - grid_w).clamp(112.0, 140.0);
+        (wheel, 22.0, 6.0, 4, 14.0)
+    };
+
+    let wheel = color_wheel_view(params.color, t.p, t.accent_override, wheel_d).map(
+        |msg| match msg {
+            ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
+        },
+    );
+    let hex_input = text_input("#F48FB1", &app.lighting_hex_draft)
+        .size(13)
+        .padding(8)
+        .font(theme::mono_font())
+        .style(theme::text_input_style(t))
+        .on_input(Message::LightingHexDraftChanged)
+        .width(Length::Fill);
+    // The wheel's puck already shows the colour; the dot only earns its room when wide.
+    let hex_field: Element<'a, Message> = if wide {
+        row![color_dot(params.color, 12.0), hex_input]
+            .spacing(10)
+            .align_y(Alignment::Center)
+            .into()
+    } else {
+        hex_input.into()
+    };
+    let swatches = glass_swatch_grid(t, &CURATED_SWATCHES, params.color, sw, gap, per_row, pick);
+
+    let mut side = column![section_label(t, "Primary colour"), hex_field]
+        .spacing(8)
+        .width(Length::Fill);
+    if wide {
+        side = side
+            .push(Space::new().height(4))
+            .push(section_label(t, "Swatches"));
+    } else {
+        side = side.push(Space::new().height(2));
+    }
+    row![wheel, side.push(swatches)]
+        .spacing(col_gap)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// Glass secondary colour tray: label, swap and nine swatches on one line in a soft recess.
+fn glass_secondary_tray<'a>(
+    t: DesignTokens,
+    params: &airglow_core::effects::SceneParams,
+    inner_w: f32,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let pick = |col: [u8; 3]| {
+        let mut next = params.clone();
+        next.secondary = col;
+        if next.colors.len() >= 2 {
+            next.colors[1] = col;
+        }
+        Message::UpdateSceneParams(next)
+    };
+    // Nine swatches must fit one row inside the tray's 12px padding.
+    let (sw, gap) = if inner_w - 24.0 >= 9.0 * 22.0 + 8.0 * 7.0 {
+        (22.0, 7.0)
+    } else {
+        (20.0, 5.0)
+    };
+    let colors: Vec<[u8; 3]> = CURATED_SWATCHES.iter().take(9).copied().collect();
+    container(
+        column![
+            row![
+                color_dot(params.secondary, 10.0),
+                text("Secondary colour")
+                    .size(12.5)
+                    .font(ui_medium(t.design))
+                    .color(theme::rgb(p.ink_2)),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        icon_canvas(UiIcon::Swap, theme::rgb(p.ink_2), 13.0),
+                        text("Swap").size(12).font(ui_medium(t.design)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::SwapLightingColors),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            glass_swatch_grid(t, &colors, params.secondary, sw, gap, 9, pick),
+        ]
+        .spacing(12),
+    )
+    .padding(12)
+    .width(Length::Fill)
+    .style(glass_recess(0.16))
+    .into()
+}
+
+/// Small section label ("Primary colour", "Swatches") in the inspector.
+fn section_label<'a>(t: DesignTokens, label: &'a str) -> Element<'a, Message> {
+    text(label)
+        .size(11.5)
+        .font(ui_medium(t.design))
+        .color(theme::rgb(t.p.ink_3))
+        .into()
+}
+
 /// Subtle 1px horizontal divider using an opaque pre-composited hairline color.
 fn hairline_divider<'a>(t: DesignTokens) -> Element<'a, Message> {
+    if t.glass {
+        return container(Space::new().width(Length::Fill).height(1))
+            .width(Length::Fill)
+            .style(|_| iced::widget::container::Style {
+                background: Some(Background::Color(theme::glass_fill(0.07))),
+                ..Default::default()
+            })
+            .into();
+    }
     let col = if t.design == DesignId::Contrast {
         theme::rgb(t.p.line)
     } else {
@@ -58,6 +294,30 @@ fn inspector_pill_slider<'a>(
     on_change: impl Fn(u16) -> Message + 'a,
 ) -> Element<'a, Message> {
     let p = t.p;
+    if t.glass {
+        // Calm control row: plain label, aligned mono figure, one accent (the rail itself).
+        return column![
+            row![
+                text(label)
+                    .size(12.5)
+                    .font(theme::ui_font(t.design))
+                    .color(theme::rgb(p.ink_2)),
+                Space::new().width(Length::Fill),
+                text(value_label)
+                    .size(12)
+                    .font(theme::mono_font())
+                    .color(theme::rgb(p.ink)),
+            ]
+            .align_y(Alignment::Center),
+            slider(min as f32..=max as f32, value as f32, move |v| {
+                on_change(v.round() as u16)
+            })
+            .style(theme::slider_style(t)),
+        ]
+        .spacing(8)
+        .width(Length::Fill)
+        .into();
+    }
     let badge_col = accent.unwrap_or(p.brass_hi);
     column![
         row![
@@ -228,9 +488,10 @@ fn lighting_harmony_grid<'a>(
     t: DesignTokens,
 ) -> Element<'a, Message> {
     let p = t.p;
-    let mut grid = column![].spacing(10);
+    let gap = if t.glass { 12 } else { 10 };
+    let mut grid = column![].spacing(gap);
     for (row_idx, chunk) in HARMONIES.chunks(2).enumerate() {
-        let mut r = row![].spacing(10);
+        let mut r = row![].spacing(gap);
         for (col_idx, h) in chunk.iter().enumerate() {
             let idx = row_idx * 2 + col_idx;
             let active = active_params.color == h.colors[0]
@@ -238,9 +499,16 @@ fn lighting_harmony_grid<'a>(
             let c0 = Color::from_rgb8(h.colors[0][0], h.colors[0][1], h.colors[0][2]);
             let c1 = Color::from_rgb8(h.colors[1][0], h.colors[1][1], h.colors[1][2]);
             let c2 = Color::from_rgb8(h.colors[2][0], h.colors[2][1], h.colors[2][2]);
-            let bar_radius = if p.square_corners { 0.0 } else { 6.0 };
+            let bar_radius = if p.square_corners {
+                0.0
+            } else if t.glass {
+                8.0
+            } else {
+                6.0
+            };
+            let bar_h = if t.glass { 26.0 } else { 16.0 };
 
-            let grad_bar = container(Space::new().width(Length::Fill).height(Length::Fixed(16.0)))
+            let grad_bar = container(Space::new().width(Length::Fill).height(Length::Fixed(bar_h)))
                 .width(Length::Fill)
                 .style(move |_| iced::widget::container::Style {
                     background: Some(Background::Gradient(Gradient::Linear(
@@ -256,6 +524,35 @@ fn lighting_harmony_grid<'a>(
                     },
                     ..Default::default()
                 });
+
+            if t.glass {
+                // The bar already shows all three colours: no dots, just the name.
+                let mut name_row = row![
+                    text(h.name)
+                        .size(12.5)
+                        .font(if active {
+                            theme::ui_semibold(t.design)
+                        } else {
+                            ui_medium(t.design)
+                        })
+                        .color(theme::rgb(if active { p.ink } else { p.ink_2 })),
+                    Space::new().width(Length::Fill),
+                ]
+                .padding([0, 2])
+                .align_y(Alignment::Center);
+                if active {
+                    name_row =
+                        name_row.push(icon_canvas(UiIcon::Check, theme::rgb(p.brass_hi), 12.0));
+                }
+                r = r.push(
+                    button(column![grad_bar, name_row].spacing(10))
+                        .padding([8, 8])
+                        .width(Length::Fill)
+                        .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
+                        .on_press(Message::ApplyHarmony(idx)),
+                );
+                continue;
+            }
 
             let mut info_row = row![
                 color_dot(h.colors[0], 7.0),
@@ -300,17 +597,24 @@ fn lighting_studio_looks_grid<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
     font: iced::Font,
+    gallery_inner_w: f32,
 ) -> Element<'a, Message> {
     let p = t.p;
+    // Three tiles share the gallery width with two 12px gaps.
+    let looks_tile_w = (gallery_inner_w - 24.0) / 3.0;
     let mono = theme::mono_font();
     let scene = &app.snapshot.config.scene;
     let (active_effect, _) = app.active_lighting_target();
     let looks = &app.snapshot.config.studio_effects;
 
     if looks.is_empty() {
-        return container(
+        let empty = container(
             column![
-                icon_canvas(UiIcon::Studio, theme::rgb(t.data_secondary), 26.0),
+                icon_canvas(
+                    UiIcon::Studio,
+                    theme::rgb(if t.glass { p.ink_2 } else { t.data_secondary }),
+                    26.0
+                ),
                 text("No saved Studio looks yet")
                     .size(15)
                     .font(theme::display_semibold(t.design))
@@ -323,7 +627,7 @@ fn lighting_studio_looks_grid<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Studio, theme::rgb(t.primary_ink), 14.0),
-                        text("Open Studio Workbench →")
+                        text("Open the Studio workbench")
                             .size(12.5)
                             .font(theme::ui_semibold(t.design)),
                     ]
@@ -339,14 +643,18 @@ fn lighting_studio_looks_grid<'a>(
         )
         .padding([36, 24])
         .width(Length::Fill)
-        .center_x(Length::Fill)
-        .style(theme::well_style(t))
-        .into();
+        .center_x(Length::Fill);
+        return if t.glass {
+            empty.style(glass_recess(0.16)).into()
+        } else {
+            empty.style(theme::well_style(t)).into()
+        };
     }
 
-    let mut grid = column![].spacing(10);
+    let gap = if t.glass { 12 } else { 10 };
+    let mut grid = column![].spacing(gap);
     for chunk in looks.chunks(3) {
-        let mut r = row![].spacing(10);
+        let mut r = row![].spacing(gap);
         for saved in chunk {
             let active = active_effect == EffectId::Studio
                 && scene.active_studio_effect.as_deref() == Some(saved.id.as_str())
@@ -372,13 +680,53 @@ fn lighting_studio_looks_grid<'a>(
                     palette: p,
                     accent_override: t.accent_override,
                     anim_t: app.anim_t,
-                    selected: active,
+                    // Glass: the tile alone carries the selection ring.
+                    selected: active && !t.glass,
                     animated: active,
                 }
                 .with_custom_colors(c1, c2),
             )
             .width(Length::Fill)
-            .height(Length::Fixed(58.0));
+            .height(Length::Fixed(if t.glass { 64.0 } else { 58.0 }));
+
+            if t.glass {
+                let layers = saved.stack.layers.len();
+                let mut caption = row![
+                    text(truncate_str(&saved.name, 18))
+                        .size(12.5)
+                        .font(if active {
+                            theme::ui_semibold(t.design)
+                        } else {
+                            ui_medium(t.design)
+                        })
+                        .color(theme::rgb(if active { p.ink } else { p.ink_2 })),
+                    Space::new().width(Length::Fill),
+                ]
+                .spacing(6)
+                .padding([0, 2])
+                .align_y(Alignment::Center);
+                // The layer count is a nice-to-have: narrow tiles give its room to the name.
+                if looks_tile_w >= 170.0 {
+                    caption = caption.push(
+                        text(if layers == 1 {
+                            "1 layer".to_string()
+                        } else {
+                            format!("{layers} layers")
+                        })
+                        .size(11)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                    );
+                }
+                r = r.push(
+                    button(column![thumb, caption].spacing(8))
+                    .padding([6, 6])
+                    .width(Length::Fill)
+                    .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
+                    .on_press(Message::ApplyStudioEffect(saved.id.clone())),
+                );
+                continue;
+            }
 
             r = r.push(
                 button(
@@ -429,11 +777,40 @@ fn lighting_studio_looks_grid<'a>(
         grid = grid.push(r);
     }
 
+    if t.glass {
+        // One quiet row: neutral icon, title and hint, a small arrow instead of a badge.
+        let workbench_card = button(
+            row![
+                icon_canvas(UiIcon::Studio, theme::rgb(p.ink_2), 16.0),
+                column![
+                    text("Open the Studio workbench")
+                        .size(13)
+                        .font(ui_medium(t.design))
+                        .color(theme::rgb(p.ink)),
+                    text("Layer gradients, audio visualizers, and particle scenes")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(3),
+                Space::new().width(Length::Fill),
+                icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_3), 13.0),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(glass_tile_btn(t, false, GLASS_TILE_R, GLASS_TILE_RING))
+        .on_press(Message::SelectTab(crate::Tab::Studio));
+        return grid.push(workbench_card).into();
+    }
+
     let workbench_card = button(
         row![
             icon_canvas(UiIcon::Studio, theme::rgb(t.data_secondary), 16.0),
             column![
-                text("Open Studio Workbench →")
+                text("Open the Studio workbench →")
                     .size(13)
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(p.ink)),
@@ -480,6 +857,20 @@ pub fn view_lighting<'a>(
     let stage_h = (window_h * 0.27).clamp(225.0, 295.0);
     let (active_effect, active_params) = app.active_lighting_target();
 
+    // Rough inner widths of the gallery and inspector cards (the row splits 7:4 after the
+    // sidebar, page padding and column gap; each card loses its padding and scroll gutter),
+    // so glass layouts can size labels and the colour studio without wrapping.
+    let side_w = if crate::shell::rail_mode(app) {
+        crate::shell::RAIL_W
+    } else {
+        crate::shell::SIDEBAR_W
+    };
+    let content_w = (app.window_size.width - side_w - 52.0 - 16.0).max(320.0);
+    let gallery_inner_w = content_w * 7.0 / 11.0 - 32.0 - 10.0;
+    let inspector_inner_w = content_w * 4.0 / 11.0 - 32.0 - 10.0;
+    // Profiles card has no scroll gutter; two tiles share its width with an 8px gap.
+    let profile_tile_w = (inspector_inner_w + 10.0 - 8.0) / 2.0;
+
     // -----------------------------------------------------------------------
     // 1. LEFT/CENTER MAIN STAGE (`FillPortion(7)`)
     // -----------------------------------------------------------------------
@@ -521,6 +912,8 @@ pub fn view_lighting<'a>(
 
     let arrange_icon_col = if app.arrange_mode {
         theme::rgb(t.primary_ink)
+    } else if t.glass {
+        theme::rgb(p.ink_2)
     } else {
         theme::rgb(p.brass_hi)
     };
@@ -528,17 +921,21 @@ pub fn view_lighting<'a>(
         row![
             icon_canvas(UiIcon::Customize, arrange_icon_col, 14.0),
             text(if app.arrange_mode {
-                "Done Arranging"
+                "Done arranging"
             } else {
                 "Arrange"
             })
             .size(12.5)
-            .font(theme::ui_semibold(t.design)),
+            .font(if t.glass {
+                ui_medium(t.design)
+            } else {
+                theme::ui_semibold(t.design)
+            }),
         ]
         .spacing(6)
         .align_y(Alignment::Center),
     )
-    .padding([6, 14])
+    .padding(if t.glass { [7, 14] } else { [6, 14] })
     .style(move |th, st| {
         if app.arrange_mode {
             theme::btn_primary(t)(th, st)
@@ -548,27 +945,50 @@ pub fn view_lighting<'a>(
     })
     .on_press(Message::ToggleArrange);
 
-    let mut stage_header = row![
-        icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 18.0),
-        text("Stage")
-            .size(18)
-            .font(theme::display_semibold(t.design))
-            .color(theme::rgb(p.ink)),
-        container(
-            text(format!(
-                "{active_zones} zones · {total_leds} LEDs · {:.0} FPS",
-                app.snapshot.fps.max(1.0)
-            ))
-            .size(10.5)
-            .font(mono)
-            .color(theme::rgb(t.data_primary)),
-        )
-        .padding([3, 9])
-        .style(theme::chip_style(t, Some(t.data_primary))),
-        Space::new().width(Length::Fill),
-    ]
-    .spacing(9)
-    .align_y(Alignment::Center);
+    let stage_stats = format!(
+        "{active_zones} zones · {total_leds} LEDs · {:.0} FPS",
+        app.snapshot.fps.max(1.0)
+    );
+    let mut stage_header = if t.glass {
+        // Title and a quiet caption on one baseline; no badge competing with the rig.
+        row![
+            icon_canvas(UiIcon::Lighting, theme::rgb(p.ink_2), 17.0),
+            text("Stage")
+                .size(17)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+            // 2px drop seats the 12px caption on the 17px title's baseline.
+            container(
+                text(stage_stats)
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+            )
+            .padding(Padding {
+                top: 2.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: 0.0,
+            }),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            icon_canvas(UiIcon::Lighting, theme::rgb(p.brass_hi), 18.0),
+            text("Stage")
+                .size(18)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+            container(text(stage_stats).size(10.5).font(mono).color(theme::rgb(t.data_primary)))
+                .padding([3, 9])
+                .style(theme::chip_style(t, Some(t.data_primary))),
+            Space::new().width(Length::Fill),
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center)
+    };
 
     if let Some(zone_cfg) = app.selected_zone_cfg() {
         let is_flashing = app.snapshot.identify_zone.as_deref() == Some(zone_cfg.id.as_str());
@@ -576,22 +996,30 @@ pub fn view_lighting<'a>(
         stage_header = stage_header.push(
             button(
                 row![
-                    icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 13.0),
+                    icon_canvas(
+                        UiIcon::Sparkle,
+                        theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi }),
+                        13.0
+                    ),
                     text(if is_flashing { "Blinking…" } else { "Identify" })
-                        .size(11.5)
+                        .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
-            .padding([5, 11])
+            .padding(if t.glass { [7, 12] } else { [5, 11] })
             .style(theme::btn_secondary(t, is_flashing))
             .on_press(Message::IdentifyZone(zone_cfg.id.clone())),
         );
         if has_override {
             stage_header = stage_header.push(
-                button(text("Clear override").size(11.5).font(font))
-                    .padding([5, 11])
+                button(
+                    text("Clear override")
+                        .size(if t.glass { 12.0 } else { 11.5 })
+                        .font(font),
+                )
+                .padding(if t.glass { [7, 12] } else { [5, 11] })
                     .style(theme::btn_danger(t))
                     .on_press(Message::ClearZoneOverride(zone_cfg.id.clone())),
             );
@@ -602,13 +1030,13 @@ pub fn view_lighting<'a>(
                 row![
                     icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.5),
                     text(format!("Clear {} override(s)", scene.zone_overrides.len()))
-                        .size(11.5)
+                        .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
             )
-            .padding([5, 11])
+            .padding(if t.glass { [7, 12] } else { [5, 11] })
             .style(theme::btn_secondary(t, false))
             .on_press(Message::ClearAllZoneOverrides),
         );
@@ -617,22 +1045,31 @@ pub fn view_lighting<'a>(
 
     // Clickable Zone Filter Pill Strip (`Whole Rig` + compact pills for key zones with live RGB dots)
     let whole_rig_active = app.selected_zone.is_none();
+    // Glass: Medium marks the selected filter (the frosted pill already carries the state).
+    let pill_font = |selected: bool| {
+        if selected {
+            if t.glass {
+                ui_medium(t.design)
+            } else {
+                theme::ui_semibold(t.design)
+            }
+        } else {
+            font
+        }
+    };
+    let pill_size = if t.glass { 12.0 } else { 11.5 };
     let mut zone_strip = row![
         button(
             row![
                 color_dot(app.snapshot.average_rgb, 8.5),
                 text("Whole rig")
-                    .size(11.5)
-                    .font(if whole_rig_active {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
+                    .size(pill_size)
+                    .font(pill_font(whole_rig_active)),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([5, 11])
+        .padding(if t.glass { [6, 12] } else { [5, 11] })
         .style(theme::segmented_pill_style(t, whole_rig_active))
         .on_press(Message::SelectWholeRig),
     ]
@@ -672,16 +1109,12 @@ pub fn view_lighting<'a>(
             button(
                 row![
                     color_dot(dot_rgb, 8.0),
-                    text(pill_text).size(11.5).font(if is_selected {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
+                    text(pill_text).size(pill_size).font(pill_font(is_selected)),
                 ]
-                .spacing(5)
+                .spacing(if t.glass { 6 } else { 5 })
                 .align_y(Alignment::Center),
             )
-            .padding([5, 10])
+            .padding(if t.glass { [6, 11] } else { [5, 10] })
             .style(theme::segmented_pill_style(t, is_selected))
             .on_press(Message::Stage(StageMessage::SelectZone(Some(zid)))),
         );
@@ -702,9 +1135,9 @@ pub fn view_lighting<'a>(
                     .clip(true)
                     .style(theme::bento_stage_well_style(t)),
             ]
-            .spacing(8),
+            .spacing(if t.glass { 12 } else { 8 }),
         )
-        .padding(t.pad(12))
+        .padding(t.pad(if t.glass { 16 } else { 12 }))
         .width(Length::Fill)
         .style(theme::hero_panel_style(t)),
         t,
@@ -717,52 +1150,47 @@ pub fn view_lighting<'a>(
     // Calm 3-Tab Browse Gallery (`Effects` | `Harmonies` | `Studio Looks`)
     // -----------------------------------------------------------------------
     let gallery_tab = app.lighting_gallery_tab.min(2);
-    let gallery_switcher = container(
-        row![
+    let mut gallery_tabs = row![].spacing(3).align_y(Alignment::Center);
+    for (idx, label) in [(0u8, "Effects"), (1, "Harmonies"), (2, "Studio looks")] {
+        let on = gallery_tab == idx;
+        gallery_tabs = gallery_tabs.push(
             button(
-                text("Effects")
-                    .size(12)
-                    .font(if gallery_tab == 0 {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
+                text(label)
+                    .size(if t.glass { 12.5 } else { 12.0 })
+                    .font(pill_font(on)),
             )
-            .padding([5, 14])
-            .style(theme::segmented_pill_style(t, gallery_tab == 0))
-            .on_press(Message::SetLightingGalleryTab(0)),
-            button(
-                text("Harmonies")
-                    .size(12)
-                    .font(if gallery_tab == 1 {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
-            )
-            .padding([5, 14])
-            .style(theme::segmented_pill_style(t, gallery_tab == 1))
-            .on_press(Message::SetLightingGalleryTab(1)),
-            button(
-                text("Studio looks")
-                    .size(12)
-                    .font(if gallery_tab == 2 {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
-            )
-            .padding([5, 14])
-            .style(theme::segmented_pill_style(t, gallery_tab == 2))
-            .on_press(Message::SetLightingGalleryTab(2)),
-        ]
-        .spacing(3)
-        .align_y(Alignment::Center),
-    )
-    .padding(3)
-    .style(theme::segmented_track_style(t));
+            .padding(if t.glass { [6, 14] } else { [5, 14] })
+            .style(theme::segmented_pill_style(t, on))
+            .on_press(Message::SetLightingGalleryTab(idx)),
+        );
+    }
+    let gallery_switcher = container(gallery_tabs)
+        .padding(3)
+        .style(theme::segmented_track_style(t));
 
     let gallery_right: Element<'_, Message> = match gallery_tab {
+        // Glass: a quiet caption, not another badge.
+        0 | 1 if t.glass => text(if gallery_tab == 0 {
+            "350 ms crossfade"
+        } else {
+            "10 curated blends"
+        })
+        .size(12)
+        .font(font)
+        .color(theme::rgb(p.ink_3))
+        .into(),
+        _ if t.glass => button(
+            row![
+                text("Open Studio").size(12.5).font(ui_medium(t.design)),
+                icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 12.0),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .style(theme::btn_ghost(t, false))
+        .on_press(Message::SelectTab(crate::Tab::Studio))
+        .into(),
         0 => container(
             text("350ms crossfade")
                 .size(10.5)
@@ -802,10 +1230,22 @@ pub fn view_lighting<'a>(
 
     let gallery_body: Element<'_, Message> = match gallery_tab {
         0 => {
-            let effect_thumb_h = ((window_h - 860.0) * 0.04 + 40.0).clamp(38.0, 48.0);
-            let mut effects_grid = column![].spacing(8);
+            let effect_thumb_h = if t.glass {
+                // Taller, media-style thumbnails: the gallery has the room for them.
+                ((window_h - 860.0) * 0.06 + 54.0).clamp(50.0, 64.0)
+            } else {
+                ((window_h - 860.0) * 0.04 + 40.0).clamp(38.0, 48.0)
+            };
+            let gap = if t.glass { 12 } else { 8 };
+            // Narrow tiles take a hair smaller label so two-word names stay on one line.
+            let tile_label = if (gallery_inner_w - 36.0) / 4.0 < 140.0 {
+                12.0
+            } else {
+                12.5
+            };
+            let mut effects_grid = column![].spacing(gap);
             for chunk in EffectId::ALL.chunks(4) {
-                let mut r = row![].spacing(8);
+                let mut r = row![].spacing(gap);
                 for &e in chunk {
                     let active = active_effect == e
                         && (e != EffectId::Studio || scene.active_studio_effect.is_none());
@@ -816,11 +1256,42 @@ pub fn view_lighting<'a>(
                         palette: p,
                         accent_override: t.accent_override,
                         anim_t: app.anim_t,
-                        selected: active,
+                        // Glass: the tile alone carries the selection ring.
+                        selected: active && !t.glass,
                         animated: active,
                     })
                     .width(Length::Fill)
                     .height(Length::Fixed(effect_thumb_h));
+
+                    if t.glass {
+                        r = r.push(
+                            button(
+                                column![
+                                    thumb,
+                                    text(e.label())
+                                        .size(tile_label)
+                                        .font(if active {
+                                            theme::ui_semibold(t.design)
+                                        } else {
+                                            ui_medium(t.design)
+                                        })
+                                        .color(theme::rgb(if active { p.ink } else { p.ink_2 })),
+                                ]
+                                .spacing(8)
+                                .align_x(Alignment::Center),
+                            )
+                            .padding(Padding {
+                                top: 6.0,
+                                right: 6.0,
+                                bottom: 8.0,
+                                left: 6.0,
+                            })
+                            .width(Length::Fill)
+                            .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
+                            .on_press(Message::SelectEffect(e)),
+                        );
+                        continue;
+                    }
 
                     r = r.push(
                         button(
@@ -857,7 +1328,7 @@ pub fn view_lighting<'a>(
             effects_grid.into()
         }
         1 => lighting_harmony_grid(active_params, t),
-        _ => lighting_studio_looks_grid(app, t, font),
+        _ => lighting_studio_looks_grid(app, t, font, gallery_inner_w),
     };
 
     let effects_gallery_card = theme::shadow_wrap(
@@ -877,13 +1348,18 @@ pub fn view_lighting<'a>(
                 )
                 .height(Length::Fill),
             ]
-            .spacing(10)
+            .spacing(if t.glass { 14 } else { 10 })
             .height(Length::Fill),
         )
-        .padding(t.pad(13))
+        .padding(t.pad(if t.glass { 16 } else { 13 }))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false)),
+        // Glass: neutral frost so the thumbnails carry the colour.
+        .style(theme::rich_instrument_card_style(
+            t,
+            if t.glass { None } else { Some(t.pink_rose) },
+            false,
+        )),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -892,7 +1368,7 @@ pub fn view_lighting<'a>(
     .height(Length::Fill);
 
     let left_col = column![rig_hero_card, effects_gallery_card]
-        .spacing(t.sp(12))
+        .spacing(t.sp(if t.glass { 16 } else { 12 }))
         .width(Length::FillPortion(7))
         .height(Length::Fill);
 
@@ -912,22 +1388,57 @@ pub fn view_lighting<'a>(
                 );
             let dot_col = preset_dot_color(preset.effect, preset.params.color);
 
+            // Glass: the ring marks the active tile, so its name stays in ink.
+            let (name_font, name_col, sub_size) = if t.glass {
+                (
+                    if active {
+                        theme::ui_semibold(t.design)
+                    } else {
+                        ui_medium(t.design)
+                    },
+                    p.ink,
+                    11.0,
+                )
+            } else {
+                (
+                    theme::ui_semibold(t.design),
+                    if active { p.brass_hi } else { p.ink },
+                    10.5,
+                )
+            };
+            let delete_btn = |pad: [u16; 2]| {
+                button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))
+                    .padding(pad)
+                    .style(theme::btn_ghost(t, false))
+                    .on_press(Message::DeletePreset(preset.id.clone()))
+            };
+            // Narrow glass tiles: the delete cross moves onto the effect line so the profile
+            // name keeps the full width (a nested button takes the click before the tile).
+            let delete_inline = t.glass && can_delete && profile_tile_w < 170.0;
+            let name_text = text(truncate_str(&preset.name, 14))
+                .size(12.5)
+                .font(name_font)
+                .color(theme::rgb(name_col));
+            let sub_text = text(truncate_str(preset.effect.label(), 16))
+                .size(sub_size)
+                .font(font)
+                .color(theme::rgb(p.ink_3));
+            let text_col = if delete_inline {
+                column![
+                    name_text,
+                    row![sub_text, Space::new().width(Length::Fill), delete_btn([0, 3])]
+                        .align_y(Alignment::Center),
+                ]
+            } else {
+                column![name_text, sub_text]
+            };
             let mut pill_row = row![
                 color_dot(dot_col, 10.0),
-                column![
-                    text(truncate_str(&preset.name, 14))
-                        .size(12.5)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(if active { p.brass_hi } else { p.ink })),
-                    text(truncate_str(preset.effect.label(), 16))
-                        .size(10.5)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
+                text_col
+                    .spacing(if t.glass { 2 } else { 1 })
+                    .width(Length::Fill),
             ]
-            .spacing(8)
+            .spacing(if t.glass { 10 } else { 8 })
             .align_y(Alignment::Center);
 
             if active {
@@ -936,6 +1447,21 @@ pub fn view_lighting<'a>(
                     theme::rgb(p.brass_hi),
                     12.0,
                 ));
+            }
+
+            if t.glass {
+                // The whole tile is the button, so it lifts on hover like the gallery tiles.
+                if can_delete && !delete_inline {
+                    pill_row = pill_row.push(delete_btn([3, 5]));
+                }
+                r = r.push(
+                    button(pill_row)
+                        .padding([9, 12])
+                        .width(Length::Fill)
+                        .style(glass_tile_btn(t, active, 12.0, 1.5))
+                        .on_press(Message::ApplyPreset(preset.id.clone())),
+                );
+                continue;
             }
 
             let select_btn = button(pill_row)
@@ -968,40 +1494,60 @@ pub fn view_lighting<'a>(
         }
         if chunk.len() == 1 {
             let is_custom = app.snapshot.config.active_preset.is_none();
+            let (custom_font, custom_col) = if t.glass {
+                (
+                    if is_custom {
+                        theme::ui_semibold(t.design)
+                    } else {
+                        ui_medium(t.design)
+                    },
+                    if is_custom { p.ink } else { p.ink_2 },
+                )
+            } else {
+                (
+                    theme::ui_semibold(t.design),
+                    if is_custom { p.brass_hi } else { p.ink_2 },
+                )
+            };
             let studio_btn = button(
                 row![
                     color_dot(app.snapshot.average_rgb, 10.0),
                     column![
                         text(if is_custom {
-                            "Custom Live"
+                            "Custom live"
                         } else {
                             "Open Studio"
                         })
                         .size(12.5)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(if is_custom { p.brass_hi } else { p.ink_2 })),
+                        .font(custom_font)
+                        .color(theme::rgb(custom_col)),
                         text(format!("{}% · Studio", scene.brightness))
-                            .size(10.5)
+                            .size(if t.glass { 11.0 } else { 10.5 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(1)
+                    .spacing(if t.glass { 2 } else { 1 })
                     .width(Length::Fill),
                 ]
-                .spacing(8)
+                .spacing(if t.glass { 10 } else { 8 })
                 .align_y(Alignment::Center),
             )
-            .padding(0)
             .width(Length::Fill)
-            .style(theme::btn_frameless(t))
             .on_press(Message::SelectTab(crate::Tab::Studio));
 
-            r = r.push(
-                container(studio_btn)
+            r = r.push(if t.glass {
+                Element::from(
+                    studio_btn
+                        .padding([9, 12])
+                        .style(glass_tile_btn(t, is_custom, 12.0, 1.5)),
+                )
+            } else {
+                container(studio_btn.padding(0).style(theme::btn_frameless(t)))
                     .padding([7, 10])
                     .width(Length::Fill)
-                    .style(theme::profile_card_frame(t, is_custom)),
-            );
+                    .style(theme::profile_card_frame(t, is_custom))
+                    .into()
+            });
         }
         presets_grid = presets_grid.push(r);
     }
@@ -1015,57 +1561,100 @@ pub fn view_lighting<'a>(
         .map(|pr| pr.name.as_str())
         .unwrap_or("Custom");
 
+    let profiles_title = if t.glass {
+        // The active tile's ring already says which profile is live: caption, not badge.
+        row![
+            icon_canvas(UiIcon::Sparkle, theme::rgb(p.ink_2), 15.0),
+            text("Profiles")
+                .size(15)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+            Space::new().width(Length::Fill),
+            text(truncate_str(active_preset_name, 18))
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+    } else {
+        row![
+            icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 15.0),
+            text("Profiles")
+                .size(15)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+            Space::new().width(Length::Fill),
+            container(
+                text(truncate_str(active_preset_name, 16))
+                    .size(10.5)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.brass_hi)),
+            )
+            .padding([2, 9])
+            .style(theme::chip_style(t, Some(p.brass))),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+    };
+
+    // Glass: Save stays a quiet glass button until there is a name to save.
+    let save_ready = !t.glass || !app.preset_name_draft.trim().is_empty();
+    let save_btn = button(
+        row![
+            icon_canvas(
+                UiIcon::Plus,
+                theme::rgb(if save_ready { t.primary_ink } else { p.ink_2 }),
+                12.5
+            ),
+            text("Save")
+                .size(if t.glass { 12.5 } else { 12.0 })
+                .font(if t.glass {
+                    ui_medium(t.design)
+                } else {
+                    theme::ui_semibold(t.design)
+                }),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding(if t.glass { [8, 14] } else { [7, 14] })
+    .style(move |th, st| {
+        if save_ready {
+            theme::btn_primary(t)(th, st)
+        } else {
+            theme::btn_secondary(t, false)(th, st)
+        }
+    })
+    .on_press(Message::SaveCurrentPreset);
+
     let profiles_card = theme::shadow_wrap(
         container(
             column![
-                row![
-                    icon_canvas(UiIcon::Sparkle, theme::rgb(p.brass_hi), 15.0),
-                    text("Profiles")
-                        .size(15)
-                        .font(theme::display_semibold(t.design))
-                        .color(theme::rgb(p.ink)),
-                    Space::new().width(Length::Fill),
-                    container(
-                        text(truncate_str(active_preset_name, 16))
-                            .size(10.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.brass_hi)),
-                    )
-                    .padding([2, 9])
-                    .style(theme::chip_style(t, Some(p.brass))),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
+                profiles_title,
                 presets_grid,
                 row![
                     text_input("New profile name…", &app.preset_name_draft)
                         .size(12.5)
+                        .padding(if t.glass { 8 } else { 5 })
                         .style(theme::text_input_style(t))
                         .on_input(Message::PresetNameDraftChanged)
                         .on_submit(Message::SaveCurrentPreset)
                         .width(Length::Fill),
-                    button(
-                        row![
-                            icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 12.5),
-                            text("Save")
-                                .size(12)
-                                .font(theme::ui_semibold(t.design)),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 14])
-                    .style(theme::btn_primary(t))
-                    .on_press(Message::SaveCurrentPreset),
+                    save_btn,
                 ]
-                .spacing(7)
+                .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
             ]
-            .spacing(10),
+            .spacing(if t.glass { 12 } else { 10 }),
         )
-        .padding(t.pad(14))
+        .padding(t.pad(if t.glass { 16 } else { 14 }))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        .style(theme::rich_instrument_card_style(
+            t,
+            if t.glass { None } else { Some(p.brass) },
+            false,
+        )),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -1100,35 +1689,40 @@ pub fn view_lighting<'a>(
         ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
     });
 
-    let color_picker_block = row![
-        color_wheel_el,
-        column![
-            text("Primary colour")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
-            row![
-                color_dot(active_params.color, 13.0),
-                text_input("#F48FB1", &app.lighting_hex_draft)
-                    .size(12.5)
-                    .font(mono)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::LightingHexDraftChanged)
-                    .width(Length::Fill),
+    let color_picker_block: Element<'_, Message> = if t.glass {
+        glass_color_picker(app, t, active_params, inspector_inner_w)
+    } else {
+        row![
+            color_wheel_el,
+            column![
+                text("Primary colour")
+                    .size(10.5)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink_3)),
+                row![
+                    color_dot(active_params.color, 13.0),
+                    text_input("#F48FB1", &app.lighting_hex_draft)
+                        .size(12.5)
+                        .font(mono)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::LightingHexDraftChanged)
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text("Swatches")
+                    .size(11)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+                swatches_col,
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
-            text("Swatches")
-                .size(11)
-                .font(font)
-                .color(theme::rgb(p.ink_3)),
-            swatches_col,
+            .width(Length::Fill),
         ]
-        .spacing(8)
-        .width(Length::Fill),
-    ]
-    .spacing(14)
-    .align_y(Alignment::Center);
+        .spacing(14)
+        .align_y(Alignment::Center)
+        .into()
+    };
 
     let is_multi_color = matches!(
         active_effect,
@@ -1141,7 +1735,9 @@ pub fn view_lighting<'a>(
             | EffectId::Temperature
     );
 
-    let secondary_row: Option<Element<'_, Message>> = if is_multi_color {
+    let secondary_row: Option<Element<'_, Message>> = if is_multi_color && t.glass {
+        Some(glass_secondary_tray(t, active_params, inspector_inner_w))
+    } else if is_multi_color {
         let mut sec_swatches = row![].spacing(7);
         for &col in CURATED_SWATCHES.iter().take(9) {
             let selected = active_params.secondary == col;
@@ -1199,9 +1795,11 @@ pub fn view_lighting<'a>(
     };
 
     let color_studio_block: Element<'_, Message> = if let Some(sec) = secondary_row {
-        column![color_picker_block, sec].spacing(10).into()
+        column![color_picker_block, sec]
+            .spacing(if t.glass { 16 } else { 10 })
+            .into()
     } else {
-        color_picker_block.into()
+        color_picker_block
     };
 
     let target_badge = if let Some(zone_cfg) = app.selected_zone_cfg() {
@@ -1214,7 +1812,39 @@ pub fn view_lighting<'a>(
         "Whole rig".to_string()
     };
 
-    let inspector_header = column![
+    let inspector_header = if t.glass {
+        // Scope as a quiet eyebrow above the title; the switch is the card's one accent.
+        let scope_col = match app.selected_zone_cfg() {
+            Some(z) if scene.zone_overrides.contains_key(&z.id) => p.brass_hi,
+            Some(_) => p.ink_2,
+            None => p.ink_3,
+        };
+        column![
+            row![
+                column![
+                    text(target_badge)
+                        .size(11.5)
+                        .font(ui_medium(t.design))
+                        .color(theme::rgb(scope_col)),
+                    text(active_effect.label())
+                        .size(21)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(p.ink)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                pill_toggle(t, eff.on, Message::TogglePower),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            text(active_effect.description())
+                .size(12.5)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(8)
+    } else {
+        column![
         row![
             icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 16.0),
             text(active_effect.label())
@@ -1244,10 +1874,12 @@ pub fn view_lighting<'a>(
             .size(12)
             .font(font)
             .color(theme::rgb(p.ink_3)),
-    ]
-    .spacing(6);
+        ]
+        .spacing(6)
+    };
 
-    let mut inspector_col = column![inspector_header, hairline_divider(t)].spacing(12);
+    let mut inspector_col = column![inspector_header, hairline_divider(t)]
+        .spacing(if t.glass { 16 } else { 12 });
 
     // Live 24-band AudioVisualizerCanvas when audio effects are active
     if matches!(active_effect, EffectId::Spectrum | EffectId::Pulse) {
@@ -1261,15 +1893,18 @@ pub fn view_lighting<'a>(
         })
         .width(Length::Fill)
         .height(Length::Fixed(54.0));
-        inspector_col = inspector_col.push(
-            container(audio_viz)
-                .padding(7)
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-        );
+        let viz = container(audio_viz)
+            .padding(if t.glass { 8 } else { 7 })
+            .width(Length::Fill);
+        inspector_col = inspector_col.push(if t.glass {
+            viz.style(glass_recess(0.18))
+        } else {
+            viz.style(theme::well_style(t))
+        });
     }
 
-    let mut controls_col = column![].spacing(12);
+    // Glass: more air between controls so the panel reads calm, not packed.
+    let mut controls_col = column![].spacing(if t.glass { 20 } else { 12 });
 
     match active_effect {
         EffectId::Studio => {
@@ -1277,7 +1912,7 @@ pub fn view_lighting<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Studio, theme::rgb(t.primary_ink), 15.0),
-                        text("Open Full Studio Layer Editor →")
+                        text("Edit layers in Studio")
                             .size(13)
                             .font(theme::ui_semibold(t.design)),
                     ]
@@ -1422,9 +2057,17 @@ pub fn view_lighting<'a>(
                     TempSource::Gpu => "GPU",
                     TempSource::Liquid => "Coolant",
                 };
+                let on = active_params.temp_source == src;
                 src_btns = src_btns.push(
-                    button(container(text(short).size(11.5).font(font)).center_x(Length::Fill))
-                        .padding([5, 8])
+                    button(
+                        container(
+                            text(short)
+                                .size(if t.glass { 12.0 } else { 11.5 })
+                                .font(if t.glass && on { ui_medium(t.design) } else { font }),
+                        )
+                        .center_x(Length::Fill),
+                    )
+                    .padding(if t.glass { [6, 8] } else { [5, 8] })
                         .width(Length::Fill)
                         .style(theme::segmented_pill_style(
                             t,
@@ -1515,11 +2158,11 @@ pub fn view_lighting<'a>(
         }
     }
 
-    // Master Brightness slider with luminous pill badge
+    // Master brightness slider with luminous pill badge
     controls_col = controls_col.push(inspector_pill_slider(
         t,
         font,
-        "Master Brightness",
+        "Master brightness",
         format!("{}%", scene.brightness),
         0,
         100,
@@ -1543,54 +2186,72 @@ pub fn view_lighting<'a>(
     )
     .height(Length::Fill);
 
+    let overrides = scene.zone_overrides.len();
+    let status_text = if t.glass {
+        match (eff.on, overrides) {
+            (false, _) => "Lights off".to_string(),
+            (true, 0) => "Live output".to_string(),
+            (true, 1) => "Live output · 1 zone override".to_string(),
+            (true, n) => format!("Live output · {n} zone overrides"),
+        }
+    } else if eff.on {
+        format!("Live output · {overrides} override(s)")
+    } else {
+        "Blackout standby (lights off)".to_string()
+    };
     let inspector_footer = container(
         row![
             color_dot(app.snapshot.average_rgb, 8.0),
-            text(if eff.on {
-                format!(
-                    "Live output · {} override(s)",
-                    scene.zone_overrides.len()
-                )
-            } else {
-                "Blackout standby (lights off)".to_string()
-            })
-            .size(11)
-            .font(font)
-            .color(theme::rgb(p.ink_3)),
+            text(status_text)
+                .size(if t.glass { 12.0 } else { 11.0 })
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
             Space::new().width(Length::Fill),
             button(
                 row![
-                    icon_canvas(UiIcon::Expand, theme::rgb(p.brass_hi), 12.0),
+                    icon_canvas(
+                        UiIcon::Expand,
+                        theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi }),
+                        12.0
+                    ),
                     text("Theater")
-                        .size(11)
-                        .font(theme::ui_semibold(t.design)),
+                        .size(if t.glass { 12.0 } else { 11.0 })
+                        .font(if t.glass {
+                            ui_medium(t.design)
+                        } else {
+                            theme::ui_semibold(t.design)
+                        }),
                 ]
-                .spacing(5)
+                .spacing(6)
                 .align_y(Alignment::Center),
             )
-            .padding([3, 10])
+            .padding(if t.glass { [5, 10] } else { [3, 10] })
             .style(theme::btn_ghost(t, app.theater_rig))
             .on_press(Message::ToggleTheaterRig),
         ]
-        .spacing(7)
+        .spacing(if t.glass { 8 } else { 7 })
         .align_y(Alignment::Center),
     )
-    .padding([7, 10])
-    .width(Length::Fill)
-    .style(theme::well_style(t));
+    .padding(if t.glass { [6, 12] } else { [7, 10] })
+    .width(Length::Fill);
+    let inspector_footer = if t.glass {
+        inspector_footer.style(glass_recess(0.14))
+    } else {
+        inspector_footer.style(theme::well_style(t))
+    };
 
     let inspector_card = theme::shadow_wrap(
         container(
             column![inspector_scroll, inspector_footer]
-                .spacing(10)
+                .spacing(if t.glass { 12 } else { 10 })
                 .height(Length::Fill),
         )
-        .padding(t.pad(15))
+        .padding(t.pad(if t.glass { 16 } else { 15 }))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::rich_instrument_card_style(
             t,
-            Some(t.data_secondary),
+            if t.glass { None } else { Some(t.data_secondary) },
             false,
         )),
         t,
@@ -1601,7 +2262,7 @@ pub fn view_lighting<'a>(
     .height(Length::Fill);
 
     let right_dock = column![profiles_card, inspector_card]
-        .spacing(t.sp(14))
+        .spacing(t.sp(if t.glass { 16 } else { 14 }))
         .width(Length::FillPortion(4))
         .height(Length::Fill);
 
