@@ -317,12 +317,12 @@ fn active_profile(app: &AirglowApp) -> (String, String, [u8; 3]) {
         Some(pr) => (
             pr.name.clone(),
             pr.effect.label().to_string(),
-            views::preset_dot_color(pr.effect, pr.params.color),
+            views::scene_dot_color(pr.effect, &pr.params),
         ),
         None => (
             scene.effect.label().to_string(),
             "Custom lighting".to_string(),
-            views::preset_dot_color(scene.effect, scene.params.color),
+            views::scene_dot_color(scene.effect, &scene.params),
         ),
     }
 }
@@ -1455,7 +1455,7 @@ pub fn view_profile_menu<'a>(
         let mut r = row![
             profile_avatar(
                 t,
-                views::preset_dot_color(pr.effect, pr.params.color),
+                views::scene_dot_color(pr.effect, &pr.params),
                 26.0,
                 FlarePulse::default(),
             ),
