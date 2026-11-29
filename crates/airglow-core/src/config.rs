@@ -806,7 +806,7 @@ fn default_fan_hysteresis_c() -> f32 {
 
 /// Curated accent swatches that work across all 13 Airglow designs.
 pub const ACCENT_SWATCHES: &[(&str, [u8; 3])] = &[
-    ("Rose Pink", [0xf4, 0x8f, 0xb1]),
+    ("Rose pink", [0xf4, 0x8f, 0xb1]),
     ("Cherry", [0xff, 0x5c, 0x8a]),
     ("Apricot", [0xff, 0xc3, 0x8b]),
     ("Lavender", [0xc5, 0x9b, 0xff]),
