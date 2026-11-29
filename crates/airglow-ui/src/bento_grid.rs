@@ -299,6 +299,8 @@ pub struct BentoGrid<'a, Message> {
     accent: Color,
     is_light: bool,
     tile_radius: f32,
+    /// Frosted glass tiles (Aurora): hover brightens the pane instead of drawing a ring.
+    glass: bool,
     on_reorder: Box<dyn Fn(String, usize) -> Message + 'a>,
     on_resize: Box<dyn Fn(String, u8, u8) -> Message + 'a>,
 }
@@ -329,9 +331,16 @@ impl<'a, Message> BentoGrid<'a, Message> {
             accent,
             is_light,
             tile_radius,
+            glass: false,
             on_reorder: Box::new(on_reorder),
             on_resize: Box::new(on_resize),
         }
+    }
+
+    /// Frosted glass tiles: hover lifts the pane with a soft haze and a brighter light edge.
+    pub fn glass(mut self, glass: bool) -> Self {
+        self.glass = glass;
+        self
     }
 
     fn resize_handle_size(&self) -> f32 {
@@ -915,10 +924,19 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                         Background::Color(Color::TRANSPARENT),
                     );
                 } else if is_hovered && !self.editing {
-                    let lift_col = if self.is_light {
+                    let lift_col = if self.glass {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.11)
+                    } else if self.is_light {
                         Color::from_rgba(0.10, 0.10, 0.08, 0.11)
                     } else {
                         Color::from_rgba(1.0, 1.0, 1.0, 0.095)
+                    };
+                    // Glass: a faint haze joins the light edge. Quads sit under the tile's
+                    // text and canvases in the same layer, so only the pane brightens.
+                    let lift_fill = if self.glass {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.025)
+                    } else {
+                        Color::TRANSPARENT
                     };
                     renderer.fill_quad(
                         Quad {
@@ -931,7 +949,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                             shadow: Shadow::default(),
                             snap: true,
                         },
-                        Background::Color(Color::TRANSPARENT),
+                        Background::Color(lift_fill),
                     );
                 }
 
