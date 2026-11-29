@@ -1480,21 +1480,40 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
         let firefly = is_firefly_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
 
-        let r_outer = if p.square_corners { 0.0 } else { 9.0 };
+        // Aurora (frosted glass): a smoky translucent recess instead of an opaque well.
+        let glass = p.ground == 0x08070e && !p.is_light;
+        let r_outer = if p.square_corners {
+            0.0
+        } else if glass {
+            12.0
+        } else {
+            9.0
+        };
         let trough = Path::rounded_rectangle(
             Point::ORIGIN,
             Size::new(w, h),
             iced::border::Radius::from(r_outer),
         );
-        let trough_grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
-            .add_stop(0.0, mix_color(rgb(p.well), Color::BLACK, if p.is_light { 0.04 } else { 0.22 }))
-            .add_stop(1.0, rgb(p.well));
+        let trough_grad = if glass {
+            gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                .add_stop(0.0, Color::from_rgba(0.0, 0.0, 0.02, 0.34))
+                .add_stop(1.0, Color::from_rgba(0.0, 0.0, 0.02, 0.22))
+        } else {
+            gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                .add_stop(
+                    0.0,
+                    mix_color(rgb(p.well), Color::BLACK, if p.is_light { 0.04 } else { 0.22 }),
+                )
+                .add_stop(1.0, rgb(p.well))
+        };
         frame.fill(&trough, Fill::from(Gradient::Linear(trough_grad)));
         frame.stroke(
             &trough,
             Stroke::default()
                 .with_color(if p.is_light {
                     Color::from_rgba(0.11, 0.11, 0.09, 0.14)
+                } else if glass {
+                    Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.16 } else { 0.10 })
                 } else {
                     Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.14 } else { 0.09 })
                 })
@@ -1577,7 +1596,11 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
         frame.stroke(
             &Path::line(Point::new(pad_x, base_y), Point::new(w - pad_x, base_y)),
             Stroke::default()
-                .with_color(rgba(p.line, 0.25))
+                .with_color(if glass {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                } else {
+                    rgba(p.line, 0.25)
+                })
                 .with_width(0.8),
         );
 
@@ -1641,7 +1664,14 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
                         Size::new(bar_w, tick_h),
                         iced::border::Radius::from(cap_r.min(1.2)),
                     );
-                    frame.fill(&tick, rgba(p.line, 0.38));
+                    frame.fill(
+                        &tick,
+                        if glass {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.10)
+                        } else {
+                            rgba(p.line, 0.38)
+                        },
+                    );
                 }
 
                 if peak > 0.04 {
@@ -1722,12 +1752,23 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
                     Size::new(pill_w, pill_h),
                     iced::border::Radius::from(999.0),
                 );
-                frame.fill(&pill, rgba(p.ground, 0.80));
+                frame.fill(
+                    &pill,
+                    if glass {
+                        Color::from_rgba(0.035, 0.03, 0.06, 0.70)
+                    } else {
+                        rgba(p.ground, 0.80)
+                    },
+                );
                 frame.stroke(
                     &pill,
                     Stroke::default()
-                        .with_color(rgba(p.line, 0.45))
-                        .with_width(0.8),
+                        .with_color(if glass {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.16)
+                        } else {
+                            rgba(p.line, 0.45)
+                        })
+                        .with_width(if glass { 1.0 } else { 0.8 }),
                 );
                 frame.fill_text(canvas::Text {
                     content: hint.to_string(),

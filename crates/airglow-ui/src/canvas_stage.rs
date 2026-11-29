@@ -61,8 +61,37 @@ pub struct StageDragState {
     board_overlay_key: Cell<u64>,
 }
 
+/// Soft plum-lilac hardware tones (Firefly, and Aurora which shares its lilac family).
 fn is_firefly_palette(p: DesignPalette) -> bool {
     p.ground == 0x221d30 || p.radius_panel >= 15.0
+}
+
+/// Aurora (frosted glass): the board becomes a deep translucent screen with etched light
+/// hardware so the aurora backdrop glows faintly through; LEDs stay fully vivid.
+fn is_aurora_palette(p: DesignPalette) -> bool {
+    p.ground == 0x08070e && !p.is_light
+}
+
+/// White light at `alpha` (etched glass hardware lines and haze).
+fn glass_light(alpha: f32) -> Color {
+    Color::from_rgba(1.0, 1.0, 1.0, alpha)
+}
+
+/// Frosted glass pill (labels, tooltips, badges on the glass stage).
+fn glass_stage_pill(frame: &mut Frame, origin: Point, size: Size, radius: f32, edge: Color) {
+    let rad = iced::border::Radius::from(radius);
+    frame.fill(
+        &Path::rounded_rectangle(Point::new(origin.x, origin.y + 1.5), size, rad),
+        Color::from_rgba(0.0, 0.0, 0.02, 0.24),
+    );
+    let body = Path::rounded_rectangle(origin, size, rad);
+    frame.fill(&body, Color::from_rgba(0.04, 0.035, 0.07, 0.74));
+    let sheen = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
+        .add_stop(0.0, glass_light(0.10))
+        .add_stop(0.55, glass_light(0.025))
+        .add_stop(1.0, glass_light(0.0));
+    frame.fill(&body, Fill::from(Gradient::Linear(sheen)));
+    frame.stroke(&body, Stroke::default().with_color(edge).with_width(1.0));
 }
 
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
@@ -79,7 +108,7 @@ fn resolve_accent(p: DesignPalette, accent_override: Option<[u8; 3]>) -> (Color,
     if let Some([r, g, b]) = accent_override {
         let base = Color::from_rgb8(r, g, b);
         (base, mix_color(base, Color::WHITE, 0.28))
-    } else if is_firefly_palette(p) {
+    } else if is_firefly_palette(p) && !is_aurora_palette(p) {
         (Color::from_rgb8(242, 169, 196), rgb(p.brass_hi))
     } else {
         (rgb(p.brass), rgb(p.brass_hi))
@@ -1081,17 +1110,29 @@ fn draw_board_temp_displays(
     let cpu_col = thermal_color_for_temp(cpu_c, firefly);
     let lcd_r = (aio_r * 0.86).clamp(11.0, 48.0);
     let bezel_w = (1.15 * s_fac.sqrt()).clamp(0.95, 2.2);
+    let glass = is_aurora_palette(p);
 
     // Soft drop shadow + metallic outer bezel
     frame.fill(
         &Path::circle(Point::new(aio_c.x, aio_c.y + 1.5 * s_fac.sqrt()), aio_r + 1.0),
-        Color::from_rgba(0.02, 0.01, 0.05, 0.65),
+        Color::from_rgba(0.02, 0.01, 0.05, if glass { 0.40 } else { 0.65 }),
     );
-    frame.fill(&Path::circle(aio_c, aio_r), Color::from_rgb8(26, 22, 38));
+    frame.fill(
+        &Path::circle(aio_c, aio_r),
+        if glass {
+            Color::from_rgba8(20, 18, 32, 0.90)
+        } else {
+            Color::from_rgb8(26, 22, 38)
+        },
+    );
     frame.stroke(
         &Path::circle(aio_c, aio_r),
         Stroke::default()
-            .with_color(Color { a: 0.48, ..accent })
+            .with_color(if glass {
+                glass_light(0.22)
+            } else {
+                Color { a: 0.48, ..accent }
+            })
             .with_width(bezel_w),
     );
     // Deep obsidian OLED display face + subtle symmetric inner rim
@@ -1160,13 +1201,18 @@ fn draw_board_temp_displays(
     // Dead-centered glowing tabular CPU temperature digits scaled smoothly with OLED radius
     let cpu_disp = format!("{:.0}°", temp_unit.convert(cpu_c));
     let show_sub = lcd_r >= 19.0;
-    let font_sz = (lcd_r * if show_sub { 0.54 } else { 0.64 }).clamp(8.5, 25.0);
+    let font_sz = (lcd_r * if show_sub { 0.54 } else { 0.64 }).clamp(8.5, 25.0)
+        * if glass { 1.08 } else { 1.0 };
     frame.fill_text(canvas::Text {
         content: cpu_disp,
         position: Point::new(aio_c.x, aio_c.y - if show_sub { lcd_r * 0.13 } else { 0.0 }),
         color: mix_color(cpu_col, Color::WHITE, 0.62),
         size: iced::Pixels(font_sz),
-        font: crate::theme::mono_font(),
+        font: if glass {
+            crate::theme::numeral_light(airglow_core::config::DesignId::Aurora)
+        } else {
+            crate::theme::mono_font()
+        },
         align_x: iced::alignment::Horizontal::Center.into(),
         align_y: iced::alignment::Vertical::Center,
         ..canvas::Text::default()
@@ -1177,7 +1223,11 @@ fn draw_board_temp_displays(
             position: Point::new(aio_c.x, aio_c.y + lcd_r * 0.42),
             color: rgba(p.ink_3, 0.84),
             size: iced::Pixels((lcd_r * 0.27).clamp(6.8, 12.0)),
-            font: crate::theme::mono_font(),
+            font: if glass {
+                crate::theme::ui_font(airglow_core::config::DesignId::Aurora)
+            } else {
+                crate::theme::mono_font()
+            },
             align_x: iced::alignment::Horizontal::Center.into(),
             align_y: iced::alignment::Vertical::Center,
             ..canvas::Text::default()
@@ -1204,26 +1254,36 @@ fn draw_board_temp_displays(
         let bx = gpu_tl.x + gpu_w - bw - (6.0 * s_fac.sqrt()).clamp(4.0, 12.0);
         let by = gpu_tl.y + (gpu_h - bh) * 0.5;
         let b_rad = (bh * 0.28).clamp(3.5, 8.0);
-        let badge = Path::rounded_rectangle(
-            Point::new(bx, by),
-            Size::new(bw, bh),
-            iced::border::Radius::from(b_rad),
-        );
-        frame.fill(
-            &Path::rounded_rectangle(
-                Point::new(bx, by + 1.5),
+        if glass {
+            glass_stage_pill(
+                frame,
+                Point::new(bx, by),
+                Size::new(bw, bh),
+                bh * 0.5,
+                Color { a: 0.45, ..gpu_col },
+            );
+        } else {
+            let badge = Path::rounded_rectangle(
+                Point::new(bx, by),
                 Size::new(bw, bh),
                 iced::border::Radius::from(b_rad),
-            ),
-            Color::from_rgba(0.02, 0.01, 0.05, 0.55),
-        );
-        frame.fill(&badge, Color::from_rgba8(14, 11, 24, 0.95));
-        frame.stroke(
-            &badge,
-            Stroke::default()
-                .with_color(Color { a: 0.65, ..gpu_col })
-                .with_width((0.95 * s_fac.sqrt()).clamp(0.85, 1.8)),
-        );
+            );
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(bx, by + 1.5),
+                    Size::new(bw, bh),
+                    iced::border::Radius::from(b_rad),
+                ),
+                Color::from_rgba(0.02, 0.01, 0.05, 0.55),
+            );
+            frame.fill(&badge, Color::from_rgba8(14, 11, 24, 0.95));
+            frame.stroke(
+                &badge,
+                Stroke::default()
+                    .with_color(Color { a: 0.65, ..gpu_col })
+                    .with_width((0.95 * s_fac.sqrt()).clamp(0.85, 1.8)),
+            );
+        }
         frame.fill(
             &Path::circle(Point::new(bx + pad_l, by + bh * 0.5), dot_r),
             gpu_col,
@@ -1297,31 +1357,41 @@ fn draw_hover_zone_tooltip(
     } else {
         hpos.y - pill_h - 10.0
     };
-    let pill_rect = Path::rounded_rectangle(
-        Point::new(tx, ty),
-        Size::new(pill_w, pill_h),
-        iced::border::Radius::from(7.0),
-    );
-    frame.fill(
-        &Path::rounded_rectangle(
-            Point::new(tx, ty + 2.0),
+    if is_aurora_palette(p) {
+        glass_stage_pill(
+            frame,
+            Point::new(tx, ty),
+            Size::new(pill_w, pill_h),
+            pill_h * 0.5,
+            glass_light(0.18),
+        );
+    } else {
+        let pill_rect = Path::rounded_rectangle(
+            Point::new(tx, ty),
             Size::new(pill_w, pill_h),
             iced::border::Radius::from(7.0),
-        ),
-        Color::from_rgba(0.02, 0.01, 0.05, 0.45),
-    );
-    let pill_bg = if firefly {
-        Color::from_rgba8(44, 34, 58, 0.93)
-    } else {
-        rgba(p.raised, 0.94)
-    };
-    frame.fill(&pill_rect, pill_bg);
-    frame.stroke(
-        &pill_rect,
-        Stroke::default()
-            .with_color(Color { a: 0.72, ..accent })
-            .with_width(1.1),
-    );
+        );
+        frame.fill(
+            &Path::rounded_rectangle(
+                Point::new(tx, ty + 2.0),
+                Size::new(pill_w, pill_h),
+                iced::border::Radius::from(7.0),
+            ),
+            Color::from_rgba(0.02, 0.01, 0.05, 0.45),
+        );
+        let pill_bg = if firefly {
+            Color::from_rgba8(44, 34, 58, 0.93)
+        } else {
+            rgba(p.raised, 0.94)
+        };
+        frame.fill(&pill_rect, pill_bg);
+        frame.stroke(
+            &pill_rect,
+            Stroke::default()
+                .with_color(Color { a: 0.72, ..accent })
+                .with_width(1.1),
+        );
+    }
     frame.fill(
         &Path::circle(Point::new(tx + 10.0, ty + pill_h * 0.5), 3.6),
         swatch_col,
@@ -1414,6 +1484,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
     ) -> Vec<Geometry> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
+        let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let (scale, ox, oy, wb) = viewport(
             bounds,
@@ -1497,7 +1568,19 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             let minimal = self.rig_style == RigStyle::Minimal;
 
             // 1. Deep velvet-instrument glass backdrop (rich across full widescreen bounds — zero dead black bars!)
-            let bg_grad = if architectural {
+            let bg_grad = if glass {
+                // Deep translucent screen: dark enough for vivid LEDs, clear enough that the
+                // aurora behind the glass card still glows faintly through.
+                let tint = if architectural {
+                    Color::from_rgb8(8, 16, 30)
+                } else {
+                    Color::from_rgb8(10, 9, 18)
+                };
+                gradient::Linear::new(Point::ORIGIN, Point::new(bounds.width * 0.40, bounds.height))
+                    .add_stop(0.0, Color { a: 0.50, ..mix_color(tint, Color::WHITE, 0.03) })
+                    .add_stop(0.55, Color { a: 0.62, ..tint })
+                    .add_stop(1.0, Color { a: 0.72, ..mix_color(tint, Color::BLACK, 0.3) })
+            } else if architectural {
                 gradient::Linear::new(Point::ORIGIN, Point::new(bounds.width * 0.45, bounds.height))
                     .add_stop(0.0, Color::from_rgb8(13, 24, 42))
                     .add_stop(0.52, Color::from_rgb8(9, 18, 34))
@@ -1513,11 +1596,30 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     .add_stop(0.55, Color::from_rgb8(11, 14, 19))
                     .add_stop(1.0, Color::from_rgb8(8, 10, 15))
             };
-            let stage_rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { 11.0 });
-            frame.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), stage_rad),
-                Fill::from(Gradient::Linear(bg_grad)),
-            );
+            let stage_rad = iced::border::Radius::from(if p.square_corners {
+                0.0
+            } else if glass {
+                14.0
+            } else {
+                11.0
+            });
+            let screen = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), stage_rad);
+            frame.fill(&screen, Fill::from(Gradient::Linear(bg_grad)));
+            if glass {
+                // Glass screen edge: light catching the top rim, fading down the sides.
+                let rim = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, bounds.height))
+                    .add_stop(0.0, glass_light(0.16))
+                    .add_stop(0.35, glass_light(0.06))
+                    .add_stop(1.0, glass_light(0.04));
+                frame.stroke(
+                    &screen,
+                    Stroke {
+                        style: canvas::Style::Gradient(Gradient::Linear(rim)),
+                        width: 1.0,
+                        ..Stroke::default()
+                    },
+                );
+            }
 
             // 1b. Widescreen architectural blueprint framing & lush studio wings (zero dead side margins!)
             let line_tint = if architectural {
@@ -1864,7 +1966,15 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 iced::border::Radius::from(ch_rad),
             );
             if !minimal {
-                let plate_grad = if architectural {
+                let plate_grad = if glass && !architectural {
+                    gradient::Linear::new(
+                        Point::new(ch_x, ch_y),
+                        Point::new(ch_x + ch_w, ch_y + ch_h),
+                    )
+                    .add_stop(0.0, glass_light(0.045))
+                    .add_stop(0.45, Color::from_rgba(0.0, 0.0, 0.02, 0.16))
+                    .add_stop(1.0, glass_light(0.025))
+                } else if architectural {
                     gradient::Linear::new(
                         Point::new(ch_x, ch_y),
                         Point::new(ch_x + ch_w, ch_y + ch_h),
@@ -1892,6 +2002,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
             let chassis_rim = if architectural {
                 Color::from_rgba8(116, 190, 248, 0.58)
+            } else if glass {
+                glass_light(if minimal { 0.10 } else { 0.17 })
             } else if minimal {
                 Color::from_rgba8(106, 94, 124, 0.28)
             } else if firefly {
@@ -1951,6 +2063,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 let tick_len = (ch_w / 18.0).clamp(7.0, 22.0);
                 let tick_col = if architectural {
                     Color::from_rgba8(144, 212, 255, 0.78)
+                } else if glass {
+                    glass_light(0.36)
                 } else if firefly {
                     Color::from_rgba8(158, 140, 176, 0.66)
                 } else {
@@ -1981,6 +2095,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             if !minimal {
                 let hw_fill = if architectural {
                     Color::from_rgba8(20, 40, 68, 0.24)
+                } else if glass {
+                    glass_light(0.03)
                 } else if firefly {
                     Color::from_rgba8(34, 28, 48, 0.44)
                 } else {
@@ -1988,6 +2104,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 };
                 let hw_stroke = if architectural {
                     Color::from_rgba8(116, 188, 246, 0.42)
+                } else if glass {
+                    glass_light(0.15)
                 } else if firefly {
                     Color::from_rgba8(96, 82, 116, 0.38)
                 } else {
@@ -1995,10 +2113,18 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 };
                 let trace_col = if architectural {
                     Color::from_rgba8(126, 198, 255, 0.24)
+                } else if glass {
+                    glass_light(0.09)
                 } else if firefly {
                     Color::from_rgba8(186, 166, 206, 0.15)
                 } else {
                     Color::from_rgba8(130, 146, 162, 0.15)
+                };
+
+                // Glass etches hardware in faint light: scale the per-part accents down.
+                let hw_tone = |a: f32| Color {
+                    a: if glass { a * 0.38 } else { a },
+                    ..hw_stroke
                 };
 
                 // Motherboard PCB tray
@@ -2031,7 +2157,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             Point::new(vrm_tl.x + vrm_w - 2.0, fy),
                         ),
                         Stroke::default()
-                            .with_color(Color { a: 0.28, ..hw_stroke })
+                            .with_color(hw_tone(0.28))
                             .with_width(0.75),
                     );
                 }
@@ -2090,7 +2216,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     frame.stroke(
                         &hose,
                         Stroke::default()
-                            .with_color(Color { a: 0.45, ..hw_stroke })
+                            .with_color(hw_tone(0.45))
                             .with_width(if architectural {
                                 (2.0 * s_fac).clamp(1.3, 3.6)
                             } else {
@@ -2117,7 +2243,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     frame.stroke(
                         &slat,
                         Stroke::default()
-                            .with_color(Color { a: 0.24, ..hw_stroke })
+                            .with_color(hw_tone(0.24))
                             .with_width(0.85),
                     );
                 }
@@ -2139,7 +2265,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             Point::new(vx + ch_w * 0.032, psu_y + 7.0),
                         ),
                         Stroke::default()
-                            .with_color(Color { a: 0.26, ..hw_stroke })
+                            .with_color(hw_tone(0.26))
                             .with_width(1.6)
                             .with_line_cap(LineCap::Round),
                     );
@@ -2149,6 +2275,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             // 6. Static Zone Housings: Fan Wells/Shrouds, Keychron K2 HE Keycaps, Strip Backing Tracks
             let base_ring_col = if architectural {
                 Color::from_rgba8(120, 192, 248, 0.50)
+            } else if glass {
+                glass_light(if minimal { 0.16 } else { 0.24 })
             } else if minimal {
                 Color::from_rgba8(116, 102, 134, 0.34)
             } else if firefly {
@@ -2157,6 +2285,10 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 Color::from_rgba8(74, 82, 92, 0.46)
             };
 
+            let ring_tone = |a: f32| Color {
+                a: if glass { a * 0.45 } else { a },
+                ..base_ring_col
+            };
             for zone in self.frames {
                 if !zone.enabled && !self.arrange_mode {
                     continue;
@@ -2169,6 +2301,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     let hub_r = r * 0.29;
                     let disc_col = if architectural {
                         Color::from_rgba8(10, 22, 38, 0.80)
+                    } else if glass {
+                        Color::from_rgba8(6, 5, 12, 0.62)
                     } else if firefly {
                         Color::from_rgba8(22, 18, 32, 0.88)
                     } else {
@@ -2197,10 +2331,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         frame.stroke(
                             &Path::circle(center, r * 0.76),
                             Stroke::default()
-                                .with_color(Color {
-                                    a: 0.35,
-                                    ..base_ring_col
-                                })
+                                .with_color(ring_tone(0.35))
                                 .with_width((0.8 * s_fac.sqrt()).clamp(0.7, 1.4)),
                         );
                     }
@@ -2260,6 +2391,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         &mat_path,
                         if architectural {
                             Color::from_rgba8(10, 22, 38, 0.90)
+                        } else if glass {
+                            Color::from_rgba8(6, 5, 12, 0.66)
                         } else if firefly {
                             Color::from_rgba8(20, 17, 30, 0.92)
                         } else {
@@ -2274,10 +2407,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     );
                     let cell_w = ((w / c_cnt) * scale * 0.78).clamp(2.8, 20.0);
                     let cell_h = ((h / r_cnt) * scale * 0.78).clamp(2.8, 20.0);
-                    let cap_stroke = Color {
-                        a: 0.35,
-                        ..base_ring_col
-                    };
+                    let cap_stroke = ring_tone(0.35);
                     for pos in zone.canvas_pos.iter() {
                         let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
                         let cap = Path::rounded_rectangle(
@@ -2285,7 +2415,14 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             Size::new(cell_w, cell_h),
                             iced::border::Radius::from((1.5 * s_fac.sqrt()).clamp(1.0, 3.0)),
                         );
-                        frame.fill(&cap, Color::from_rgba8(32, 28, 44, 0.65));
+                        frame.fill(
+                            &cap,
+                            if glass {
+                                glass_light(0.05)
+                            } else {
+                                Color::from_rgba8(32, 28, 44, 0.65)
+                            },
+                        );
                         frame.stroke(
                             &cap,
                             Stroke::default().with_color(cap_stroke).with_width(0.6),
@@ -2307,7 +2444,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             frame.stroke(
                                 &track,
                                 Stroke::default()
-                                    .with_color(if firefly {
+                                    .with_color(if glass {
+                                        glass_light(0.07)
+                                    } else if firefly {
                                         Color::from_rgba8(48, 40, 62, 0.75)
                                     } else {
                                         Color::from_rgba8(36, 42, 48, 0.75)
@@ -2320,7 +2459,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             let pt = Point::new(ox + pt0[0] * scale, oy + pt0[1] * scale);
                             frame.fill(
                                 &Path::circle(pt, (5.2 * s_fac).clamp(3.2, 10.5)),
-                                if firefly {
+                                if glass {
+                                    glass_light(0.08)
+                                } else if firefly {
                                     Color::from_rgba8(44, 36, 58, 0.85)
                                 } else {
                                     Color::from_rgba8(36, 42, 48, 0.85)
@@ -2332,15 +2473,14 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     // Subtle dormant dark LED sockets on fan rings & strips when lighting animation is Off
                     if !self.animate_lighting {
                         let sock_r = (scale * 0.0125).clamp(1.8, 6.2);
-                        let sock_fill = if firefly {
+                        let sock_fill = if glass {
+                            Color::from_rgba8(14, 12, 22, 0.80)
+                        } else if firefly {
                             Color::from_rgba8(34, 28, 46, 0.86)
                         } else {
                             Color::from_rgba8(22, 26, 32, 0.86)
                         };
-                        let sock_rim = Color {
-                            a: 0.34,
-                            ..base_ring_col
-                        };
+                        let sock_rim = ring_tone(0.34);
                         for pos in zone.canvas_pos.iter() {
                             let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
                             frame.fill(&Path::circle(pt, sock_r), sock_fill);
@@ -2986,39 +3126,63 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             let pill_rad = iced::border::Radius::from(if p.square_corners { 1.5 } else { 5.5 });
             let highlighted = lbl.is_selected || lbl.is_hovered || lbl.has_override;
 
-            // Subtle grounded pill drop shadow
-            frame.fill(
-                &Path::rounded_rectangle(
-                    Point::new(r.x, r.y + 1.5),
+            if glass {
+                glass_stage_pill(
+                    frame,
+                    r.position(),
                     r.size(),
-                    pill_rad,
-                ),
-                Color::from_rgba(0.01, 0.01, 0.03, 0.48),
-            );
-
-            let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
-            let pill_bg = if lbl.is_selected {
-                if firefly {
-                    Color::from_rgba8(54, 42, 74, 0.95)
-                } else {
-                    rgba(p.raised, 0.95)
-                }
-            } else if firefly {
-                Color::from_rgba8(24, 19, 38, 0.88)
-            } else {
-                Color::from_rgba8(14, 17, 23, 0.88)
-            };
-            frame.fill(&pill_path, pill_bg);
-            frame.stroke(
-                &pill_path,
-                Stroke::default()
-                    .with_color(if highlighted {
+                    r.height * 0.5,
+                    if highlighted {
                         Color { a: 0.78, ..accent }
                     } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                    })
-                    .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
-            );
+                        glass_light(0.16)
+                    },
+                );
+                if lbl.is_selected {
+                    frame.fill(
+                        &Path::rounded_rectangle(
+                            r.position(),
+                            r.size(),
+                            iced::border::Radius::from(r.height * 0.5),
+                        ),
+                        Color { a: 0.16, ..accent },
+                    );
+                }
+            } else {
+                // Subtle grounded pill drop shadow
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(r.x, r.y + 1.5),
+                        r.size(),
+                        pill_rad,
+                    ),
+                    Color::from_rgba(0.01, 0.01, 0.03, 0.48),
+                );
+
+                let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
+                let pill_bg = if lbl.is_selected {
+                    if firefly {
+                        Color::from_rgba8(54, 42, 74, 0.95)
+                    } else {
+                        rgba(p.raised, 0.95)
+                    }
+                } else if firefly {
+                    Color::from_rgba8(24, 19, 38, 0.88)
+                } else {
+                    Color::from_rgba8(14, 17, 23, 0.88)
+                };
+                frame.fill(&pill_path, pill_bg);
+                frame.stroke(
+                    &pill_path,
+                    Stroke::default()
+                        .with_color(if highlighted {
+                            Color { a: 0.78, ..accent }
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                        })
+                        .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
+                );
+            }
 
             // Live zone RGB pip + crisp label text
             let dot_c = if lbl.any_enabled {
