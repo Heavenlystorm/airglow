@@ -126,6 +126,10 @@ pub struct Motion {
     sample_since: Instant,
     sample_secs: f32,
     tweens: HashMap<&'static str, Tween>,
+    /// Navigation slots (sidebar row index) the last page change came from and went to,
+    /// for gliding indicators. Tabs use their sidebar order; settings sections use 100+n.
+    pub nav_from: u16,
+    pub nav_to: u16,
 }
 
 impl Motion {
@@ -141,6 +145,8 @@ impl Motion {
             sample_since: now,
             sample_secs: 2.0,
             tweens: HashMap::new(),
+            nav_from: 0,
+            nav_to: 0,
         }
     }
 
@@ -179,6 +185,24 @@ impl Motion {
                     dur: COUNT_SECS,
                 };
             }
+        }
+    }
+
+    /// Records where navigation went (see `nav_from` / `nav_to`) and replays the page entrance.
+    pub fn navigated(&mut self, from: u16, to: u16, now: Instant) {
+        self.nav_from = from;
+        self.nav_to = to;
+        self.page_changed(now);
+    }
+
+    /// Eased 0 → 1 progress of the navigation glide from `nav_from` to `nav_to`, with a
+    /// gentle overshoot on Full motion.
+    pub fn nav_glide(&self) -> f32 {
+        let p = self.progress(self.page_since, PAGE_SECS, Instant::now());
+        if self.level == MotionLevel::Full {
+            ease_out_back(p)
+        } else {
+            ease_out(p)
         }
     }
 
