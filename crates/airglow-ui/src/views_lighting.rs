@@ -2,6 +2,10 @@
 //! clickable Zone Filter Pill Strip, calm 3-tab Browse Gallery for Effects / Harmonies / Studio
 //! Looks, understated 2-column Quick Profiles pill grid, and airy Effect Inspector with 156px
 //! ColorWheel + hairline-separated Colour Studio and Controls).
+//!
+//! Motion: gallery tiles rise into place in a diagonal wave on page entry; when the lighting
+//! changes (profile, effect, colour, lights on) the selected tiles pop and glow, a soft band of
+//! light sweeps across the rig, and the colour wheel's knob slides to the new colour.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -12,17 +16,108 @@ use iced::gradient::Linear;
 use iced::widget::{
     Space, button, checkbox, column, container, row, slider, text, text_input,
 };
-use iced::{Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Radians};
+use iced::{
+    Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Radians, Shadow,
+    Vector,
+};
 
 use crate::canvas_ambient::{AudioVisualizerCanvas, UiIcon, icon_canvas};
-use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view};
-use crate::canvas_stage::{CaseStageCanvas, StageMessage};
+use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view, color_wheel_view_eased};
+use crate::canvas_stage::{CaseStageCanvas, StageFlare, StageMessage};
 use crate::canvas_widgets::EffectThumbCanvas;
+use crate::motion::MotionLevel;
 use crate::theme::{self, DesignTokens};
 use crate::views::{
     CURATED_SWATCHES, color_dot, pill_toggle, preset_dot_color, truncate_str,
 };
+use crate::views_palette::{FlarePulse, flare_pulse, mix, shift};
 use crate::{AirglowApp, Message};
+
+/// The lighting flare as felt on this page: only while the lights are on, so switching them
+/// off doesn't pop anything.
+fn lighting_pulse(app: &AirglowApp) -> FlarePulse {
+    if app.snapshot.effective_scene.on {
+        flare_pulse(app)
+    } else {
+        FlarePulse::default()
+    }
+}
+
+/// Gallery tile motion: on page entry tiles rise and grow into place in a diagonal wave
+/// (`wave` = row + column); the selected tile pops (`pop`) when the lighting changes.
+/// Full motion only for the movement; settled tiles draw untouched.
+fn tile_motion<'a>(
+    app: &AirglowApp,
+    tile: impl Into<Element<'a, Message>>,
+    wave: usize,
+    pop: f32,
+) -> Element<'a, Message> {
+    if app.motion.level != MotionLevel::Full {
+        return tile.into();
+    }
+    let s = app.motion.stagger(wave);
+    shift(
+        tile,
+        Vector::new(0.0, (1.0 - s) * 12.0),
+        (0.96 + 0.04 * s) * (1.0 + 0.035 * pop),
+    )
+}
+
+/// A selected tile's frame catching the flare: its ring brighter and a touch thicker at the
+/// pop, with a glow in the accent. No pulse leaves the frame untouched.
+fn flare_frame(border: &mut Border, shadow: &mut Shadow, accent: Color, pulse: FlarePulse) {
+    if pulse.glow <= 0.0 && pulse.pop <= 0.0 {
+        return;
+    }
+    border.color = mix(border.color, Color::WHITE, 0.45 * pulse.glow);
+    border.width += pulse.pop;
+    let glow_a = 0.55 * pulse.glow;
+    if glow_a > shadow.color.a {
+        *shadow = Shadow {
+            color: Color {
+                a: glow_a,
+                ..accent
+            },
+            offset: Vector::ZERO,
+            blur_radius: 6.0 + 18.0 * pulse.glow,
+        };
+    }
+}
+
+/// A tile's button style with the flare applied when the tile is the selected one.
+fn tile_style<'a, S>(
+    base: S,
+    active: bool,
+    accent: Color,
+    pulse: FlarePulse,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'a
+where
+    S: Fn(&iced::Theme, button::Status) -> button::Style + 'a,
+{
+    move |theme, status| {
+        let mut style = base(theme, status);
+        if active {
+            flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        }
+        style
+    }
+}
+
+/// A profile card frame (outside glass) with the flare applied when it is the active one.
+fn profile_frame_style(
+    t: DesignTokens,
+    active: bool,
+    accent: Color,
+    pulse: FlarePulse,
+) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
+    move |theme| {
+        let mut style = theme::profile_card_frame(t, active)(theme);
+        if active {
+            flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        }
+        style
+    }
+}
 
 /// Geist Medium: quiet labels and captions that still need a little presence.
 fn ui_medium(design: DesignId) -> iced::Font {
@@ -148,11 +243,16 @@ fn glass_color_picker<'a>(
         (wheel, 22.0, 6.0, 4, 14.0)
     };
 
-    let wheel = color_wheel_view(params.color, t.p, t.accent_override, wheel_d).map(
-        |msg| match msg {
-            ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
-        },
-    );
+    let wheel = color_wheel_view_eased(
+        params.color,
+        t.p,
+        t.accent_override,
+        wheel_d,
+        app.motion.level,
+    )
+    .map(|msg| match msg {
+        ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
+    });
     let hex_input = text_input("#F48FB1", &app.lighting_hex_draft)
         .size(13)
         .padding(8)
@@ -484,10 +584,13 @@ fn harmony_palette_grid<'a>(
 
 /// Spacious 2×5 editorial palette cards (`height: 56px`) with lush 3-stop gradient bar and 3 jewel dots.
 fn lighting_harmony_grid<'a>(
+    app: &AirglowApp,
     active_params: &airglow_core::effects::SceneParams,
     t: DesignTokens,
 ) -> Element<'a, Message> {
     let p = t.p;
+    let pulse = lighting_pulse(app);
+    let accent = theme::rgb(p.brass_hi);
     let gap = if t.glass { 12 } else { 10 };
     let mut grid = column![].spacing(gap);
     for (row_idx, chunk) in HARMONIES.chunks(2).enumerate() {
@@ -544,13 +647,21 @@ fn lighting_harmony_grid<'a>(
                     name_row =
                         name_row.push(icon_canvas(UiIcon::Check, theme::rgb(p.brass_hi), 12.0));
                 }
-                r = r.push(
+                r = r.push(tile_motion(
+                    app,
                     button(column![grad_bar, name_row].spacing(10))
                         .padding([8, 8])
                         .width(Length::Fill)
-                        .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
+                        .style(tile_style(
+                            glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
+                            active,
+                            accent,
+                            pulse,
+                        ))
                         .on_press(Message::ApplyHarmony(idx)),
-                );
+                    row_idx + col_idx,
+                    if active { pulse.pop } else { 0.0 },
+                ));
                 continue;
             }
 
@@ -575,14 +686,17 @@ fn lighting_harmony_grid<'a>(
                 ));
             }
 
-            r = r.push(
+            r = r.push(tile_motion(
+                app,
                 button(column![grad_bar, info_row].spacing(6))
                     .padding([8, 12])
                     .height(Length::Fixed(56.0))
                     .width(Length::Fill)
-                    .style(theme::card_button(t, active))
+                    .style(tile_style(theme::card_button(t, active), active, accent, pulse))
                     .on_press(Message::ApplyHarmony(idx)),
-            );
+                row_idx + col_idx,
+                if active { pulse.pop } else { 0.0 },
+            ));
         }
         for _ in chunk.len()..2 {
             r = r.push(Space::new().width(Length::Fill));
@@ -652,10 +766,12 @@ fn lighting_studio_looks_grid<'a>(
     }
 
     let gap = if t.glass { 12 } else { 10 };
+    let pulse = lighting_pulse(app);
+    let accent = theme::rgb(p.brass_hi);
     let mut grid = column![].spacing(gap);
-    for chunk in looks.chunks(3) {
+    for (row_idx, chunk) in looks.chunks(3).enumerate() {
         let mut r = row![].spacing(gap);
-        for saved in chunk {
+        for (col_idx, saved) in chunk.iter().enumerate() {
             let active = active_effect == EffectId::Studio
                 && scene.active_studio_effect.as_deref() == Some(saved.id.as_str())
                 && app.selected_zone.is_none();
@@ -718,17 +834,26 @@ fn lighting_studio_looks_grid<'a>(
                         .color(theme::rgb(p.ink_3)),
                     );
                 }
-                r = r.push(
+                r = r.push(tile_motion(
+                    app,
                     button(column![thumb, caption].spacing(8))
-                    .padding([6, 6])
-                    .width(Length::Fill)
-                    .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
-                    .on_press(Message::ApplyStudioEffect(saved.id.clone())),
-                );
+                        .padding([6, 6])
+                        .width(Length::Fill)
+                        .style(tile_style(
+                            glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
+                            active,
+                            accent,
+                            pulse,
+                        ))
+                        .on_press(Message::ApplyStudioEffect(saved.id.clone())),
+                    row_idx + col_idx,
+                    if active { pulse.pop } else { 0.0 },
+                ));
                 continue;
             }
 
-            r = r.push(
+            r = r.push(tile_motion(
+                app,
                 button(
                     column![
                         container(thumb).width(Length::Fill).clip(true).style(move |_| {
@@ -767,9 +892,11 @@ fn lighting_studio_looks_grid<'a>(
                 )
                 .padding([8, 9])
                 .width(Length::Fill)
-                .style(theme::card_button(t, active))
+                .style(tile_style(theme::card_button(t, active), active, accent, pulse))
                 .on_press(Message::ApplyStudioEffect(saved.id.clone())),
-            );
+                row_idx + col_idx,
+                if active { pulse.pop } else { 0.0 },
+            ));
         }
         for _ in chunk.len()..3 {
             r = r.push(Space::new().width(Length::Fill));
@@ -870,10 +997,25 @@ pub fn view_lighting<'a>(
     let inspector_inner_w = content_w * 4.0 / 11.0 - 32.0 - 10.0;
     // Profiles card has no scroll gutter; two tiles share its width with an 8px gap.
     let profile_tile_w = (inspector_inner_w + 10.0 - 8.0) / 2.0;
+    // Lighting changes pop and glow the selected tiles (see `lighting_pulse`).
+    let pulse = lighting_pulse(app);
+    let accent = theme::rgb(p.brass_hi);
 
     // -----------------------------------------------------------------------
     // 1. LEFT/CENTER MAIN STAGE (`FillPortion(7)`)
     // -----------------------------------------------------------------------
+    // A lighting change sends a soft band of light across the rig in the new colour (a bloom
+    // only, on Reduced motion).
+    let stage_flare = StageFlare {
+        level: if eff.on {
+            app.motion.flare_level()
+        } else {
+            0.0
+        },
+        color: active_params.color,
+        secondary: active_params.secondary,
+        sweep: app.motion.level == MotionLevel::Full,
+    };
     let stage = iced::widget::canvas(CaseStageCanvas {
         frames: &app.snapshot.frames,
         zone_overrides: &scene.zone_overrides,
@@ -896,7 +1038,8 @@ pub fn view_lighting<'a>(
         ambient_rgb: app.snapshot.average_rgb,
         eyebrow: None,
         animate_lighting: true,
-    })
+    }
+    .with_flare(stage_flare))
     .width(Length::Fill)
     .height(Length::Fixed(stage_h));
     let stage_el = Element::from(stage).map(Message::Stage);
@@ -1244,9 +1387,9 @@ pub fn view_lighting<'a>(
                 12.5
             };
             let mut effects_grid = column![].spacing(gap);
-            for chunk in EffectId::ALL.chunks(4) {
+            for (row_idx, chunk) in EffectId::ALL.chunks(4).enumerate() {
                 let mut r = row![].spacing(gap);
-                for &e in chunk {
+                for (col_idx, &e) in chunk.iter().enumerate() {
                     let active = active_effect == e
                         && (e != EffectId::Studio || scene.active_studio_effect.is_none());
                     let thumb = iced::widget::canvas(EffectThumbCanvas {
@@ -1263,8 +1406,11 @@ pub fn view_lighting<'a>(
                     .width(Length::Fill)
                     .height(Length::Fixed(effect_thumb_h));
 
+                    let wave = row_idx + col_idx;
+                    let pop = if active { pulse.pop } else { 0.0 };
                     if t.glass {
-                        r = r.push(
+                        r = r.push(tile_motion(
+                            app,
                             button(
                                 column![
                                     thumb,
@@ -1287,13 +1433,21 @@ pub fn view_lighting<'a>(
                                 left: 6.0,
                             })
                             .width(Length::Fill)
-                            .style(glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING))
+                            .style(tile_style(
+                                glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
+                                active,
+                                accent,
+                                pulse,
+                            ))
                             .on_press(Message::SelectEffect(e)),
-                        );
+                            wave,
+                            pop,
+                        ));
                         continue;
                     }
 
-                    r = r.push(
+                    r = r.push(tile_motion(
+                        app,
                         button(
                             column![
                                 container(thumb).width(Length::Fill).clip(true).style(move |_| {
@@ -1319,15 +1473,17 @@ pub fn view_lighting<'a>(
                         )
                         .padding([6, 8])
                         .width(Length::Fill)
-                        .style(theme::card_button(t, active))
+                        .style(tile_style(theme::card_button(t, active), active, accent, pulse))
                         .on_press(Message::SelectEffect(e)),
-                    );
+                        wave,
+                        pop,
+                    ));
                 }
                 effects_grid = effects_grid.push(r);
             }
             effects_grid.into()
         }
-        1 => lighting_harmony_grid(active_params, t),
+        1 => lighting_harmony_grid(app, active_params, t),
         _ => lighting_studio_looks_grid(app, t, font, gallery_inner_w),
     };
 
@@ -1449,18 +1605,27 @@ pub fn view_lighting<'a>(
                 ));
             }
 
+            // The profile that just became active pops and glows with the lighting change.
+            let pop = if active { pulse.pop } else { 0.0 };
             if t.glass {
                 // The whole tile is the button, so it lifts on hover like the gallery tiles.
                 if can_delete && !delete_inline {
                     pill_row = pill_row.push(delete_btn([3, 5]));
                 }
-                r = r.push(
+                r = r.push(shift(
                     button(pill_row)
                         .padding([9, 12])
                         .width(Length::Fill)
-                        .style(glass_tile_btn(t, active, 12.0, 1.5))
+                        .style(tile_style(
+                            glass_tile_btn(t, active, 12.0, 1.5),
+                            active,
+                            accent,
+                            pulse,
+                        ))
                         .on_press(Message::ApplyPreset(preset.id.clone())),
-                );
+                    Vector::ZERO,
+                    1.0 + 0.03 * pop,
+                ));
                 continue;
             }
 
@@ -1485,12 +1650,14 @@ pub fn view_lighting<'a>(
                 select_btn.into()
             };
 
-            r = r.push(
+            r = r.push(shift(
                 container(card_body)
                     .padding([7, 10])
                     .width(Length::Fill)
-                    .style(theme::profile_card_frame(t, active)),
-            );
+                    .style(profile_frame_style(t, active, accent, pulse)),
+                Vector::ZERO,
+                1.0 + 0.03 * pop,
+            ));
         }
         if chunk.len() == 1 {
             let is_custom = app.snapshot.config.active_preset.is_none();
@@ -1535,19 +1702,25 @@ pub fn view_lighting<'a>(
             .width(Length::Fill)
             .on_press(Message::SelectTab(crate::Tab::Studio));
 
-            r = r.push(if t.glass {
-                Element::from(
-                    studio_btn
-                        .padding([9, 12])
-                        .style(glass_tile_btn(t, is_custom, 12.0, 1.5)),
-                )
+            let custom_tile: Element<'_, Message> = if t.glass {
+                Element::from(studio_btn.padding([9, 12]).style(tile_style(
+                    glass_tile_btn(t, is_custom, 12.0, 1.5),
+                    is_custom,
+                    accent,
+                    pulse,
+                )))
             } else {
                 container(studio_btn.padding(0).style(theme::btn_frameless(t)))
                     .padding([7, 10])
                     .width(Length::Fill)
-                    .style(theme::profile_card_frame(t, is_custom))
+                    .style(profile_frame_style(t, is_custom, accent, pulse))
                     .into()
-            });
+            };
+            r = r.push(shift(
+                custom_tile,
+                Vector::ZERO,
+                1.0 + 0.03 * if is_custom { pulse.pop } else { 0.0 },
+            ));
         }
         presets_grid = presets_grid.push(r);
     }
@@ -1684,8 +1857,14 @@ pub fn view_lighting<'a>(
     }
     let swatches_col = swatch_row.wrap().vertical_spacing(7);
 
-    let color_wheel_el = color_wheel_view(active_params.color, p, t.accent_override, 156.0)
-        .map(|msg| match msg {
+    let color_wheel_el = color_wheel_view_eased(
+        active_params.color,
+        p,
+        t.accent_override,
+        156.0,
+        app.motion.level,
+    )
+    .map(|msg| match msg {
         ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
     });
 

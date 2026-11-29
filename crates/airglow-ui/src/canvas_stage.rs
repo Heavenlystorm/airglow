@@ -1409,6 +1409,223 @@ fn draw_hover_zone_tooltip(
     });
 }
 
+/// The rig chassis on the stage: left, top, right, width and height in canvas pixels, and its
+/// corner radius.
+#[derive(Debug, Clone, Copy)]
+struct Chassis {
+    x: f32,
+    y: f32,
+    r: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+}
+
+impl<'a> CaseStageCanvas<'a> {
+    /// Where the chassis sits for the given viewport (`viewport(..)`'s output).
+    fn chassis(
+        &self,
+        bounds: Rectangle,
+        scale: f32,
+        ox: f32,
+        oy: f32,
+        wb: (f32, f32, f32, f32),
+    ) -> Chassis {
+        let pad_ch_x = (scale * 0.024).clamp(5.0, 14.0);
+        let pad_ch_y = (scale * 0.014).clamp(3.0, 9.0);
+        let mut ch_x = (ox + wb.0 * scale - pad_ch_x).max(8.0);
+        let ch_y = (oy + wb.1 * scale - pad_ch_y).max(if self.eyebrow.is_some() {
+            22.0
+        } else if self.show_labels || self.arrange_mode {
+            14.0
+        } else {
+            5.0
+        });
+        let mut ch_r = (ox + wb.2 * scale + pad_ch_x).min(bounds.width - 8.0);
+        let ch_b = (oy + wb.3 * scale + pad_ch_y).min(bounds.height - 6.0);
+        let ch_h = (ch_b - ch_y).max(36.0);
+        let mut ch_w = (ch_r - ch_x).max(40.0);
+        // Preserve sleek 1.62:1 rig proportions whenever horizontal canvas space allows
+        let max_ch_w = (bounds.width * 0.90).min(bounds.width - 16.0).max(40.0);
+        let target_ch_w = (ch_h * TARGET_RIG_ASPECT).min(max_ch_w);
+        if ch_w < target_ch_w {
+            let extra = (target_ch_w - ch_w) * 0.5;
+            ch_x = (ch_x - extra).max(8.0);
+            ch_r = (ch_r + extra).min(bounds.width - 8.0);
+            ch_w = (ch_r - ch_x).max(40.0);
+        }
+        let radius = if self.palette.square_corners || self.rig_style == RigStyle::Architectural
+        {
+            2.0
+        } else {
+            (10.0 * rig_scale_factor(scale).sqrt()).clamp(7.0, 16.0)
+        };
+        Chassis {
+            x: ch_x,
+            y: ch_y,
+            r: ch_r,
+            w: ch_w,
+            h: ch_h,
+            radius,
+        }
+    }
+
+    /// The stage with a lighting-change flare drawn over it (see [`StageFlare`]).
+    pub fn with_flare(self, flare: StageFlare) -> FlaredStage<'a> {
+        FlaredStage { stage: self, flare }
+    }
+}
+
+/// One-shot light across the rig when the lighting changes (profile, effect, colour, lights
+/// on): a soft band in the new colours sweeps over the chassis while the board blooms, then
+/// everything settles. `level` is the motion engine's flare (1 at the change, 0 at rest).
+#[derive(Debug, Clone, Copy)]
+pub struct StageFlare {
+    pub level: f32,
+    pub color: [u8; 3],
+    pub secondary: [u8; 3],
+    /// Full motion: the band travels across the board; otherwise only the bloom shows.
+    pub sweep: bool,
+}
+
+/// A [`CaseStageCanvas`] with a [`StageFlare`] on top. Identical to the plain stage at rest.
+pub struct FlaredStage<'a> {
+    pub stage: CaseStageCanvas<'a>,
+    pub flare: StageFlare,
+}
+
+impl FlaredStage<'_> {
+    fn draw_flare(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+        let st = &self.stage;
+        let (scale, ox, oy, wb) = viewport(
+            bounds,
+            st.eyebrow.is_some(),
+            st.show_labels,
+            st.frames,
+            st.arrange_mode,
+        );
+        let ch = st.chassis(bounds, scale, ox, oy, wb);
+        let mut frame = Frame::new(renderer, bounds.size());
+        // The engine eases the flare as (1 - t)²; recover linear time.
+        let t = (1.0 - self.flare.level.clamp(0.0, 1.0).sqrt()).clamp(0.0, 1.0);
+        let primary =
+            Color::from_rgb8(self.flare.color[0], self.flare.color[1], self.flare.color[2]);
+        let secondary = Color::from_rgb8(
+            self.flare.secondary[0],
+            self.flare.secondary[1],
+            self.flare.secondary[2],
+        );
+        let body = Path::rounded_rectangle(
+            Point::new(ch.x, ch.y),
+            Size::new(ch.w, ch.h),
+            iced::border::Radius::from(ch.radius),
+        );
+
+        // Bloom: the board swells with the new colour at once and lets it go.
+        let bloom = if t < 0.1 {
+            crate::motion::ease_out(t / 0.1)
+        } else {
+            (1.0 - (t - 0.1) / 0.9).powi(2)
+        };
+        // Many thin rings so the bloom reads as a smooth swell rather than banded halos.
+        fill_radial_bloom(
+            &mut frame,
+            Point::new(ch.x + ch.w * 0.5, ch.y + ch.h * 0.52),
+            (ch.w.max(ch.h) * 0.62).max(40.0),
+            mix_color(primary, Color::WHITE, 0.15),
+            0.17 * bloom,
+            14,
+        );
+
+        // Sweep: a soft diagonal band of light crosses the chassis in the first 0.9 s.
+        const SWEEP_END: f32 = 0.65;
+        if self.flare.sweep && t < SWEEP_END {
+            let k = crate::motion::ease_in_out(t / SWEEP_END);
+            let strength = (PI * (t / SWEEP_END)).sin();
+            // Band centre runs past both edges so it enters and leaves softly.
+            const HALF: f32 = 0.16;
+            let c = -HALF + (1.0 + 2.0 * HALF) * k;
+            let tint = mix_color(mix_color(primary, secondary, k), Color::WHITE, 0.45);
+            let peak_a = 0.30 * strength;
+            // Triangular band profile; stops are clipped to 0..1 with their true alpha so the
+            // band enters and leaves the chassis without a hard edge.
+            let at = |x: f32| Color {
+                a: peak_a * (1.0 - (x - c).abs() / HALF).max(0.0),
+                ..tint
+            };
+            // Across the chassis diagonal, leaning like light through glass.
+            let from = Point::new(ch.x, ch.y);
+            let to = Point::new(ch.x + ch.w, ch.y + ch.h * 0.6);
+            let (lo, hi) = (
+                (c - HALF).clamp(0.0, 1.0),
+                (c + HALF).clamp(0.0, 1.0),
+            );
+            let mut band = gradient::Linear::new(from, to);
+            if lo > 0.0 {
+                band = band.add_stop(0.0, at(0.0));
+            }
+            band = band.add_stop(lo, at(lo));
+            if c > lo && c < hi {
+                band = band.add_stop(c, at(c));
+            }
+            band = band.add_stop(hi, at(hi));
+            if hi < 1.0 {
+                band = band.add_stop(1.0, at(1.0));
+            }
+            frame.fill(&body, Fill::from(Gradient::Linear(band)));
+            // The chassis edge catches the light as the band passes.
+            frame.stroke(
+                &body,
+                Stroke::default()
+                    .with_color(Color {
+                        a: 0.30 * strength,
+                        ..tint
+                    })
+                    .with_width(1.2),
+            );
+        }
+        frame.into_geometry()
+    }
+}
+
+impl canvas::Program<StageMessage> for FlaredStage<'_> {
+    type State = StageDragState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<StageMessage>> {
+        self.stage.update(state, event, bounds, cursor)
+    }
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut layers = self.stage.draw(state, renderer, theme, bounds, cursor);
+        if self.flare.level > 0.001 && self.stage.lights_on {
+            layers.push(self.draw_flare(renderer, bounds));
+        }
+        layers
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &Self::State,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        self.stage.mouse_interaction(state, bounds, cursor)
+    }
+}
+
 impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
     type State = StageDragState;
 
@@ -1498,34 +1715,14 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         let stage_h = CANVAS_H * scale;
         let to_pt = |nx: f32, ny: f32| Point::new(ox + nx * stage_w, oy + ny * stage_h);
 
-        let pad_ch_x = (scale * 0.024).clamp(5.0, 14.0);
-        let pad_ch_y = (scale * 0.014).clamp(3.0, 9.0);
-        let mut ch_x = (ox + wb.0 * scale - pad_ch_x).max(8.0);
-        let ch_y = (oy + wb.1 * scale - pad_ch_y).max(if self.eyebrow.is_some() {
-            22.0
-        } else if self.show_labels || self.arrange_mode {
-            14.0
-        } else {
-            5.0
-        });
-        let mut ch_r = (ox + wb.2 * scale + pad_ch_x).min(bounds.width - 8.0);
-        let ch_b = (oy + wb.3 * scale + pad_ch_y).min(bounds.height - 6.0);
-        let ch_h = (ch_b - ch_y).max(36.0);
-        let mut ch_w = (ch_r - ch_x).max(40.0);
-        // Preserve sleek 1.62:1 rig proportions whenever horizontal canvas space allows
-        let max_ch_w = (bounds.width * 0.90).min(bounds.width - 16.0).max(40.0);
-        let target_ch_w = (ch_h * TARGET_RIG_ASPECT).min(max_ch_w);
-        if ch_w < target_ch_w {
-            let extra = (target_ch_w - ch_w) * 0.5;
-            ch_x = (ch_x - extra).max(8.0);
-            ch_r = (ch_r + extra).min(bounds.width - 8.0);
-            ch_w = (ch_r - ch_x).max(40.0);
-        }
-        let ch_rad = if p.square_corners || self.rig_style == RigStyle::Architectural {
-            2.0
-        } else {
-            (10.0 * s_fac.sqrt()).clamp(7.0, 16.0)
-        };
+        let Chassis {
+            x: ch_x,
+            y: ch_y,
+            r: ch_r,
+            w: ch_w,
+            h: ch_h,
+            radius: ch_rad,
+        } = self.chassis(bounds, scale, ox, oy, wb);
         let wide_margin = (bounds.width - ch_w) * 0.5;
         let is_wide_stage = wide_margin > 28.0;
 
