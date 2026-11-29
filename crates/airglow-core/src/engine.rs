@@ -107,6 +107,10 @@ pub struct EngineSnapshot {
     pub net_down_history: Arc<Vec<f32>>,
     pub cpu_power_history: Arc<Vec<f32>>,
     pub gpu_power_history: Arc<Vec<f32>>,
+    /// CPU and GPU load (%) over the same window as the other histories.
+    pub cpu_load_history: Arc<Vec<f32>>,
+    pub gpu_load_history: Arc<Vec<f32>>,
+    pub gpu_hotspot_history: Arc<Vec<f32>>,
     pub cost_history: Arc<Vec<f32>>,
     pub fan_temp: Option<f32>,
     pub fan_target: f32,
@@ -550,6 +554,9 @@ fn build_initial_snapshot(
         net_down_history: Arc::new(Vec::new()),
         cpu_power_history: Arc::new(Vec::new()),
         gpu_power_history: Arc::new(Vec::new()),
+        cpu_load_history: Arc::new(Vec::new()),
+        gpu_load_history: Arc::new(Vec::new()),
+        gpu_hotspot_history: Arc::new(Vec::new()),
         cost_history: Arc::new(Vec::new()),
         fan_temp: None,
         fan_target: config.settings.fan_failsafe_duty as f32,
@@ -1294,6 +1301,9 @@ fn run_engine(
     let mut net_down_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut cpu_power_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut gpu_power_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut cpu_load_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut gpu_load_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut gpu_hotspot_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut cost_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut seen_lhm_live = false;
 
@@ -1330,6 +1340,9 @@ fn run_engine(
     let mut net_down_history_arc = Arc::new(Vec::new());
     let mut cpu_power_history_arc = Arc::new(Vec::new());
     let mut gpu_power_history_arc = Arc::new(Vec::new());
+    let mut cpu_load_history_arc = Arc::new(Vec::new());
+    let mut gpu_load_history_arc = Arc::new(Vec::new());
+    let mut gpu_hotspot_history_arc = Arc::new(Vec::new());
     let mut cost_history_arc = Arc::new(Vec::new());
     let mut lhm_channels_arc = Arc::new(Vec::new());
     let mut conflicts_arc = Arc::new(Vec::new());
@@ -2399,6 +2412,7 @@ fn run_engine(
         let mut net_dirty = false;
         let mut cpu_p_dirty = false;
         let mut gpu_p_dirty = false;
+        let mut load_dirty = false;
         let mut cost_dirty = false;
         while let Ok(report) = sensor_rx.try_recv() {
             sensors = report.sensors;
@@ -2424,6 +2438,10 @@ fn run_engine(
                 net_down_hist.clear();
                 cpu_power_hist.clear();
                 gpu_power_hist.clear();
+                cpu_load_hist.clear();
+                gpu_load_hist.clear();
+                gpu_hotspot_hist.clear();
+                load_dirty = true;
                 cost_hist.clear();
                 cpu_t_dirty = true;
                 gpu_t_dirty = true;
@@ -2465,6 +2483,12 @@ fn run_engine(
                     push_ring(&mut gpu_power_hist, w);
                     gpu_p_dirty = true;
                 }
+                push_ring(&mut cpu_load_hist, sensors.cpu_load);
+                push_ring(&mut gpu_load_hist, sensors.gpu_load);
+                if let Some(t) = sensors.gpu_hotspot {
+                    push_ring(&mut gpu_hotspot_hist, t);
+                }
+                load_dirty = true;
                 if let Some(total_w) = sensors.total_power_w {
                     power_peak_w = power_peak_w.max(total_w);
                     let cost = (total_w / 1000.0) * config.settings.energy_price_eur_kwh;
@@ -2492,6 +2516,11 @@ fn run_engine(
             }
             if gpu_p_dirty {
                 gpu_power_history_arc = Arc::new(gpu_power_hist.iter().copied().collect());
+            }
+            if load_dirty {
+                cpu_load_history_arc = Arc::new(cpu_load_hist.iter().copied().collect());
+                gpu_load_history_arc = Arc::new(gpu_load_hist.iter().copied().collect());
+                gpu_hotspot_history_arc = Arc::new(gpu_hotspot_hist.iter().copied().collect());
             }
             if cost_dirty {
                 cost_history_arc = Arc::new(cost_hist.iter().copied().collect());
@@ -2983,6 +3012,9 @@ fn run_engine(
                 net_down_history: Arc::clone(&net_down_history_arc),
                 cpu_power_history: Arc::clone(&cpu_power_history_arc),
                 gpu_power_history: Arc::clone(&gpu_power_history_arc),
+                cpu_load_history: Arc::clone(&cpu_load_history_arc),
+                gpu_load_history: Arc::clone(&gpu_load_history_arc),
+                gpu_hotspot_history: Arc::clone(&gpu_hotspot_history_arc),
                 cost_history: Arc::clone(&cost_history_arc),
                 fan_temp,
                 fan_target,
