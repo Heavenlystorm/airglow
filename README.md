@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.5.0</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.5.1</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.5.0.md">v2.5.0 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.5.1.md">v2.5.1 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -64,6 +64,7 @@
 
 - **Aurora, the new default design** — Frosted glass panels float over soft colour fields that take the colour your rig is showing. Calmer screens: fewer badges, open lists, one accent per card. Existing installs keep their design; switch in **Settings → Appearance**.
 - **Geist everywhere** — Geist and Geist Mono replace the system fonts on every design except the retro ones; big readings use Geist Light.
+- **2.5.1** — Load and hotspot tiles show each reading once, with a live graph of their own history.
 - **Motion** — Pages glide in, Overview tiles rise in sequence, numbers count up, gauges sweep, charts draw themselves and live graphs glide between samples. Lighting changes make the rig board bloom, and Aurora's sky slowly breathes. Choose *Match Windows*, *Full*, *Reduced* or *Off* in **Settings → Appearance → Motion**; nothing animates while the window is unfocused or in the tray.
 
 ## Previously in 2.4.0
@@ -208,7 +209,7 @@
 
 ## Quick Start (Windows)
 
-1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.5.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
+1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.5.1-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
 2. **Verify (optional)** — Checksums for every release artifact are published in `SHA256SUMS.txt`.
 3. **Launch** `Airglow.exe` directly — no installer or runtime required. Existing Airglow 1.x settings in `%APPDATA%\Airglow` migrate automatically into `%APPDATA%\Airglow-rs\config.json` on first run, and **Settings → Updates** keeps future releases 1-click away.
 
