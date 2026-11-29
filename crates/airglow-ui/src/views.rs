@@ -5,21 +5,22 @@
 use airglow_core::config::{
     OverviewTile, OverviewTileKind, OverviewWorkspace, TempUnit, TileStyle,
 };
-use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind};
+use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind, SceneParams};
 use airglow_core::sensors;
 use iced::widget::{
     Space, button, checkbox, column, container, image, row, slider, stack, text, text_input,
 };
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
-use crate::bento_grid::{BentoGrid, BentoSpec};
+use crate::bento_grid::{BentoGrid, BentoSpec, reading_ranks};
 use crate::canvas_ambient::{AudioVisualizerCanvas, FireflyParticlesCanvas, UiIcon, icon_canvas};
 use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view};
 use crate::canvas_stage::CaseStageCanvas;
 use crate::canvas_widgets::{
-    BarMeterCanvas, EffectThumbCanvas, MiniFanCurveCanvas, PowerGraphCanvas, RadialGaugeCanvas,
-    SparklineCanvas,
+    BarMeterCanvas, ChartMotion, EffectThumbCanvas, MiniFanCurveCanvas, PowerGraphCanvas,
+    RadialGaugeCanvas, SparklineCanvas,
 };
+use crate::motion::{self, MotionLevel};
 use crate::theme::{self, DesignTokens};
 use crate::views_palette;
 use crate::{AddTileTab, AirglowApp, Message};
@@ -39,19 +40,113 @@ pub const CURATED_SWATCHES: [[u8; 3]; 12] = [
     [186, 224, 255],
 ];
 
+/// Dot colour for a profile or scene: the profile's own primary colour wherever the effect
+/// paints with it (Solid, Breathing, Gradient, Comet, Meteor shower, Temperature, Music
+/// pulse); a signature colour for effects that bring their own palette. Prefer
+/// `scene_dot_color` when the full parameters are at hand, so colour-list effects show their
+/// first colour too.
 pub fn preset_dot_color(effect: EffectId, color: [u8; 3]) -> [u8; 3] {
     match effect {
         EffectId::Rainbow | EffectId::Cycle => [255, 70, 160],
-        EffectId::Temperature | EffectId::Heatmap => [70, 185, 255],
+        EffectId::Heatmap => [70, 185, 255],
         EffectId::Aurora => [110, 232, 196],
         EffectId::FireflySwarm => [255, 195, 139],
-        EffectId::MeteorShower => [244, 143, 177],
         EffectId::Screen => [255, 145, 60],
         EffectId::Spectrum => [0, 224, 160],
-        EffectId::Pulse => [160, 80, 255],
         EffectId::Studio => [0, 224, 200],
         EffectId::Off => [70, 74, 80],
         _ => color,
+    }
+}
+
+/// `preset_dot_color` with the full scene parameters: effects driven by a colour list (Aurora,
+/// Firefly swarm, Meteor shower, Gradient) show the first colour of that list.
+pub fn scene_dot_color(effect: EffectId, params: &SceneParams) -> [u8; 3] {
+    let list = params.colors.len();
+    match effect {
+        EffectId::Aurora | EffectId::MeteorShower | EffectId::Gradient if list >= 2 => {
+            params.colors[0]
+        }
+        EffectId::FireflySwarm if list >= 3 => params.colors[0],
+        _ => preset_dot_color(effect, params.color),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Motion. Readings, gauges and graphs read through the app's motion clock: numbers count up
+// on page entry and glide to each new sample, charts draw in and glide between samples. With
+// Motion off every helper returns the settled value, so pages appear instantly and identical
+// to their resting state.
+// ---------------------------------------------------------------------------
+
+/// Displayed value of a reading the engine tracks (see `Motion::value`).
+fn shown(app: &AirglowApp, key: &str, raw: f32) -> f32 {
+    app.motion.value(key, raw)
+}
+
+fn shown_opt(app: &AirglowApp, key: &str, raw: Option<f32>) -> Option<f32> {
+    raw.map(|v| shown(app, key, v))
+}
+
+/// Linear 0 → 1 clock of the `i`-th chart reveal (undoes the engine's ease-in-out).
+fn reveal_linear(app: &AirglowApp, i: usize) -> f32 {
+    let y = app.motion.reveal(i);
+    if y >= 1.0 {
+        1.0
+    } else if y <= 0.0 {
+        0.0
+    } else if y < 0.5 {
+        (y / 4.0).cbrt()
+    } else {
+        1.0 - (2.0 * (1.0 - y)).cbrt() / 2.0
+    }
+}
+
+/// Count-up factor for readings the engine does not track (Full motion only, like the
+/// engine's own count-ups).
+fn count_up(app: &AirglowApp, i: usize) -> f32 {
+    if app.motion.level == MotionLevel::Full {
+        motion::ease_out(reveal_linear(app, i))
+    } else {
+        1.0
+    }
+}
+
+/// Motion for the `i`-th chart on the page: draw-in, glide between samples and a pulsing
+/// live dot (the last two only while ambient motion is allowed).
+fn chart_motion(app: &AirglowApp, i: usize) -> ChartMotion {
+    let m = &app.motion;
+    let ambient = m.ambient();
+    ChartMotion {
+        reveal: m.reveal(i),
+        reveal_b: m.reveal(i + 2),
+        phase: if ambient { m.sample_phase() } else { 1.0 },
+        pulse: ambient.then(|| m.seconds()),
+        overshoot: 0.0,
+    }
+}
+
+/// Entrance overshoot of a gauge, in percent points: while its reading counts up, the arc
+/// sweeps a touch past the value and settles back (the difference between an ease-out-back
+/// and the plain ease-out of the count-up). Full motion only.
+fn gauge_overshoot(app: &AirglowApp, i: usize, target_pct: f32) -> f32 {
+    if app.motion.level != MotionLevel::Full {
+        return 0.0;
+    }
+    // A shorter window than the reveal, so the settle lands within about a second.
+    let q = (reveal_linear(app, i) * 0.95 / 0.70).min(1.0);
+    if q <= 0.0 || q >= 1.0 {
+        return 0.0;
+    }
+    target_pct * 0.55 * 1.25 * q * (1.0 - q).powi(2)
+}
+
+/// Rise distance of entering tiles.
+fn tile_rise(app: &AirglowApp) -> f32 {
+    match app.motion.level {
+        MotionLevel::Full => 14.0,
+        MotionLevel::Reduced => 6.0,
+        MotionLevel::Off => 0.0,
     }
 }
 
@@ -1258,23 +1353,32 @@ fn bento_hero_number<'a>(
     r.into()
 }
 
+/// Renders one Overview tile. `rank` is its place in reading order; its entrance, chart
+/// draw-in and count-ups follow that order.
 fn view_overview_tile<'a>(
     app: &'a AirglowApp,
     tile: &'a OverviewTile,
     span: u8,
     tile_h: f32,
+    rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
+    // Slot 0 belongs to the masthead; tiles follow it.
+    let i = rank + 1;
     match &tile.kind {
-        OverviewTileKind::Lighting => render_lighting_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::Profiles => render_profiles_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::Fans => render_fans_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::Hardware => render_hardware_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::DeskDisplay => render_desk_display_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::Lookbook => render_lookbook_tile(app, tile, span, tile_h, t, font),
-        OverviewTileKind::PowerDraw => render_power_draw_tile(app, tile, span, tile_h, t, font),
-        _ => render_sensor_tile(app, tile, span, tile_h, t, font),
+        OverviewTileKind::Lighting => render_lighting_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::Profiles => render_profiles_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::Fans => render_fans_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::Hardware => render_hardware_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::DeskDisplay => {
+            render_desk_display_tile(app, tile, span, tile_h, i, t, font)
+        }
+        OverviewTileKind::Lookbook => render_lookbook_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::PowerDraw => {
+            render_power_draw_tile(app, tile, span, tile_h, i, t, font)
+        }
+        _ => render_sensor_tile(app, tile, span, tile_h, i, t, font),
     }
 }
 
@@ -1283,6 +1387,7 @@ fn render_lighting_tile<'a>(
     tile: &'a OverviewTile,
     span: u8,
     _tile_h: f32,
+    _rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -1511,13 +1616,17 @@ fn profile_preview_colors(preset: &airglow_core::config::Preset) -> ([u8; 3], [u
         return (c1, c2);
     }
 
-    let primary = preset_dot_color(preset.effect, preset.params.color);
+    let primary = scene_dot_color(preset.effect, &preset.params);
+    let list = &preset.params.colors;
     let secondary = match preset.effect {
         EffectId::Rainbow | EffectId::Cycle => [64, 210, 255],
-        EffectId::Temperature | EffectId::Heatmap => [255, 118, 86],
+        EffectId::Temperature => preset.params.hot_color,
+        EffectId::Heatmap => [255, 118, 86],
+        EffectId::Aurora | EffectId::MeteorShower if list.len() >= 2 => list[1],
+        EffectId::FireflySwarm if list.len() >= 3 => list[1],
         EffectId::Aurora => [196, 132, 255],
         EffectId::FireflySwarm => [244, 143, 177],
-        EffectId::MeteorShower => [255, 195, 139],
+        EffectId::MeteorShower => preset.params.hot_color,
         EffectId::Spectrum | EffectId::Pulse => [165, 222, 206],
         EffectId::Studio => [244, 143, 177],
         _ => {
@@ -1544,6 +1653,7 @@ fn render_profiles_tile<'a>(
     tile: &'a OverviewTile,
     span: u8,
     _tile_h: f32,
+    _rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -1681,21 +1791,20 @@ fn render_power_draw_tile<'a>(
     tile: &'a OverviewTile,
     span: u8,
     tile_h: f32,
+    rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
     if tile.style != TileStyle::Auto && tile.style != TileStyle::Graph {
-        return render_sensor_tile(app, tile, span, tile_h, t, font);
+        return render_sensor_tile(app, tile, span, tile_h, rank, t, font);
     }
 
     let p = t.p;
     let s = &app.snapshot.sensors;
-    let cpu_w_str = s
-        .cpu_power_w
+    let cpu_w_str = shown_opt(app, "cpu_power", s.cpu_power_w)
         .map(|v| format!("{v:.0}"))
         .unwrap_or_else(|| "—".to_string());
-    let gpu_w_str = s
-        .gpu_power_w
+    let gpu_w_str = shown_opt(app, "gpu_power", s.gpu_power_w)
         .map(|v| format!("{v:.0}"))
         .unwrap_or_else(|| "—".to_string());
 
@@ -1801,14 +1910,18 @@ fn render_power_draw_tile<'a>(
         .align_y(Alignment::Center)
     };
 
-    let chart = iced::widget::canvas(PowerGraphCanvas {
-        cpu_w: &app.snapshot.cpu_power_history,
-        gpu_w: &app.snapshot.gpu_power_history,
-        palette: p,
-        accent_override: t.accent_override,
-        anim_t: app.anim_t,
-        show_halo: false,
-    })
+    // CPU draws in first, GPU a beat later; both glide between samples.
+    let chart = iced::widget::canvas(
+        PowerGraphCanvas {
+            cpu_w: &app.snapshot.cpu_power_history,
+            gpu_w: &app.snapshot.gpu_power_history,
+            palette: p,
+            accent_override: t.accent_override,
+            anim_t: app.anim_t,
+            show_halo: false,
+        }
+        .moving(chart_motion(app, rank)),
+    )
     .width(Length::Fill)
     .height(Length::Fill);
 
@@ -1828,6 +1941,7 @@ fn render_fans_tile<'a>(
     tile: &'a OverviewTile,
     span: u8,
     tile_h: f32,
+    rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -1908,8 +2022,9 @@ fn render_fans_tile<'a>(
         (false, false) => (32.0, 14.0),
     };
 
+    let duty_shown = shown(app, "fan_duty", app.snapshot.fan_duty as f32);
     let mut stat_row = row![bento_hero_number(
-        &app.snapshot.fan_duty.to_string(),
+        &format!("{duty_shown:.0}"),
         "%",
         num_sz,
         unit_sz,
@@ -1936,16 +2051,20 @@ fn render_fans_tile<'a>(
         .map(|pts| pts.iter().map(|pt| (pt.temp as f32, pt.duty as f32)).collect())
         .unwrap_or_else(|| vec![(30.0, 25.0), (55.0, 45.0), (75.0, 75.0), (90.0, 100.0)]);
 
-    let mini_curve = iced::widget::canvas(MiniFanCurveCanvas {
-        points: curve_pts,
-        current_temp: app.snapshot.fan_temp,
-        current_duty: app.snapshot.fan_duty as f32,
-        phase: app.anim_t,
-        spinning: app.snapshot.config.appearance.spinning_fans,
-        palette: p,
-        accent_override: t.accent_override,
-        show_halo: false,
-    })
+    // The curve draws in, then the live operating point lands and rides the duty count-up.
+    let mini_curve = iced::widget::canvas(
+        MiniFanCurveCanvas {
+            points: curve_pts,
+            current_temp: app.snapshot.fan_temp,
+            current_duty: duty_shown,
+            phase: app.anim_t,
+            spinning: app.snapshot.config.appearance.spinning_fans,
+            palette: p,
+            accent_override: t.accent_override,
+            show_halo: false,
+        }
+        .moving(chart_motion(app, rank)),
+    )
     .width(Length::Fill)
     .height(Length::Fill);
 
@@ -1969,6 +2088,7 @@ fn render_hardware_tile<'a>(
     tile: &'a OverviewTile,
     _span: u8,
     _tile_h: f32,
+    rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -2005,15 +2125,19 @@ fn render_hardware_tile<'a>(
         );
     }
 
-    let hid_count = app.snapshot.hid_devices.len();
-    let orgb_count = app.snapshot.openrgb.controller_count;
-    let zone_count = app
-        .snapshot
-        .config
-        .zones
-        .iter()
-        .filter(|z| z.enabled)
-        .count();
+    // The counts tick up with the tile's entrance.
+    let k = count_up(app, rank);
+    let counted = |n: usize| (n as f32 * k).round() as usize;
+    let hid_count = counted(app.snapshot.hid_devices.len());
+    let orgb_count = counted(app.snapshot.openrgb.controller_count as usize);
+    let zone_count = counted(
+        app.snapshot
+            .config
+            .zones
+            .iter()
+            .filter(|z| z.enabled)
+            .count(),
+    );
 
     let stats: Element<'a, Message> = if t.glass {
         // Three light readings over quiet labels: one ink, no competing colours.
@@ -2033,7 +2157,7 @@ fn render_hardware_tile<'a>(
         };
         row![
             stat(hid_count, "USB HID"),
-            stat(orgb_count as usize, "OpenRGB"),
+            stat(orgb_count, "OpenRGB"),
             stat(zone_count, "Zones"),
         ]
         .spacing(16)
@@ -2104,6 +2228,7 @@ fn render_desk_display_tile<'a>(
     tile: &'a OverviewTile,
     _span: u8,
     _tile_h: f32,
+    _rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -2234,6 +2359,7 @@ fn render_lookbook_tile<'a>(
     tile: &'a OverviewTile,
     _span: u8,
     _tile_h: f32,
+    _rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
@@ -2328,7 +2454,10 @@ struct SensorTileData<'a> {
     right_meta: Option<String>,
     num: String,
     unit: String,
+    /// Fill of the gauge or meter for the displayed (counting, gliding) reading.
     fraction: f32,
+    /// Fill for the raw reading; the gauge's entrance overshoot is scaled to it.
+    target_fraction: f32,
     samples: &'a [f32],
     min_v: f32,
     max_v: f32,
@@ -2409,18 +2538,30 @@ fn throughput_range_parts(samples: &[f32]) -> (String, String) {
     (range, " over 10 min".to_string())
 }
 
+/// Reading, labels and fill for a sensor tile. Readings the engine tracks show their tweened
+/// value (count-up on entry, glide on change); others scale by `entry`, the tile's count-up.
 fn extract_sensor_data<'a>(
     app: &'a AirglowApp,
     kind: &'a OverviewTileKind,
+    entry: f32,
     t: DesignTokens,
 ) -> SensorTileData<'a> {
     let p = t.p;
     let s = &app.snapshot.sensors;
     let unit = app.snapshot.config.settings.temp_unit;
+    let temp_frac = |v: Option<f32>, lo: f32, span: f32| {
+        v.map(|v| ((v - lo) / span).clamp(0.0, 1.0)).unwrap_or(0.0)
+    };
+    let power_str = |key: &str, raw: Option<f32>| {
+        shown_opt(app, key, raw)
+            .map(|w| format!("{w:.0} W"))
+            .unwrap_or_else(|| "— W".to_string())
+    };
 
     match kind {
         OverviewTileKind::CpuTemp => {
-            let (num, u) = split_temp(s.cpu_temp, unit);
+            let v = shown_opt(app, "cpu_temp", s.cpu_temp);
+            let (num, u) = split_temp(v, unit);
             let (lead, trail) = temp_range_parts(&app.snapshot.cpu_temp_history, unit);
             SensorTileData {
                 title: "Processor temperature".to_string(),
@@ -2429,10 +2570,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: s
-                    .cpu_temp
-                    .map(|v| ((v - 25.0) / 70.0).clamp(0.0, 1.0))
-                    .unwrap_or(0.0),
+                fraction: temp_frac(v, 25.0, 70.0),
+                target_fraction: temp_frac(s.cpu_temp, 25.0, 70.0),
                 samples: &app.snapshot.cpu_temp_history,
                 min_v: 25.0,
                 max_v: 95.0,
@@ -2442,7 +2581,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::GpuTemp => {
-            let (num, u) = split_temp(s.gpu_temp, unit);
+            let v = shown_opt(app, "gpu_temp", s.gpu_temp);
+            let (num, u) = split_temp(v, unit);
             let (lead, trail) = temp_range_parts(&app.snapshot.gpu_temp_history, unit);
             SensorTileData {
                 title: "Graphics temperature".to_string(),
@@ -2451,10 +2591,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: s
-                    .gpu_temp
-                    .map(|v| ((v - 25.0) / 70.0).clamp(0.0, 1.0))
-                    .unwrap_or(0.0),
+                fraction: temp_frac(v, 25.0, 70.0),
+                target_fraction: temp_frac(s.gpu_temp, 25.0, 70.0),
                 samples: &app.snapshot.gpu_temp_history,
                 min_v: 25.0,
                 max_v: 95.0,
@@ -2468,7 +2606,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::GpuHotspot => {
-            let (num, u) = split_temp(s.gpu_hotspot, unit);
+            let v = s.gpu_hotspot.map(|v| v * entry);
+            let (num, u) = split_temp(v, unit);
             SensorTileData {
                 title: "Graphics hotspot".to_string(),
                 lead_sub: String::new(),
@@ -2476,10 +2615,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: s
-                    .gpu_hotspot
-                    .map(|v| ((v - 30.0) / 75.0).clamp(0.0, 1.0))
-                    .unwrap_or(0.0),
+                fraction: temp_frac(v, 30.0, 75.0),
+                target_fraction: temp_frac(s.gpu_hotspot, 30.0, 75.0),
                 samples: &app.snapshot.gpu_temp_history,
                 min_v: 30.0,
                 max_v: 105.0,
@@ -2489,7 +2626,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::LiquidTemp => {
-            let (num, u) = split_temp(s.liquid_temp, unit);
+            let v = s.liquid_temp.map(|v| v * entry);
+            let (num, u) = split_temp(v, unit);
             SensorTileData {
                 title: "Liquid coolant".to_string(),
                 lead_sub: String::new(),
@@ -2497,10 +2635,8 @@ fn extract_sensor_data<'a>(
                 right_meta: Some("AIO loop".to_string()),
                 num,
                 unit: u.to_string(),
-                fraction: s
-                    .liquid_temp
-                    .map(|v| ((v - 20.0) / 40.0).clamp(0.0, 1.0))
-                    .unwrap_or(0.0),
+                fraction: temp_frac(v, 20.0, 40.0),
+                target_fraction: temp_frac(s.liquid_temp, 20.0, 40.0),
                 samples: &app.snapshot.cpu_temp_history,
                 min_v: 20.0,
                 max_v: 60.0,
@@ -2510,19 +2646,18 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::CpuLoad => {
-            let w_str = s
-                .cpu_power_w
-                .map(|w| format!("{w:.0} W"))
-                .unwrap_or_else(|| "— W".to_string());
-            let t_str = sensors::format_temp(s.cpu_temp, unit);
+            let w_str = power_str("cpu_power", s.cpu_power_w);
+            let t_str = sensors::format_temp(shown_opt(app, "cpu_temp", s.cpu_temp), unit);
+            let load = shown(app, "cpu_load", s.cpu_load);
             SensorTileData {
                 title: "Processor load".to_string(),
                 lead_sub: String::new(),
                 trail_sub: short_hw_name(&s.cpu_name),
                 right_meta: Some(format!("{w_str} · {t_str}")),
-                num: format!("{:.0}", s.cpu_load),
+                num: format!("{load:.0}"),
                 unit: "%".to_string(),
-                fraction: (s.cpu_load / 100.0).clamp(0.0, 1.0),
+                fraction: (load / 100.0).clamp(0.0, 1.0),
+                target_fraction: (s.cpu_load / 100.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.cpu_temp_history,
                 min_v: 0.0,
                 max_v: 100.0,
@@ -2536,19 +2671,18 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::GpuLoad => {
-            let w_str = s
-                .gpu_power_w
-                .map(|w| format!("{w:.0} W"))
-                .unwrap_or_else(|| "— W".to_string());
-            let t_str = sensors::format_temp(s.gpu_temp, unit);
+            let w_str = power_str("gpu_power", s.gpu_power_w);
+            let t_str = sensors::format_temp(shown_opt(app, "gpu_temp", s.gpu_temp), unit);
+            let load = shown(app, "gpu_load", s.gpu_load);
             SensorTileData {
                 title: "Graphics load".to_string(),
                 lead_sub: String::new(),
                 trail_sub: short_hw_name(&s.gpu_name),
                 right_meta: Some(format!("{w_str} · {t_str}")),
-                num: format!("{:.0}", s.gpu_load),
+                num: format!("{load:.0}"),
                 unit: "%".to_string(),
-                fraction: (s.gpu_load / 100.0).clamp(0.0, 1.0),
+                fraction: (load / 100.0).clamp(0.0, 1.0),
+                target_fraction: (s.gpu_load / 100.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.gpu_temp_history,
                 min_v: 0.0,
                 max_v: 100.0,
@@ -2573,14 +2707,16 @@ fn extract_sensor_data<'a>(
                 ),
                 _ => ("Active memory".to_string(), "0% to 100%".to_string()),
             };
+            let load = shown(app, "ram_load", s.ram_load);
             SensorTileData {
                 title: "Memory in use".to_string(),
                 lead_sub: used_lbl,
                 trail_sub: avail_lbl,
                 right_meta: Some(right_lbl),
-                num: format!("{:.0}", s.ram_load),
+                num: format!("{load:.0}"),
                 unit: "%".to_string(),
-                fraction: (s.ram_load / 100.0).clamp(0.0, 1.0),
+                fraction: (load / 100.0).clamp(0.0, 1.0),
+                target_fraction: (s.ram_load / 100.0).clamp(0.0, 1.0),
                 samples: &[],
                 min_v: 0.0,
                 max_v: 100.0,
@@ -2590,7 +2726,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::DriveTemp => {
-            let (num, u) = split_temp(s.ssd_temp, unit);
+            let v = shown_opt(app, "ssd_temp", s.ssd_temp);
+            let (num, u) = split_temp(v, unit);
             let (lead, trail) = temp_range_parts(&app.snapshot.ssd_temp_history, unit);
             SensorTileData {
                 title: "Drive temperature".to_string(),
@@ -2599,10 +2736,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: s
-                    .ssd_temp
-                    .map(|v| ((v - 20.0) / 55.0).clamp(0.0, 1.0))
-                    .unwrap_or(0.0),
+                fraction: temp_frac(v, 20.0, 55.0),
+                target_fraction: temp_frac(s.ssd_temp, 20.0, 55.0),
                 samples: &app.snapshot.ssd_temp_history,
                 min_v: 20.0,
                 max_v: 75.0,
@@ -2612,26 +2747,29 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::PowerDraw => {
-            let total_w = s.total_power_w.unwrap_or(0.0);
-            let cpu_w = s
-                .cpu_power_w
+            let total_raw = s.total_power_w.unwrap_or(0.0);
+            let total_shown = shown_opt(app, "total_power", s.total_power_w);
+            let total_w = total_shown.unwrap_or(0.0);
+            let cpu_w = shown_opt(app, "cpu_power", s.cpu_power_w)
                 .map(|v| format!("{v:.0} W"))
                 .unwrap_or_else(|| "—".to_string());
-            let gpu_w = s
-                .gpu_power_w
+            let gpu_w = shown_opt(app, "gpu_power", s.gpu_power_w)
                 .map(|v| format!("{v:.0} W"))
                 .unwrap_or_else(|| "—".to_string());
             SensorTileData {
                 title: "CPU + GPU power".to_string(),
                 lead_sub: format!("CPU {cpu_w}"),
                 trail_sub: format!(" · GPU {gpu_w}"),
-                right_meta: Some(format!("peak {:.0} W", app.snapshot.power_peak_w.max(total_w))),
-                num: s
-                    .total_power_w
+                right_meta: Some(format!(
+                    "peak {:.0} W",
+                    app.snapshot.power_peak_w.max(total_raw)
+                )),
+                num: total_shown
                     .map(|v| format!("{v:.0}"))
                     .unwrap_or_else(|| "—".to_string()),
                 unit: "W".to_string(),
                 fraction: (total_w / 450.0).clamp(0.0, 1.0),
+                target_fraction: (total_raw / 450.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.cpu_power_history,
                 min_v: 0.0,
                 max_v: 350.0,
@@ -2641,9 +2779,10 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::CostEfficiency => {
-            let total_w = s.total_power_w.unwrap_or(0.0);
+            let total_w = shown_opt(app, "total_power", s.total_power_w).unwrap_or(0.0);
             let tariff = app.snapshot.config.settings.energy_price_eur_kwh;
             let cost_hr = (total_w / 1000.0) * tariff;
+            let cost_raw = (s.total_power_w.unwrap_or(0.0) / 1000.0) * tariff;
             let cost_mo = cost_hr * 8.0 * 30.0;
             SensorTileData {
                 title: "Cost & efficiency".to_string(),
@@ -2653,6 +2792,7 @@ fn extract_sensor_data<'a>(
                 num: format!("€{cost_hr:.3}"),
                 unit: "/hr".to_string(),
                 fraction: (cost_hr / 0.30).clamp(0.0, 1.0),
+                target_fraction: (cost_raw / 0.30).clamp(0.0, 1.0),
                 samples: &app.snapshot.cost_history,
                 min_v: 0.0,
                 max_v: 0.35,
@@ -2662,7 +2802,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::NetDown => {
-            let (num, u) = split_throughput(s.net_down_bps);
+            let v = shown_opt(app, "net_down", s.net_down_bps);
+            let (num, u) = split_throughput(v);
             let (lead, trail) = throughput_range_parts(&app.snapshot.net_down_history);
             SensorTileData {
                 title: "Download".to_string(),
@@ -2671,7 +2812,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: (s.net_down_bps.unwrap_or(0.0) / (50.0 * 1024.0 * 1024.0))
+                fraction: (v.unwrap_or(0.0) / (50.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0),
+                target_fraction: (s.net_down_bps.unwrap_or(0.0) / (50.0 * 1024.0 * 1024.0))
                     .clamp(0.0, 1.0),
                 samples: &app.snapshot.net_down_history,
                 min_v: 0.0,
@@ -2682,7 +2824,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::NetUp => {
-            let (num, u) = split_throughput(s.net_up_bps);
+            let v = s.net_up_bps.map(|v| v * entry);
+            let (num, u) = split_throughput(v);
             SensorTileData {
                 title: "Upload".to_string(),
                 lead_sub: String::new(),
@@ -2690,7 +2833,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: u.to_string(),
-                fraction: (s.net_up_bps.unwrap_or(0.0) / (25.0 * 1024.0 * 1024.0))
+                fraction: (v.unwrap_or(0.0) / (25.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0),
+                target_fraction: (s.net_up_bps.unwrap_or(0.0) / (25.0 * 1024.0 * 1024.0))
                     .clamp(0.0, 1.0),
                 samples: &[],
                 min_v: 0.0,
@@ -2706,25 +2850,31 @@ fn extract_sensor_data<'a>(
             unit: unit_str,
         } => {
             let reading = s.readings.iter().find(|r| r.id == *sensor_id);
-            let (num, sub, frac) = if let Some(r) = reading {
-                let abs = r.value.abs();
+            let frac_of = |unit: &str, value: f32| match unit {
+                "%" => (value / 100.0).clamp(0.0, 1.0),
+                "°C" => ((value - 20.0) / 80.0).clamp(0.0, 1.0),
+                "RPM" => (value / 2500.0).clamp(0.0, 1.0),
+                "W" => (value / 350.0).clamp(0.0, 1.0),
+                _ => 0.5,
+            };
+            let (num, sub, frac, target) = if let Some(r) = reading {
+                let value = r.value * entry;
+                let abs = value.abs();
                 let n = if abs >= 100.0 {
-                    format!("{:.0}", r.value)
+                    format!("{value:.0}")
                 } else if abs >= 10.0 {
-                    format!("{:.1}", r.value)
+                    format!("{value:.1}")
                 } else {
-                    format!("{:.2}", r.value)
+                    format!("{value:.2}")
                 };
-                let f = match r.unit.as_str() {
-                    "%" => (r.value / 100.0).clamp(0.0, 1.0),
-                    "°C" => ((r.value - 20.0) / 80.0).clamp(0.0, 1.0),
-                    "RPM" => (r.value / 2500.0).clamp(0.0, 1.0),
-                    "W" => (r.value / 350.0).clamp(0.0, 1.0),
-                    _ => 0.5,
-                };
-                (n, truncate_str(&r.hardware, 26), f)
+                (
+                    n,
+                    truncate_str(&r.hardware, 26),
+                    frac_of(r.unit.as_str(), value),
+                    frac_of(r.unit.as_str(), r.value),
+                )
             } else {
-                ("—".to_string(), "Waiting for sensor…".to_string(), 0.0)
+                ("—".to_string(), "Waiting for sensor…".to_string(), 0.0, 0.0)
             };
             SensorTileData {
                 title: if label.trim().is_empty() {
@@ -2738,6 +2888,7 @@ fn extract_sensor_data<'a>(
                 num,
                 unit: unit_str.clone(),
                 fraction: frac,
+                target_fraction: target,
                 samples: &[],
                 min_v: 0.0,
                 max_v: 100.0,
@@ -2754,6 +2905,7 @@ fn extract_sensor_data<'a>(
             num: "—".to_string(),
             unit: String::new(),
             fraction: 0.0,
+            target_fraction: 0.0,
             samples: &[],
             min_v: 0.0,
             max_v: 100.0,
@@ -2799,12 +2951,13 @@ fn render_sensor_tile<'a>(
     tile: &'a OverviewTile,
     span: u8,
     tile_h: f32,
+    rank: usize,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
     let p = t.p;
     let mono = theme::mono_font();
-    let d = extract_sensor_data(app, &tile.kind, t);
+    let d = extract_sensor_data(app, &tile.kind, count_up(app, rank), t);
     let accent = tile
         .accent
         .map(theme::rgb_arr_to_hex)
@@ -2833,13 +2986,20 @@ fn render_sensor_tile<'a>(
     let body: Element<'a, Message> = match effective_style {
         TileStyle::Gauge => {
             let gauge_sz = (tile_h - 30.0).clamp(118.0, 155.0);
-            let gauge = iced::widget::canvas(RadialGaugeCanvas {
-                percent: d.fraction * 100.0,
-                accent,
-                palette: p,
-                accent_override: t.accent_override,
-                show_halo: false,
-            })
+            // Sweeps up with the reading, overshoots a touch and settles; glides after.
+            let gauge = iced::widget::canvas(
+                RadialGaugeCanvas {
+                    percent: d.fraction * 100.0,
+                    accent,
+                    palette: p,
+                    accent_override: t.accent_override,
+                    show_halo: false,
+                }
+                .moving(ChartMotion {
+                    overshoot: gauge_overshoot(app, rank, d.target_fraction * 100.0),
+                    ..ChartMotion::SETTLED
+                }),
+            )
             .width(Length::Fixed(gauge_sz))
             .height(Length::Fixed(gauge_sz));
 
@@ -2991,16 +3151,19 @@ fn render_sensor_tile<'a>(
                 .into()
         }
         TileStyle::Graph => {
-            let chart = iced::widget::canvas(SparklineCanvas {
-                samples: d.samples,
-                min_val: d.min_v,
-                max_val: d.max_v,
-                color: accent,
-                palette: p,
-                accent_override: t.accent_override,
-                anim_t: app.anim_t,
-                show_halo: false,
-            })
+            let chart = iced::widget::canvas(
+                SparklineCanvas {
+                    samples: d.samples,
+                    min_val: d.min_v,
+                    max_val: d.max_v,
+                    color: accent,
+                    palette: p,
+                    accent_override: t.accent_override,
+                    anim_t: app.anim_t,
+                    show_halo: false,
+                }
+                .moving(chart_motion(app, rank)),
+            )
             .width(Length::Fill)
             .height(Length::Fill);
 
@@ -3075,16 +3238,19 @@ fn render_sensor_tile<'a>(
             .spacing(if t.glass { 0 } else { 3 });
 
             if !d.samples.is_empty() {
-                let spark = iced::widget::canvas(SparklineCanvas {
-                    samples: d.samples,
-                    min_val: d.min_v,
-                    max_val: d.max_v,
-                    color: accent,
-                    palette: p,
-                    accent_override: t.accent_override,
-                    anim_t: app.anim_t,
-                    show_halo: false,
-                })
+                let spark = iced::widget::canvas(
+                    SparklineCanvas {
+                        samples: d.samples,
+                        min_val: d.min_v,
+                        max_val: d.max_v,
+                        color: accent,
+                        palette: p,
+                        accent_override: t.accent_override,
+                        anim_t: app.anim_t,
+                        show_halo: false,
+                    }
+                    .moving(chart_motion(app, rank)),
+                )
                 .width(Length::Fill)
                 .height(Length::Fill);
 
@@ -3167,6 +3333,7 @@ pub fn view_overview<'a>(
     } else {
         let mut children = Vec::with_capacity(ws.tiles.len());
         let mut specs = Vec::with_capacity(ws.tiles.len());
+        let mut heights = Vec::with_capacity(ws.tiles.len());
 
         for tile in &ws.tiles {
             let eff_span = tile.span.clamp(1, cols as u8);
@@ -3177,8 +3344,15 @@ pub fn view_overview<'a>(
             };
             let tile_h = eff_rows as f32 * row_h + (eff_rows.saturating_sub(1) as f32) * grid_gap;
             specs.push(BentoSpec::new(tile.id.clone(), eff_span, eff_rows));
-            children.push(view_overview_tile(app, tile, eff_span, tile_h, t, font));
+            heights.push((eff_span, tile_h));
         }
+
+        // Tiles enter, draw their charts and count up in reading order.
+        let ranks = reading_ranks(&specs, cols);
+        for ((tile, &(eff_span, tile_h)), &rank) in ws.tiles.iter().zip(&heights).zip(&ranks) {
+            children.push(view_overview_tile(app, tile, eff_span, tile_h, rank, t, font));
+        }
+        let entrance: Vec<f32> = ranks.iter().map(|&r| app.motion.stagger(r + 1)).collect();
 
         // Hover and resize frames trace the tile's own corner: borderless tiles use the panel
         // radius, the editing frame and the other designs keep 16.
@@ -3204,7 +3378,12 @@ pub fn view_overview<'a>(
             Message::ReorderOverviewTile,
             Message::ResizeOverviewTile,
         )
-        .glass(t.glass);
+        .glass(t.glass)
+        .entrance(
+            entrance,
+            tile_rise(app),
+            theme::rgba(p.ground, if t.glass { 0.62 } else { 0.85 }),
+        );
         page = page.push(bento);
     }
 
@@ -3282,10 +3461,16 @@ pub fn view_theater_rig<'a>(
         )
     };
 
-    let power_str = s
-        .total_power_w
+    // HUD readings count up as theater opens and glide with each sample.
+    let power_str = shown_opt(app, "total_power", s.total_power_w)
         .map(|w| format!("{w:.0} W"))
         .unwrap_or_else(|| "— W".to_string());
+    let cpu_str = sensors::format_temp(shown_opt(app, "cpu_temp", s.cpu_temp), unit);
+    let gpu_str = sensors::format_temp(shown_opt(app, "gpu_temp", s.gpu_temp), unit);
+    let fans_str = format!(
+        "{:.0}%",
+        shown(app, "fan_duty", app.snapshot.fan_duty as f32)
+    );
 
     let mut theater_brand = row![].spacing(10).align_y(Alignment::Center);
     if t.is_firefly()
@@ -3375,10 +3560,10 @@ pub fn view_theater_rig<'a>(
     let top_hud = row![
         theater_brand,
         Space::new().width(Length::Fill),
-        hud_pill("CPU", sensors::format_temp(s.cpu_temp, unit), cpu_hud),
-        hud_pill("GPU", sensors::format_temp(s.gpu_temp, unit), gpu_hud),
+        hud_pill("CPU", cpu_str, cpu_hud),
+        hud_pill("GPU", gpu_str, gpu_hud),
         hud_pill("Power", power_str, power_hud),
-        hud_pill("Fans", format!("{}%", app.snapshot.fan_duty), fans_hud),
+        hud_pill("Fans", fans_str, fans_hud),
         Space::new().width(Length::Fill),
         fullscreen_btn,
         exit_btn,
@@ -3423,7 +3608,7 @@ pub fn view_theater_rig<'a>(
     let mut profile_row = row![].spacing(6).align_y(Alignment::Center);
     for preset in app.snapshot.config.presets.iter().take(5) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
-        let dot_col = preset_dot_color(preset.effect, preset.params.color);
+        let dot_col = scene_dot_color(preset.effect, &preset.params);
         profile_row = profile_row.push(
             button(
                 row![
@@ -3517,8 +3702,9 @@ pub fn view_compact_companion<'a>(
     let mono = theme::mono_font();
     let power_on = eff.on;
 
-    let cpu_str = sensors::format_temp(s.cpu_temp, unit);
-    let gpu_str = sensors::format_temp(s.gpu_temp, unit);
+    // Readings count up as the mini window opens and glide with each sample.
+    let cpu_str = sensors::format_temp(shown_opt(app, "cpu_temp", s.cpu_temp), unit);
+    let gpu_str = sensors::format_temp(shown_opt(app, "gpu_temp", s.gpu_temp), unit);
     // Glass keeps the readings in ink and only colours a part that runs hot.
     let cpu_col = thermal_temp_color(
         s.cpu_temp,
@@ -3766,7 +3952,7 @@ pub fn view_compact_companion<'a>(
     let mut profile_chips = row![].spacing(5);
     for preset in app.snapshot.config.presets.iter().take(5) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
-        let dot_col = preset_dot_color(preset.effect, preset.params.color);
+        let dot_col = scene_dot_color(preset.effect, &preset.params);
         let short_name = truncate_str(&preset.name, 13);
         profile_chips = profile_chips.push(
             button(
@@ -3822,11 +4008,14 @@ pub fn view_compact_companion<'a>(
     let sleep_active = app.snapshot.sleep_timer_remaining_s.is_some();
     let bottom_bar = container(
         row![
-            text(format!("{}%", app.snapshot.fan_duty))
-                .size(11.5)
-                .font(mono)
-                .color(theme::rgb(if t.glass { p.ink_2 } else { t.data_primary }))
-                .width(Length::Fixed(32.0)),
+            text(format!(
+                "{:.0}%",
+                shown(app, "fan_duty", app.snapshot.fan_duty as f32)
+            ))
+            .size(11.5)
+            .font(mono)
+            .color(theme::rgb(if t.glass { p.ink_2 } else { t.data_primary }))
+            .width(Length::Fixed(32.0)),
             container(curve_seg)
                 .padding(2)
                 .width(Length::Fill)
@@ -3856,8 +4045,7 @@ pub fn view_compact_companion<'a>(
         .filter(|f| f.enabled)
         .map(|f| f.colors.len())
         .sum();
-    let power_str = s
-        .total_power_w
+    let power_str = shown_opt(app, "total_power", s.total_power_w)
         .map(|w| format!("{w:.0} W"))
         .unwrap_or_else(|| "— W".to_string());
 
@@ -4033,6 +4221,15 @@ pub fn view_studio<'a>(
     let win_w = app.window_size.width;
     // The roomier glass header only where the bar has the width for it.
     let roomy_bar = t.glass && win_w >= 1300.0;
+    // Below this content width the header bar cannot fit every label on one line: "Surprise
+    // me" collapses to its icon so the primary action keeps its single line.
+    let content_w = win_w
+        - if crate::shell::rail_mode(app) {
+            crate::shell::RAIL_W
+        } else {
+            crate::shell::SIDEBAR_W
+        };
+    let compact_bar = content_w < 980.0;
     // Add-layer chips per row, so "+ Breathing" never breaks across two lines.
     let chip_cols: usize = if win_w >= 1580.0 {
         4
@@ -4115,17 +4312,28 @@ pub fn view_studio<'a>(
                 Space::new().width(if roomy_bar { 8 } else { 6 }),
                 undo_btn,
                 redo_btn,
-                button(
-                    row![
-                        icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0),
-                        text("Surprise me").size(12).font(medium_or_semibold),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 12])
-                .style(theme::btn_secondary(t, false))
-                .on_press(Message::StudioSurpriseMe),
+                if compact_bar {
+                    button(
+                        container(icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0))
+                            .center_x(Length::Fixed(16.0))
+                            .center_y(Length::Fixed(16.0)),
+                    )
+                    .padding([6, 9])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::StudioSurpriseMe)
+                } else {
+                    button(
+                        row![
+                            icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0),
+                            text("Surprise me").size(12).font(medium_or_semibold),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([6, 12])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::StudioSurpriseMe)
+                },
                 Space::new().width(Length::Fill),
                 row![
                     pill_toggle(
@@ -4172,7 +4380,8 @@ pub fn view_studio<'a>(
                             "Use on my lights"
                         })
                         .size(12)
-                        .font(medium_or_semibold),
+                        .font(medium_or_semibold)
+                        .wrapping(iced::widget::text::Wrapping::None),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -5392,6 +5601,31 @@ mod tests {
 
         let packed_2col = pack_bento_2d(&specs, 2, 720.0, 168.0, 14.0);
         assert_eq!(packed_2col.total_rows, 8);
+    }
+
+    #[test]
+    fn profile_dots_follow_the_profiles_own_colour() {
+        use super::{preset_dot_color, scene_dot_color};
+        use airglow_core::effects::{EffectId, SceneParams};
+
+        let orange = [255, 122, 26];
+        // Meteor shower, Pulse and Temperature paint with the primary colour.
+        for effect in [EffectId::MeteorShower, EffectId::Pulse, EffectId::Temperature] {
+            assert_eq!(preset_dot_color(effect, orange), orange);
+        }
+        // Palette-driven effects keep a signature colour without a colour list...
+        assert_ne!(preset_dot_color(EffectId::Rainbow, orange), orange);
+
+        // ...and show the first colour of their list when they have one.
+        let mut params = SceneParams {
+            colors: vec![orange, [0, 155, 222]],
+            ..SceneParams::default()
+        };
+        assert_eq!(scene_dot_color(EffectId::MeteorShower, &params), orange);
+        assert_eq!(scene_dot_color(EffectId::Aurora, &params), orange);
+        params.colors.clear();
+        params.color = orange;
+        assert_eq!(scene_dot_color(EffectId::MeteorShower, &params), orange);
     }
 
     #[test]
