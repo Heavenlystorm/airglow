@@ -1594,9 +1594,15 @@ impl AirglowApp {
     fn update(&mut self, message: Message) -> Task<Message> {
         let now = Instant::now();
         match &message {
-            Message::SelectTab(tab) if *tab != self.tab => self.motion.page_changed(now),
+            Message::SelectTab(tab) if *tab != self.tab => {
+                let slot = |t: Tab| Tab::ALL.iter().position(|x| *x == t).unwrap_or(0) as u16;
+                self.motion.navigated(slot(self.tab), slot(*tab), now)
+            }
             Message::SelectSettingsSection(sec) if *sec != self.settings_section => {
-                self.motion.page_changed(now)
+                let slot = |s: SettingsSection| {
+                    100 + SettingsSection::ALL.iter().position(|x| *x == s).unwrap_or(0) as u16
+                };
+                self.motion.navigated(slot(self.settings_section), slot(*sec), now)
             }
             Message::ToggleCommandPalette if !self.palette_open => self.motion.overlay_opened(now),
             Message::ToggleProfileMenu if !self.profile_menu_open => self.motion.overlay_opened(now),
