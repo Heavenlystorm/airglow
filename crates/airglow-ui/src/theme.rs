@@ -3875,7 +3875,7 @@ pub fn palette_modal_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Sty
         let p = t.p;
         if t.glass {
             return container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.085, 0.078, 0.125, 0.90))),
+                background: Some(Background::Color(Color::from_rgba(0.085, 0.078, 0.125, 0.985))),
                 border: glass_edge(0.13, 16.0),
                 text_color: Some(rgb(p.ink)),
                 shadow: modal_shadow(t),
@@ -4004,7 +4004,7 @@ pub fn drawer_panel_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Styl
         let p = t.p;
         if t.glass {
             return container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.085, 0.078, 0.125, 0.90))),
+                background: Some(Background::Color(Color::from_rgba(0.085, 0.078, 0.125, 0.985))),
                 border: glass_edge(0.13, 16.0),
                 text_color: Some(rgb(p.ink)),
                 shadow: modal_shadow(t),
@@ -4044,7 +4044,7 @@ pub fn toast_pill_style(t: DesignTokens, accent: u32) -> impl Fn(&Theme) -> cont
         let p = t.p;
         if t.glass {
             return container::Style {
-                background: Some(Background::Color(Color::from_rgba(0.11, 0.10, 0.16, 0.94))),
+                background: Some(Background::Color(Color::from_rgba(0.11, 0.10, 0.16, 0.985))),
                 border: glass_edge(0.14, 14.0),
                 text_color: Some(rgb(p.ink)),
                 shadow: Shadow {
