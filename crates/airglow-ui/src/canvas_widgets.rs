@@ -16,7 +16,7 @@ use iced::widget::canvas::{
 };
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::theme::{rgb, rgba};
+use crate::theme::{glass_fill, glass_shade, rgb, rgba};
 
 #[derive(Default)]
 pub struct CachedLayerState {
@@ -59,8 +59,42 @@ fn hash_palette_visuals(p: DesignPalette, h: &mut DefaultHasher) {
     p.radius_panel.to_bits().hash(h);
 }
 
+/// Aurora (frosted glass) is the only design on this ground. Glass instruments swap opaque
+/// wells and tracks for white light at low alpha so the aurora backdrop glows through.
+fn is_aurora_palette(p: DesignPalette) -> bool {
+    p.ground == 0x08070e && !p.is_light
+}
+
 fn is_firefly_palette(p: DesignPalette) -> bool {
-    p.ground == 0x221d30 || p.radius_panel >= 15.0
+    p.ground == 0x221d30 || (p.radius_panel >= 15.0 && !is_aurora_palette(p))
+}
+
+/// Geist Light for big readings inside glass instruments.
+fn glass_numeral_font() -> iced::Font {
+    crate::theme::numeral_light(DesignId::Aurora)
+}
+
+/// Geist (Regular) for glass captions.
+fn glass_label_font() -> iced::Font {
+    crate::theme::ui_font(DesignId::Aurora)
+}
+
+/// Frosted readout pill for glass charts: smoky translucent body, faint top sheen, hairline
+/// light edge and a soft contact shadow.
+fn glass_pill(frame: &mut Frame, origin: Point, size: Size, radius: f32, edge: Color) {
+    let rad = iced::border::Radius::from(radius);
+    frame.fill(
+        &Path::rounded_rectangle(Point::new(origin.x, origin.y + 1.5), size, rad),
+        Color::from_rgba(0.0, 0.0, 0.02, 0.22),
+    );
+    let body = Path::rounded_rectangle(origin, size, rad);
+    frame.fill(&body, Color::from_rgba(0.035, 0.03, 0.06, 0.78));
+    let sheen = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
+        .add_stop(0.0, glass_fill(0.10))
+        .add_stop(0.5, glass_fill(0.03))
+        .add_stop(1.0, glass_fill(0.0));
+    frame.fill(&body, Fill::from(Gradient::Linear(sheen)));
+    frame.stroke(&body, Stroke::default().with_color(edge).with_width(1.0));
 }
 
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
@@ -408,6 +442,90 @@ fn draw_living_light_series(
     frame.fill(&Path::circle(head, head_r), core_col);
 }
 
+/// Aurora brand mark: the same horizon, limb and airglow arc, with the arc drawn as a ribbon of
+/// aurora light (glacier mint into the live accent into rose) over a soft accent bloom.
+fn draw_glass_brand_mark(
+    frame: &mut Frame,
+    s: f32,
+    cx: f32,
+    cy: f32,
+    accent: Color,
+    accent_hi: Color,
+    body: Color,
+) {
+    let mint = Color::from_rgb8(139, 232, 208);
+    let rose = Color::from_rgb8(255, 156, 200);
+    fill_radial_glow(frame, Point::new(cx, cy - s * 0.18), s * 0.46, accent, 0.26, 4);
+
+    let horizon_l = Point::new(cx - s * 0.43, cy);
+    let horizon_r = Point::new(cx + s * 0.43, cy);
+    let horizon_g = gradient::Linear::new(horizon_l, horizon_r)
+        .add_stop(0.0, Color { a: 0.25, ..body })
+        .add_stop(0.25, body)
+        .add_stop(0.75, body)
+        .add_stop(1.0, Color { a: 0.25, ..body });
+    frame.stroke(
+        &Path::line(horizon_l, horizon_r),
+        Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(horizon_g)),
+            width: 1.6,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        },
+    );
+
+    let limb = Path::new(|b| {
+        b.move_to(Point::new(cx - s * 0.21, cy));
+        b.arc(Arc {
+            center: Point::new(cx, cy),
+            radius: s * 0.21,
+            start_angle: iced::Radians(PI),
+            end_angle: iced::Radians(2.0 * PI),
+        });
+        b.close();
+    });
+    frame.fill(&limb, body);
+
+    let arc_path = Path::new(|b| {
+        b.arc(Arc {
+            center: Point::new(cx, cy),
+            radius: s * 0.37,
+            start_angle: iced::Radians(196.0_f32.to_radians()),
+            end_angle: iced::Radians(344.0_f32.to_radians()),
+        });
+    });
+    frame.stroke(
+        &arc_path,
+        Stroke::default()
+            .with_color(Color { a: 0.24, ..accent })
+            .with_width(5.2)
+            .with_line_cap(LineCap::Round),
+    );
+    let ribbon = gradient::Linear::new(
+        Point::new(cx - s * 0.37, cy),
+        Point::new(cx + s * 0.37, cy),
+    )
+    .add_stop(0.0, mix_color(accent_hi, mint, 0.55))
+    .add_stop(0.5, accent_hi)
+    .add_stop(1.0, mix_color(accent_hi, rose, 0.50));
+    frame.stroke(
+        &arc_path,
+        Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(ribbon)),
+            width: 2.0,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        },
+    );
+    frame.stroke(
+        &arc_path,
+        Stroke::default()
+            .with_color(Color::from_rgba(1.0, 1.0, 1.0, 0.50))
+            .with_width(0.7)
+            .with_line_cap(LineCap::Round),
+    );
+}
+
 /// Crisp horizon, planet limb, and layered luminous 557.7 nm airglow arc.
 pub struct BrandMarkCanvas {
     pub palette: DesignPalette,
@@ -441,8 +559,12 @@ impl<Message> canvas::Program<Message> for BrandMarkCanvas {
             let cx = bounds.width * 0.5;
             let cy = bounds.height * 0.72;
             let firefly = is_firefly_palette(self.palette);
-            let (accent, _) = resolve_accent(self.palette, self.accent_override);
+            let (accent, accent_hi) = resolve_accent(self.palette, self.accent_override);
             let body = rgb(self.palette.ink);
+            if is_aurora_palette(self.palette) {
+                draw_glass_brand_mark(frame, s, cx, cy, accent, accent_hi, body);
+                return;
+            }
             let glow = if self.accent_override.is_some() {
                 mix_color(accent, Color::from_rgb8(165, 222, 206), 0.35)
             } else if firefly {
@@ -943,6 +1065,7 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
         } else {
             0.88
         };
+        let glass = is_aurora_palette(self.palette);
 
         let render_sparkline = |frame: &mut Frame| {
         // 1. Soft ambient radial wash in the bottom-right corner when halos are enabled
@@ -969,27 +1092,27 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
             Color::from_rgba(1.0, 1.0, 1.0, 0.06)
         };
         if plot_h >= 18.0 {
-            draw_dotted_guide(
-                frame,
-                pad_l,
-                pad_l + plot_w,
-                pad_top + plot_h * 0.25,
-                dotted_col,
-            );
-            draw_dotted_guide(
-                frame,
-                pad_l,
-                pad_l + plot_w,
-                pad_top + plot_h * 0.75,
-                dotted_col,
-            );
+            for frac in [0.25_f32, 0.75] {
+                let gy = pad_top + plot_h * frac;
+                if glass {
+                    // Glass: whisper-quiet solid light hairlines instead of dotted guides.
+                    frame.stroke(
+                        &Path::line(Point::new(pad_l, gy), Point::new(pad_l + plot_w, gy)),
+                        Stroke::default().with_color(glass_fill(0.05)).with_width(1.0),
+                    );
+                } else {
+                    draw_dotted_guide(frame, pad_l, pad_l + plot_w, gy, dotted_col);
+                }
+            }
         }
         frame.stroke(
             &Path::line(
                 Point::new(pad_l, plot_bottom),
                 Point::new(pad_l + plot_w, plot_bottom),
             ),
-            Stroke::default().with_color(base_col).with_width(1.0),
+            Stroke::default()
+                .with_color(if glass { glass_fill(0.09) } else { base_col })
+                .with_width(1.0),
         );
 
         if self.samples.len() >= 2 {
@@ -1044,16 +1167,33 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                 Point::new(0.0, grad_top),
                 Point::new(0.0, plot_bottom),
             )
-            .add_stop(0.0, Color { a: 0.26, ..stroke_col })
-            .add_stop(0.38, Color { a: 0.15, ..stroke_col })
-            .add_stop(0.74, Color { a: 0.055, ..stroke_col })
+            .add_stop(0.0, Color { a: if glass { 0.24 } else { 0.26 }, ..stroke_col })
+            .add_stop(0.38, Color { a: if glass { 0.075 } else { 0.15 }, ..stroke_col })
+            .add_stop(0.74, Color { a: if glass { 0.012 } else { 0.055 }, ..stroke_col })
             .add_stop(1.0, Color { a: 0.0, ..stroke_col });
             frame.fill(&area, Fill::from(Gradient::Linear(wash)));
 
             // 4. Smooth monotonic cubic curve with soft multi-pass neon bloom + crisp inner filament
             let curve = build_smooth_curve_path(&pts, None);
             let scale_h = (h / 48.0).clamp(0.82, 1.65);
-            let stroke_w = (1.85 * scale_h.sqrt()).clamp(1.6, 2.6);
+            let stroke_w = if glass {
+                (1.6 * scale_h.sqrt()).clamp(1.5, 2.1)
+            } else {
+                (1.85 * scale_h.sqrt()).clamp(1.6, 2.6)
+            };
+            if glass && glow <= 0.05 {
+                // A single soft halo keeps the line luminous on glass without the full bloom.
+                frame.stroke(
+                    &curve,
+                    Stroke {
+                        style: canvas::Style::Solid(Color { a: 0.14, ..stroke_col }),
+                        width: stroke_w * 3.2,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                );
+            }
 
             if glow > 0.05 {
                 for &(bw, ba) in &[
@@ -1077,10 +1217,23 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                 }
             }
 
+            let main_style = if glass {
+                // Glass: the trace fades in from the past (left) and brightens toward "now".
+                let trace = gradient::Linear::new(
+                    Point::new(pad_l, 0.0),
+                    Point::new(pad_l + plot_w, 0.0),
+                )
+                .add_stop(0.0, Color { a: 0.30, ..stroke_col })
+                .add_stop(0.30, stroke_col)
+                .add_stop(1.0, mix_color(stroke_col, Color::WHITE, 0.22));
+                canvas::Style::Gradient(Gradient::Linear(trace))
+            } else {
+                canvas::Style::Solid(stroke_col)
+            };
             frame.stroke(
                 &curve,
                 Stroke {
-                    style: canvas::Style::Solid(stroke_col),
+                    style: main_style,
                     width: stroke_w,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
@@ -1131,7 +1284,8 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
             let head = pts[pts.len() - 1];
 
             // 5. Subtle peak marker dot on the highest point when range > 1.5
-            if raw_range > 1.5 && peak_idx + 1 < pts.len() {
+            // (glass skips a peak sitting on the faded left edge)
+            if raw_range > 1.5 && peak_idx + 1 < pts.len() && !(glass && peak_idx == 0) {
                 let peak_pt = pts[peak_idx];
                 if (head.x - peak_pt.x).abs() > 9.0 {
                     let peak_r = (2.1 * scale_h.sqrt()).clamp(1.8, 3.2);
@@ -1191,9 +1345,19 @@ impl<'a, Message> canvas::Program<Message> for SparklineCanvas<'a> {
                         .with_width(1.05),
                 );
             }
+            if glass && glow <= 0.05 {
+                // Glass live head: faint accent halo ring around a bright white-hot core.
+                frame.fill(&Path::circle(head, head_r * 2.4), Color { a: 0.16, ..stroke_col });
+                frame.stroke(
+                    &Path::circle(head, head_r * 1.55),
+                    Stroke::default()
+                        .with_color(Color { a: 0.55, ..stroke_col })
+                        .with_width(1.0),
+                );
+            }
             frame.fill(
                 &Path::circle(head, head_r),
-                if glow > 0.05 && !self.palette.is_light {
+                if (glow > 0.05 || glass) && !self.palette.is_light {
                     mix_color(stroke_col, Color::WHITE, 0.78)
                 } else {
                     stroke_col
@@ -1256,6 +1420,207 @@ pub struct RingGaugeCanvas {
 #[allow(dead_code)]
 pub type RadialGaugeCanvas = RingGaugeCanvas;
 
+/// Approximate advance of a run of Geist figures (canvas text cannot be measured).
+fn geist_figures_width(s: &str, size: f32, light: bool) -> f32 {
+    let per = if light { 0.555 } else { 0.585 };
+    s.chars()
+        .map(|c| match c {
+            '1' => size * (per - 0.12),
+            '.' | ',' | ':' => size * 0.26,
+            '%' => size * 0.80,
+            _ => size * per,
+        })
+        .sum()
+}
+
+/// Aurora ring: a frosted lens face, translucent light track, accent arc that brightens
+/// toward a white tip, hairline minor ticks and a Geist Light reading.
+fn draw_glass_ring(frame: &mut Frame, bounds: Rectangle, percent: f32, col: Color, p: DesignPalette) {
+    let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
+    let size = bounds.width.min(bounds.height).max(28.0);
+    let outer_r = size * 0.47;
+    let start = 135.0_f32.to_radians();
+    let sweep = 270.0_f32.to_radians();
+    let val_pct = percent.clamp(0.0, 100.0);
+    let val_frac = val_pct / 100.0;
+    let col_hi = mix_color(col, Color::WHITE, 0.38);
+
+    // Hairline minor ticks around the outside (lit ones take the accent).
+    let show_ticks = size >= 64.0;
+    let tick_len = if show_ticks { (size * 0.032).clamp(2.2, 5.0) } else { 0.0 };
+    if show_ticks {
+        const TICKS: usize = 37;
+        for i in 0..TICKS {
+            let tf = i as f32 / (TICKS - 1) as f32;
+            let ang = start + sweep * tf;
+            let (ca, sa) = (ang.cos(), ang.sin());
+            let major = i % 9 == 0;
+            let len = if major { tick_len * 1.55 } else { tick_len };
+            let p_out = Point::new(center.x + ca * outer_r, center.y + sa * outer_r);
+            let p_in = Point::new(
+                center.x + ca * (outer_r - len),
+                center.y + sa * (outer_r - len),
+            );
+            let lit = val_pct > 0.35 && tf <= val_frac + 0.004;
+            let c = if lit {
+                Color {
+                    a: if major { 0.95 } else { 0.70 },
+                    ..mix_color(col, col_hi, tf)
+                }
+            } else {
+                glass_fill(if major { 0.30 } else { 0.14 })
+            };
+            frame.stroke(
+                &Path::line(p_in, p_out),
+                Stroke::default()
+                    .with_color(c)
+                    .with_width(if major { 1.4 } else { 1.0 })
+                    .with_line_cap(LineCap::Round),
+            );
+        }
+    }
+
+    let stroke_w = (size * 0.064).clamp(4.5, 9.5);
+    let gap = if show_ticks { (size * 0.042).clamp(3.0, 6.5) } else { 1.5 };
+    let radius = (outer_r - tick_len * 1.55 - gap - stroke_w * 0.5).max(8.0);
+    let face_r = (radius - stroke_w * 0.5 - (size * 0.035).clamp(2.5, 5.5)).max(4.0);
+
+    // Frosted lens face: white haze with a faint accent bloom and a light rim on top.
+    if face_r >= 12.0 {
+        let face = Path::circle(center, face_r);
+        let haze = gradient::Linear::new(
+            Point::new(center.x, center.y - face_r),
+            Point::new(center.x, center.y + face_r),
+        )
+        .add_stop(0.0, glass_fill(0.075))
+        .add_stop(1.0, glass_fill(0.015));
+        frame.fill(&face, Fill::from(Gradient::Linear(haze)));
+        fill_radial_glow(frame, center, face_r * 0.95, col, 0.08, 10);
+        let rim = gradient::Linear::new(
+            Point::new(center.x, center.y - face_r),
+            Point::new(center.x, center.y + face_r),
+        )
+        .add_stop(0.0, glass_fill(0.22))
+        .add_stop(0.5, glass_fill(0.06))
+        .add_stop(1.0, glass_fill(0.03));
+        frame.stroke(
+            &face,
+            Stroke {
+                style: canvas::Style::Gradient(Gradient::Linear(rim)),
+                width: 1.0,
+                ..Stroke::default()
+            },
+        );
+    }
+
+    // Translucent light track.
+    let arc_path = |end: f32| {
+        Path::new(|b| {
+            b.arc(Arc {
+                center,
+                radius,
+                start_angle: iced::Radians(start),
+                end_angle: iced::Radians(end),
+            });
+        })
+    };
+    frame.stroke(
+        &arc_path(start + sweep),
+        Stroke::default()
+            .with_color(glass_fill(0.09))
+            .with_width(stroke_w)
+            .with_line_cap(LineCap::Round),
+    );
+
+    // Active arc: soft underglow, accent body fading in from the start, white specular core.
+    let arc_frac = val_frac.clamp(0.018, 1.0);
+    let end = start + sweep * arc_frac;
+    let active = arc_path(end);
+    for (k, a) in [(2.3_f32, 0.045_f32), (1.6, 0.075)] {
+        frame.stroke(
+            &active,
+            Stroke::default()
+                .with_color(Color { a, ..col })
+                .with_width(stroke_w * k)
+                .with_line_cap(LineCap::Round),
+        );
+    }
+    let start_pt = Point::new(center.x + start.cos() * radius, center.y + start.sin() * radius);
+    let tip_pt = Point::new(center.x + end.cos() * radius, center.y + end.sin() * radius);
+    let grad_end = if (tip_pt.x - start_pt.x).hypot(tip_pt.y - start_pt.y) > 4.0 {
+        tip_pt
+    } else {
+        Point::new(center.x + radius, center.y - radius)
+    };
+    let body = gradient::Linear::new(start_pt, grad_end)
+        .add_stop(0.0, Color { a: 0.45, ..col })
+        .add_stop(0.55, col)
+        .add_stop(1.0, col_hi);
+    frame.stroke(
+        &active,
+        Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(body)),
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        },
+    );
+    if arc_frac > 0.05 {
+        frame.stroke(
+            &active,
+            Stroke::default()
+                .with_color(glass_fill(0.30))
+                .with_width((stroke_w * 0.16).clamp(0.8, 1.4))
+                .with_line_cap(LineCap::Round),
+        );
+    }
+    frame.fill(
+        &Path::circle(tip_pt, (stroke_w * 0.26).clamp(1.4, 2.6)),
+        glass_fill(0.95),
+    );
+
+    // Reading: Geist Light figures with a small Geist percent sign, caption underneath.
+    if face_r >= 22.0 {
+        let num = format!("{val_pct:.0}");
+        let num_sz = (face_r * 0.66).clamp(16.0, 34.0);
+        let pct_sz = (num_sz * 0.42).clamp(9.0, 14.0);
+        let num_w = geist_figures_width(&num, num_sz, true);
+        let pct_w = pct_sz * 0.82;
+        let x0 = center.x - (num_w + pct_w + 1.5) * 0.5;
+        let base_y = center.y - face_r * 0.04;
+        frame.fill_text(canvas::Text {
+            content: num,
+            position: Point::new(x0, base_y),
+            color: rgb(p.ink),
+            size: iced::Pixels(num_sz),
+            font: glass_numeral_font(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        frame.fill_text(canvas::Text {
+            content: "%".to_string(),
+            position: Point::new(x0 + num_w + 1.5, base_y + num_sz * 0.10),
+            color: rgba(p.ink_2, 0.85),
+            size: iced::Pixels(pct_sz),
+            font: glass_label_font(),
+            align_y: iced::alignment::Vertical::Center,
+            ..canvas::Text::default()
+        });
+        if face_r >= 30.0 {
+            frame.fill_text(canvas::Text {
+                content: "Active".to_string(),
+                position: Point::new(center.x, center.y + face_r * 0.50),
+                color: rgba(p.ink_3, 0.92),
+                size: iced::Pixels((face_r * 0.20).clamp(9.0, 11.0)),
+                font: glass_label_font(),
+                align_x: iced::alignment::Horizontal::Center.into(),
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+    }
+}
+
 impl<Message> canvas::Program<Message> for RingGaugeCanvas {
     type State = CachedLayerState;
 
@@ -1282,6 +1647,11 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
         }
 
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+        if is_aurora_palette(self.palette) {
+            let col = resolve_semantic_or_accent(self.accent, self.palette, self.accent_override);
+            draw_glass_ring(frame, bounds, self.percent, col, self.palette);
+            return;
+        }
         let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
         let size = bounds.width.min(bounds.height).max(28.0);
         // Scale dynamically up to 92% of min(width, height) (outer_r = 46% of size)
@@ -1567,7 +1937,7 @@ impl<Message> canvas::Program<Message> for RingGaugeCanvas {
 
             if inner_r >= 26.0 {
                 frame.fill_text(canvas::Text {
-                    content: "ACTIVE".to_string(),
+                    content: "Active".to_string(),
                     position: Point::new(center.x, center.y + inner_r * 0.54),
                     color: rgba(self.palette.ink_3, 0.68),
                     size: iced::Pixels((inner_r * 0.22).clamp(8.0, 10.5)),
@@ -1608,6 +1978,7 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
     ) -> Vec<Geometry> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
+        let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let w = bounds.width.max(24.0);
         let h = bounds.height.max(24.0);
@@ -1646,6 +2017,8 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
             let guide_col = if p.is_light {
                 Color::from_rgba(0.12, 0.12, 0.10, 0.10)
+            } else if glass {
+                glass_fill(0.075)
             } else {
                 Color::from_rgba(1.0, 1.0, 1.0, 0.065)
             };
@@ -1674,6 +2047,11 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                     ),
                     color: rgb(p.ink_3),
                     size: iced::Pixels(if w < 210.0 { 9.5 } else { 11.0 }),
+                    font: if glass {
+                        glass_label_font()
+                    } else {
+                        iced::Font::default()
+                    },
                     ..canvas::Text::default()
                 });
             }
@@ -1683,6 +2061,11 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                 position: Point::new(plot_left, (h - 14.0).max(2.0)),
                 color: rgba(p.ink_3, 0.85),
                 size: iced::Pixels(10.5),
+                font: if glass {
+                    glass_label_font()
+                } else {
+                    iced::Font::default()
+                },
                 ..canvas::Text::default()
             });
         });
@@ -1721,6 +2104,9 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                 } else {
                     Color::from_rgb8(209, 185, 240)
                 }
+            } else if glass {
+                // Pale aurora lilac: matches the view's ink_2 legend swatch, a touch more lit.
+                mix_color(rgb(p.ink_2), Color::from_rgb8(201, 184, 255), 0.45)
             } else {
                 rgb(p.ink_2)
             };
@@ -1864,22 +2250,32 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
                     };
                     let ty = (anchor_y - pill_h - 6.0)
                         .clamp(plot_top, (plot_bottom - pill_h - 2.0).max(plot_top));
-                    let pill = Path::rounded_rectangle(
-                        Point::new(tx, ty),
-                        Size::new(pill_w, pill_h),
-                        iced::border::Radius::from(5.5),
-                    );
-                    frame.fill(&pill, rgba(p.raised, 0.94));
-                    frame.stroke(
-                        &pill,
-                        Stroke::default()
-                            .with_color(Color { a: 0.68, ..accent })
-                            .with_width(1.0),
-                    );
+                    if glass {
+                        glass_pill(
+                            frame,
+                            Point::new(tx, ty),
+                            Size::new(pill_w, pill_h),
+                            pill_h * 0.5,
+                            glass_fill(0.16),
+                        );
+                    } else {
+                        let pill = Path::rounded_rectangle(
+                            Point::new(tx, ty),
+                            Size::new(pill_w, pill_h),
+                            iced::border::Radius::from(5.5),
+                        );
+                        frame.fill(&pill, rgba(p.raised, 0.94));
+                        frame.stroke(
+                            &pill,
+                            Stroke::default()
+                                .with_color(Color { a: 0.68, ..accent })
+                                .with_width(1.0),
+                        );
+                    }
                     frame.fill_text(canvas::Text {
                         content: tip,
                         position: Point::new(tx + 7.0, ty + 3.0),
-                        color: accent_hi,
+                        color: if glass { rgb(p.ink) } else { accent_hi },
                         size: iced::Pixels(10.0),
                         ..canvas::Text::default()
                     });
@@ -1970,16 +2366,25 @@ impl<Message> canvas::Program<Message> for SegmentedBarCanvas {
         let h = bounds.height.max(6.0);
         let w = bounds.width.max(12.0);
 
+        let glass = is_aurora_palette(p);
         if !p.square_corners {
             let rad = iced::border::Radius::from(h * 0.5);
             let trough = Path::rounded_rectangle(Point::ORIGIN, Size::new(w, h), rad);
-            frame.fill(&trough, rgb(p.well));
-            frame.stroke(
-                &trough,
-                Stroke::default()
-                    .with_color(rgba(p.line, 0.45))
-                    .with_width(0.8),
-            );
+            if glass {
+                frame.fill(&trough, glass_shade(0.22));
+                frame.stroke(
+                    &trough,
+                    Stroke::default().with_color(glass_fill(0.08)).with_width(1.0),
+                );
+            } else {
+                frame.fill(&trough, rgb(p.well));
+                frame.stroke(
+                    &trough,
+                    Stroke::default()
+                        .with_color(rgba(p.line, 0.45))
+                        .with_width(0.8),
+                );
+            }
 
             let count = self.segments.max(12);
             let inner_pad = 2.0;
@@ -2015,6 +2420,8 @@ impl<Message> canvas::Program<Message> for SegmentedBarCanvas {
                     .add_stop(0.0, seg_top)
                     .add_stop(1.0, seg_bot);
                     frame.fill(&seg_rect, Fill::from(Gradient::Linear(seg_g)));
+                } else if glass {
+                    frame.fill(&seg_rect, glass_fill(0.07));
                 } else {
                     frame.fill(&seg_rect, rgba(p.line, 0.24));
                 }
@@ -2081,6 +2488,7 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
         let col_hi = mix_color(col, Color::WHITE, if p.is_light { 0.08 } else { 0.34 });
         let w = bounds.width.max(24.0);
         let full_h = bounds.height.max(10.0);
+        let glass = is_aurora_palette(p);
 
         let render_bar = |frame: &mut Frame| {
         // Compact narrow telemetry bars (e.g. Live Sensor Explorer 86×16px) render as a crisp,
@@ -2096,6 +2504,8 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
             );
             let trough_col = if p.is_light {
                 rgba(p.line, 0.38)
+            } else if glass {
+                glass_fill(0.08)
             } else {
                 mix_color(rgb(p.well), Color::BLACK, 0.25)
             };
@@ -2105,6 +2515,8 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
                 Stroke::default()
                     .with_color(if p.is_light {
                         rgba(p.line, 0.55)
+                    } else if glass {
+                        glass_fill(0.05)
                     } else {
                         Color::from_rgba(1.0, 1.0, 1.0, 0.10)
                     })
@@ -2144,12 +2556,20 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
 
         let pad_x = 1.5_f32;
         let avail_w = (w - pad_x * 2.0).max(24.0);
-        let gap = (avail_w * 0.0135).clamp(1.8, 4.8);
+        // Glass: slimmer slats with more air between them.
+        let gap = if glass {
+            (avail_w * 0.019).clamp(2.6, 6.0)
+        } else {
+            (avail_w * 0.0135).clamp(1.8, 4.8)
+        };
         let bar_w = ((avail_w - gap * (SEGMENTS as f32 - 1.0)) / SEGMENTS as f32).max(1.4);
         let used_w = bar_w * SEGMENTS as f32 + gap * (SEGMENTS as f32 - 1.0);
         let x0 = (w - used_w) * 0.5;
         let corner_r = if p.square_corners {
             0.0
+        } else if glass {
+            // Glass: softly rounded slats.
+            (bar_w * 0.40).clamp(1.5, 3.5)
         } else {
             (bar_w * 0.36).clamp(1.4, 4.4)
         };
@@ -2185,6 +2605,40 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
                 iced::border::Radius::from(corner_r),
             );
             let seg_fill = (exact_lit - i as f32).clamp(0.0, 1.0);
+
+            if glass {
+                if seg_fill > 0.12 {
+                    // Lit glass capsule: accent body brightening to a lit top edge.
+                    let prog = i as f32 / (SEGMENTS - 1) as f32;
+                    let shimmer = if self.show_halo {
+                        0.08 * (0.5 + 0.5 * (self.anim_t * 2.2 - i as f32 * 0.26).sin())
+                    } else {
+                        0.0
+                    };
+                    let body = mix_color(col, col_hi, 0.30 * prog);
+                    let grad = gradient::Linear::new(
+                        Point::new(bx, block_y),
+                        Point::new(bx, block_y + block_h),
+                    )
+                    .add_stop(
+                        0.0,
+                        mix_color(body, Color::WHITE, (0.30 + shimmer).clamp(0.0, 0.5)),
+                    )
+                    .add_stop(0.45, Color { a: 0.96 * seg_fill.max(0.7), ..body })
+                    .add_stop(1.0, Color { a: 0.72 * seg_fill.max(0.7), ..col });
+                    frame.fill(&seg_rect, Fill::from(Gradient::Linear(grad)));
+                } else {
+                    // Unlit glass capsule: white haze, lighter at the top edge.
+                    let haze = gradient::Linear::new(
+                        Point::new(bx, block_y),
+                        Point::new(bx, block_y + block_h),
+                    )
+                    .add_stop(0.0, glass_fill(0.11))
+                    .add_stop(1.0, glass_fill(0.05));
+                    frame.fill(&seg_rect, Fill::from(Gradient::Linear(haze)));
+                }
+                continue;
+            }
 
             if seg_fill > 0.12 {
                 let prog = i as f32 / (SEGMENTS - 1) as f32;
@@ -2300,6 +2754,8 @@ impl<Message> canvas::Program<Message> for BarMeterCanvas {
         // Subtle smooth baseline rail + glowing active baseline underneath
         let track_base_col = if p.is_light {
             rgba(p.line, 0.38)
+        } else if glass {
+            glass_fill(0.10)
         } else {
             Color::from_rgba(1.0, 1.0, 1.0, 0.08)
         };
@@ -2402,6 +2858,7 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
     ) -> Vec<Geometry> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
+        let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let curve_col = if firefly && self.accent_override.is_none() {
             rgb(p.ok)
@@ -2474,7 +2931,14 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
         };
         for &duty_ref in &[35.0_f32, 70.0] {
             let gy = to_pt(T_MIN, duty_ref).y;
-            draw_dotted_guide(frame, pad_l, pad_l + plot_w, gy, grid_col);
+            if glass {
+                frame.stroke(
+                    &Path::line(Point::new(pad_l, gy), Point::new(pad_l + plot_w, gy)),
+                    Stroke::default().with_color(glass_fill(0.05)).with_width(1.0),
+                );
+            } else {
+                draw_dotted_guide(frame, pad_l, pad_l + plot_w, gy, grid_col);
+            }
         }
         for &temp_ref in &[45.0_f32, 65.0, 85.0] {
             let gx = to_pt(temp_ref, 0.0).x;
@@ -2564,6 +3028,18 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
 
             // Glowing curve stroke
             let curve = build_smooth_curve_path(&screen_pts, None);
+            if glass && glow <= 0.05 {
+                frame.stroke(
+                    &curve,
+                    Stroke {
+                        style: canvas::Style::Solid(Color { a: 0.15, ..curve_col }),
+                        width: 6.0,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                );
+            }
             if glow > 0.05 {
                 frame.stroke(
                     &curve,
@@ -2615,13 +3091,21 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             if plot_w >= 110.0 {
                 for &(t_c, d_p) in &sorted {
                     let cp = to_pt(t_c, d_p);
-                    frame.fill(&Path::circle(cp, 2.5), rgb(p.well));
-                    frame.stroke(
-                        &Path::circle(cp, 2.3),
-                        Stroke::default()
-                            .with_color(Color { a: 0.72, ..curve_hi })
-                            .with_width(1.1),
-                    );
+                    if glass {
+                        frame.fill(&Path::circle(cp, 2.6), curve_hi);
+                        frame.stroke(
+                            &Path::circle(cp, 2.6),
+                            Stroke::default().with_color(glass_fill(0.85)).with_width(1.0),
+                        );
+                    } else {
+                        frame.fill(&Path::circle(cp, 2.5), rgb(p.well));
+                        frame.stroke(
+                            &Path::circle(cp, 2.3),
+                            Stroke::default()
+                                .with_color(Color { a: 0.72, ..curve_hi })
+                                .with_width(1.1),
+                        );
+                    }
                 }
             }
         }
@@ -2710,18 +3194,22 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                 } else {
                     (op_pt.y + 7.0).min(plot_bottom - ph - 2.0)
                 };
-                let pill = Path::rounded_rectangle(
-                    Point::new(px, py),
-                    Size::new(pw, ph),
-                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 4.5 }),
-                );
-                frame.fill(&pill, rgba(p.ground, 0.90));
-                frame.stroke(
-                    &pill,
-                    Stroke::default()
-                        .with_color(Color { a: 0.55, ..op_col })
-                        .with_width(0.9),
-                );
+                if glass {
+                    glass_pill(frame, Point::new(px, py), Size::new(pw, ph), ph * 0.5, glass_fill(0.16));
+                } else {
+                    let pill = Path::rounded_rectangle(
+                        Point::new(px, py),
+                        Size::new(pw, ph),
+                        iced::border::Radius::from(if p.square_corners { 0.0 } else { 4.5 }),
+                    );
+                    frame.fill(&pill, rgba(p.ground, 0.90));
+                    frame.stroke(
+                        &pill,
+                        Stroke::default()
+                            .with_color(Color { a: 0.55, ..op_col })
+                            .with_width(0.9),
+                    );
+                }
                 frame.fill_text(canvas::Text {
                     content: lbl,
                     position: Point::new(px + pw * 0.5, py + ph * 0.5),
@@ -2740,16 +3228,25 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
             if glow > 0.05 && self.spinning {
                 fill_radial_glow(frame, fan_c, fan_r * 1.45, curve_col, 0.24 * glow, 3);
             }
-            frame.fill(&Path::circle(fan_c, fan_r), rgba(p.ground, 0.90));
-            frame.stroke(
-                &Path::circle(fan_c, fan_r),
-                Stroke::default()
-                    .with_color(Color {
-                        a: 0.55,
-                        ..curve_col
-                    })
-                    .with_width(1.05),
-            );
+            if glass {
+                frame.fill(&Path::circle(fan_c, fan_r), glass_shade(0.35));
+                frame.fill(&Path::circle(fan_c, fan_r), glass_fill(0.05));
+                frame.stroke(
+                    &Path::circle(fan_c, fan_r),
+                    Stroke::default().with_color(glass_fill(0.18)).with_width(1.0),
+                );
+            } else {
+                frame.fill(&Path::circle(fan_c, fan_r), rgba(p.ground, 0.90));
+                frame.stroke(
+                    &Path::circle(fan_c, fan_r),
+                    Stroke::default()
+                        .with_color(Color {
+                            a: 0.55,
+                            ..curve_col
+                        })
+                        .with_width(1.05),
+                );
+            }
 
             let hub_r = fan_r * 0.28;
             let tip_r = fan_r * 0.84;
@@ -2795,10 +3292,15 @@ impl<Message> canvas::Program<Message> for MiniFanCurveCanvas {
                     Stroke::default().with_color(blade_edge).with_width(0.8),
                 );
             }
-            frame.fill(&Path::circle(fan_c, hub_r), rgb(p.well));
+            frame.fill(
+                &Path::circle(fan_c, hub_r),
+                if glass { curve_hi } else { rgb(p.well) },
+            );
             frame.stroke(
                 &Path::circle(fan_c, hub_r),
-                Stroke::default().with_color(curve_hi).with_width(0.9),
+                Stroke::default()
+                    .with_color(if glass { glass_fill(0.8) } else { curve_hi })
+                    .with_width(0.9),
             );
         };
 
@@ -3685,6 +4187,238 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
     }
 }
 
+/// Frosted glass panel used by the Aurora design preview: white haze lit from the top, a
+/// hairline light edge that is brightest along the top, no shadow.
+fn glass_preview_panel(frame: &mut Frame, origin: Point, size: Size, radius: f32, strength: f32) {
+    let panel = Path::rounded_rectangle(origin, size, iced::border::Radius::from(radius));
+    let haze = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
+        .add_stop(0.0, glass_fill(0.15 * strength))
+        .add_stop(1.0, glass_fill(0.07 * strength));
+    frame.fill(&panel, Fill::from(Gradient::Linear(haze)));
+    let edge = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
+        .add_stop(0.0, glass_fill(0.34))
+        .add_stop(0.4, glass_fill(0.12))
+        .add_stop(1.0, glass_fill(0.08));
+    frame.stroke(
+        &panel,
+        Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(edge)),
+            width: 1.0,
+            ..Stroke::default()
+        },
+    );
+}
+
+/// Aurora preview: frosted panels floating over soft colour fields (the live accent, glacier
+/// mint and rose) on near-black, matching the real Aurora backdrop.
+#[allow(clippy::too_many_arguments)]
+fn draw_aurora_preview(
+    frame: &mut Frame,
+    w: f32,
+    h: f32,
+    r_win: f32,
+    p: DesignPalette,
+    accent: Color,
+    accent_hi: Color,
+    selected: bool,
+) {
+    let mint = Color::from_rgb8(139, 232, 208);
+    let rose = Color::from_rgb8(255, 156, 200);
+    let lilac = Color::from_rgb8(176, 156, 255);
+    let outer = Path::rounded_rectangle(
+        Point::ORIGIN,
+        Size::new(w, h),
+        iced::border::Radius::from(r_win),
+    );
+
+    // 1. Ground + colour fields (linear washes stay inside the rounded window; the radial
+    //    blooms are sized to sit fully inside it).
+    frame.fill(&outer, rgb(p.ground));
+    let field_a = gradient::Linear::new(Point::new(0.0, h), Point::new(w * 0.62, 0.0))
+        .add_stop(0.0, Color { a: 0.72, ..accent })
+        .add_stop(0.45, Color { a: 0.24, ..accent })
+        .add_stop(1.0, Color { a: 0.0, ..accent });
+    frame.fill(&outer, Fill::from(Gradient::Linear(field_a)));
+    let field_b = gradient::Linear::new(Point::new(w, 0.0), Point::new(w * 0.50, h))
+        .add_stop(0.0, Color { a: 0.50, ..mint })
+        .add_stop(0.50, Color { a: 0.10, ..mint })
+        .add_stop(1.0, Color { a: 0.0, ..mint });
+    frame.fill(&outer, Fill::from(Gradient::Linear(field_b)));
+    let field_c = gradient::Linear::new(Point::new(w * 0.92, h), Point::new(w * 0.55, h * 0.15))
+        .add_stop(0.0, Color { a: 0.52, ..rose })
+        .add_stop(0.55, Color { a: 0.06, ..rose })
+        .add_stop(1.0, Color { a: 0.0, ..rose });
+    frame.fill(&outer, Fill::from(Gradient::Linear(field_c)));
+    let bloom_r = (h * 0.40).min(w * 0.2);
+    fill_radial_glow(
+        frame,
+        Point::new(w * 0.26, h * 0.56),
+        bloom_r,
+        mix_color(accent, lilac, 0.25),
+        0.36,
+        16,
+    );
+    fill_radial_glow(
+        frame,
+        Point::new(w * 0.80, h * 0.44),
+        bloom_r * 0.85,
+        mint,
+        0.20,
+        14,
+    );
+
+    // 2. Frosted app bar.
+    let bar_h = 18.0;
+    let bar = Path::rounded_rectangle(
+        Point::ORIGIN,
+        Size::new(w, bar_h),
+        iced::border::Radius {
+            top_left: r_win,
+            top_right: r_win,
+            bottom_right: 0.0,
+            bottom_left: 0.0,
+        },
+    );
+    frame.fill(&bar, glass_fill(0.07));
+    frame.stroke(
+        &Path::line(Point::new(0.0, bar_h), Point::new(w, bar_h)),
+        Stroke::default().with_color(glass_fill(0.12)).with_width(1.0),
+    );
+    frame.fill(&Path::circle(Point::new(10.0, bar_h * 0.5), 3.2), accent_hi);
+    let tab = Path::rounded_rectangle(
+        Point::new(17.0, 4.0),
+        Size::new(28.0, 10.0),
+        iced::border::Radius::from(5.0),
+    );
+    frame.fill(&tab, glass_fill(0.16));
+    frame.stroke(&tab, Stroke::default().with_color(glass_fill(0.26)).with_width(0.8));
+    frame.fill_rectangle(Point::new(22.0, 7.75), Size::new(18.0, 2.5), rgba(p.ink, 0.9));
+    frame.fill_rectangle(Point::new(50.0, 7.75), Size::new(16.0, 2.5), rgba(p.ink_3, 0.6));
+    let chip = Path::rounded_rectangle(
+        Point::new(w - 30.0, 4.0),
+        Size::new(24.0, 10.0),
+        iced::border::Radius::from(5.0),
+    );
+    frame.fill(&chip, glass_fill(0.10));
+    frame.stroke(&chip, Stroke::default().with_color(glass_fill(0.18)).with_width(0.8));
+    frame.fill(&Path::circle(Point::new(w - 23.0, 9.0), 2.0), rgb(p.ok));
+
+    // 3. Body: frosted telemetry panel (left) + frosted controls panel (right).
+    let pad = 8.0;
+    let body_y = bar_h + 7.0;
+    let body_h = (h - body_y - 7.0).max(24.0);
+    let left_w = ((w - pad * 3.0) * 0.54).max(30.0);
+    let right_x = pad * 2.0 + left_w;
+    let right_w = (w - right_x - pad).max(24.0);
+    let r_card = 8.0;
+    glass_preview_panel(frame, Point::new(pad, body_y), Size::new(left_w, body_h), r_card, 1.0);
+    glass_preview_panel(
+        frame,
+        Point::new(right_x - 4.0, body_y),
+        Size::new(right_w + 4.0, body_h),
+        r_card,
+        0.75,
+    );
+
+    frame.fill_text(canvas::Text {
+        content: "46°".to_string(),
+        position: Point::new(pad + 8.0, body_y + 5.0),
+        color: rgb(p.ink),
+        size: iced::Pixels(16.0),
+        font: glass_numeral_font(),
+        ..canvas::Text::default()
+    });
+
+    // Accent sparkline with a wash fading to clear.
+    let sp_y0 = body_y + body_h - 6.0;
+    let sp_pts = [
+        Point::new(pad + 8.0, sp_y0 - 4.0),
+        Point::new(pad + left_w * 0.30, sp_y0 - 11.0),
+        Point::new(pad + left_w * 0.52, sp_y0 - 6.0),
+        Point::new(pad + left_w * 0.74, sp_y0 - 15.0),
+        Point::new(pad + left_w - 10.0, sp_y0 - 10.0),
+    ];
+    let area = build_smooth_curve_path(&sp_pts, Some(sp_y0 + 1.0));
+    let wash = gradient::Linear::new(Point::new(0.0, sp_y0 - 16.0), Point::new(0.0, sp_y0 + 1.0))
+        .add_stop(0.0, Color { a: 0.34, ..accent_hi })
+        .add_stop(1.0, Color { a: 0.0, ..accent_hi });
+    frame.fill(&area, Fill::from(Gradient::Linear(wash)));
+    let sp_path = build_smooth_curve_path(&sp_pts, None);
+    frame.stroke(
+        &sp_path,
+        Stroke::default()
+            .with_color(Color { a: 0.22, ..accent_hi })
+            .with_width(4.0)
+            .with_line_cap(LineCap::Round),
+    );
+    frame.stroke(
+        &sp_path,
+        Stroke::default()
+            .with_color(accent_hi)
+            .with_width(1.5)
+            .with_line_cap(LineCap::Round),
+    );
+    frame.fill(&Path::circle(sp_pts[sp_pts.len() - 1], 2.1), Color::WHITE);
+
+    // Primary capsule button, glass toggle, translucent meter.
+    let btn_rect = Path::rounded_rectangle(
+        Point::new(right_x + 2.0, body_y + 5.0),
+        Size::new(right_w - 8.0, 14.0),
+        iced::border::Radius::from(7.0),
+    );
+    let btn_g = gradient::Linear::new(
+        Point::new(right_x, body_y + 5.0),
+        Point::new(right_x, body_y + 19.0),
+    )
+    .add_stop(0.0, mix_color(accent, Color::WHITE, 0.22))
+    .add_stop(1.0, accent);
+    frame.fill(&btn_rect, Fill::from(Gradient::Linear(btn_g)));
+    frame.fill_rectangle(
+        Point::new(right_x + 2.0 + (right_w - 8.0) * 0.26, body_y + 10.75),
+        Size::new((right_w - 8.0) * 0.48, 2.5),
+        Color::from_rgb8(22, 15, 46),
+    );
+
+    let tog_y = body_y + 26.0;
+    let tog = Path::rounded_rectangle(
+        Point::new(right_x + 2.0, tog_y),
+        Size::new(22.0, 11.0),
+        iced::border::Radius::from(5.5),
+    );
+    frame.fill(&tog, Color { a: 0.55, ..accent });
+    frame.stroke(&tog, Stroke::default().with_color(glass_fill(0.22)).with_width(0.8));
+    frame.fill(&Path::circle(Point::new(right_x + 18.5, tog_y + 5.5), 3.8), Color::WHITE);
+    frame.fill(&Path::circle(Point::new(right_x + 33.0, tog_y + 5.5), 2.5), rgb(p.ok));
+    frame.fill(&Path::circle(Point::new(right_x + 42.0, tog_y + 5.5), 2.5), rgb(p.hot));
+
+    let met_y = body_y + body_h - 13.0;
+    let met_w = right_w - 8.0;
+    let met = Path::rounded_rectangle(
+        Point::new(right_x + 2.0, met_y),
+        Size::new(met_w, 6.0),
+        iced::border::Radius::from(3.0),
+    );
+    frame.fill(&met, glass_fill(0.12));
+    let fill_w = met_w * 0.72;
+    let met_fill = Path::rounded_rectangle(
+        Point::new(right_x + 2.0, met_y),
+        Size::new(fill_w, 6.0),
+        iced::border::Radius::from(3.0),
+    );
+    let met_g = gradient::Linear::new(
+        Point::new(right_x + 2.0, met_y),
+        Point::new(right_x + 2.0 + fill_w, met_y),
+    )
+    .add_stop(0.0, Color { a: 0.65, ..accent })
+    .add_stop(1.0, accent_hi);
+    frame.fill(&met_fill, Fill::from(Gradient::Linear(met_g)));
+
+    // Window edge: light catching the glass.
+    if !selected {
+        frame.stroke(&outer, Stroke::default().with_color(glass_fill(0.16)).with_width(1.0));
+    }
+}
+
 /// Authentic miniature Airglow UI preview for all 13 `DesignId`s on Settings, cached via
 /// `canvas::Cache` so unselected cards perform zero per-frame tessellation and honoring
 /// `accent_override`!
@@ -3729,6 +4463,12 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
         }
 
         let static_geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            if self.design == DesignId::Aurora {
+                draw_aurora_preview(frame, w, h, r_win, p, accent, accent_hi, self.selected);
+                return;
+            }
+            // Nightlight: tone-stepped, border-free surfaces lit by the accent.
+            let nightlight = self.design == DesignId::Nightlight;
             let r_card = if p.square_corners {
                 0.0
             } else {
@@ -3741,6 +4481,8 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                 DesignId::Spore | DesignId::Kiln | DesignId::Lumen | DesignId::Firefly
             ) {
                 999.0
+            } else if nightlight {
+                6.0
             } else {
                 p.radius_ctl.min(4.0)
             };
@@ -3762,23 +4504,38 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                     .add_stop(0.5, Color::from_rgb8(38, 31, 48))
                     .add_stop(1.0, Color::from_rgb8(33, 28, 41));
                 frame.fill(&bar_rect, Fill::from(Gradient::Linear(appbar_g)));
+            } else if nightlight {
+                // Same tone as the ground; the bar is set apart by a soft accent glow only.
+                let bar = Path::rounded_rectangle(
+                    Point::ORIGIN,
+                    Size::new(w, bar_h),
+                    iced::border::Radius {
+                        top_left: r_win,
+                        top_right: r_win,
+                        bottom_right: 0.0,
+                        bottom_left: 0.0,
+                    },
+                );
+                frame.fill(&bar, mix_color(rgb(p.ground), rgb(p.panel), 0.45));
             } else {
                 frame.fill(&bar_rect, rgb(p.panel));
             }
-            frame.stroke(
-                &Path::line(Point::new(0.0, bar_h), Point::new(w, bar_h)),
-                Stroke::default()
-                    .with_color(if self.design == DesignId::Contrast {
-                        rgb(p.line)
-                    } else {
-                        rgba(p.line, 0.65)
-                    })
-                    .with_width(if self.design == DesignId::Contrast {
-                        1.5
-                    } else {
-                        1.0
-                    }),
-            );
+            if !nightlight {
+                frame.stroke(
+                    &Path::line(Point::new(0.0, bar_h), Point::new(w, bar_h)),
+                    Stroke::default()
+                        .with_color(if self.design == DesignId::Contrast {
+                            rgb(p.line)
+                        } else {
+                            rgba(p.line, 0.65)
+                        })
+                        .with_width(if self.design == DesignId::Contrast {
+                            1.5
+                        } else {
+                            1.0
+                        }),
+                );
+            }
 
             // Mini brand dot + active tab marker + right temp pill
             let dot_col = if self.accent_override.is_some() {
@@ -3803,6 +4560,19 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                     Stroke::default()
                         .with_color(Color { a: 0.50, ..accent })
                         .with_width(0.8),
+                );
+            } else if nightlight {
+                // Selection is an accent wash, not a line.
+                let pill = Path::rounded_rectangle(
+                    Point::new(17.0, 4.0),
+                    Size::new(28.0, 10.0),
+                    iced::border::Radius::from(5.0),
+                );
+                frame.fill(&pill, Color { a: 0.20, ..accent });
+                frame.fill_rectangle(
+                    Point::new(22.0, 7.75),
+                    Size::new(18.0, 2.5),
+                    Color { a: 0.95, ..accent_hi },
                 );
             } else {
                 frame.fill_rectangle(
@@ -3873,6 +4643,17 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                 .add_stop(0.0, Color::from_rgb8(56, 46, 72))
                 .add_stop(1.0, Color::from_rgb8(40, 33, 53));
                 frame.fill(&left_card, Fill::from(Gradient::Linear(g)));
+            } else if nightlight {
+                // One tone up from the ground, no edge; the live accent warms its corner.
+                frame.fill(&left_card, mix_color(rgb(p.panel), rgb(p.raised), 0.35));
+                fill_radial_glow(
+                    frame,
+                    Point::new(pad + left_w * 0.80, body_y + body_h * 0.30),
+                    (body_h * 0.62).min(left_w * 0.32),
+                    accent,
+                    0.13,
+                    14,
+                );
             } else {
                 frame.fill(&left_card, rgb(p.panel));
             }
@@ -3947,7 +4728,7 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
 
             // Border rules per design
             match self.design {
-                DesignId::Midnight => {}
+                DesignId::Midnight | DesignId::Nightlight => {}
                 DesignId::Rim => {
                     frame.stroke(
                         &Path::line(
@@ -4025,6 +4806,7 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
 
             let spark_col = match self.design {
                 DesignId::Firefly => Color::from_rgb8(165, 222, 206),
+                DesignId::Nightlight => Color::from_rgb8(143, 227, 200),
                 DesignId::Neon => Color::from_rgb8(47, 230, 255),
                 DesignId::Rim => Color::from_rgb8(109, 176, 244),
                 DesignId::Ascii | DesignId::Midnight => accent,
@@ -4102,6 +4884,8 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
                     Color::from_rgb8(255, 250, 240)
                 } else if self.design == DesignId::Firefly {
                     Color::from_rgb8(55, 36, 31)
+                } else if nightlight {
+                    Color::from_rgb8(38, 20, 10)
                 } else {
                     Color::from_rgb8(18, 16, 14)
                 };
