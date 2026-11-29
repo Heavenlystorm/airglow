@@ -4136,6 +4136,26 @@ pub fn profile_card_frame(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> c
         } else {
             p.radius_panel.max(11.0)
         };
+        if t.glass {
+            return container::Style {
+                background: Some(Background::Color(if active {
+                    accent_wash(p.brass, 0.14)
+                } else {
+                    glass_fill(0.06)
+                })),
+                border: if active {
+                    Border {
+                        color: rgb(p.brass_hi),
+                        width: 1.5,
+                        radius: Radius::from(radius.min(14.0)),
+                    }
+                } else {
+                    glass_edge(0.10, radius.min(14.0))
+                },
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let mut style = build_diagonal_card_style(
             t,
             if active { Some(p.brass) } else { None },
@@ -4190,6 +4210,33 @@ pub fn bento_profile_card_btn(
         let is_hovered = matches!(status, button::Status::Hovered);
         let is_pressed = matches!(status, button::Status::Pressed);
         let radius = if p.square_corners { 0.0 } else { 12.0 };
+
+        if t.glass {
+            let bg = if is_pressed {
+                glass_shade(0.18)
+            } else if active {
+                accent_wash(p.brass, if is_hovered { 0.20 } else { 0.15 })
+            } else if is_hovered {
+                glass_fill(0.11)
+            } else {
+                glass_fill(0.06)
+            };
+            return button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: rgb(p.ink),
+                border: if active {
+                    Border {
+                        color: rgb(p.brass_hi),
+                        width: 1.5,
+                        radius: Radius::from(radius),
+                    }
+                } else {
+                    glass_edge(if is_hovered { 0.18 } else { 0.10 }, radius)
+                },
+                shadow: Shadow::default(),
+                snap: true,
+            };
+        }
 
         let card = build_diagonal_card_style(
             t,
@@ -4253,6 +4300,14 @@ pub fn bento_profile_card_btn(
 pub fn activity_strip_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let p = t.p;
+        if t.glass {
+            return container::Style {
+                background: Some(Background::Color(glass_shade(0.22))),
+                border: glass_edge(0.06, 12.0),
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let (bg, mid) = if p.is_light {
             let c = rgb(p.well);
             (Background::Color(c), c)
