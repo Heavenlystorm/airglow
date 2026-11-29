@@ -14,9 +14,10 @@ use airglow_core::geometry::ZoneLayout;
 use airglow_core::sensors;
 use airglow_core::updates::{GITHUB_RELEASES_WEB, UpdateStatus, current_version};
 use iced::widget::{
-    Space, button, checkbox, column, container, image, row, slider, stack, text, text_input,
+    Column, Space, button, checkbox, column, container, image, row, slider, stack, text,
+    text_input,
 };
-use iced::{Alignment, ContentFit, Element, Length};
+use iced::{Alignment, Background, ContentFit, Element, Length, Theme};
 
 use crate::canvas_ambient::{FireflyParticlesCanvas, UiIcon, icon_canvas};
 use crate::canvas_curves::{CurveMessage, FanCurveCanvas};
@@ -31,6 +32,317 @@ use crate::views::{
 use crate::{
     AirglowApp, AutoActionDraft, AutoTriggerDraft, Message, PulseSpan, SettingsSection, StarterIdea,
 };
+
+// ===========================================================================
+// AURORA GLASS HELPERS
+//
+// Every helper keeps the existing look on the other designs; only `t.glass` (Aurora) changes.
+// On glass, cards stay neutral so the backdrop carries the colour, lists are open rows split by
+// hairlines instead of stacked wells, and small status chips become quiet text.
+// ===========================================================================
+
+/// Card tint: neutral frosted glass on Aurora, the design's own tint elsewhere.
+fn card_tint(t: DesignTokens, hex: u32) -> Option<u32> {
+    if t.glass { None } else { Some(hex) }
+}
+
+/// Card header icon colour: soft ink on glass, the design's accent elsewhere.
+fn head_icon(t: DesignTokens, hex: u32) -> u32 {
+    if t.glass { t.p.ink_2 } else { hex }
+}
+
+/// Padding on the 8/12/16/20 rhythm for glass; the original value elsewhere.
+fn gpad(t: DesignTokens, base: u16, glass: u16) -> u16 {
+    t.pad(if t.glass { glass } else { base })
+}
+
+/// Row names: Geist Medium on glass (titles keep SemiBold), SemiBold elsewhere.
+fn row_name_font(t: DesignTokens) -> iced::Font {
+    if t.glass {
+        iced::Font {
+            weight: iced::font::Weight::Medium,
+            ..theme::ui_font(t.design)
+        }
+    } else {
+        theme::ui_semibold(t.design)
+    }
+}
+
+/// Card title size: a touch larger on glass so titles lead the card.
+fn title_px(t: DesignTokens) -> f32 {
+    if t.glass { 14.5 } else { 13.5 }
+}
+
+/// Text input size: Geist at body size on glass, the iced default elsewhere.
+fn input_px(t: DesignTokens) -> f32 {
+    if t.glass { 13.0 } else { 16.0 }
+}
+
+/// Spacing between list rows: hairlines do the separating on glass.
+fn list_gap(t: DesignTokens, base: u32) -> u32 {
+    if t.glass { 0 } else { base }
+}
+
+/// Open list row on glass, the recessed well elsewhere.
+fn list_row_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    let well = theme::well_style(t);
+    move |th| {
+        if t.glass {
+            container::Style {
+                text_color: Some(theme::rgb(t.p.ink)),
+                ..Default::default()
+            }
+        } else {
+            well(th)
+        }
+    }
+}
+
+/// Soft accent wash behind a highlighted glass row (the rule that is in control).
+fn glass_wash_style(hex: u32, alpha: f32) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(theme::rgba(hex, alpha))),
+        border: iced::Border {
+            radius: 12.0.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Quiet buttons for repeated row actions: ghost on glass, the usual secondary elsewhere.
+fn quiet_btn(
+    t: DesignTokens,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let ghost = theme::btn_ghost(t, active);
+    let secondary = theme::btn_secondary(t, active);
+    move |th, st| {
+        if t.glass {
+            ghost(th, st)
+        } else {
+            secondary(th, st)
+        }
+    }
+}
+
+/// Hairline between rows in a glass list.
+fn hairline<'a>() -> Element<'a, Message> {
+    container(Space::new().width(Length::Fill).height(1))
+        .width(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::glass_fill(0.075))),
+            ..Default::default()
+        })
+        .into()
+}
+
+/// Pushes a list row, with a hairline above it on glass (except for the first row).
+fn list_push<'a>(
+    t: DesignTokens,
+    col: Column<'a, Message>,
+    idx: usize,
+    item: impl Into<Element<'a, Message>>,
+) -> Column<'a, Message> {
+    let col = if t.glass && idx > 0 {
+        col.push(hairline())
+    } else {
+        col
+    };
+    col.push(item)
+}
+
+/// Slim rounded progress bar for glass lists (in place of the LED segment meter).
+fn glass_bar<'a>(frac: f32, hex: u32, width: Length) -> Element<'a, Message> {
+    let f = frac.clamp(0.0, 1.0);
+    let on = ((f * 1000.0).round() as u16).max(1);
+    let off = 1000u16.saturating_sub(on);
+    let fill = container(Space::new().width(Length::Fill).height(4))
+        .width(Length::FillPortion(on))
+        .style(move |_| container::Style {
+            background: Some(Background::Gradient(iced::Gradient::Linear(
+                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                    .add_stop(0.0, theme::rgba(hex, 0.45))
+                    .add_stop(1.0, theme::rgb(hex)),
+            ))),
+            border: iced::Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    let mut bar = row![fill];
+    if off > 0 {
+        bar = bar.push(Space::new().width(Length::FillPortion(off)));
+    }
+    container(bar)
+        .width(width)
+        .style(|_| container::Style {
+            background: Some(Background::Color(theme::glass_fill(0.09))),
+            border: iced::Border {
+                radius: 999.0.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .into()
+}
+
+/// A small status label: quiet text on glass, the design's chip elsewhere.
+fn tag<'a>(
+    t: DesignTokens,
+    label: impl Into<String>,
+    size: f32,
+    font: iced::Font,
+    color: u32,
+    pad: [u16; 2],
+    accent: Option<u32>,
+) -> Element<'a, Message> {
+    let label: String = label.into();
+    if t.glass {
+        text(label)
+            .size(12)
+            .font(theme::ui_font(t.design))
+            .color(theme::rgb(t.p.ink_3))
+            .into()
+    } else {
+        container(text(label).size(size).font(font).color(theme::rgb(color)))
+            .padding(pad)
+            .style(theme::chip_style(t, accent))
+            .into()
+    }
+}
+
+/// Icon in a tinted chip elsewhere; a bare icon on glass.
+fn icon_badge<'a>(
+    t: DesignTokens,
+    icon: UiIcon,
+    hex: u32,
+    size: f32,
+    pad: u16,
+) -> Element<'a, Message> {
+    if t.glass {
+        icon_canvas(icon, theme::rgb(hex), size + 1.0)
+    } else {
+        container(icon_canvas(icon, theme::rgb(hex), size))
+            .padding(pad)
+            .style(theme::chip_style(t, Some(hex)))
+            .into()
+    }
+}
+
+/// A settings row with a switch. Glass reads like a modern settings list (label left, switch
+/// right, hairlines between rows); other designs keep the switch-first well.
+fn switch_row<'a>(
+    t: DesignTokens,
+    font: iced::Font,
+    on: bool,
+    msg: Message,
+    title: impl Into<String>,
+    desc: impl Into<String>,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let copy = column![
+        text(title.into())
+            .size(if t.glass { 13.0 } else { 12.5 })
+            .font(if t.glass {
+                theme::ui_font(t.design)
+            } else {
+                theme::ui_semibold(t.design)
+            })
+            .color(theme::rgb(p.ink)),
+        text(desc.into())
+            .size(if t.glass { 11.5 } else { 11.0 })
+            .font(font)
+            .color(theme::rgb(p.ink_3)),
+    ]
+    .spacing(if t.glass { 2 } else { 1 })
+    .width(Length::Fill);
+    if t.glass {
+        container(
+            row![copy, pill_toggle(t, on, msg)]
+                .spacing(16)
+                .align_y(Alignment::Center),
+        )
+        .padding([12, 2])
+        .width(Length::Fill)
+        .style(list_row_style(t))
+        .into()
+    } else {
+        container(
+            row![pill_toggle(t, on, msg), copy]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        )
+        .padding([9, 11])
+        .width(Length::Fill)
+        .style(theme::well_style(t))
+        .into()
+    }
+}
+
+/// Settings page heading: title plus a one-line description, aligned like the Appearance banner.
+fn settings_heading<'a>(t: DesignTokens, title: &'a str, desc: &'a str) -> Element<'a, Message> {
+    container(
+        column![
+            text(title)
+                .size(if t.glass { 26 } else { 24 })
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(t.p.ink)),
+            text(desc)
+                .size(if t.glass { 13.0 } else { 12.5 })
+                .font(theme::ui_font(t.design))
+                .color(theme::rgb(if t.glass { t.p.ink_3 } else { t.p.ink_2 })),
+        ]
+        .spacing(4),
+    )
+    .padding([2, 4])
+    .width(Length::Fill)
+    .into()
+}
+
+/// A labelled settings row with a control on the right (glass settings list).
+fn setting_line<'a>(
+    t: DesignTokens,
+    font: iced::Font,
+    title: impl Into<String>,
+    hint: Option<String>,
+    control: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let mut copy = column![
+        text(title.into())
+            .size(13)
+            .font(font)
+            .color(theme::rgb(t.p.ink)),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    if let Some(h) = hint {
+        copy = copy.push(text(h).size(11.5).font(font).color(theme::rgb(t.p.ink_3)));
+    }
+    container(
+        row![copy, control.into()]
+            .spacing(16)
+            .align_y(Alignment::Center),
+    )
+    .padding([12, 2])
+    .width(Length::Fill)
+    .style(list_row_style(t))
+    .into()
+}
+
+/// Card header: icon and title.
+fn card_header<'a>(t: DesignTokens, icon: UiIcon, hex: u32, title: &'a str) -> iced::widget::Row<'a, Message> {
+    row![
+        icon_canvas(icon, theme::rgb(head_icon(t, hex)), 15.0),
+        text(title)
+            .size(title_px(t))
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink)),
+    ]
+    .spacing(if t.glass { 8 } else { 7 })
+    .align_y(Alignment::Center)
+}
 
 // ===========================================================================
 // 1. FANS — FULL-VIEWPORT COOLING COCKPIT
@@ -98,11 +410,15 @@ pub fn view_fans<'a>(
     let mut src_pills = row![].spacing(3);
     for src in TempSource::ALL {
         let active = app.snapshot.config.settings.temp_source == src;
-        let short = match src {
-            TempSource::Max => "Hotter (CPU/GPU)",
-            TempSource::Cpu => "CPU Package",
-            TempSource::Gpu => "GPU Core",
-            TempSource::Liquid => "Coolant",
+        // Glass uses the short names Settings and the rule composer already use.
+        let short = match (src, t.glass) {
+            (TempSource::Max, false) => "Hotter (CPU/GPU)",
+            (TempSource::Cpu, false) => "CPU Package",
+            (TempSource::Gpu, false) => "GPU Core",
+            (TempSource::Max, true) => "Hotter",
+            (TempSource::Cpu, true) => "CPU",
+            (TempSource::Gpu, true) => "GPU",
+            (TempSource::Liquid, _) => "Coolant",
         };
         src_pills = src_pills.push(
             button(
@@ -124,68 +440,103 @@ pub fn view_fans<'a>(
         .map(|v| unit.format_temp(v))
         .unwrap_or_else(|| "—".to_string());
 
-    let curve_hero_card = container(
+    let following = format!(
+        "Following {}. Drag a point to reshape the curve, double-click to add one, right-click to remove it.",
+        {
+            let l = app.snapshot.config.settings.temp_source.label();
+            let mut c = l.chars();
+            match c.next() {
+                Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
+                None => String::new(),
+            }
+        }
+    );
+
+    let hero_head: Element<'a, Message> = if t.glass {
+        // Title, live reading and presets share one line; the hint gets the full width below
+        // so it stays at one or two lines even in a narrow window.
         column![
             row![
-                icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 20.0),
-                column![
-                    row![
-                        text("Fans")
-                            .size(21)
-                            .font(theme::display_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
-                        container(
-                            text(format!(
-                                "{now_temp_str} → {}% duty",
-                                app.snapshot.fan_duty
-                            ))
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(t.data_primary)),
-                        )
-                        .padding([3, 10])
-                        .style(theme::chip_style(t, Some(t.data_primary))),
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    text(format!(
-                        "Following {}. Drag a point to reshape the curve, double-click to add one, right-click to remove it.",
-                        {
-                            let l = app.snapshot.config.settings.temp_source.label();
-                            let mut c = l.chars();
-                            match c.next() {
-                                Some(f) => f.to_lowercase().collect::<String>() + c.as_str(),
-                                None => String::new(),
-                            }
-                        }
-                    ))
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
+                icon_canvas(UiIcon::Fans, theme::rgb(p.ink_2), 20.0),
+                text("Fans")
+                    .size(22)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
                 container(curve_tabs)
                     .padding(3)
                     .style(theme::segmented_track_style(t)),
             ]
-            .spacing(10)
+            .spacing(12)
             .align_y(Alignment::Center),
+            container(
+                row![
+                    text(format!("{now_temp_str} → {}% duty", app.snapshot.fan_duty))
+                        .size(12.5)
+                        .font(row_name_font(t))
+                        .color(theme::rgb(p.ink))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                    text(following)
+                        .size(12.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3))
+                        .width(Length::Fill),
+                ]
+                .spacing(12),
+            )
+            .padding(iced::Padding {
+                left: 32.0,
+                ..Default::default()
+            }),
+        ]
+        .spacing(2)
+        .into()
+    } else {
+        row![
+            icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 20.0),
+            column![
+                row![
+                    text("Fans")
+                        .size(21)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(p.ink)),
+                    container(
+                        text(format!("{now_temp_str} → {}% duty", app.snapshot.fan_duty))
+                            .size(11)
+                            .font(mono)
+                            .color(theme::rgb(t.data_primary)),
+                    )
+                    .padding([3, 10])
+                    .style(theme::chip_style(t, Some(t.data_primary))),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                text(following)
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            container(curve_tabs)
+                .padding(3)
+                .style(theme::segmented_track_style(t)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let curve_hero_card = container(
+        column![
+            hero_head,
             container(mapped_canvas)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
                 .style(theme::bento_stage_well_style(t)),
-            row![
-                text("Sensor source:")
-                    .size(12)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_2)),
-                container(src_pills)
-                    .padding(3)
-                    .style(theme::segmented_track_style(t)),
-                Space::new().width(Length::Fill),
-                button(
+            {
+                let reset_btn = button(
                     row![
                         icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 13.0),
                         text("Reset curve").size(12).font(font),
@@ -195,20 +546,58 @@ pub fn view_fans<'a>(
                 )
                 .padding([6, 13])
                 .style(theme::btn_secondary(t, false))
-                .on_press(Message::ResetFanCurve(active_name.clone())),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+                .on_press(Message::ResetFanCurve(active_name.clone()));
+                let footer: Element<'a, Message> = if t.glass {
+                    // The source picker wraps under its label in a narrow window, so the
+                    // reset button always stays on screen.
+                    row![
+                        row![
+                            text("Sensor source")
+                                .size(12)
+                                .font(font)
+                                .color(theme::rgb(p.ink_3)),
+                            container(src_pills)
+                                .padding(3)
+                                .style(theme::segmented_track_style(t)),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .wrap()
+                        .vertical_spacing(8),
+                        reset_btn,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+                } else {
+                    row![
+                        text("Sensor source:")
+                            .size(12)
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.ink_2)),
+                        container(src_pills)
+                            .padding(3)
+                            .style(theme::segmented_track_style(t)),
+                        Space::new().width(Length::Fill),
+                        reset_btn,
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .into()
+                };
+                footer
+            },
         ]
-        .spacing(11)
+        .spacing(if t.glass { 14 } else { 11 })
         .height(Length::Fill),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
     .height(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
@@ -221,7 +610,7 @@ pub fn view_fans<'a>(
         )
     } else {
         format!(
-            "Ready to capture thermal & RPM traces · {} saved session(s)",
+            "Ready to capture thermal and RPM traces · {} saved session(s)",
             app.snapshot.cooling_session_count
         )
     };
@@ -231,7 +620,7 @@ pub fn view_fans<'a>(
             status_dot(if rec_on { p.hot } else { t.data_primary }, 8.5),
             column![
                 text("Thermal recorder")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 text(rec_status)
@@ -320,9 +709,9 @@ pub fn view_fans<'a>(
     }
 
     let recorder_card = container(recorder_col)
-        .padding(t.pad(14))
+        .padding(gpad(t, 14, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+        .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
     let left_col = column![curve_hero_card, recorder_card]
         .spacing(t.sp(14))
@@ -351,30 +740,48 @@ pub fn view_fans<'a>(
             show_halo: true,
         })
         .width(Length::Fill)
-        .height(Length::Fixed(34.0));
+        .height(Length::Fixed(if t.glass { 30.0 } else { 34.0 }));
 
         container(
             column![
                 row![
                     text(truncate_str(&label, 15))
-                        .size(11.5)
+                        .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font)
                         .color(theme::rgb(p.ink_2)),
                     Space::new().width(Length::Fill),
-                    text(sub).size(10.5).font(mono).color(theme::rgb(p.ink_3)),
+                    text(sub)
+                        .size(if t.glass { 11.0 } else { 10.5 })
+                        .font(if t.glass { theme::ui_font(t.design) } else { mono })
+                        .color(theme::rgb(p.ink_3))
+                        .wrapping(if t.glass {
+                            iced::widget::text::Wrapping::None
+                        } else {
+                            iced::widget::text::Wrapping::default()
+                        }),
                 ]
+                .spacing(if t.glass { 6 } else { 0 })
                 .align_y(Alignment::Center),
                 text(val)
-                    .size(24)
-                    .font(theme::ui_bold(t.design))
-                    .color(theme::rgb(val_col)),
+                    .size(if t.glass { 30 } else { 24 })
+                    .font(if t.glass {
+                        theme::numeral_light(t.design)
+                    } else {
+                        theme::ui_bold(t.design)
+                    })
+                    .color(theme::rgb(val_col))
+                    .wrapping(if t.glass {
+                        iced::widget::text::Wrapping::None
+                    } else {
+                        iced::widget::text::Wrapping::default()
+                    }),
                 spark,
             ]
-            .spacing(3),
+            .spacing(if t.glass { 4 } else { 3 }),
         )
-        .padding(t.pad(11))
+        .padding(gpad(t, 11, 14))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(accent), false))
+        .style(theme::rich_instrument_card_style(t, card_tint(t, accent), false))
     };
 
     let cpu_str = sensors::format_temp(s.cpu_temp, unit);
@@ -427,9 +834,9 @@ pub fn view_fans<'a>(
     .spacing(t.sp(10));
 
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
-    let mut channels_list = column![].spacing(9);
+    let mut channels_list = column![].spacing(list_gap(t, 9));
     if !app.snapshot.lhm_channels.is_empty() {
-        for ch in app.snapshot.lhm_channels.iter() {
+        for (ch_idx, ch) in app.snapshot.lhm_channels.iter().enumerate() {
             let cid_auto = ch.id.clone();
             let cid_curve = ch.id.clone();
             let cid_steady = ch.id.clone();
@@ -482,6 +889,52 @@ pub fn view_fans<'a>(
             .padding(2)
             .style(theme::segmented_track_style(t));
 
+            let ch_title = if ch.is_pump {
+                format!("{} · Pump", ch.name)
+            } else {
+                ch.name.clone()
+            };
+
+            let mut ch_col = if t.glass {
+                column![
+                    row![
+                        icon_canvas(UiIcon::Fans, theme::rgb(badge_accent), 16.0),
+                        column![
+                            text(ch_title)
+                                .size(13.5)
+                                .font(row_name_font(t))
+                                .color(theme::rgb(p.ink)),
+                            text(truncate_str(&ch.hardware, 30))
+                                .size(11)
+                                .font(font)
+                                .color(theme::rgb(p.ink_3)),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        mode_seg,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                    row![
+                        Space::new().width(Length::Fixed(16.0)),
+                        text(rpm_str)
+                            .size(12)
+                            .font(mono)
+                            .color(theme::rgb(p.ink_2))
+                            .width(Length::Fixed(78.0)),
+                        glass_bar(duty_val / 100.0, badge_accent, Length::Fill),
+                        text(format!("{duty_val:.0}%"))
+                            .size(12)
+                            .font(mono)
+                            .color(theme::rgb(p.ink))
+                            .align_x(Alignment::End)
+                            .width(Length::Fixed(40.0)),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                ]
+                .spacing(10)
+            } else {
             let meter = iced::widget::canvas(BarMeterCanvas {
                 fraction: (duty_val / 100.0).clamp(0.02, 1.0),
                 accent: badge_accent,
@@ -493,7 +946,7 @@ pub fn view_fans<'a>(
             .width(Length::Fill)
             .height(Length::Fixed(18.0));
 
-            let mut ch_col = column![
+            column![
                 row![
                     container(icon_canvas(UiIcon::Fans, theme::rgb(badge_accent), 15.0))
                         .padding(6)
@@ -540,32 +993,41 @@ pub fn view_fans<'a>(
                 .spacing(10)
                 .align_y(Alignment::Center),
             ]
-            .spacing(8);
+            .spacing(8)
+            };
 
             if let Some(duty) = steady_duty {
+                let mut duty_row = row![].spacing(8).align_y(Alignment::Center);
+                if t.glass {
+                    // Line the slider up under the reading row.
+                    duty_row = duty_row.push(Space::new().width(Length::Fixed(20.0)));
+                }
                 ch_col = ch_col.push(
-                    row![
-                        text("Fixed duty")
-                            .size(11)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                        slider(20.0..=100.0, duty as f32, move |v| {
-                            Message::SetFanChannelMode(
-                                cid_slider.clone(),
-                                FanChannelMode::Steady {
-                                    duty: v.round().clamp(20.0, 100.0) as u8,
-                                },
-                            )
-                        })
-                        .style(theme::slider_style(t))
-                        .width(Length::Fill),
-                        text(format!("{duty}%"))
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(p.brass_hi)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    duty_row
+                        .push(
+                            text("Fixed duty")
+                                .size(11)
+                                .font(font)
+                                .color(theme::rgb(p.ink_3)),
+                        )
+                        .push(
+                            slider(20.0..=100.0, duty as f32, move |v| {
+                                Message::SetFanChannelMode(
+                                    cid_slider.clone(),
+                                    FanChannelMode::Steady {
+                                        duty: v.round().clamp(20.0, 100.0) as u8,
+                                    },
+                                )
+                            })
+                            .style(theme::slider_style(t))
+                            .width(Length::Fill),
+                        )
+                        .push(
+                            text(format!("{duty}%"))
+                                .size(11)
+                                .font(mono)
+                                .color(theme::rgb(if t.glass { p.ink } else { p.brass_hi })),
+                        ),
                 );
             }
             if let Some(err) = &ch.error {
@@ -577,11 +1039,14 @@ pub fn view_fans<'a>(
                 );
             }
 
-            channels_list = channels_list.push(
+            channels_list = list_push(
+                t,
+                channels_list,
+                ch_idx,
                 container(ch_col)
-                    .padding(11)
+                    .padding(if t.glass { [12, 2] } else { [11, 11] })
                     .width(Length::Fill)
-                    .style(theme::well_style(t)),
+                    .style(list_row_style(t)),
             );
         }
     } else {
@@ -635,6 +1100,58 @@ pub fn view_fans<'a>(
             )
             .padding([3, 8])
             .style(theme::segmented_track_style(t));
+
+            if t.glass {
+                let fan_accent = if is_pump { t.pink_rose } else { t.data_primary };
+                channels_list = list_push(
+                    t,
+                    channels_list,
+                    idx,
+                    container(
+                        column![
+                            row![
+                                icon_canvas(UiIcon::Fans, theme::rgb(fan_accent), 16.0),
+                                column![
+                                    text(label.clone())
+                                        .size(13.5)
+                                        .font(row_name_font(t))
+                                        .color(theme::rgb(p.ink)),
+                                    text(format!("Following {} curve", cap_first(active_name)))
+                                        .size(11)
+                                        .font(font)
+                                        .color(theme::rgb(p.ink_3)),
+                                ]
+                                .spacing(2)
+                                .width(Length::Fill),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                            row![
+                                Space::new().width(Length::Fixed(16.0)),
+                                text(format!("{rpm} RPM"))
+                                    .size(12)
+                                    .font(mono)
+                                    .color(theme::rgb(p.ink_2))
+                                    .width(Length::Fixed(78.0)),
+                                glass_bar(est_duty / 100.0, fan_accent, Length::Fill),
+                                text(format!("{}%", app.snapshot.fan_duty))
+                                    .size(12)
+                                    .font(mono)
+                                    .color(theme::rgb(p.ink))
+                                    .align_x(Alignment::End)
+                                    .width(Length::Fixed(40.0)),
+                            ]
+                            .spacing(12)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(10),
+                    )
+                    .padding([12, 2])
+                    .width(Length::Fill)
+                    .style(list_row_style(t)),
+                );
+                continue;
+            }
 
             channels_list = channels_list.push(
                 container(
@@ -690,11 +1207,14 @@ pub fn view_fans<'a>(
             );
         }
 
+        if t.glass {
+            channels_list = channels_list.push(hairline());
+        }
         channels_list = channels_list.push(
             container(
                 row![
                     status_dot(p.warm, 7.0),
-                    text("Enable LibreHardwareMonitor Remote Web Server in Settings → Sensors & Devices to unlock per-header Steady/Auto overrides.")
+                    text("Enable LibreHardwareMonitor Remote Web Server in Settings → Sensors and devices to unlock per-header Steady/Auto overrides.")
                         .size(11)
                         .font(font)
                         .color(theme::rgb(p.ink_3))
@@ -703,8 +1223,8 @@ pub fn view_fans<'a>(
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .padding([8, 10])
-            .style(theme::well_style(t)),
+            .padding(if t.glass { [12, 2] } else { [8, 10] })
+            .style(list_row_style(t)),
         );
     }
 
@@ -712,23 +1232,23 @@ pub fn view_fans<'a>(
         container(
             column![
                 row![
-                    icon_canvas(UiIcon::Sliders, theme::rgb(t.data_secondary), 15.0),
+                    icon_canvas(UiIcon::Sliders, theme::rgb(head_icon(t, t.data_secondary)), 15.0),
                     text("Fan and pump channels")
-                        .size(13.5)
+                        .size(title_px(t))
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
-                    status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, 7.0),
+                    status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, if t.glass { 6.0 } else { 7.0 }),
                     text(if s.lhm_connected {
                         format!("{} LHM headers", app.snapshot.lhm_channels.len())
                     } else {
                         format!("{} rig channels", app.snapshot.fan_rpms.len())
                     })
-                    .size(11)
-                    .font(mono)
+                    .size(if t.glass { 12 } else { 11 })
+                    .font(if t.glass { theme::ui_font(t.design) } else { mono })
                     .color(theme::rgb(p.ink_3)),
                 ]
-                .spacing(7)
+                .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
                 theme::styled_scrollable(
                     container(channels_list)
@@ -743,15 +1263,15 @@ pub fn view_fans<'a>(
                 )
                 .height(Length::Fill),
             ]
-            .spacing(10)
+            .spacing(if t.glass { 8 } else { 10 })
             .height(Length::Fill),
         )
-        .padding(t.pad(15))
+        .padding(gpad(t, 15, 16))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::rich_instrument_card_style(
             t,
-            Some(t.data_secondary),
+            card_tint(t, t.data_secondary),
             false,
         )),
         t,
@@ -762,25 +1282,93 @@ pub fn view_fans<'a>(
     .height(Length::Fill);
 
     // Acoustic Hysteresis (0–8°C) & Safety Floor Instrument Card
+    let safety_rows: Element<'a, Message> = if t.glass {
+        // Two quiet facts on one line instead of two recessed wells.
+        row![
+            status_dot(p.ok, 6.0),
+            text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_2)),
+            Space::new().width(Length::Fill),
+            status_dot(p.hot, 6.0),
+            text(format!(
+                "Critical ≥ {} → 100%",
+                unit.format_temp(SAFETY_TEMP)
+            ))
+            .size(12)
+            .font(font)
+            .color(theme::rgb(p.ink_2)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        row![
+            container(
+                row![
+                    status_dot(p.ok, 6.5),
+                    text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
+                        .size(11)
+                        .font(mono)
+                        .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 9])
+            .width(Length::Fill)
+            .style(theme::well_style(t)),
+            container(
+                row![
+                    status_dot(p.hot, 6.5),
+                    text(format!(
+                        "Critical ≥ {} → 100%",
+                        unit.format_temp(SAFETY_TEMP)
+                    ))
+                    .size(11)
+                    .font(mono)
+                    .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([4, 9])
+            .width(Length::Fill)
+            .style(theme::well_style(t)),
+        ]
+        .spacing(8)
+        .into()
+    };
+    let deadband: Element<'a, Message> = if t.glass {
+        text(format!("{hyst:.1} °C deadband"))
+            .size(12)
+            .font(mono)
+            .color(theme::rgb(p.ink_2))
+            .into()
+    } else {
+        container(
+            text(format!("{hyst:.1} °C deadband"))
+                .size(11)
+                .font(mono)
+                .color(theme::rgb(p.brass_hi)),
+        )
+        .padding([2, 9])
+        .style(theme::chip_style(t, Some(p.brass)))
+        .into()
+    };
     let hysteresis_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Fans, theme::rgb(p.brass_hi), 14.5),
+                icon_canvas(UiIcon::Fans, theme::rgb(head_icon(t, p.brass_hi)), 14.5),
                 text("Noise and safety")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
-                container(
-                    text(format!("{hyst:.1} °C deadband"))
-                        .size(11)
-                        .font(mono)
-                        .color(theme::rgb(p.brass_hi)),
-                )
-                .padding([2, 9])
-                .style(theme::chip_style(t, Some(p.brass))),
+                deadband,
             ]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
             row![
                 text("0°C").size(10.5).font(mono).color(theme::rgb(p.ink_3)),
@@ -795,46 +1383,13 @@ pub fn view_fans<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                container(
-                    row![
-                        status_dot(p.ok, 6.5),
-                        text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(p.ink_2)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 9])
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-                container(
-                    row![
-                        status_dot(p.hot, 6.5),
-                        text(format!(
-                            "Critical ≥ {} → 100%",
-                            unit.format_temp(SAFETY_TEMP)
-                        ))
-                        .size(11)
-                        .font(mono)
-                        .color(theme::rgb(p.ink_2)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([4, 9])
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-            ]
-            .spacing(8),
+            safety_rows,
         ]
-        .spacing(9),
+        .spacing(if t.glass { 12 } else { 9 }),
     )
-    .padding(t.pad(14))
+    .padding(gpad(t, 14, 16))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
     let right_col = column![telemetry_strip, channels_card, hysteresis_card]
         .spacing(t.sp(12))
@@ -869,49 +1424,66 @@ pub fn view_automations<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
 
     let active_count = status.active_ids.len();
+    let engine_label = if paused {
+        "Paused".to_string()
+    } else if active_count > 0 {
+        format!("{active_count} active now")
+    } else {
+        format!("{} armed", app.snapshot.config.automations.len())
+    };
+    let engine_col = if paused {
+        p.warm
+    } else if active_count > 0 {
+        p.ok
+    } else {
+        t.data_primary
+    };
+    let engine_state: Element<'a, Message> = if t.glass {
+        row![
+            status_dot(engine_col, 6.0),
+            text(engine_label)
+                .size(13)
+                .font(font)
+                .color(theme::rgb(p.ink_2)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        container(
+            text(engine_label)
+                .size(10.5)
+                .font(mono)
+                .color(theme::rgb(engine_col)),
+        )
+        .padding([3, 9])
+        .style(theme::chip_style(
+            t,
+            Some(if paused { p.warm } else { t.data_primary }),
+        ))
+        .into()
+    };
     let mut auto_hdr = row![
-        icon_canvas(UiIcon::Automations, theme::rgb(p.brass_hi), 22.0),
+        icon_canvas(UiIcon::Automations, theme::rgb(head_icon(t, p.brass_hi)), 22.0),
         column![
             row![
                 text("Automations")
-                    .size(23)
+                    .size(if t.glass { 26 } else { 23 })
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
-                container(
-                    text(if paused {
-                        "Paused".to_string()
-                    } else if active_count > 0 {
-                        format!("{active_count} ACTIVE NOW")
-                    } else {
-                        format!("{} ARMED", app.snapshot.config.automations.len())
-                    })
-                    .size(10.5)
-                    .font(mono)
-                    .color(theme::rgb(if paused {
-                        p.warm
-                    } else if active_count > 0 {
-                        p.ok
-                    } else {
-                        t.data_primary
-                    })),
-                )
-                .padding([3, 9])
-                .style(theme::chip_style(
-                    t,
-                    Some(if paused { p.warm } else { t.data_primary })
-                )),
+                engine_state,
             ]
-            .spacing(10)
+            .spacing(if t.glass { 14 } else { 10 })
             .align_y(Alignment::Center),
-            text("Context-aware lighting & cooling rules — highest priority active rule takes control and cleanly restores when done.")
-                .size(12)
+            text("Context-aware lighting and cooling rules. The highest priority active rule takes control and restores cleanly when done.")
+                .size(if t.glass { 13 } else { 12 })
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
         ]
-        .spacing(2)
+        .spacing(if t.glass { 4 } else { 2 })
         .width(Length::Fill),
     ]
-    .spacing(12)
+    .spacing(if t.glass { 14 } else { 12 })
     .align_y(Alignment::Center);
     if let Some(moth) = &app.moth_art {
         auto_hdr = auto_hdr.push(
@@ -930,7 +1502,7 @@ pub fn view_automations<'a>(
                     13.5,
                 ),
                 text(if paused {
-                    "Resume Engine"
+                    "Resume rules"
                 } else {
                     "Pause rules"
                 })
@@ -959,21 +1531,44 @@ pub fn view_automations<'a>(
                        flow: &'static str,
                        desc: &'static str,
                        idea: StarterIdea| {
+        let flow_el: Element<'a, Message> = if t.glass {
+            text(flow)
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_2))
+                .into()
+        } else {
+            container(
+                text(flow)
+                    .size(10.5)
+                    .font(mono)
+                    .color(theme::rgb(tint)),
+            )
+            .padding([3, 8])
+            .style(theme::well_style(t))
+            .into()
+        };
         container(
             column![
                 row![
-                    container(icon_canvas(icon, theme::rgb(tint), 15.0))
-                        .padding(5)
-                        .style(theme::chip_style(t, Some(tint))),
+                    icon_badge(t, icon, tint, 15.0, 5),
                     text(badge)
-                        .size(10.5)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(tint)),
+                        .size(if t.glass { 12.0 } else { 10.5 })
+                        .font(if t.glass {
+                            font
+                        } else {
+                            theme::ui_semibold(t.design)
+                        })
+                        .color(theme::rgb(if t.glass { p.ink_3 } else { tint })),
                     Space::new().width(Length::Fill),
                     button(
                         row![
-                            icon_canvas(UiIcon::Plus, theme::rgb(p.brass_hi), 11.5),
-                            text("Add recipe")
+                            icon_canvas(
+                                UiIcon::Plus,
+                                theme::rgb(if t.glass { p.ink_2 } else { p.brass_hi }),
+                                11.5
+                            ),
+                            text(if t.glass { "Add" } else { "Add recipe" })
                                 .size(11)
                                 .font(theme::ui_semibold(t.design)),
                         ]
@@ -984,30 +1579,23 @@ pub fn view_automations<'a>(
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::AddStarterAutomation(idea)),
                 ]
-                .spacing(7)
+                .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
                 text(title)
                     .size(15)
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
-                container(
-                    text(flow)
-                        .size(10.5)
-                        .font(mono)
-                        .color(theme::rgb(tint)),
-                )
-                .padding([3, 8])
-                .style(theme::well_style(t)),
+                flow_el,
                 text(desc)
-                    .size(11.5)
+                    .size(if t.glass { 12.0 } else { 11.5 })
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
             ]
-            .spacing(6),
+            .spacing(if t.glass { 8 } else { 6 }),
         )
-        .padding(t.pad(13))
+        .padding(gpad(t, 13, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(tint), false))
+        .style(theme::rich_instrument_card_style(t, card_tint(t, tint), false))
     };
 
     let recipes_row = row![
@@ -1015,7 +1603,7 @@ pub fn view_automations<'a>(
             UiIcon::Lighting,
             "Schedule",
             t.pink_rose,
-            "Sunset Dim",
+            "Sunset dim",
             "23:00–07:00  →  Dim 20%",
             "Softly lowers rig brightness every evening until morning.",
             StarterIdea::SunsetDim,
@@ -1024,34 +1612,34 @@ pub fn view_automations<'a>(
             UiIcon::Sparkle,
             "App launch",
             p.brass_hi,
-            "Gaming Boost",
+            "Gaming boost",
             "Cyberpunk2077.exe  →  Gaming",
-            "Activates vivid Gaming profile automatically on launch.",
+            "Switches to the vivid Gaming profile the moment the game starts.",
             StarterIdea::GamingBoost,
         ),
         recipe_card(
             UiIcon::Fans,
             "Quiet",
             t.data_primary,
-            "Quiet When Idle",
-            "Idle ≥ 15 min  →  Silent Curve",
-            "Drops case fans to whisper-quiet ramp while away.",
+            "Quiet when idle",
+            "Idle ≥ 15 min  →  Silent curve",
+            "Drops the case fans to a whisper-quiet ramp while you are away.",
             StarterIdea::QuietWhenIdle,
         ),
         recipe_card(
             UiIcon::Sliders,
             "Thermal guard",
             p.warm,
-            "Thermal Boost",
+            "Thermal boost",
             "Temp > 75°C  →  Performance",
-            "Ramps cooling headroom under sustained heavy loads.",
+            "Adds cooling headroom under sustained heavy loads.",
             StarterIdea::ThermalBoost,
         ),
     ]
     .spacing(t.sp(12));
 
     // Left Main Split (`FillPortion(6)`): Active Automation Rules
-    let mut rules_list = column![].spacing(9);
+    let mut rules_list = column![].spacing(list_gap(t, 9));
     if app.snapshot.config.automations.is_empty() {
         rules_list = rules_list.push(
             container(
@@ -1060,7 +1648,7 @@ pub fn view_automations<'a>(
                         .size(14)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.ink)),
-                    text("Click any Smart Recipe above or compose a custom rule on the right.")
+                    text("Add a recipe above or compose your own rule on the right.")
                         .size(12)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
@@ -1096,6 +1684,65 @@ pub fn view_automations<'a>(
 
             let trig_text = rule.trigger.describe();
             let act_text = rule.action.describe(&app.snapshot.config.presets);
+
+            if t.glass {
+                // A calm list row: rank, sentence, quiet state, switch, then ghost actions.
+                let icon_btn = |icon: UiIcon, msg: Message| {
+                    button(icon_canvas(icon, theme::rgb(p.ink_3), 12.0))
+                        .padding([7, 8])
+                        .style(theme::btn_ghost(t, false))
+                        .on_press(msg)
+                };
+                let row_el = container(
+                    row![
+                        text(format!("{}", idx + 1))
+                            .size(13)
+                            .font(mono)
+                            .color(theme::rgb(if in_control { p.brass_hi } else { p.ink_3 }))
+                            .width(Length::Fixed(18.0)),
+                        column![
+                            text(trig_text)
+                                .size(13.5)
+                                .font(row_name_font(t))
+                                .color(theme::rgb(p.ink)),
+                            text(format!("→ {act_text}"))
+                                .size(12)
+                                .font(font)
+                                .color(theme::rgb(if in_control { p.brass_hi } else { p.ink_2 })),
+                        ]
+                        .spacing(3)
+                        .width(Length::Fill),
+                        row![
+                            status_dot(pill_col, 6.0),
+                            text(pill_lbl)
+                                .size(12)
+                                .font(font)
+                                .color(theme::rgb(p.ink_3)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        pill_toggle(t, rule.enabled, Message::ToggleAutomation(rule.id.clone())),
+                        row![
+                            icon_btn(UiIcon::ArrowUp, Message::MoveAutomation(rule.id.clone(), true)),
+                            icon_btn(UiIcon::ArrowDown, Message::MoveAutomation(rule.id.clone(), false)),
+                            icon_btn(UiIcon::Close, Message::DeleteAutomation(rule.id.clone())),
+                        ]
+                        .spacing(2)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(14)
+                    .align_y(Alignment::Center),
+                )
+                .padding([12, 10])
+                .width(Length::Fill);
+                let row_el = if in_control {
+                    row_el.style(glass_wash_style(p.brass, 0.12))
+                } else {
+                    row_el.style(list_row_style(t))
+                };
+                rules_list = list_push(t, rules_list, idx, row_el);
+                continue;
+            }
 
             let rank_badge = container(
                 text(format!("#{}", idx + 1))
@@ -1178,13 +1825,13 @@ pub fn view_automations<'a>(
         .as_deref()
         .and_then(|id| app.snapshot.config.automations.iter().find(|r| r.id == id))
         .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24))
-        .unwrap_or_else(|| "Manual Scene".to_string());
+        .unwrap_or_else(|| "Manual scene".to_string());
     let fan_ctrl_lbl = status
         .fan_winner
         .as_deref()
         .and_then(|id| app.snapshot.config.automations.iter().find(|r| r.id == id))
         .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24))
-        .unwrap_or_else(|| format!("{} Curve", cap_first(&app.snapshot.effective_curve)));
+        .unwrap_or_else(|| format!("{} curve", cap_first(&app.snapshot.effective_curve)));
     let hot_temp = app
         .snapshot
         .sensors
@@ -1193,7 +1840,70 @@ pub fn view_automations<'a>(
         .chain(app.snapshot.sensors.gpu_temp)
         .fold(None::<f32>, |acc, v| Some(acc.map_or(v, |a| a.max(v))));
 
-    let evaluator_guard_card = container(
+    let hot_temp_str = hot_temp
+        .map(|v| unit.format_temp(v))
+        .unwrap_or_else(|| "—".to_string());
+    let evaluator_guard_card: Element<'a, Message> = if t.glass {
+        // On glass the live status is a quiet footer of the rules card, not a card in a card.
+        let stat = |label: &'static str, value: String| {
+            column![
+                text(label).size(11.5).font(font).color(theme::rgb(p.ink_3)),
+                text(value)
+                    .size(22)
+                    .font(theme::numeral_light(t.design))
+                    .color(theme::rgb(p.ink)),
+            ]
+            .spacing(2)
+            .width(Length::Fill)
+        };
+        let owner = |dot: u32, label: String| {
+            row![
+                status_dot(dot, 6.0),
+                text(label).size(12).font(font).color(theme::rgb(p.ink_2)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+        };
+        column![
+            hairline(),
+            row![
+                text("Live status")
+                    .size(title_px(t))
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
+                status_dot(if paused { p.warm } else { p.ok }, 6.0),
+                text(if paused { "Paused" } else { "Checks every 250 ms" })
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                stat("Idle timer", format!("{}s", app.snapshot.idle_secs)),
+                stat("Thermal peak", hot_temp_str.clone()),
+                stat(
+                    "Workstation",
+                    if app.snapshot.workstation_locked {
+                        "Locked".to_string()
+                    } else {
+                        "Unlocked".to_string()
+                    },
+                ),
+            ]
+            .spacing(16),
+            row![
+                owner(p.brass_hi, format!("Lights: {light_ctrl_lbl}")),
+                owner(t.data_primary, format!("Fans: {fan_ctrl_lbl}")),
+            ]
+            .spacing(16),
+        ]
+        .spacing(14)
+        .into()
+    } else {
+    container(
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.pink_rose), 14.0),
@@ -1203,7 +1913,7 @@ pub fn view_automations<'a>(
                     .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 container(
-                    text(if paused { "Paused" } else { "250MS POLL" })
+                    text(if paused { "Paused" } else { "250 ms poll" })
                         .size(10)
                         .font(mono)
                         .color(theme::rgb(if paused { p.warm } else { p.ok })),
@@ -1239,11 +1949,7 @@ pub fn view_automations<'a>(
                             .size(9.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink_3)),
-                        text(
-                            hot_temp
-                                .map(|v| unit.format_temp(v))
-                                .unwrap_or_else(|| "—".to_string())
-                        )
+                        text(hot_temp_str)
                         .size(14)
                         .font(mono)
                         .color(theme::rgb(p.brass_hi)),
@@ -1311,14 +2017,16 @@ pub fn view_automations<'a>(
     )
     .padding(t.pad(13))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false));
+    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false))
+    .into()
+    };
 
     let left_rules_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Automations, theme::rgb(t.data_primary), 15.0),
+                icon_canvas(UiIcon::Automations, theme::rgb(head_icon(t, t.data_primary)), 15.0),
                 text("Rule priority")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
@@ -1327,11 +2035,11 @@ pub fn view_automations<'a>(
                     app.snapshot.config.automations.len(),
                     active_count
                 ))
-                .size(11)
-                .font(mono)
+                .size(if t.glass { 12 } else { 11 })
+                .font(if t.glass { theme::ui_font(t.design) } else { mono })
                 .color(theme::rgb(p.ink_3)),
             ]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
             theme::styled_scrollable(
                 container(rules_list)
@@ -1347,15 +2055,15 @@ pub fn view_automations<'a>(
             .height(Length::Fill),
             evaluator_guard_card,
         ]
-        .spacing(10)
+        .spacing(if t.glass { 12 } else { 10 })
         .height(Length::Fill),
     )
-    .padding(t.pad(15))
+    .padding(gpad(t, 15, 20))
     .width(Length::FillPortion(6))
     .height(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
@@ -1427,12 +2135,14 @@ pub fn view_automations<'a>(
                     text("Start:").size(12).font(font),
                     text_input("23:00", &app.auto_start_draft)
                         .font(mono)
+                        .size(input_px(t))
                         .style(theme::text_input_style(t))
                         .on_input(Message::SetAutoStartDraft)
                         .width(Length::Fixed(80.0)),
                     text("End:").size(12).font(font),
                     text_input("07:00", &app.auto_end_draft)
                         .font(mono)
+                        .size(input_px(t))
                         .style(theme::text_input_style(t))
                         .on_input(Message::SetAutoEndDraft)
                         .width(Length::Fixed(80.0)),
@@ -1451,6 +2161,7 @@ pub fn view_automations<'a>(
                 .color(theme::rgb(p.ink_3)),
             text_input("Cyberpunk2077.exe", &app.auto_exe_draft)
                 .font(mono)
+                .size(input_px(t))
                 .style(theme::text_input_style(t))
                 .on_input(Message::SetAutoExeDraft)
                 .width(Length::Fill),
@@ -1461,6 +2172,7 @@ pub fn view_automations<'a>(
             text("Trigger after").size(12).font(font),
             text_input("10", &app.auto_idle_draft)
                 .font(mono)
+                .size(input_px(t))
                 .style(theme::text_input_style(t))
                 .on_input(Message::SetAutoIdleDraft)
                 .width(Length::Fixed(70.0)),
@@ -1509,6 +2221,7 @@ pub fn view_automations<'a>(
                     text("Exceeds").size(12).font(font),
                     text_input("80", &app.auto_temp_draft)
                         .font(mono)
+                        .size(input_px(t))
                         .style(theme::text_input_style(t))
                         .on_input(Message::SetAutoTempDraft)
                         .width(Length::Fixed(70.0)),
@@ -1624,41 +2337,47 @@ pub fn view_automations<'a>(
         }
     };
 
+    let step_label = |label: &'static str| {
+        text(label)
+            .size(if t.glass { 12.5 } else { 10.5 })
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(if t.glass { p.ink_2 } else { p.ink_3 }))
+    };
     let composer_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Plus, theme::rgb(p.brass_hi), 15.0),
+                icon_canvas(UiIcon::Plus, theme::rgb(head_icon(t, p.brass_hi)), 15.0),
                 text("New rule")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
             ]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
-            text("1. WHEN CONDITION MATCHES")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
-            container(trig_seg_1)
-                .padding(3)
-                .width(Length::Fill)
-                .style(theme::segmented_track_style(t)),
-            container(trig_detail)
-                .padding(12)
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-            text("2. THEN APPLY OVERRIDE")
-                .size(10.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(p.ink_3)),
-            container(act_seg)
-                .padding(3)
-                .width(Length::Fill)
-                .style(theme::segmented_track_style(t)),
-            container(act_detail)
-                .padding(12)
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
+            column![
+                step_label("1. When the condition matches"),
+                container(trig_seg_1)
+                    .padding(3)
+                    .width(Length::Fill)
+                    .style(theme::segmented_track_style(t)),
+                container(trig_detail)
+                    .padding(if t.glass { 14 } else { 12 })
+                    .width(Length::Fill)
+                    .style(theme::well_style(t)),
+            ]
+            .spacing(10),
+            column![
+                step_label("2. Then apply the override"),
+                container(act_seg)
+                    .padding(3)
+                    .width(Length::Fill)
+                    .style(theme::segmented_track_style(t)),
+                container(act_detail)
+                    .padding(if t.glass { 14 } else { 12 })
+                    .width(Length::Fill)
+                    .style(theme::well_style(t)),
+            ]
+            .spacing(10),
             Space::new().height(Length::Fill),
             button(
                 container(
@@ -1678,13 +2397,13 @@ pub fn view_automations<'a>(
             .style(theme::btn_primary(t))
             .on_press(Message::AddAutomation),
         ]
-        .spacing(10)
+        .spacing(if t.glass { 20 } else { 10 })
         .height(Length::Fill),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::FillPortion(5))
     .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
     let main_split = row![left_rules_card, composer_card]
         .spacing(t.sp(16))
@@ -1793,42 +2512,49 @@ pub fn view_devices<'a>(
                         pill_txt: String,
                         sub: String,
                         accent: u32| {
+        // Glass: label, big number, then one caption line that carries the state.
+        let (head_tag, caption): (Element<'a, Message>, String) = if t.glass {
+            (Space::new().width(0).into(), format!("{pill_txt} · {sub}"))
+        } else {
+            (tag(t, pill_txt, 10.0, mono, accent, [2, 8], Some(accent)), sub)
+        };
         container(
             column![
                 row![
-                    container(icon_canvas(icon, theme::rgb(accent), 15.0))
-                        .padding(5)
-                        .style(theme::chip_style(t, Some(accent))),
+                    icon_badge(t, icon, accent, 15.0, 5),
                     text(label)
-                        .size(11)
-                        .font(theme::ui_semibold(t.design))
+                        .size(if t.glass { 12.5 } else { 11.0 })
+                        .font(if t.glass {
+                            font
+                        } else {
+                            theme::ui_semibold(t.design)
+                        })
                         .color(theme::rgb(p.ink_2)),
                     Space::new().width(Length::Fill),
-                    container(
-                        text(pill_txt)
-                            .size(10)
-                            .font(mono)
-                            .color(theme::rgb(accent)),
-                    )
-                    .padding([2, 8])
-                    .style(theme::chip_style(t, Some(accent))),
+                    head_tag,
                 ]
-                .spacing(7)
+                .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
                 text(big_val)
-                    .size(36)
-                    .font(theme::ui_bold(t.design))
+                    .size(if t.glass { 44 } else { 36 })
+                    .font(if t.glass {
+                        theme::numeral_light(t.design)
+                    } else {
+                        theme::ui_bold(t.design)
+                    })
                     .color(theme::rgb(p.ink)),
-                text(sub)
-                    .size(11.5)
+                text(caption)
+                    .size(if t.glass { 12.0 } else { 11.5 })
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
             ]
-            .spacing(4),
+            .spacing(if t.glass { 2 } else { 4 }),
         )
-        .padding(t.pad(14))
+        .padding(gpad(t, 14, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(accent), false))
+        // Glass: one shared height so a two-line caption never leaves the row ragged.
+        .height(if t.glass { Length::Fixed(144.0) } else { Length::Shrink })
+        .style(theme::rich_instrument_card_style(t, card_tint(t, accent), false))
     };
 
     let top_summary = row![
@@ -1892,153 +2618,148 @@ pub fn view_devices<'a>(
     .spacing(t.sp(12));
 
     // Left Main Split (`FillPortion(6)`): Connected RGB & Fan Controllers + Zone Geometry Deck
-    let mut hw_scroll_col = column![].spacing(10);
+    let mut hw_scroll_col = column![].spacing(list_gap(t, 10));
 
     // Connected USB HID / OpenRGB controller cards
+    let row_pad: [u16; 2] = if t.glass { [12, 2] } else { [12, 12] };
+    let mut hw_rows = 0usize;
     if app.snapshot.hid_devices.is_empty() && app.snapshot.openrgb.controllers.is_empty() {
-        hw_scroll_col = hw_scroll_col.push(
+        hw_scroll_col = list_push(
+            t,
+            hw_scroll_col,
+            hw_rows,
             container(
                 row![
-                    container(icon_canvas(UiIcon::Devices, theme::rgb(p.ok), 16.0))
-                        .padding(7)
-                        .style(theme::chip_style(t, Some(p.ok))),
+                    icon_badge(t, UiIcon::Devices, p.ok, 16.0, 7),
                     column![
                         row![
                             text("Virtual rig")
                                 .size(13.5)
                                 .font(theme::ui_semibold(t.design)),
-                            container(
-                                text("2D TOPOLOGY")
-                                    .size(9.5)
-                                    .font(mono)
-                                    .color(theme::rgb(p.ok)),
-                            )
-                            .padding([2, 7])
-                            .style(theme::chip_style(t, Some(p.ok))),
+                            tag(t, "2D topology", 9.5, mono, p.ok, [2, 7], Some(p.ok)),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
                         text(format!(
                             "{enabled_zones} zones mapped · {total_leds} addressable RGB pixels · Connect NZXT / ASUS USB or OpenRGB to stream live"
                         ))
-                        .size(11.5)
+                        .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(2)
+                    .spacing(if t.glass { 3 } else { 2 })
                     .width(Length::Fill),
                 ]
-                .spacing(10)
+                .spacing(if t.glass { 12 } else { 10 })
                 .align_y(Alignment::Center),
             )
-            .padding(12)
+            .padding(row_pad)
             .width(Length::Fill)
-            .style(theme::well_style(t)),
+            .style(list_row_style(t)),
         );
+        hw_rows += 1;
     } else {
         for dev in app.snapshot.hid_devices.iter() {
             let health_col = if dev.online { p.ok } else { p.warm };
-            hw_scroll_col = hw_scroll_col.push(
+            hw_scroll_col = list_push(
+                t,
+                hw_scroll_col,
+                hw_rows,
                 container(
                     row![
-                        container(icon_canvas(UiIcon::Devices, theme::rgb(health_col), 16.0))
-                            .padding(7)
-                            .style(theme::chip_style(t, Some(health_col))),
+                        icon_badge(t, UiIcon::Devices, health_col, 16.0, 7),
                         column![
                             row![
                                 text(&dev.name)
                                     .size(13.5)
                                     .font(theme::ui_semibold(t.design)),
-                                container(
-                                    text("USB HID")
-                                        .size(9.5)
-                                        .font(mono)
-                                        .color(theme::rgb(t.data_primary)),
-                                )
-                                .padding([2, 7])
-                                .style(theme::chip_style(t, Some(t.data_primary))),
+                                tag(t, "USB HID", 9.5, mono, t.data_primary, [2, 7], Some(t.data_primary)),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
                             text(format!("{} · {}", dev.kind, dev.note))
-                                .size(11.5)
+                                .size(if t.glass { 12.0 } else { 11.5 })
                                 .font(font)
                                 .color(theme::rgb(p.ink_3)),
                         ]
-                        .spacing(2)
+                        .spacing(if t.glass { 3 } else { 2 })
                         .width(Length::Fill),
-                        status_dot(health_col, 7.5),
+                        status_dot(health_col, if t.glass { 6.0 } else { 7.5 }),
                         text(if dev.online { "Healthy" } else { "Busy" })
-                            .size(11.5)
-                            .font(mono)
-                            .color(theme::rgb(health_col)),
+                            .size(if t.glass { 12.0 } else { 11.5 })
+                            .font(if t.glass { font } else { mono })
+                            .color(theme::rgb(if t.glass { p.ink_2 } else { health_col })),
                     ]
-                    .spacing(10)
+                    .spacing(if t.glass { 12 } else { 10 })
                     .align_y(Alignment::Center),
                 )
-                .padding(12)
+                .padding(row_pad)
                 .width(Length::Fill)
-                .style(theme::well_style(t)),
+                .style(list_row_style(t)),
             );
+            hw_rows += 1;
         }
         for ctrl in &app.snapshot.openrgb.controllers {
-            hw_scroll_col = hw_scroll_col.push(
+            hw_scroll_col = list_push(
+                t,
+                hw_scroll_col,
+                hw_rows,
                 container(
                     row![
-                        container(icon_canvas(
-                            UiIcon::Lighting,
-                            theme::rgb(t.data_secondary),
-                            15.0,
-                        ))
-                        .padding(6)
-                        .style(theme::chip_style(t, Some(t.data_secondary))),
+                        icon_badge(t, UiIcon::Lighting, t.data_secondary, 15.0, 6),
                         column![
                             row![
                                 text(truncate_str(&ctrl.name, 26))
                                     .size(13)
                                     .font(theme::ui_semibold(t.design)),
-                                container(
-                                    text("OpenRGB TCP")
-                                        .size(9.5)
-                                        .font(mono)
-                                        .color(theme::rgb(t.data_secondary)),
-                                )
-                                .padding([2, 7])
-                                .style(theme::chip_style(t, Some(t.data_secondary))),
+                                tag(t, "OpenRGB TCP", 9.5, mono, t.data_secondary, [2, 7], Some(t.data_secondary)),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
                             text(format!("Controller index #{}", ctrl.index))
-                                .size(11)
-                                .font(mono)
+                                .size(if t.glass { 12.0 } else { 11.0 })
+                                .font(if t.glass { font } else { mono })
                                 .color(theme::rgb(p.ink_3)),
                         ]
-                        .spacing(2)
+                        .spacing(if t.glass { 3 } else { 2 })
                         .width(Length::Fill),
-                        status_dot(p.ok, 7.0),
+                        status_dot(p.ok, if t.glass { 6.0 } else { 7.0 }),
                         text("Online")
-                            .size(11.5)
-                            .font(mono)
-                            .color(theme::rgb(p.ok)),
+                            .size(if t.glass { 12.0 } else { 11.5 })
+                            .font(if t.glass { font } else { mono })
+                            .color(theme::rgb(if t.glass { p.ink_2 } else { p.ok })),
                     ]
-                    .spacing(10)
+                    .spacing(if t.glass { 12 } else { 10 })
                     .align_y(Alignment::Center),
                 )
-                .padding(11)
+                .padding(if t.glass { [12, 2] } else { [11, 11] })
                 .width(Length::Fill)
-                .style(theme::well_style(t)),
+                .style(list_row_style(t)),
             );
+            hw_rows += 1;
         }
     }
+    let _ = hw_rows;
 
-    hw_scroll_col = hw_scroll_col.push(
-        text("Zones and colour order")
-            .size(13.5)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(t.p.ink)),
-    );
+    let zones_heading = text("Zones and colour order")
+        .size(title_px(t))
+        .font(theme::ui_semibold(t.design))
+        .color(theme::rgb(t.p.ink));
+    if t.glass {
+        // A little air above the second group so it reads as its own list.
+        hw_scroll_col = hw_scroll_col.push(
+            container(zones_heading).padding(iced::Padding {
+                top: 22.0,
+                right: 0.0,
+                bottom: 6.0,
+                left: 2.0,
+            }),
+        );
+    } else {
+        hw_scroll_col = hw_scroll_col.push(zones_heading);
+    }
 
-    for z in &app.snapshot.config.zones {
+    for (z_idx, z) in app.snapshot.config.zones.iter().enumerate() {
         let zid = z.id.clone();
         let zid_id = z.id.clone();
         let zid_ord = z.id.clone();
@@ -2047,20 +2768,41 @@ pub fn view_devices<'a>(
         let expanded = app.expanded_zone.as_deref() == Some(&z.id);
         let led_count = z.layout.total_leds();
 
+        let mut zone_check = checkbox(z.enabled)
+            .label(truncate_str(&z.name, 26))
+            .style(theme::checkbox_style(t))
+            .on_toggle(move |_| Message::ToggleZone(zid.clone()));
+        if t.glass {
+            zone_check = zone_check.text_size(13.5).spacing(10);
+        }
+
+        let zone_meta = format!("{led_count} LEDs · {}", z.layout.shape_label());
+        // Glass: the LED count sits under the name so the row actions never get pushed out.
+        let zone_name: Element<'a, Message> = if t.glass {
+            column![
+                zone_check,
+                container(text(zone_meta).size(11.5).font(font).color(theme::rgb(p.ink_3)))
+                    .padding(iced::Padding {
+                        left: 26.0,
+                        ..Default::default()
+                    }),
+            ]
+            .spacing(2)
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![
+                zone_check,
+                tag(t, zone_meta, 10.5, mono, p.brass_hi, [2, 8], Some(p.brass)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
         let header_row = row![
-            checkbox(z.enabled)
-                .label(truncate_str(&z.name, 26))
-                .style(theme::checkbox_style(t))
-                .on_toggle(move |_| Message::ToggleZone(zid.clone())),
-            container(
-                text(format!("{led_count} LEDs · {}", z.layout.shape_label()))
-                    .size(10.5)
-                    .font(mono)
-                    .color(theme::rgb(p.brass_hi)),
-            )
-            .padding([2, 8])
-            .style(theme::chip_style(t, Some(p.brass))),
-            Space::new().width(Length::Fill),
+            zone_name,
+            Space::new().width(if t.glass { Length::Fixed(0.0) } else { Length::Fill }),
             button(
                 row![
                     color_order_dots(z.color_order),
@@ -2072,7 +2814,7 @@ pub fn view_devices<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([4, 9])
-            .style(theme::btn_secondary(t, false))
+            .style(quiet_btn(t, false))
             .on_press(Message::CycleZoneColorOrder(zid_ord)),
             button(
                 text(if flashing { "Blinking…" } else { "Identify" })
@@ -2080,7 +2822,7 @@ pub fn view_devices<'a>(
                     .font(font),
             )
             .padding([4, 10])
-            .style(theme::btn_secondary(t, flashing))
+            .style(quiet_btn(t, flashing))
             .on_press(Message::IdentifyZone(zid_id)),
             button(
                 text(if expanded { "Close" } else { "Setup" })
@@ -2088,22 +2830,25 @@ pub fn view_devices<'a>(
                     .font(font),
             )
             .padding([4, 10])
-            .style(theme::btn_secondary(t, expanded))
+            .style(quiet_btn(t, expanded))
             .on_press(Message::ToggleExpandZone(zid_exp)),
         ]
-        .spacing(6)
+        .spacing(if t.glass { 8 } else { 6 })
         .align_y(Alignment::Center);
 
-        let mut zone_col = column![header_row].spacing(9);
+        let mut zone_col = column![header_row].spacing(if t.glass { 12 } else { 9 });
         if expanded {
             zone_col = zone_col.push(zone_setup_editor(z, t, font));
         }
 
-        hw_scroll_col = hw_scroll_col.push(
+        hw_scroll_col = list_push(
+            t,
+            hw_scroll_col,
+            z_idx,
             container(zone_col)
-                .padding([9, 11])
+                .padding(if t.glass { [10, 2] } else { [9, 11] })
                 .width(Length::Fill)
-                .style(theme::well_style(t)),
+                .style(list_row_style(t)),
         );
     }
 
@@ -2111,9 +2856,9 @@ pub fn view_devices<'a>(
         container(
             column![
                 row![
-                    icon_canvas(UiIcon::Devices, theme::rgb(p.brass_hi), 16.0),
+                    icon_canvas(UiIcon::Devices, theme::rgb(head_icon(t, p.brass_hi)), 16.0),
                     text("Connected controllers")
-                        .size(13.5)
+                        .size(title_px(t))
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
@@ -2146,13 +2891,13 @@ pub fn view_devices<'a>(
                 )
                 .height(Length::Fill),
             ]
-            .spacing(11)
+            .spacing(if t.glass { 12 } else { 11 })
             .height(Length::Fill),
         )
-        .padding(t.pad(15))
+        .padding(gpad(t, 15, 16))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, Some(p.brass), false)),
+        .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false)),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -2162,8 +2907,48 @@ pub fn view_devices<'a>(
 
     // Right Main Split (`FillPortion(5)`): Searchable Live Sensor Explorer + RGB Conflict Guard
     let q = app.sensor_search_query.trim().to_ascii_lowercase();
-    let mut sensor_rows = column![].spacing(7);
+    let mut sensor_rows = column![].spacing(list_gap(t, 7));
     let mut match_count = 0usize;
+    // Glass sensor row: name and source, a slim bar, the reading, and a quiet pin action.
+    let glass_sensor_row = |name: String,
+                            sub: String,
+                            frac: f32,
+                            accent: u32,
+                            val: String,
+                            pin: OverviewTileKind|
+     -> Element<'a, Message> {
+        container(
+            row![
+                column![
+                    text(name)
+                        .size(13)
+                        .font(row_name_font(t))
+                        .color(theme::rgb(p.ink)),
+                    text(sub).size(11).font(font).color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                glass_bar(frac, accent, Length::Fixed(64.0)),
+                text(val)
+                    .size(12.5)
+                    .font(mono)
+                    .color(theme::rgb(p.ink))
+                    .align_x(Alignment::End)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .width(Length::Fixed(78.0)),
+                button(text("Pin").size(11.5).font(font))
+                    .padding([5, 9])
+                    .style(theme::btn_ghost(t, false))
+                    .on_press(Message::AddOverviewTile(pin)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 2])
+        .width(Length::Fill)
+        .style(list_row_style(t))
+        .into()
+    };
 
     if !s.readings.is_empty() {
         let filtered: Vec<&sensors::SensorReading> = s
@@ -2184,7 +2969,7 @@ pub fn view_devices<'a>(
             .collect();
         match_count = filtered.len();
 
-        for reading in filtered.into_iter().take(60) {
+        for (r_idx, reading) in filtered.into_iter().take(60).enumerate() {
             let frac = normalize_sensor_fraction(reading.value, &reading.sensor_type, &reading.unit);
             let bar_accent = if reading.sensor_type.eq_ignore_ascii_case("Temperature") {
                 t.pink_rose
@@ -2195,6 +2980,29 @@ pub fn view_devices<'a>(
             } else {
                 t.data_secondary
             };
+            if t.glass {
+                sensor_rows = list_push(
+                    t,
+                    sensor_rows,
+                    r_idx,
+                    glass_sensor_row(
+                        truncate_str(&reading.name, 28),
+                        truncate_str(
+                            &format!("{} · {}", reading.hardware, reading.sensor_type),
+                            38,
+                        ),
+                        frac,
+                        bar_accent,
+                        format_sensor_explorer_val(reading.value, &reading.unit),
+                        OverviewTileKind::CustomSensor {
+                            sensor_id: reading.id.clone(),
+                            label: reading.name.clone(),
+                            unit: reading.unit.clone(),
+                        },
+                    ),
+                );
+                continue;
+            }
             let sparkbar = iced::widget::canvas(BarMeterCanvas {
                 fraction: frac,
                 accent: bar_accent,
@@ -2253,7 +3061,7 @@ pub fn view_devices<'a>(
         // Built-in live telemetry explorer rows when LHM web server is offline
         let builtin_rows: Vec<(&str, String, String, f32, u32, OverviewTileKind)> = vec![
             (
-                "Processor Temperature",
+                "Processor temperature",
                 short_hw_name(&s.cpu_name),
                 sensors::format_temp(s.cpu_temp, unit),
                 ((s.cpu_temp.unwrap_or(45.0) - 20.0) / 75.0).clamp(0.05, 1.0),
@@ -2261,7 +3069,7 @@ pub fn view_devices<'a>(
                 OverviewTileKind::CpuTemp,
             ),
             (
-                "Processor Load",
+                "Processor load",
                 short_hw_name(&s.cpu_name),
                 format!("{:.0}%", s.cpu_load),
                 (s.cpu_load / 100.0).clamp(0.03, 1.0),
@@ -2269,7 +3077,7 @@ pub fn view_devices<'a>(
                 OverviewTileKind::CpuLoad,
             ),
             (
-                "Graphics Temperature",
+                "Graphics temperature",
                 short_hw_name(&s.gpu_name),
                 sensors::format_temp(s.gpu_temp, unit),
                 ((s.gpu_temp.unwrap_or(40.0) - 20.0) / 75.0).clamp(0.05, 1.0),
@@ -2277,7 +3085,7 @@ pub fn view_devices<'a>(
                 OverviewTileKind::GpuTemp,
             ),
             (
-                "Graphics Load",
+                "Graphics load",
                 short_hw_name(&s.gpu_name),
                 format!("{:.0}%", s.gpu_load),
                 (s.gpu_load / 100.0).clamp(0.03, 1.0),
@@ -2285,7 +3093,7 @@ pub fn view_devices<'a>(
                 OverviewTileKind::GpuLoad,
             ),
             (
-                "System Memory Usage",
+                "System memory usage",
                 s.ram_total_gb
                     .map(|tot| format!("{:.1} / {tot:.0} GB", s.ram_used_gb.unwrap_or(0.0)))
                     .unwrap_or_else(|| "System RAM".to_string()),
@@ -2295,8 +3103,8 @@ pub fn view_devices<'a>(
                 OverviewTileKind::RamUsage,
             ),
             (
-                "Total CPU + GPU Power",
-                "Package + Board Power".to_string(),
+                "Total CPU + GPU power",
+                "Package + board power".to_string(),
                 s.total_power_w
                     .map(|w| format!("{w:.0} W"))
                     .unwrap_or_else(|| "— W".to_string()),
@@ -2305,16 +3113,16 @@ pub fn view_devices<'a>(
                 OverviewTileKind::PowerDraw,
             ),
             (
-                "NVMe Drive Temperature",
-                "Primary Storage".to_string(),
+                "NVMe drive temperature",
+                "Primary storage".to_string(),
                 sensors::format_temp(s.ssd_temp, unit),
                 ((s.ssd_temp.unwrap_or(38.0) - 20.0) / 65.0).clamp(0.05, 1.0),
                 p.ok,
                 OverviewTileKind::DriveTemp,
             ),
             (
-                "Network Download",
-                "Active Adapter".to_string(),
+                "Network download",
+                "Active adapter".to_string(),
                 sensors::format_throughput(s.net_down_bps),
                 (s.net_down_bps.unwrap_or(0.0) / (5.0 * 1024.0 * 1024.0)).clamp(0.04, 1.0),
                 t.data_primary,
@@ -2330,6 +3138,15 @@ pub fn view_devices<'a>(
                 }
             }
             match_count += 1;
+            if t.glass {
+                sensor_rows = list_push(
+                    t,
+                    sensor_rows,
+                    match_count - 1,
+                    glass_sensor_row(title.to_string(), hw_sub, frac, bar_col, val_txt, kind),
+                );
+                continue;
+            }
             let sparkbar = iced::widget::canvas(BarMeterCanvas {
                 fraction: frac,
                 accent: bar_col,
@@ -2381,29 +3198,31 @@ pub fn view_devices<'a>(
         container(
             column![
                 row![
-                    icon_canvas(UiIcon::Search, theme::rgb(t.data_primary), 15.0),
+                    icon_canvas(UiIcon::Search, theme::rgb(head_icon(t, t.data_primary)), 15.0),
                     text("Sensors")
-                        .size(13.5)
+                        .size(title_px(t))
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(t.p.ink)),
                     Space::new().width(Length::Fill),
-                    container(
-                        text(format!("{match_count} live"))
-                            .size(10.5)
-                            .font(mono)
-                            .color(theme::rgb(t.data_primary)),
-                    )
-                    .padding([2, 9])
-                    .style(theme::chip_style(t, Some(t.data_primary))),
+                    tag(
+                        t,
+                        format!("{match_count} live"),
+                        10.5,
+                        mono,
+                        t.data_primary,
+                        [2, 9],
+                        Some(t.data_primary),
+                    ),
                 ]
-                .spacing(7)
+                .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
                 row![
                     text_input(
                         "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
                         &app.sensor_search_query
                     )
-                    .size(12.5)
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .padding(if t.glass { [8, 12] } else { [5, 5] })
                     .style(theme::text_input_style(t))
                     .on_input(Message::SensorSearchChanged)
                     .width(Length::Fill),
@@ -2422,15 +3241,15 @@ pub fn view_devices<'a>(
                 )
                 .height(Length::Fill),
             ]
-            .spacing(10)
+            .spacing(if t.glass { 12 } else { 10 })
             .height(Length::Fill),
         )
-        .padding(t.pad(15))
+        .padding(gpad(t, 15, 16))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::rich_instrument_card_style(
             t,
-            Some(t.data_primary),
+            card_tint(t, t.data_primary),
             false,
         )),
         t,
@@ -2447,32 +3266,30 @@ pub fn view_devices<'a>(
         } else {
             container(
                 row![
-                    container(icon_canvas(UiIcon::Check, theme::rgb(p.ok), 14.0))
-                        .padding(5)
-                        .style(theme::chip_style(t, Some(p.ok))),
+                    icon_badge(t, UiIcon::Check, p.ok, 14.0, 5),
                     column![
-                        text("RGB Conflict Guard · All Clear")
-                            .size(12.5)
+                        text("Conflict guard: all clear")
+                            .size(if t.glass { 13.0 } else { 12.5 })
                             .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ok)),
-                        text("Zero competing RGB services (iCUE, CAM, SignalRGB, Armoury Crate).")
-                            .size(11)
+                            .color(theme::rgb(if t.glass { p.ink } else { p.ok })),
+                        text("No competing RGB services (iCUE, CAM, SignalRGB, Armoury Crate).")
+                            .size(if t.glass { 12.0 } else { 11.0 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(1)
+                    .spacing(if t.glass { 2 } else { 1 })
                     .width(Length::Fill),
                     button(text("Scan").size(11.5).font(font))
                         .padding([5, 11])
                         .style(theme::btn_secondary(t, false))
                         .on_press(Message::RescanHardware),
                 ]
-                .spacing(9)
+                .spacing(if t.glass { 12 } else { 9 })
                 .align_y(Alignment::Center),
             )
-            .padding(t.pad(12))
+            .padding(gpad(t, 12, 16))
             .width(Length::Fill)
-            .style(theme::rich_instrument_card_style(t, Some(p.ok), false))
+            .style(theme::rich_instrument_card_style(t, card_tint(t, p.ok), false))
             .into()
         };
 
@@ -3013,35 +3830,55 @@ fn view_settings_appearance<'a>(
             .find(|(_, c)| *c == rgb)
             .map(|(n, _)| *n)
             .unwrap_or("Custom"),
-        None if settings.design == airglow_core::config::DesignId::Nightlight => "Matches your lights",
+        None if crate::follows_live_accent(settings.design) => "Matches your lights",
         None => "Theme default",
     };
 
+    let design_tag: Element<'a, Message> = if t.glass {
+        text(format!(
+            "{} · {}",
+            settings.design.label(),
+            active_accent_name
+        ))
+        .size(13)
+        .font(font)
+        .color(theme::rgb(p.ink_3))
+        .into()
+    } else {
+        container(
+            text(format!(
+                "{} · {}",
+                settings.design.label(),
+                active_accent_name
+            ))
+            .size(11)
+            .font(theme::ui_semibold(t.design)),
+        )
+        .padding([4, 10])
+        .style(theme::chip_style(t, Some(p.brass_hi)))
+        .into()
+    };
     let mut banner_row = row![
         column![
             row![
                 text("Appearance")
-                    .size(24)
+                    .size(if t.glass { 26 } else { 24 })
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(if t.is_firefly() { 0xfff4e4 } else { p.ink })),
-                Space::new().width(8),
-                container(
-                    text(format!(
-                        "{} · {}",
-                        settings.design.label(),
-                        active_accent_name
-                    ))
-                    .size(11)
-                    .font(theme::ui_semibold(t.design)),
-                )
-                .padding([4, 10])
-                .style(theme::chip_style(t, Some(p.brass_hi))),
+                Space::new().width(if t.glass { 12 } else { 8 }),
+                design_tag,
             ]
             .align_y(Alignment::Center),
             text("Pick a design, an accent colour and how the rig is drawn. Saved looks keep combinations you like.")
-                .size(12.5)
+                .size(if t.glass { 13.0 } else { 12.5 })
                 .font(font)
-                .color(theme::rgb(if t.is_firefly() { 0xe2d4df } else { p.ink_2 })),
+                .color(theme::rgb(if t.is_firefly() {
+                    0xe2d4df
+                } else if t.glass {
+                    p.ink_3
+                } else {
+                    p.ink_2
+                })),
         ]
         .spacing(4)
         .width(Length::Fill),
@@ -3091,7 +3928,7 @@ fn view_settings_appearance<'a>(
         button(
             row![
                 status_dot(settings.design.palette().brass, 9.5),
-                text(if settings.design == airglow_core::config::DesignId::Nightlight {
+                text(if crate::follows_live_accent(settings.design) {
                     "Match my lights"
                 } else {
                     "Default"
@@ -3171,23 +4008,24 @@ fn view_settings_appearance<'a>(
     let accent_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Sparkle, theme::rgb(t.pink_rose), 14.5),
+                icon_canvas(UiIcon::Sparkle, theme::rgb(head_icon(t, t.pink_rose)), 14.5),
                 text("Accent colour")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
             ]
-            .spacing(6)
+            .spacing(if t.glass { 8 } else { 6 })
             .align_y(Alignment::Center),
             accent_rows,
             row![
-                text("Custom #HEX:")
+                text(if t.glass { "Custom colour" } else { "Custom #HEX:" })
                     .size(12)
                     .font(font)
-                    .color(theme::rgb(p.ink_2)),
+                    .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
                 color_dot(custom_hex_preview, 12.0),
                 text_input("#F48FB1", &app.accent_hex_draft)
                     .font(mono)
+                    .size(input_px(t))
                     .style(theme::text_input_style(t))
                     .on_input(Message::AccentHexDraftChanged)
                     .on_submit(Message::ApplyAccentHex)
@@ -3204,11 +4042,11 @@ fn view_settings_appearance<'a>(
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(10),
+        .spacing(if t.glass { 12 } else { 10 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
 
     let mut looks_grid = column![].spacing(7);
     for chunk in app.snapshot.config.saved_looks.chunks(2) {
@@ -3283,20 +4121,21 @@ fn view_settings_appearance<'a>(
     let looks_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Customize, theme::rgb(p.brass_hi), 14.5),
+                icon_canvas(UiIcon::Customize, theme::rgb(head_icon(t, p.brass_hi)), 14.5),
                 text("Saved looks")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
                 text_input("Name this look…", &app.look_name_draft)
-                    .size(12)
+                    .size(if t.glass { 12.5 } else { 12.0 })
+                    .padding(if t.glass { [6, 10] } else { [5, 5] })
                     .style(theme::text_input_style(t))
                     .on_input(Message::LookNameDraftChanged)
                     .on_submit(Message::SaveLook)
                     .width(Length::Fixed(156.0)),
                 button(
-                    text("+ Save")
+                    text(if t.glass { "Save" } else { "+ Save" })
                         .size(11.5)
                         .font(theme::ui_semibold(t.design)),
                 )
@@ -3304,17 +4143,17 @@ fn view_settings_appearance<'a>(
                 .style(theme::btn_primary(t))
                 .on_press(Message::SaveLook),
             ]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
             looks_grid,
         ]
-        .spacing(10),
+        .spacing(if t.glass { 12 } else { 10 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
-    let top_bento_row = row![accent_card, looks_card].spacing(t.sp(14));
+    let top_bento_row = row![accent_card, looks_card].spacing(t.sp(if t.glass { 16 } else { 14 }));
 
     // Rig Visuals, GPU Power Mode, Viewport & UI Scale (`Auto (HiDPI) | 100% | 115% | 125% | 140%`)
     let mut scale_seg = row![].spacing(3);
@@ -3361,8 +4200,127 @@ fn view_settings_appearance<'a>(
         );
     }
 
-    let perf_card = container(
+    let perf_body: Element<'a, Message> = if t.glass {
+        // Glass: a settings list. Label and hint on the left, the control on the right.
+        let setting = |title: &'static str, hint: &'static str, control: Element<'a, Message>| {
+            container(
+                row![
+                    column![
+                        text(title).size(13).font(font).color(theme::rgb(p.ink)),
+                        text(hint).size(11.5).font(font).color(theme::rgb(p.ink_3)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    control,
+                ]
+                .spacing(16)
+                .align_y(Alignment::Center),
+            )
+            .padding([12, 2])
+            .width(Length::Fill)
+        };
+        let switch = |on: bool, msg: Message, label: &'static str| {
+            row![
+                text(label)
+                    .size(13)
+                    .font(font)
+                    .color(theme::rgb(p.ink))
+                    .width(Length::Fill),
+                pill_toggle(t, on, msg),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+        };
+        let pair = |a: Element<'a, Message>, b: Element<'a, Message>| {
+            container(row![a, b].spacing(40).align_y(Alignment::Center))
+                .padding([11, 2])
+                .width(Length::Fill)
+        };
         column![
+            row![
+                icon_canvas(UiIcon::Sliders, theme::rgb(p.ink_2), 15.0),
+                text("Rig visuals and performance")
+                    .size(title_px(t))
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
+                text("Zoom with Ctrl +, Ctrl − and Ctrl 0")
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            column![
+                setting(
+                    "Interface scale",
+                    "Auto scales 2560×1440 to 1.25× and 4K to 1.50×.",
+                    container(scale_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t))
+                        .into(),
+                ),
+                hairline(),
+                setting(
+                    "Frame rate",
+                    "How often the interface redraws its animations.",
+                    container(fps_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t))
+                        .into(),
+                ),
+                hairline(),
+                setting(
+                    "Rig style",
+                    "How the rig is drawn on Overview.",
+                    container(rig_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t))
+                        .into(),
+                ),
+                hairline(),
+                pair(
+                    switch(appr.airflow_lines, Message::ToggleAirflowLines, "Airflow ribbons").into(),
+                    switch(appr.spinning_fans, Message::ToggleSpinningFans, "Spinning fans").into(),
+                ),
+                hairline(),
+                pair(
+                    switch(appr.ambient_bloom, Message::ToggleAmbientBloom, "LED bloom").into(),
+                    switch(
+                        appr.firefly_particles,
+                        Message::ToggleFireflyParticles,
+                        "Atmospheric motes",
+                    )
+                    .into(),
+                ),
+                hairline(),
+                pair(
+                    switch(
+                        appr.overview_stage_animated,
+                        Message::ToggleOverviewStageAnimation,
+                        "Lighting canvas animation",
+                    )
+                    .into(),
+                    switch(appr.compact_density, Message::ToggleCompactDensity, "Compact density")
+                        .into(),
+                ),
+                hairline(),
+                pair(
+                    switch(
+                        app.snapshot.config.fullscreen_fill_width,
+                        Message::SetFullscreenFillWidth(!app.snapshot.config.fullscreen_fill_width),
+                        "Ultrawide edge-to-edge",
+                    )
+                    .into(),
+                    Space::new().width(Length::Fill).into(),
+                ),
+            ],
+        ]
+        .spacing(8)
+        .into()
+    } else {
+    column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
                 text("Rig visuals and performance")
@@ -3383,7 +4341,7 @@ fn view_settings_appearance<'a>(
             .align_y(Alignment::Center),
             row![
                 column![
-                    text("UI Scale (HiDPI & Widescreen)")
+                    text("Interface scale (HiDPI and widescreen)")
                         .size(12.5)
                         .font(theme::ui_semibold(t.design)),
                     text("Auto scales 2560×1440 to 1.25× and 4K to 1.50× cleanly.")
@@ -3450,7 +4408,7 @@ fn view_settings_appearance<'a>(
                     ),
                     column![
                         text("Lighting canvas animation").size(12).font(font),
-                        text("Pauses Overview lighting animation while keeping the rig board & temps visible")
+                        text("Pauses Overview lighting animation while keeping the rig board and temps visible")
                             .size(10.5)
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
@@ -3479,13 +4437,15 @@ fn view_settings_appearance<'a>(
             .spacing(16)
             .align_y(Alignment::Center),
         ]
-        .spacing(12),
-    )
-    .padding(t.pad(16))
+        .spacing(12)
+        .into()
+    };
+    let perf_card = container(perf_body)
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
@@ -3510,21 +4470,32 @@ fn view_settings_appearance<'a>(
                 text(d.label())
                     .size(14)
                     .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(if selected { p.brass_hi } else { p.ink })),
+                    .color(theme::rgb(if selected && !t.glass { p.brass_hi } else { p.ink })),
                 Space::new().width(Length::Fill),
             ]
             .align_y(Alignment::Center);
 
             if selected {
-                title_row = title_row.push(
-                    container(
-                        text("In use")
-                            .size(9.5)
-                            .font(theme::ui_semibold(t.design)),
-                    )
-                    .padding([2, 8])
-                    .style(theme::chip_style(t, Some(p.brass))),
-                );
+                if t.glass {
+                    title_row = title_row.push(
+                        row![
+                            status_dot(p.brass_hi, 6.0),
+                            text("In use").size(12).font(font).color(theme::rgb(p.ink_2)),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    );
+                } else {
+                    title_row = title_row.push(
+                        container(
+                            text("In use")
+                                .size(9.5)
+                                .font(theme::ui_semibold(t.design)),
+                        )
+                        .padding([2, 8])
+                        .style(theme::chip_style(t, Some(p.brass))),
+                    );
+                }
             }
 
             r = r.push(
@@ -3547,13 +4518,13 @@ fn view_settings_appearance<'a>(
                         }),
                         title_row,
                         text(d.tagline())
-                            .size(11)
+                            .size(if t.glass { 12.0 } else { 11.0 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(7),
+                    .spacing(if t.glass { 6 } else { 7 }),
                 )
-                .padding(10)
+                .padding(if t.glass { 12 } else { 10 })
                 .width(Length::Fill)
                 .style(theme::card_button(t, selected))
                 .on_press(Message::SetDesign(d)),
@@ -3572,18 +4543,18 @@ fn view_settings_appearance<'a>(
         container(
             column![
                 text("Designs")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 grid,
             ]
-            .spacing(12),
+            .spacing(if t.glass { 16 } else { 12 }),
         )
-        .padding(t.pad(16))
+        .padding(gpad(t, 16, 20))
         .width(Length::Fill)
         .style(theme::panel_style(t)),
     ]
-    .spacing(t.sp(14))
+    .spacing(t.sp(if t.glass { 16 } else { 14 }))
     .into()
 }
 
@@ -3619,7 +4590,7 @@ fn view_settings_updates<'a>(
             row![
                 status_dot(t.data_primary, 8.0),
                 column![
-                    text("Ready to check GitHub Releases")
+                    text("Ready to check GitHub releases")
                         .size(13.5)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.ink)),
@@ -3642,7 +4613,7 @@ fn view_settings_updates<'a>(
             row![
                 status_dot(p.brass_hi, 8.0),
                 column![
-                    text("Checking GitHub Releases…")
+                    text("Checking GitHub releases…")
                         .size(13.5)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.brass_hi)),
@@ -3714,7 +4685,7 @@ fn view_settings_updates<'a>(
 
             if *is_prerelease {
                 head_row = head_row.push(
-                    container(text("BETA").size(9.5).font(mono).color(theme::rgb(p.warm)))
+                    container(text("Beta").size(9.5).font(mono).color(theme::rgb(p.warm)))
                         .padding([2, 7])
                         .style(theme::chip_style(t, Some(p.warm))),
                 );
@@ -3724,7 +4695,7 @@ fn view_settings_updates<'a>(
             if exe_url.is_some() {
                 actions = actions.push(
                     button(
-                        text("Download & Stage Update")
+                        text("Download and stage update")
                             .size(12)
                             .font(theme::ui_semibold(t.design)),
                     )
@@ -3850,7 +4821,7 @@ fn view_settings_updates<'a>(
                 .spacing(2)
                 .width(Length::Fill),
                 button(
-                    text("Restart to Update")
+                    text("Restart to update")
                         .size(12.5)
                         .font(theme::ui_semibold(t.design)),
                 )
@@ -3924,26 +4895,27 @@ fn view_settings_updates<'a>(
                     column![
                         row![
                             text(format!("Airglow v{}", current_version()))
-                                .size(22)
+                                .size(if t.glass { 26 } else { 22 })
                                 .font(theme::display_semibold(t.design))
                                 .color(theme::rgb(p.ink)),
-                            Space::new().width(8),
-                            container(
-                                text(cfg.update_channel.label())
-                                    .size(10)
-                                    .font(mono)
-                                    .color(theme::rgb(p.brass_hi)),
-                            )
-                            .padding([3, 8])
-                            .style(theme::chip_style(t, Some(p.brass))),
+                            Space::new().width(if t.glass { 12 } else { 8 }),
+                            tag(
+                                t,
+                                cfg.update_channel.label(),
+                                10.0,
+                                mono,
+                                p.brass_hi,
+                                [3, 8],
+                                Some(p.brass),
+                            ),
                         ]
                         .align_y(Alignment::Center),
-                        text("Native Rust + Iced 0.14 GPU UI · Pure-Rust HID & OpenRGB engine · Zero telemetry")
-                            .size(12)
+                        text("Native Rust and Iced 0.14 GPU UI · Pure-Rust HID and OpenRGB engine · Zero telemetry")
+                            .size(if t.glass { 13.0 } else { 12.0 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(3)
+                    .spacing(if t.glass { 4 } else { 3 })
                     .width(Length::Fill),
                 )
                 .push(
@@ -4002,9 +4974,9 @@ fn view_settings_updates<'a>(
             .spacing(12)
             .align_y(Alignment::Center),
         ]
-        .spacing(14),
+        .spacing(if t.glass { 16 } else { 14 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
     .style(theme::hero_panel_style(t));
 
@@ -4012,62 +4984,76 @@ fn view_settings_updates<'a>(
     let highlight_item = |title: &'static str, desc: &'static str, col: u32| {
         container(
             row![
-                status_dot(col, 7.0),
+                // On glass every highlight shares the one live accent.
+                container(status_dot(if t.glass { p.brass_hi } else { col }, if t.glass { 6.0 } else { 7.0 }))
+                    .padding(iced::Padding {
+                        top: if t.glass { 6.0 } else { 0.0 },
+                        ..Default::default()
+                    }),
                 column![
                     text(title)
-                        .size(12.5)
-                        .font(theme::ui_semibold(t.design))
+                        .size(if t.glass { 13.0 } else { 12.5 })
+                        .font(row_name_font(t))
                         .color(theme::rgb(p.ink)),
                     text(desc)
-                        .size(11)
+                        .size(if t.glass { 12.0 } else { 11.0 })
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
                 ]
-                .spacing(1)
+                .spacing(if t.glass { 3 } else { 1 })
                 .width(Length::Fill),
             ]
-            .spacing(9)
+            .spacing(if t.glass { 12 } else { 9 })
             .align_y(Alignment::Start),
         )
-        .padding([8, 11])
+        .padding(if t.glass { [11, 2] } else { [8, 11] })
         .width(Length::Fill)
-        .style(theme::well_style(t))
+        .style(list_row_style(t))
     };
+    let mut highlights = column![].spacing(list_gap(t, 9));
+    for (h_idx, (title, desc, col)) in [
+        (
+            "Auto HiDPI widescreen scaling and tactile chrome",
+            "Automatic 1.25× at 1440p and 1.50× at 4K, Ctrl +/-/0 zoom, and milled hardware controls.",
+            p.brass_hi,
+        ),
+        (
+            "60 FPS bento grid with live drag and resize",
+            "Grab any Overview tile header to reorder or drag corners to resize 1×1 through 4×3.",
+            t.data_primary,
+        ),
+        (
+            "Collision-free widescreen rig and cooling cockpit",
+            "De-duplicated RGB callout pills, 164px HSV color wheel, and thermal regime fan curves.",
+            t.pink_rose,
+        ),
+        (
+            "SHA-256 verified native GitHub auto-updater",
+            "Stages verified binaries locally and swaps seamlessly on restart with zero external installers.",
+            p.ok,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        highlights = list_push(t, highlights, h_idx, highlight_item(title, desc, col));
+    }
 
     let release_highlights_card = container(
         column![
             row![
-                icon_canvas(UiIcon::Sparkle, theme::rgb(t.pink_rose), 15.0),
+                icon_canvas(UiIcon::Sparkle, theme::rgb(head_icon(t, t.pink_rose)), 15.0),
                 text("What's new")
-                    .size(13.5)
+                    .size(title_px(t))
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
             ]
-            .spacing(7)
+            .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
-            highlight_item(
-                "Auto-HiDPI Widescreen Scaling & Tactile Chrome",
-                "Automatic 1.25× 1440p & 1.50× 4K scaling, Ctrl +/-/0 zoom, and milled hardware controls.",
-                p.brass_hi,
-            ),
-            highlight_item(
-                "60 FPS 2D Bento Grid with Live Drag & Resize",
-                "Grab any Overview tile header to reorder or drag corners to resize 1×1 through 4×3.",
-                t.data_primary,
-            ),
-            highlight_item(
-                "Collision-Free Widescreen Rig & Cooling Cockpit",
-                "De-duplicated RGB callout pills, 164px HSV color wheel, and thermal regime fan curves.",
-                t.pink_rose,
-            ),
-            highlight_item(
-                "SHA-256 Verified Native GitHub Auto-Updater",
-                "Stages verified binaries locally and swaps seamlessly on restart with zero external installers.",
-                p.ok,
-            ),
+            highlights,
             row![
                 button(
-                    text("Open GitHub Releases ↗")
+                    text("Open GitHub releases ↗")
                         .size(12)
                         .font(theme::ui_semibold(t.design)),
                 )
@@ -4075,7 +5061,7 @@ fn view_settings_updates<'a>(
                 .style(theme::btn_secondary(t, false))
                 .on_press(Message::OpenUrl(GITHUB_RELEASES_WEB.to_string())),
                 button(
-                    text("? Keyboard Shortcuts")
+                    text("Keyboard shortcuts")
                         .size(12)
                         .font(theme::ui_semibold(t.design)),
                 )
@@ -4085,24 +5071,61 @@ fn view_settings_updates<'a>(
             ]
             .spacing(8),
         ]
-        .spacing(9),
+        .spacing(if t.glass { 12 } else { 9 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
 
-    let kv_row = |k: &'static str, v: String, v_col: u32| {
-        container(
-            row![
-                text(k).size(11.5).font(font).color(theme::rgb(p.ink_3)),
-                Space::new().width(Length::Fill),
-                text(v).size(11.5).font(mono).color(theme::rgb(v_col)),
-            ]
-            .align_y(Alignment::Center),
-        )
-        .padding([7, 11])
-        .width(Length::Fill)
-        .style(theme::well_style(t))
+    // Key and value rows. Glass: open rows with hairlines, values in Geist ink. Elsewhere:
+    // recessed wells with tinted mono values.
+    let kv_row = |k: &'static str, v: String, v_col: u32| -> Element<'a, Message> {
+        if t.glass {
+            container(
+                row![
+                    text(k).size(12).font(font).color(theme::rgb(p.ink_3)),
+                    Space::new().width(Length::Fill),
+                    text(v).size(12).font(font).color(theme::rgb(p.ink)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 2])
+            .width(Length::Fill)
+            .style(list_row_style(t))
+            .into()
+        } else {
+            container(
+                row![
+                    text(k).size(11.5).font(font).color(theme::rgb(p.ink_3)),
+                    Space::new().width(Length::Fill),
+                    text(v).size(11.5).font(mono).color(theme::rgb(v_col)),
+                ]
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 11])
+            .width(Length::Fill)
+            .style(theme::well_style(t))
+            .into()
+        }
+    };
+    let kv_list = |rows: Vec<Element<'a, Message>>| {
+        let mut col = column![].spacing(list_gap(t, 8));
+        for (i, r) in rows.into_iter().enumerate() {
+            col = list_push(t, col, i, r);
+        }
+        col
+    };
+    let card_head = |icon: UiIcon, hex: u32, title: &'static str| {
+        row![
+            icon_canvas(icon, theme::rgb(head_icon(t, hex)), 15.0),
+            text(title)
+                .size(title_px(t))
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.p.ink)),
+        ]
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center)
     };
 
     let scale_lbl = if cfg.appearance.ui_scale_pct == 0 {
@@ -4119,52 +5142,63 @@ fn view_settings_updates<'a>(
         .map(|f| f.colors.len())
         .sum();
 
-    let ram_seg_bar = iced::widget::canvas(SegmentedBarCanvas {
-        fraction: (s.ram_load / 100.0).clamp(0.04, 1.0),
-        accent: t.data_secondary,
-        palette: p,
-        accent_override: t.accent_override,
-        segments: 24,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(10.0));
+    let ram_bar: Element<'a, Message> = if t.glass {
+        container(glass_bar(s.ram_load / 100.0, t.data_secondary, Length::Fill))
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 2.0,
+                bottom: 8.0,
+                left: 2.0,
+            })
+            .into()
+    } else {
+        iced::widget::canvas(SegmentedBarCanvas {
+            fraction: (s.ram_load / 100.0).clamp(0.04, 1.0),
+            accent: t.data_secondary,
+            palette: p,
+            accent_override: t.accent_override,
+            segments: 24,
+        })
+        .width(Length::Fill)
+        .height(Length::Fixed(10.0))
+        .into()
+    };
+    let memory_value = s
+        .ram_total_gb
+        .map(|tot| format!("{:.1} / {tot:.0} GB ({:.0}%)", s.ram_used_gb.unwrap_or(0.0), s.ram_load))
+        .unwrap_or_else(|| format!("{:.0}% used", s.ram_load));
+    let memory_rows: Element<'a, Message> = if t.glass {
+        // The bar sits under its own row so the hairline list stays intact.
+        column![kv_row("System memory", memory_value, t.data_secondary), ram_bar].into()
+    } else {
+        column![kv_row("System memory", memory_value, t.data_secondary), ram_bar]
+            .spacing(8)
+            .into()
+    };
 
     let system_info_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Devices, theme::rgb(t.data_primary), 15.0),
-                text("System")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            kv_row("Processor", truncate_str(&short_hw_name(&s.cpu_name), 32), p.ink),
-            kv_row("Graphics", truncate_str(&short_hw_name(&s.gpu_name), 32), p.ink),
-            kv_row(
-                "System Memory",
-                s.ram_total_gb
-                    .map(|tot| format!("{:.1} / {tot:.0} GB ({:.0}%)", s.ram_used_gb.unwrap_or(0.0), s.ram_load))
-                    .unwrap_or_else(|| format!("{:.0}% used", s.ram_load)),
-                t.data_secondary,
-            ),
-            ram_seg_bar,
-            kv_row(
-                "RGB Engine Stream",
-                format!("{active_zones} zones · {total_leds} LEDs · {:.0} FPS", app.snapshot.fps.max(1.0)),
-                p.brass_hi,
-            ),
-            kv_row(
-                "Logical Viewport & Scale",
-                format!("{:.0}×{:.0} · {scale_lbl}", app.window_size.width, app.window_size.height),
-                t.data_primary,
-            ),
-            kv_row(
-                "Process Footprint",
-                format!("{:.1}% CPU · {:.0} MB working set", s.app_cpu_pct, s.app_mem_mb),
-                p.ok,
-            ),
+            card_head(UiIcon::Devices, t.data_primary, "System"),
+            kv_list(vec![
+                kv_row("Processor", truncate_str(&short_hw_name(&s.cpu_name), 32), p.ink),
+                kv_row("Graphics", truncate_str(&short_hw_name(&s.gpu_name), 32), p.ink),
+                memory_rows,
+                kv_row(
+                    "RGB engine stream",
+                    format!("{active_zones} zones · {total_leds} LEDs · {:.0} FPS", app.snapshot.fps.max(1.0)),
+                    p.brass_hi,
+                ),
+                kv_row(
+                    "Viewport and scale",
+                    format!("{:.0}×{:.0} · {scale_lbl}", app.window_size.width, app.window_size.height),
+                    t.data_primary,
+                ),
+                kv_row(
+                    "Process footprint",
+                    format!("{:.1}% CPU · {:.0} MB working set", s.app_cpu_pct, s.app_mem_mb),
+                    p.ok,
+                ),
+            ]),
             row![
                 button(text("Open data folder").size(12).font(font))
                     .padding([7, 14])
@@ -4177,96 +5211,85 @@ fn view_settings_updates<'a>(
             ]
             .spacing(8),
         ]
-        .spacing(8),
+        .spacing(if t.glass { 12 } else { 8 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
     let security_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Check, theme::rgb(p.ok), 15.0),
-                text("Update integrity")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            kv_row("Release Verification", "SHA256SUMS.txt enforced".to_string(), p.ok),
-            kv_row(
-                "Staging Path",
-                "%LOCALAPPDATA%\\Airglow\\Airglow.new.exe".to_string(),
-                p.ink_2,
-            ),
-            kv_row(
-                "Transport",
-                "Rustls TLS 1.3 · api.github.com".to_string(),
-                t.data_primary,
-            ),
+            card_head(UiIcon::Check, p.ok, "Update integrity"),
+            kv_list(vec![
+                kv_row("Release verification", "SHA256SUMS.txt enforced".to_string(), p.ok),
+                kv_row(
+                    "Staging path",
+                    "%LOCALAPPDATA%\\Airglow\\Airglow.new.exe".to_string(),
+                    p.ink_2,
+                ),
+                kv_row(
+                    "Transport",
+                    "Rustls TLS 1.3 · api.github.com".to_string(),
+                    t.data_primary,
+                ),
+            ]),
         ]
-        .spacing(8),
+        .spacing(if t.glass { 12 } else { 8 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.ok), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.ok), false));
 
     let drivers_links_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Lighting, theme::rgb(t.data_secondary), 15.0),
-                text("Drivers and links")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            kv_row(
-                "Direct USB HID",
-                format!("{} native controller(s)", app.snapshot.hid_devices.len()),
-                p.brass_hi,
-            ),
-            kv_row(
-                "OpenRGB SDK Bridge",
-                if app.snapshot.openrgb.connected {
-                    format!("Connected ({} devices)", app.snapshot.openrgb.controller_count)
-                } else {
-                    "Standby (127.0.0.1:6742)".to_string()
-                },
-                t.data_secondary,
-            ),
-            kv_row(
-                "Sensor Bridge",
-                if s.lhm_connected {
-                    format!("LHM Active ({} sensors)", s.readings.len())
-                } else {
-                    "Windows Sysinfo Active".to_string()
-                },
-                t.data_primary,
-            ),
+            card_head(UiIcon::Lighting, t.data_secondary, "Drivers and links"),
+            kv_list(vec![
+                kv_row(
+                    "Direct USB HID",
+                    format!("{} native controller(s)", app.snapshot.hid_devices.len()),
+                    p.brass_hi,
+                ),
+                kv_row(
+                    "OpenRGB SDK bridge",
+                    if app.snapshot.openrgb.connected {
+                        format!("Connected ({} devices)", app.snapshot.openrgb.controller_count)
+                    } else {
+                        "Standby (127.0.0.1:6742)".to_string()
+                    },
+                    t.data_secondary,
+                ),
+                kv_row(
+                    "Sensor bridge",
+                    if s.lhm_connected {
+                        format!("LHM active ({} sensors)", s.readings.len())
+                    } else {
+                        "Windows sysinfo active".to_string()
+                    },
+                    t.data_primary,
+                ),
+            ]),
         ]
-        .spacing(8),
+        .spacing(if t.glass { 12 } else { 8 }),
     )
-    .padding(t.pad(16))
+    .padding(gpad(t, 16, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_secondary),
+        card_tint(t, t.data_secondary),
         false,
     ));
 
+    let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
         updater_hero_card,
-        row![release_highlights_card, system_info_card].spacing(t.sp(14)),
-        row![security_card, drivers_links_card].spacing(t.sp(14)),
+        row![release_highlights_card, system_info_card].spacing(gap),
+        row![security_card, drivers_links_card].spacing(gap),
     ]
-    .spacing(t.sp(14))
+    .spacing(gap)
     .into()
 }
 
@@ -4309,7 +5332,47 @@ fn view_settings_general<'a>(
     let est_hr = (total_w / 1000.0) * settings.energy_price_eur_kwh;
     let est_mo = est_hr * 6.0 * 30.0;
 
-    let units_card = container(
+    let units_body: Element<'a, Message> = if t.glass {
+        column![
+            card_header(t, UiIcon::Sliders, t.data_primary, "Units, energy price and history"),
+            column![
+                setting_line(t, font, "Temperature unit", None, temp_seg),
+                hairline(),
+                setting_line(
+                    t,
+                    font,
+                    "Electricity tariff (€/kWh)",
+                    Some(format!(
+                        "Now {total_w:.0} W ≈ €{est_hr:.3} an hour, €{est_mo:.1} a month at 6 h a day"
+                    )),
+                    row![
+                        text("€").size(13).font(font).color(theme::rgb(p.ink_3)),
+                        text_input("0.3797", &app.tariff_draft)
+                            .font(mono)
+                            .size(input_px(t))
+                            .padding([6, 10])
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::SetTariffDraft)
+                            .width(Length::Fixed(96.0)),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                ),
+                hairline(),
+                setting_line(
+                    t,
+                    font,
+                    "Telemetry sparkline window",
+                    Some("Default span for CPU, GPU and power history charts.".to_string()),
+                    container(pulse_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t)),
+                ),
+            ],
+        ]
+        .spacing(8)
+        .into()
+    } else {
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
@@ -4345,6 +5408,7 @@ fn view_settings_general<'a>(
                         text("€").size(13).font(mono).color(theme::rgb(p.ink_2)),
                         text_input("0.3797", &app.tariff_draft)
                             .font(mono)
+                            .size(input_px(t))
                             .style(theme::text_input_style(t))
                             .on_input(Message::SetTariffDraft)
                             .width(Length::Fixed(96.0)),
@@ -4374,121 +5438,99 @@ fn view_settings_general<'a>(
             ]
             .align_y(Alignment::Center),
         ]
-        .spacing(13),
-    )
-    .padding(t.pad(18))
-    .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        Some(t.data_primary),
-        false,
-    ));
-
-    let toggle_card_row = |on: bool, title: &'static str, desc: &'static str, msg: Message| {
-        container(
-            row![
-                pill_toggle(t, on, msg),
-                column![
-                    text(title)
-                        .size(12.5)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.ink)),
-                    text(desc)
-                        .size(11)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(1)
-                .width(Length::Fill),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
-        )
-        .padding([9, 11])
-        .width(Length::Fill)
-        .style(theme::well_style(t))
+        .spacing(13)
+        .into()
     };
+    let units_card = container(units_body)
+        .padding(gpad(t, 18, 20))
+        .width(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            card_tint(t, t.data_primary),
+            false,
+        ));
+
+    let mut startup_list = column![].spacing(list_gap(t, 10));
+    for (i, (on, title, desc, msg)) in [
+        (
+            settings.start_with_windows,
+            "Launch Airglow automatically with Windows",
+            "Starts silently in the system tray and restores your saved RGB and cooling scene.",
+            Message::ToggleStartWithWindows(!settings.start_with_windows),
+        ),
+        (
+            settings.minimize_to_tray_on_close,
+            "Keep engine running in system tray on window close",
+            "Closing the main window drops UI GPU usage to 0% while hardware control continues.",
+            Message::ToggleMinimizeToTray(!settings.minimize_to_tray_on_close),
+        ),
+        (
+            settings.global_hotkeys_enabled,
+            "Global Windows hotkeys (even while in-game or minimized to tray)",
+            "Ctrl+Alt+Shift+L toggles lights · Ctrl+Alt+Shift+P cycles profiles · Ctrl+Alt+Shift+A opens Airglow.",
+            Message::ToggleGlobalHotkeys(!settings.global_hotkeys_enabled),
+        ),
+        (
+            settings.demo_mode,
+            "Simulated telemetry fallback when LHM is offline",
+            "Keeps temperature effects and curves responsive using native OS metrics.",
+            Message::ToggleDemoMode(!settings.demo_mode),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        startup_list = list_push(t, startup_list, i, switch_row(t, font, on, msg, title, desc));
+    }
 
     let windows_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Settings, theme::rgb(p.brass_hi), 15.0),
-                text("Startup and tray")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            toggle_card_row(
-                settings.start_with_windows,
-                "Launch Airglow automatically with Windows",
-                "Starts silently in the system tray and restores your saved RGB & cooling scene.",
-                Message::ToggleStartWithWindows(!settings.start_with_windows),
-            ),
-            toggle_card_row(
-                settings.minimize_to_tray_on_close,
-                "Keep engine running in system tray on window close",
-                "Closing the main window drops UI GPU usage to 0% while hardware control continues.",
-                Message::ToggleMinimizeToTray(!settings.minimize_to_tray_on_close),
-            ),
-            toggle_card_row(
-                settings.global_hotkeys_enabled,
-                "Global Windows hotkeys (even while in-game or minimized to tray)",
-                "Ctrl+Alt+Shift+L toggles lights · Ctrl+Alt+Shift+P cycles profiles · Ctrl+Alt+Shift+A opens Airglow.",
-                Message::ToggleGlobalHotkeys(!settings.global_hotkeys_enabled),
-            ),
-            toggle_card_row(
-                settings.demo_mode,
-                "Simulated telemetry fallback when LHM is offline",
-                "Keeps temperature effects and curves responsive using native OS metrics.",
-                Message::ToggleDemoMode(!settings.demo_mode),
-            ),
+            card_header(t, UiIcon::Settings, p.brass_hi, "Startup and tray"),
+            startup_list,
         ]
-        .spacing(10),
+        .spacing(if t.glass { 8 } else { 10 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
     let workspaces_summary = container(
         row![
-            icon_canvas(UiIcon::Overview, theme::rgb(t.data_secondary), 16.0),
+            icon_canvas(UiIcon::Overview, theme::rgb(head_icon(t, t.data_secondary)), 16.0),
             column![
                 text(format!(
-                    "Active Bento Workspace: {} ({} tiles)",
+                    "Active workspace: {} ({} tiles)",
                     app.snapshot.config.active_workspace().name,
                     app.snapshot.config.active_workspace().tiles.len()
                 ))
                 .size(13)
-                .font(theme::ui_semibold(t.design)),
-                text("Tip: Drag any Overview card header at 60 FPS to reorder, or drag its bottom-right corner to resize.")
-                    .size(11.5)
+                .font(row_name_font(t)),
+                text("Tip: drag any Overview card header to reorder it, or drag its bottom-right corner to resize.")
+                    .size(if t.glass { 12.0 } else { 11.5 })
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
             ]
-            .spacing(2)
+            .spacing(if t.glass { 3 } else { 2 })
             .width(Length::Fill),
             button(text("Open Overview →").size(12).font(theme::ui_semibold(t.design)))
                 .padding([7, 14])
                 .style(theme::btn_secondary(t, false))
                 .on_press(Message::SelectTab(crate::Tab::Overview)),
         ]
-        .spacing(12)
+        .spacing(if t.glass { 14 } else { 12 })
         .align_y(Alignment::Center),
     )
-    .padding(t.pad(15))
+    .padding(gpad(t, 15, 20))
     .width(Length::Fill)
     .style(theme::panel_style(t));
 
+    let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
-        text("General & Telemetry")
-            .size(24)
-            .font(theme::display_semibold(t.design)),
-        row![units_card, windows_card].spacing(t.sp(14)),
+        settings_heading(t, "General", "Units, energy price, startup and the tray."),
+        row![units_card, windows_card].spacing(gap),
         workspaces_summary,
     ]
-    .spacing(t.sp(14))
+    .spacing(gap)
     .into()
 }
 
@@ -4520,94 +5562,75 @@ fn view_settings_lighting_cooling<'a>(
         );
     }
 
-    let lighting_card = container(
-        column![
+    let sleep_hint = match app.snapshot.sleep_timer_remaining_s {
+        Some(rem) => format!("Counting down: {:02}m {:02}s remaining", rem / 60, rem % 60),
+        None => "Dims gently over the final 2 minutes.".to_string(),
+    };
+    let sleep_row: Element<'a, Message> = if t.glass {
+        setting_line(t, font, "Sleep timer", Some(sleep_hint), sleep_btns)
+    } else {
+        container(
             row![
-                icon_canvas(UiIcon::Lighting, theme::rgb(t.pink_rose), 15.0),
-                text("Lighting power and sleep")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            container(
-                row![
-                    pill_toggle(
-                        t,
-                        settings.lights_off_on_sleep,
-                        Message::ToggleLightsOffSleep(!settings.lights_off_on_sleep),
-                    ),
-                    column![
-                        text("Blackout automatically on PC sleep")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text("Fades zones off before suspend and restores smoothly on wake.")
-                            .size(11)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 11])
-            .style(theme::well_style(t)),
-            container(
-                row![
-                    pill_toggle(
-                        t,
-                        settings.lights_off_on_lock,
-                        Message::ToggleLightsOffLock(!settings.lights_off_on_lock),
-                    ),
-                    column![
-                        text("Turn lights off while Windows is locked (Win+L)")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text("Saves OLED & LED wear whenever your workstation is locked.")
-                            .size(11)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 11])
-            .style(theme::well_style(t)),
-            container(
-                row![
-                    column![
-                        text("Sleep timer")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text(match app.snapshot.sleep_timer_remaining_s {
-                            Some(rem) => format!("Counting down: {:02}m {:02}s remaining", rem / 60, rem % 60),
-                            None => "Dims gently over the final 2 minutes.".to_string(),
-                        })
+                column![
+                    text("Sleep timer")
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design)),
+                    text(sleep_hint)
                         .size(11)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                    sleep_btns,
                 ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 11])
-            .style(theme::well_style(t)),
+                .spacing(1)
+                .width(Length::Fill),
+                sleep_btns,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 11])
+        .style(theme::well_style(t))
+        .into()
+    };
+
+    let mut lighting_list = column![].spacing(list_gap(t, 10));
+    lighting_list = list_push(
+        t,
+        lighting_list,
+        0,
+        switch_row(
+            t,
+            font,
+            settings.lights_off_on_sleep,
+            Message::ToggleLightsOffSleep(!settings.lights_off_on_sleep),
+            "Blackout automatically on PC sleep",
+            "Fades zones off before suspend and restores smoothly on wake.",
+        ),
+    );
+    lighting_list = list_push(
+        t,
+        lighting_list,
+        1,
+        switch_row(
+            t,
+            font,
+            settings.lights_off_on_lock,
+            Message::ToggleLightsOffLock(!settings.lights_off_on_lock),
+            "Turn lights off while Windows is locked (Win+L)",
+            "Saves OLED and LED wear whenever your workstation is locked.",
+        ),
+    );
+    lighting_list = list_push(t, lighting_list, 2, sleep_row);
+
+    let lighting_card = container(
+        column![
+            card_header(t, UiIcon::Lighting, t.pink_rose, "Lighting power and sleep"),
+            lighting_list,
         ]
-        .spacing(10),
+        .spacing(if t.glass { 8 } else { 10 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
 
     let mut curve_seg = row![].spacing(3);
     for name in ["silent", "balanced", "performance"] {
@@ -4642,7 +5665,95 @@ fn view_settings_lighting_cooling<'a>(
         .iter()
         .any(|c| !matches!(c.mode, FanChannelMode::Auto));
 
-    let cooling_card = container(
+    let hyst_value: Element<'a, Message> = if t.glass {
+        text(format!("{hyst:.1} °C"))
+            .size(12.5)
+            .font(mono)
+            .color(theme::rgb(p.ink))
+            .into()
+    } else {
+        container(
+            text(format!("{hyst:.1} °C"))
+                .size(11)
+                .font(mono)
+                .color(theme::rgb(p.brass_hi)),
+        )
+        .padding([2, 9])
+        .style(theme::chip_style(t, Some(p.brass)))
+        .into()
+    };
+    let hyst_block = container(
+        column![
+            row![
+                text("Acoustic cooldown hysteresis")
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        font
+                    } else {
+                        theme::ui_semibold(t.design)
+                    })
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
+                hyst_value,
+            ]
+            .align_y(Alignment::Center),
+            slider(0.0..=8.0, hyst, |v| {
+                let snapped = (v * 2.0).round() / 2.0;
+                Message::SetFanHysteresis(snapped)
+            })
+            .step(0.5)
+            .style(theme::slider_style(t)),
+        ]
+        .spacing(if t.glass { 10 } else { 6 }),
+    )
+    .padding(if t.glass { [12, 2] } else { [9, 11] })
+    .style(list_row_style(t));
+
+    let lhm_switch = switch_row(
+        t,
+        font,
+        lhm_any_controlled,
+        Message::ToggleLhmFanControl(!lhm_any_controlled),
+        "Motherboard and AIO header control via LHM",
+        if app.snapshot.lhm_channels.is_empty() {
+            "Enable LHM Remote Web Server to manage board fan headers.".to_string()
+        } else {
+            format!("{} detected header(s) ready.", app.snapshot.lhm_channels.len())
+        },
+    );
+
+    let cooling_body: Element<'a, Message> = if t.glass {
+        column![
+            card_header(t, UiIcon::Fans, t.data_primary, "Cooling"),
+            column![
+                setting_line(
+                    t,
+                    font,
+                    "Default fan curve",
+                    None,
+                    container(curve_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t)),
+                ),
+                hairline(),
+                setting_line(
+                    t,
+                    font,
+                    "Thermal input",
+                    None,
+                    container(src_seg)
+                        .padding(3)
+                        .style(theme::segmented_track_style(t)),
+                ),
+                hairline(),
+                hyst_block,
+                hairline(),
+                lhm_switch,
+            ],
+        ]
+        .spacing(8)
+        .into()
+    } else {
         column![
             row![
                 icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 15.0),
@@ -4669,80 +5780,32 @@ fn view_settings_lighting_cooling<'a>(
                     .style(theme::segmented_track_style(t)),
             ]
             .align_y(Alignment::Center),
-            container(
-                column![
-                    row![
-                        text("Acoustic cooldown hysteresis")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        Space::new().width(Length::Fill),
-                        container(
-                            text(format!("{hyst:.1} °C"))
-                                .size(11)
-                                .font(mono)
-                                .color(theme::rgb(p.brass_hi)),
-                        )
-                        .padding([2, 9])
-                        .style(theme::chip_style(t, Some(p.brass))),
-                    ]
-                    .align_y(Alignment::Center),
-                    slider(0.0..=8.0, hyst, |v| {
-                        let snapped = (v * 2.0).round() / 2.0;
-                        Message::SetFanHysteresis(snapped)
-                    })
-                    .step(0.5)
-                    .style(theme::slider_style(t)),
-                ]
-                .spacing(6),
-            )
-            .padding([9, 11])
-            .style(theme::well_style(t)),
-            container(
-                row![
-                    pill_toggle(
-                        t,
-                        lhm_any_controlled,
-                        Message::ToggleLhmFanControl(!lhm_any_controlled),
-                    ),
-                    column![
-                        text("Motherboard & AIO header control via LHM")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text(if app.snapshot.lhm_channels.is_empty() {
-                            "Enable LHM Remote Web Server to manage board fan headers.".to_string()
-                        } else {
-                            format!("{} detected header(s) ready.", app.snapshot.lhm_channels.len())
-                        })
-                        .size(11)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            )
-            .padding([9, 11])
-            .style(theme::well_style(t)),
+            hyst_block,
+            lhm_switch,
         ]
-        .spacing(10),
-    )
-    .padding(t.pad(18))
-    .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        Some(t.data_primary),
-        false,
-    ));
+        .spacing(10)
+        .into()
+    };
 
+    let cooling_card = container(cooling_body)
+        .padding(gpad(t, 18, 20))
+        .width(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            card_tint(t, t.data_primary),
+            false,
+        ));
+
+    let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
-        text("Lighting & Cooling")
-            .size(24)
-            .font(theme::display_semibold(t.design)),
-        row![lighting_card, cooling_card].spacing(t.sp(14)),
+        settings_heading(
+            t,
+            "Lighting and cooling",
+            "What the lights do when you step away, and how the fans answer heat.",
+        ),
+        row![lighting_card, cooling_card].spacing(gap),
     ]
-    .spacing(t.sp(14))
+    .spacing(gap)
     .into()
 }
 
@@ -4755,36 +5818,43 @@ fn view_settings_sensors_devices<'a>(
     let mono = theme::mono_font();
     let settings = &app.snapshot.config.settings;
     let s = &app.snapshot.sensors;
+    let input_pad: [u16; 2] = if t.glass { [6, 10] } else { [5, 5] };
+    let field_label = |label: &'static str| {
+        text(if t.glass { label.trim_end_matches(':') } else { label })
+            .size(if t.glass { 12.5 } else { 12.0 })
+            .font(font)
+            .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink }))
+    };
 
+    let lhm_col = if s.lhm_connected { p.ok } else { p.warm };
     let lhm_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 15.0),
-                text("LibreHardwareMonitor")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-                Space::new().width(Length::Fill),
-                status_dot(if s.lhm_connected { p.ok } else { p.warm }, 7.5),
-                text(if s.lhm_connected {
-                    format!("Online · {} sensors", s.readings.len())
-                } else {
-                    "Sysinfo fallback".to_string()
-                })
-                .size(11)
-                .font(mono)
-                .color(theme::rgb(if s.lhm_connected { p.ok } else { p.warm })),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
+            card_header(t, UiIcon::Sliders, t.data_primary, "LibreHardwareMonitor")
+                .push(Space::new().width(Length::Fill))
+                .push(status_dot(lhm_col, if t.glass { 6.0 } else { 7.5 }))
+                .push(
+                    text(if s.lhm_connected {
+                        format!("Online · {} sensors", s.readings.len())
+                    } else {
+                        "Sysinfo fallback".to_string()
+                    })
+                    .size(if t.glass { 12.0 } else { 11.0 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(if t.glass { p.ink_2 } else { lhm_col })),
+                ),
             text("Connects to LibreHardwareMonitor's JSON web server for 200+ sensors and PWM fan headers.")
-                .size(11.5)
+                .size(if t.glass { 12.0 } else { 11.5 })
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
             row![
-                text("Endpoint:").size(12.5).font(font),
+                text(if t.glass { "Endpoint" } else { "Endpoint:" })
+                    .size(12.5)
+                    .font(font)
+                    .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink })),
                 text_input("http://127.0.0.1:8085", &app.lhm_url_draft)
                     .font(mono)
+                    .size(input_px(t))
+                    .padding(input_pad)
                     .style(theme::text_input_style(t))
                     .on_input(Message::SetLhmUrl)
                     .width(Length::Fill),
@@ -4802,7 +5872,7 @@ fn view_settings_sensors_devices<'a>(
                 .style(theme::btn_primary(t))
                 .on_press(Message::RescanHardware),
             ]
-            .spacing(8)
+            .spacing(if t.glass { 10 } else { 8 })
             .align_y(Alignment::Center),
             container(
                 row![
@@ -4812,68 +5882,56 @@ fn view_settings_sensors_devices<'a>(
                         } else {
                             p.ink_3
                         },
-                        6.5,
+                        if t.glass { 6.0 } else { 6.5 },
                     ),
                     text(if app.snapshot.lhm_auth_configured {
                         "HTTP Basic Auth credentials loaded from lhm-auth.json"
                     } else {
                         "Optional HTTP Basic Auth: place lhm-auth.json in config folder"
                     })
-                    .size(11)
+                    .size(if t.glass { 12.0 } else { 11.0 })
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .padding([8, 11])
+            .padding(if t.glass { [4, 2] } else { [8, 11] })
             .width(Length::Fill)
-            .style(theme::well_style(t)),
+            .style(list_row_style(t)),
         ]
-        .spacing(12),
+        .spacing(if t.glass { 14 } else { 12 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
+    let orgb_col = if app.snapshot.openrgb.connected {
+        p.ok
+    } else {
+        p.ink_3
+    };
     let orgb_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Lighting, theme::rgb(t.data_secondary), 15.0),
-                text("OpenRGB")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-                Space::new().width(Length::Fill),
-                status_dot(
-                    if app.snapshot.openrgb.connected {
-                        p.ok
+            card_header(t, UiIcon::Lighting, t.data_secondary, "OpenRGB")
+                .push(Space::new().width(Length::Fill))
+                .push(status_dot(orgb_col, if t.glass { 6.0 } else { 7.5 }))
+                .push(
+                    text(if app.snapshot.openrgb.connected {
+                        format!("{} ctrl(s)", app.snapshot.openrgb.controller_count)
                     } else {
-                        p.ink_3
-                    },
-                    7.5,
+                        "Standby".to_string()
+                    })
+                    .size(if t.glass { 12.0 } else { 11.0 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(if t.glass { p.ink_2 } else { orgb_col })),
                 ),
-                text(if app.snapshot.openrgb.connected {
-                    format!("{} ctrl(s)", app.snapshot.openrgb.controller_count)
-                } else {
-                    "Standby".to_string()
-                })
-                .size(11)
-                .font(mono)
-                .color(theme::rgb(if app.snapshot.openrgb.connected {
-                    p.ok
-                } else {
-                    p.ink_3
-                })),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
             text("Bridges motherboards, GPUs, RAM sticks, and keyboards via OpenRGB SDK TCP protocol.")
-                .size(11.5)
+                .size(if t.glass { 12.0 } else { 11.5 })
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
             row![
@@ -4883,40 +5941,48 @@ fn view_settings_sensors_devices<'a>(
                     Message::ToggleOpenRgb(!settings.openrgb_enabled),
                 ),
                 text("Enable SDK bridge")
-                    .size(12.5)
-                    .font(theme::ui_semibold(t.design)),
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        font
+                    } else {
+                        theme::ui_semibold(t.design)
+                    }),
                 Space::new().width(Length::Fill),
                 button(text("Rescan").size(12).font(font))
                     .padding([6, 13])
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::RescanHardware),
             ]
-            .spacing(8)
+            .spacing(if t.glass { 10 } else { 8 })
             .align_y(Alignment::Center),
             row![
-                text("Host:").size(12).font(font),
+                field_label("Host:"),
                 text_input("127.0.0.1", &app.openrgb_host_draft)
                     .font(mono)
+                    .size(input_px(t))
+                    .padding(input_pad)
                     .style(theme::text_input_style(t))
                     .on_input(Message::SetOpenRgbHost)
                     .width(Length::Fill),
-                text("Port:").size(12).font(font),
+                field_label("Port:"),
                 text_input("6742", &app.openrgb_port_draft)
                     .font(mono)
+                    .size(input_px(t))
+                    .padding(input_pad)
                     .style(theme::text_input_style(t))
                     .on_input(Message::SetOpenRgbPort)
                     .width(Length::Fixed(82.0)),
             ]
-            .spacing(8)
+            .spacing(if t.glass { 10 } else { 8 })
             .align_y(Alignment::Center),
         ]
-        .spacing(12),
+        .spacing(if t.glass { 14 } else { 12 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_secondary),
+        card_tint(t, t.data_secondary),
         false,
     ));
 
@@ -4926,43 +5992,44 @@ fn view_settings_sensors_devices<'a>(
         } else {
             container(
                 row![
-                    container(icon_canvas(UiIcon::Check, theme::rgb(p.ok), 15.0))
-                        .padding(6)
-                        .style(theme::chip_style(t, Some(p.ok))),
+                    icon_badge(t, UiIcon::Check, p.ok, 15.0, 6),
                     column![
-                        text("RGB Conflict Guard — All Clear")
-                            .size(13.5)
+                        text("Conflict guard: all clear")
+                            .size(if t.glass { 14.0 } else { 13.5 })
                             .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ok)),
+                            .color(theme::rgb(if t.glass { p.ink } else { p.ok })),
                         text("No competing vendor RGB daemons (iCUE, NZXT CAM, SignalRGB, Armoury Crate, MSI Center) detected.")
-                            .size(11.5)
+                            .size(if t.glass { 12.0 } else { 11.5 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
                     ]
-                    .spacing(2)
+                    .spacing(if t.glass { 3 } else { 2 })
                     .width(Length::Fill),
                     button(text("Scan now").size(12).font(font))
                         .padding([7, 14])
                         .style(theme::btn_secondary(t, false))
                         .on_press(Message::RescanHardware),
                 ]
-                .spacing(10)
+                .spacing(if t.glass { 14 } else { 10 })
                 .align_y(Alignment::Center),
             )
-            .padding(t.pad(16))
+            .padding(gpad(t, 16, 20))
             .width(Length::Fill)
             .style(theme::panel_style(t))
             .into()
         };
 
+    let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
-        text("Sensors & Devices")
-            .size(24)
-            .font(theme::display_semibold(t.design)),
-        row![lhm_card, orgb_card].spacing(t.sp(14)),
+        settings_heading(
+            t,
+            "Sensors and devices",
+            "Where Airglow reads temperatures and how it reaches your RGB hardware.",
+        ),
+        row![lhm_card, orgb_card].spacing(gap),
         conflict_card,
     ]
-    .spacing(t.sp(14))
+    .spacing(gap)
     .into()
 }
 
@@ -4975,17 +6042,72 @@ fn view_settings_backup<'a>(
     let mono = theme::mono_font();
     let cfg = &app.snapshot.config;
 
+    let restore_block: Element<'a, Message> = {
+        let body = column![
+            text("Restore from backup file path")
+                .size(if t.glass { 13.0 } else { 12.0 })
+                .font(if t.glass {
+                    font
+                } else {
+                    theme::ui_semibold(t.design)
+                })
+                .color(theme::rgb(p.ink)),
+            row![
+                text_input(
+                    "C:\\Users\\...\\Desktop\\airglow-rig-backup-....json",
+                    &app.import_backup_path_draft
+                )
+                .font(mono)
+                .size(input_px(t))
+                .padding(if t.glass { [6, 10] } else { [5, 5] })
+                .style(theme::text_input_style(t))
+                .on_input(Message::ImportBackupPathChanged)
+                .on_submit(Message::ImportRigBundle)
+                .width(Length::Fill),
+                button(
+                    text("Browse…")
+                        .size(12)
+                        .font(font),
+                )
+                .padding([7, 12])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::BrowseBackupFile),
+                button(
+                    text("Import")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .padding([7, 14])
+                // One filled button per card on glass: export leads, import follows.
+                .style(move |th, st| {
+                    if t.glass {
+                        theme::btn_secondary(t, false)(th, st)
+                    } else {
+                        theme::btn_primary(t)(th, st)
+                    }
+                })
+                .on_press(Message::ImportRigBundle),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(if t.glass { 10 } else { 7 });
+        if t.glass {
+            column![hairline(), container(body).padding([4, 2])]
+                .spacing(12)
+                .into()
+        } else {
+            container(body)
+                .padding(11)
+                .width(Length::Fill)
+                .style(theme::well_style(t))
+                .into()
+        }
+    };
+
     let export_import_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Check, theme::rgb(p.brass_hi), 15.0),
-                text("PORTABLE RIG BACKUP & RESTORE (.JSON)")
-                    .size(11.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.brass_hi)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
+            card_header(t, UiIcon::Check, p.brass_hi, "Rig backup and restore"),
             text(format!(
                 "Snapshots {} workspace(s), {} profile(s), {} zone(s), {} automation(s), and all fan curves into one JSON file.",
                 cfg.overview_workspaces.len(),
@@ -4993,7 +6115,7 @@ fn view_settings_backup<'a>(
                 cfg.zones.len(),
                 cfg.automations.len()
             ))
-            .size(11.5)
+            .size(if t.glass { 12.0 } else { 11.5 })
             .font(font)
             .color(theme::rgb(p.ink_3)),
             button(
@@ -5013,112 +6135,79 @@ fn view_settings_backup<'a>(
             .width(Length::Fill)
             .style(theme::btn_primary(t))
             .on_press(Message::ExportRigBundle),
-            container(
-                column![
-                    text("Restore from backup file path")
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
-                    row![
-                        text_input(
-                            "C:\\Users\\...\\Desktop\\airglow-rig-backup-....json",
-                            &app.import_backup_path_draft
-                        )
-                        .font(mono)
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::ImportBackupPathChanged)
-                        .on_submit(Message::ImportRigBundle)
-                        .width(Length::Fill),
-                        button(
-                            text("Browse…")
-                                .size(12)
-                                .font(font),
-                        )
-                        .padding([7, 12])
-                        .style(theme::btn_secondary(t, false))
-                        .on_press(Message::BrowseBackupFile),
-                        button(
-                            text("Import")
-                                .size(12)
-                                .font(theme::ui_semibold(t.design)),
-                        )
-                        .padding([7, 14])
-                        .style(theme::btn_primary(t))
-                        .on_press(Message::ImportRigBundle),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(7),
-            )
-            .padding(11)
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
+            restore_block,
         ]
-        .spacing(12),
+        .spacing(if t.glass { 14 } else { 12 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(p.brass), false));
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+
+    let diag_row = |title: &'static str, hint: &'static str, action: Element<'a, Message>| -> Element<'a, Message> {
+        if t.glass {
+            setting_line(t, font, title, Some(hint.to_string()), action)
+        } else {
+            container(
+                row![
+                    column![
+                        text(title)
+                            .size(12.5)
+                            .font(theme::ui_semibold(t.design)),
+                        text(hint)
+                            .size(11)
+                            .font(font)
+                            .color(theme::rgb(p.ink_3)),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                    action,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding(10)
+            .width(Length::Fill)
+            .style(theme::well_style(t))
+            .into()
+        }
+    };
+    let mut diag_list = column![].spacing(list_gap(t, 11));
+    diag_list = list_push(
+        t,
+        diag_list,
+        0,
+        diag_row(
+            "Data folder",
+            "Inspect config.json, cooling CSV logs, and optional lhm-auth.json.",
+            button(text("Open folder").size(12).font(if t.glass { font } else { theme::ui_semibold(t.design) }))
+                .padding([7, 14])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::OpenConfigFolder)
+                .into(),
+        ),
+    );
+    diag_list = list_push(
+        t,
+        diag_list,
+        1,
+        diag_row(
+            "Hardware diagnostics",
+            "Exports a sanitized JSON report with zero usernames or tokens.",
+            button(text("Export report").size(12).font(font))
+                .padding([7, 14])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::ExportDiagnostics)
+                .into(),
+        ),
+    );
+    if t.glass {
+        diag_list = diag_list.push(hairline());
+    }
 
     let diagnostics_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Settings, theme::rgb(t.data_primary), 15.0),
-                text("Diagnostics and reset")
-                    .size(13.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            container(
-                row![
-                    column![
-                        text("Data folder")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text("Inspect config.json, cooling CSV logs, and optional lhm-auth.json.")
-                            .size(11)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                    button(text("Open folder").size(12).font(theme::ui_semibold(t.design)))
-                        .padding([7, 14])
-                        .style(theme::btn_secondary(t, false))
-                        .on_press(Message::OpenConfigFolder),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
-            container(
-                row![
-                    column![
-                        text("Hardware diagnostics")
-                            .size(12.5)
-                            .font(theme::ui_semibold(t.design)),
-                        text("Exports a sanitized JSON report with zero usernames or tokens.")
-                            .size(11)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(1)
-                    .width(Length::Fill),
-                    button(text("Export report").size(12).font(font))
-                        .padding([7, 14])
-                        .style(theme::btn_secondary(t, false))
-                        .on_press(Message::ExportDiagnostics),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding(10)
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
+            card_header(t, UiIcon::Settings, t.data_primary, "Diagnostics and reset"),
+            diag_list,
             row![
                 button(text("Import from Airglow 1.x").size(12).font(font))
                     .padding([7, 14])
@@ -5142,22 +6231,25 @@ fn view_settings_backup<'a>(
             .spacing(8)
             .align_y(Alignment::Center),
         ]
-        .spacing(11),
+        .spacing(if t.glass { 12 } else { 11 }),
     )
-    .padding(t.pad(18))
+    .padding(gpad(t, 18, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,
-        Some(t.data_primary),
+        card_tint(t, t.data_primary),
         false,
     ));
 
+    let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
-        text("Backup & Diagnostics")
-            .size(24)
-            .font(theme::display_semibold(t.design)),
-        row![export_import_card, diagnostics_card].spacing(t.sp(14)),
+        settings_heading(
+            t,
+            "Backup and diagnostics",
+            "Save your whole setup to one file, or export a report when something misbehaves.",
+        ),
+        row![export_import_card, diagnostics_card].spacing(gap),
     ]
-    .spacing(t.sp(14))
+    .spacing(gap)
     .into()
 }
