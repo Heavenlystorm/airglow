@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.4.0</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.5.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.4.0.md">v2.4.0 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.5.0.md">v2.5.0 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -39,9 +39,9 @@
 
 <br />
 
-<img src="docs/screenshots/overview-nightlight.png" alt="Airglow 2.4.0 Overview in the Nightlight design with the grouped sidebar" width="100%" />
+<img src="docs/screenshots/overview-aurora.png" alt="Airglow 2.5.0 Overview in the Aurora design: frosted glass over a glow tinted by the rig lighting" width="100%" />
 
-<em>Airglow 2.4.0 Overview in the new default <strong>Nightlight</strong> design: grouped sidebar, live rig stage, CPU and GPU gauges, fan curve preview and power telemetry, tinted by the colour your lights are showing.</em>
+<em>Airglow 2.5.0 Overview in the new default <strong>Aurora</strong> design: frosted glass over a glow that takes the colour of your lights, Geist type, live rig stage, gauges and charts that animate in.</em>
 
 </div>
 
@@ -57,10 +57,18 @@
 
 ---
 
-## What's New in 2.4.0
+## What's New in 2.5.0
 
 > [!TIP]
-> **Airglow 2.4.0 brings Nightlight and a new sidebar.** Read the [v2.4.0 Release Notes](docs/RELEASE_NOTES_v2.4.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.5.0 brings Aurora, Geist and motion.** Read the [v2.5.0 Release Notes](docs/RELEASE_NOTES_v2.5.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Aurora, the new default design** — Frosted glass panels float over soft colour fields that take the colour your rig is showing. Calmer screens: fewer badges, open lists, one accent per card. Existing installs keep their design; switch in **Settings → Appearance**.
+- **Geist everywhere** — Geist and Geist Mono replace the system fonts on every design except the retro ones; big readings use Geist Light.
+- **Motion** — Pages glide in, Overview tiles rise in sequence, numbers count up, gauges sweep, charts draw themselves and live graphs glide between samples. Lighting changes make the rig board bloom, and Aurora's sky slowly breathes. Choose *Match Windows*, *Full*, *Reduced* or *Off* in **Settings → Appearance → Motion**; nothing animates while the window is unfocused or in the tray.
+
+## Previously in 2.4.0
+
+> Read the [v2.4.0 Release Notes](docs/RELEASE_NOTES_v2.4.0.md).
 
 - **Nightlight, the new default design** — The interface takes its accent from the colour your rig is showing, tuned for contrast and crossfaded over about 400 ms. Cards separate by tone instead of outlines, and every control has distinct hover, press and selected states. Existing installs keep their design; switch in **Settings → Appearance**.
 - **Grouped sidebar on every design** — **Light** (Overview, Lighting, Studio), **Air** (Fans, Automations) and **Rig** (Devices, Settings), with a profile switcher, search (`Ctrl+K`), live temperatures and the lights switch always in the same place. Narrow windows get an icon rail with tooltips; `Ctrl+B` shows the full sidebar or pins the rail.
@@ -97,16 +105,16 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/lighting-nightlight.png">
-        <img src="docs/screenshots/lighting-nightlight.png" alt="Airglow 2.4.0 Lighting page in Nightlight" width="100%" />
+      <a href="docs/screenshots/lighting-aurora.png">
+        <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.5.0 Lighting page in Aurora" width="100%" />
       </a>
       <p><strong>Lighting</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 16 live-animated effects, 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/fans-nightlight.png">
-        <img src="docs/screenshots/fans-nightlight.png" alt="Airglow 2.4.0 Fans page in Nightlight with a blue live accent" width="100%" />
+      <a href="docs/screenshots/fans-aurora.png">
+        <img src="docs/screenshots/fans-aurora.png" alt="Airglow 2.5.0 Fans page in Aurora with blue lighting" width="100%" />
       </a>
-      <p><strong>Fans</strong> (with blue lights, so Nightlight's accent turns blue) — Draggable curve editor with thermal regime bands (<em>Cool / Nominal / Warm / Critical</em>), live crosshair pill, <code>0–8 °C</code> acoustic hysteresis, 7 illuminated LHM fan bars &amp; CSV thermal session recorder.</p>
+      <p><strong>Fans</strong> (with blue lights, so Aurora's glow and accent turn blue) — Draggable curve editor with thermal regime bands (<em>Cool / Nominal / Warm / Critical</em>), live crosshair pill, <code>0–8 °C</code> acoustic hysteresis, 7 illuminated LHM fan bars &amp; CSV thermal session recorder.</p>
     </td>
   </tr>
 </table>
@@ -123,7 +131,7 @@
       <a href="docs/screenshots/paper-light.png">
         <img src="docs/screenshots/paper-light.png" alt="Airglow Paper Light Design" width="100%" />
       </a>
-      <p><strong>14 Designs incl. Daylight Paper</strong> — Seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
+      <p><strong>15 Designs incl. Daylight Paper</strong> — Seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
     </td>
   </tr>
 </table>
@@ -155,7 +163,7 @@
     <td width="50%" valign="top">
       <h3>Appearance Studio &amp; Living Rig Stage</h3>
       <ul>
-        <li><strong>14 Interface Designs</strong> — Default <em>Nightlight</em> (accent follows your lights), <em>Firefly</em>, plus dark, daylight, phosphor CRT, and high-contrast themes.</li>
+        <li><strong>15 Interface Designs</strong> — Default <em>Aurora</em> (frosted glass lit by your rig), <em>Nightlight</em>, <em>Firefly</em>, plus dark, daylight, phosphor CRT, and high-contrast themes.</li>
         <li><strong>Deep Personalisation</strong> — Live <code>#HEX</code> Accent Overrides + curated swatches, Saved Looks, Rig Stage Styles (<em>Living / Architectural / Minimal</em>), GPU Power Mode (<code>15 / 30 / 60 FPS</code>), and automatic <strong>Windows 11 DWM native titlebar tinting</strong>.</li>
         <li><strong>Living PC Case Stage</strong> — Spinning 7-blade fans scaled to live RPM, toggleable thermal airflow ribbons, AIO OLED CPU readout, matrix keyboard lighting, hover X-Ray tooltips, and snap-to-grid <strong>Arrange</strong> mode.</li>
       </ul>
@@ -172,13 +180,14 @@
 </table>
 
 <details>
-<summary><strong>Browse all 14 built-in Interface Designs</strong></summary>
+<summary><strong>Browse all 15 built-in Interface Designs</strong></summary>
 
 <br />
 
 | Design | Aesthetic |
 | --- | --- |
-| **Nightlight** *(default)* | Ink-violet calm, lit by the colour of your rig |
+| **Aurora** *(default)* | Frosted glass over the glow of your rig |
+| **Nightlight** | Ink-violet calm, lit by the colour of your rig |
 | **Firefly** | Dusk plum, glowing lantern moth, apricot and mint |
 | **Graphite** | Charcoal workshop, warm ivory and brass |
 | **Paper** | Daylight paper and dark ink |
@@ -199,7 +208,7 @@
 
 ## Quick Start (Windows)
 
-1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.4.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
+1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.5.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
 2. **Verify (optional)** — Checksums for every release artifact are published in `SHA256SUMS.txt`.
 3. **Launch** `Airglow.exe` directly — no installer or runtime required. Existing Airglow 1.x settings in `%APPDATA%\Airglow` migrate automatically into `%APPDATA%\Airglow-rs\config.json` on first run, and **Settings → Updates** keeps future releases 1-click away.
 
@@ -234,7 +243,7 @@ crates/
 ├── airglow-core/   # Headless hardware, sensor, lighting, fan & automation engine
 │   └── src/
 │       ├── lib.rs          # Core crate exports & shared types
-│       ├── config.rs       # 14 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
+│       ├── config.rs       # 15 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
 │       ├── devices.rs      # Native USB HID (NZXT HUE 2 / ASUS Aura) packet builders & scanner
 │       ├── openrgb.rs      # OpenRGB SDK TCP client & zone/matrix mapping
 │       ├── geometry.rs     # 1.6 × 1.0 PC case zone layouts (Fans, Strip, Matrix)
@@ -250,17 +259,19 @@ crates/
 │       ├── updates.rs      # GitHub Releases auto-updater with SHA-256 verification & self-swap
 │       └── system.rs       # Win11 DWM titlebar tinting, autostart, RGB conflict detection & diagnostics
 └── airglow-ui/     # Native Iced 0.14 GPU desktop shell & system tray
-    ├── assets/             # Bundled Firefly artworks (firefly.png, firefly-dusk.png)
+    ├── assets/             # Firefly artworks and the Geist / Geist Mono fonts (OFL, assets/fonts)
     └── src/
         ├── main.rs             # Iced daemon lifecycle, HiDPI scaling, shortcuts, DWM sync & tray bridge
         ├── brand.rs            # Procedural brand mark & dynamic live-tinted tray icon generator
-        ├── theme.rs            # All 14 design token maps, Nightlight's flat surface language & widget styles
+        ├── theme.rs            # All 15 design token maps, Aurora glass and Nightlight flat surfaces, widget styles
+        ├── motion.rs           # Motion engine: page and overlay entrances, count-ups, chart reveals, flare
+        ├── aurora_sky.rs       # Aurora's living backdrop (drift, breathing, lighting-change bloom)
         ├── shell.rs            # Grouped navigation sidebar / icon rail, profile switcher & readouts
-        ├── live_accent.rs      # Nightlight's live LED accent (legibility tuning & crossfade)
+        ├── live_accent.rs      # Live LED accent for Aurora and Nightlight (legibility tuning & crossfade)
         ├── bento_grid.rs       # Custom 60 FPS 2D Bento widget with drag-and-drop & corner resize
         ├── canvas_stage.rs     # Living PC rig stage, spinning fans, airflow ribbons & X-Ray tooltips
         ├── canvas_curves.rs    # Interactive draggable fan curves & cooling graphs
-        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 16 effect artworks & 14 design previews
+        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 16 effect artworks & 15 design previews
         ├── canvas_colorwheel.rs# Cached GPU HSV Color Wheel with ambient jewel halo
         ├── canvas_ambient.rs   # Firefly bokeh particles, WindowBackdropCanvas & 24-band EQ visualizer
         ├── views.rs            # Overview Bento dashboard, Tile Catalog & Workspace switcher
