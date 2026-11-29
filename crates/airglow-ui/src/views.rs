@@ -2623,12 +2623,12 @@ fn extract_sensor_data<'a>(
                 unit: u.to_string(),
                 fraction: temp_frac(v, 30.0, 75.0),
                 target_fraction: temp_frac(s.gpu_hotspot, 30.0, 75.0),
-                samples: &app.snapshot.gpu_temp_history,
+                samples: &app.snapshot.gpu_hotspot_history,
                 min_v: 30.0,
                 max_v: 105.0,
                 accent: p.warm,
                 value_col: thermal_temp_color(s.gpu_hotspot, t, p.ink),
-                default_auto_style: TileStyle::Gauge,
+                default_auto_style: TileStyle::Number,
             }
         }
         OverviewTileKind::LiquidTemp => {
@@ -2664,7 +2664,7 @@ fn extract_sensor_data<'a>(
                 unit: "%".to_string(),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
                 target_fraction: (s.cpu_load / 100.0).clamp(0.0, 1.0),
-                samples: &app.snapshot.cpu_temp_history,
+                samples: &app.snapshot.cpu_load_history,
                 min_v: 0.0,
                 max_v: 100.0,
                 accent: if t.is_firefly() {
@@ -2673,7 +2673,7 @@ fn extract_sensor_data<'a>(
                     p.brass_hi
                 },
                 value_col: p.ink,
-                default_auto_style: TileStyle::Gauge,
+                default_auto_style: TileStyle::Number,
             }
         }
         OverviewTileKind::GpuLoad => {
@@ -2689,7 +2689,7 @@ fn extract_sensor_data<'a>(
                 unit: "%".to_string(),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
                 target_fraction: (s.gpu_load / 100.0).clamp(0.0, 1.0),
-                samples: &app.snapshot.gpu_temp_history,
+                samples: &app.snapshot.gpu_load_history,
                 min_v: 0.0,
                 max_v: 100.0,
                 accent: if t.is_firefly() {
@@ -2698,7 +2698,7 @@ fn extract_sensor_data<'a>(
                     p.brass_hi
                 },
                 value_col: p.ink,
-                default_auto_style: TileStyle::Gauge,
+                default_auto_style: TileStyle::Number,
             }
         }
         OverviewTileKind::RamUsage => {
