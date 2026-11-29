@@ -2746,6 +2746,18 @@ pub fn active_card_box(t: DesignTokens, active: bool) -> impl Fn(&Theme) -> cont
             return panel_style(t)(theme);
         }
         let p = t.p;
+        if t.glass {
+            return container::Style {
+                background: Some(Background::Color(accent_wash(p.brass, 0.12))),
+                border: Border {
+                    color: rgba(p.brass_hi, 0.85),
+                    width: 1.5,
+                    radius: Radius::from(panel_radius(t)),
+                },
+                text_color: Some(rgb(p.ink)),
+                ..Default::default()
+            };
+        }
         let mut style = build_diagonal_card_style(t, Some(p.brass), true, panel_radius(t), false);
         style.border = Border {
             color: opaque_over(
