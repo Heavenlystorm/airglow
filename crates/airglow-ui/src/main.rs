@@ -1604,6 +1604,7 @@ impl AirglowApp {
                 };
                 self.motion.navigated(slot(self.settings_section), slot(*sec), now)
             }
+            Message::ToggleTheaterRig | Message::ToggleCompactMode => self.motion.page_changed(now),
             Message::ToggleCommandPalette if !self.palette_open => self.motion.overlay_opened(now),
             Message::ToggleProfileMenu if !self.profile_menu_open => self.motion.overlay_opened(now),
             Message::ToggleShortcuts if !self.show_shortcuts => self.motion.overlay_opened(now),
