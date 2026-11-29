@@ -7,15 +7,43 @@ use std::cell::Cell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use airglow_core::config::{CurvePoint, DesignPalette, MIN_FAN_DUTY, SAFETY_TEMP, TempUnit};
+use airglow_core::config::{
+    CurvePoint, DesignId, DesignPalette, MIN_FAN_DUTY, SAFETY_TEMP, TempUnit,
+};
 use iced::mouse;
 use iced::widget::canvas::{
     self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path,
     Stroke, gradient,
 };
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme};
 
-use crate::theme::{rgb, rgba};
+use crate::theme::{glass_fill, glass_shade, rgb, rgba};
+
+/// Geist Medium for glass captions (zone headers, floor note).
+fn glass_label_font() -> Font {
+    Font {
+        weight: iced::font::Weight::Medium,
+        ..crate::theme::ui_font(DesignId::Aurora)
+    }
+}
+
+/// Frosted readout pill used by the glass curve editor: smoky translucent body, hairline
+/// light edge, a faint top highlight and a soft contact shadow.
+fn glass_pill(frame: &mut Frame, origin: Point, size: Size, radius: f32, edge: Color) {
+    let rad = iced::border::Radius::from(radius);
+    frame.fill(
+        &Path::rounded_rectangle(Point::new(origin.x, origin.y + 2.0), size, rad),
+        Color::from_rgba(0.0, 0.0, 0.02, 0.22),
+    );
+    let body = Path::rounded_rectangle(origin, size, rad);
+    frame.fill(&body, Color::from_rgba(0.035, 0.03, 0.06, 0.78));
+    let sheen = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
+        .add_stop(0.0, glass_fill(0.10))
+        .add_stop(0.5, glass_fill(0.03))
+        .add_stop(1.0, glass_fill(0.0));
+    frame.fill(&body, Fill::from(Gradient::Linear(sheen)));
+    frame.stroke(&body, Stroke::default().with_color(edge).with_width(1.0));
+}
 
 #[derive(Debug, Clone)]
 pub enum CurveMessage {
@@ -44,8 +72,13 @@ pub struct CurveDragState {
 const TEMP_MIN: f32 = 20.0;
 const TEMP_MAX: f32 = 100.0;
 
+/// Aurora (frosted glass) is the only design on this ground.
+fn is_aurora_palette(p: DesignPalette) -> bool {
+    p.ground == 0x08070e && !p.is_light
+}
+
 fn is_firefly_palette(p: DesignPalette) -> bool {
-    p.ground == 0x221d30 || p.radius_panel >= 15.0
+    p.ground == 0x221d30 || (p.radius_panel >= 15.0 && !is_aurora_palette(p))
 }
 
 fn mix_color(a: Color, b: Color, t: f32) -> Color {
@@ -271,8 +304,23 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
     ) -> Vec<Geometry> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
+        let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let plot = plot_rect(bounds);
+        // Captions: Geist on glass, the design's data face elsewhere.
+        let caption_font = if glass {
+            glass_label_font()
+        } else {
+            crate::theme::mono_font()
+        };
+        // Grid & frame hairlines: white light on glass, the palette line elsewhere.
+        let grid_line = |alpha: f32| -> Color {
+            if glass {
+                glass_fill(alpha * 0.30)
+            } else {
+                rgba(p.line, alpha)
+            }
+        };
 
         // Layer 1 (CACHED): Scope backdrop, red hatched safety band, 20% stall floor, grid & labels
         let key = static_cache_hash(bounds, p, self.temp_unit, self.accent_override);
@@ -283,7 +331,29 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
 
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
             // 1. Recessed instrument scope backdrop + Firefly top-right warm dusk wash
-            let scope_bg = if firefly {
+            if glass {
+                // Smoky translucent recess: the aurora behind the card still glows through.
+                let scope_rad = iced::border::Radius::from(14.0);
+                let scope = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), scope_rad);
+                let recess = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, bounds.height))
+                    .add_stop(0.0, glass_shade(0.30))
+                    .add_stop(1.0, glass_shade(0.42));
+                frame.fill(&scope, Fill::from(Gradient::Linear(recess)));
+                let tint = gradient::Linear::new(
+                    Point::new(bounds.width, 0.0),
+                    Point::new(bounds.width * 0.35, bounds.height),
+                )
+                .add_stop(0.0, Color { a: 0.07, ..accent })
+                .add_stop(1.0, Color { a: 0.0, ..accent });
+                frame.fill(&scope, Fill::from(Gradient::Linear(tint)));
+                frame.stroke(
+                    &scope,
+                    Stroke::default().with_color(glass_fill(0.07)).with_width(1.0),
+                );
+            }
+            let scope_bg = if glass {
+                None
+            } else if firefly {
                 let top_tint = if let Some([r, g, b]) = self.accent_override {
                     mix_color(
                         Color::from_rgb8(38, 30, 50),
@@ -293,23 +363,30 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 } else {
                     Color::from_rgb8(48, 37, 58)
                 };
-                gradient::Linear::new(
-                    Point::new(bounds.width * 0.75, 0.0),
-                    Point::new(bounds.width * 0.22, bounds.height),
+                Some(
+                    gradient::Linear::new(
+                        Point::new(bounds.width * 0.75, 0.0),
+                        Point::new(bounds.width * 0.22, bounds.height),
+                    )
+                    .add_stop(0.0, top_tint)
+                    .add_stop(0.48, Color::from_rgb8(29, 24, 41))
+                    .add_stop(1.0, Color::from_rgb8(22, 19, 33)),
                 )
-                .add_stop(0.0, top_tint)
-                .add_stop(0.48, Color::from_rgb8(29, 24, 41))
-                .add_stop(1.0, Color::from_rgb8(22, 19, 33))
             } else {
-                gradient::Linear::new(Point::ORIGIN, Point::new(0.0, bounds.height))
-                    .add_stop(0.0, rgb(p.well))
-                    .add_stop(1.0, mix_color(rgb(p.well), rgb(p.ground), 0.25))
+                Some(
+                    gradient::Linear::new(Point::ORIGIN, Point::new(0.0, bounds.height))
+                        .add_stop(0.0, rgb(p.well))
+                        .add_stop(1.0, mix_color(rgb(p.well), rgb(p.ground), 0.25)),
+                )
             };
-            let scope_rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { 11.0 });
-            frame.fill(
-                &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), scope_rad),
-                Fill::from(Gradient::Linear(scope_bg)),
-            );
+            if let Some(scope_bg) = scope_bg {
+                let scope_rad =
+                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 11.0 });
+                frame.fill(
+                    &Path::rounded_rectangle(Point::ORIGIN, bounds.size(), scope_rad),
+                    Fill::from(Gradient::Linear(scope_bg)),
+                );
+            }
 
             // 2. Subtle thermal regime bands (Cool <45°, Nominal 45–70°, Warm 70–85°, Critical 90°+)
             let x_20 = plot.x;
@@ -323,18 +400,21 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             let fmt_deg = |c: f32| -> String {
                 format!("{:.0}°", self.temp_unit.convert(c).round())
             };
-            let cool_hdr = format!("COOL <{}", fmt_deg(45.0));
+            let cool_hdr = format!("Cool <{}", fmt_deg(45.0));
             let nom_hdr = format!(
-                "NOMINAL {}–{}",
+                "Nominal {}–{}",
                 self.temp_unit.convert(45.0).round() as i32,
                 fmt_deg(70.0)
             );
             let warm_hdr = format!(
-                "WARM {}–{}",
+                "Warm {}–{}",
                 self.temp_unit.convert(70.0).round() as i32,
                 fmt_deg(85.0)
             );
-            let crit_hdr = format!("CRITICAL {}+", fmt_deg(90.0));
+            let crit_hdr = format!("Critical {}+", fmt_deg(90.0));
+            let caption_size = if glass { 10.5 } else { 9.5 };
+            // Glass keeps the regime washes a whisper so the curve carries the colour.
+            let band_k = if glass { 0.70 } else { 1.0 };
 
             let regimes = [
                 (x_20, x_45, rgb(p.ok), 0.065_f32, 0.015_f32, Some((cool_hdr, rgba(p.ok, 0.86)))),
@@ -365,8 +445,8 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     Point::new(rx0, plot.y),
                     Point::new(rx0, plot_b),
                 )
-                .add_stop(0.0, Color { a: a_top, ..rcol })
-                .add_stop(1.0, Color { a: a_bot, ..rcol });
+                .add_stop(0.0, Color { a: a_top * band_k, ..rcol })
+                .add_stop(1.0, Color { a: a_bot * band_k, ..rcol });
                 frame.fill(
                     &Path::rectangle(Point::new(rx0, plot.y), Size::new(rw, plot.height)),
                     Fill::from(Gradient::Linear(band_g)),
@@ -376,10 +456,13 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     frame.stroke(
                         &Path::line(Point::new(rx0, plot.y), Point::new(rx0, plot_b)),
                         Stroke {
-                            style: canvas::Style::Solid(Color { a: 0.24, ..rcol }),
+                            style: canvas::Style::Solid(Color {
+                                a: if glass { 0.20 } else { 0.24 },
+                                ..rcol
+                            }),
                             width: 1.0,
                             line_dash: LineDash {
-                                segments: &[3.0, 4.0],
+                                segments: if glass { &[2.0, 4.0] } else { &[3.0, 4.0] },
                                 offset: 0,
                             },
                             ..Stroke::default()
@@ -394,8 +477,8 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         content: hdr_txt,
                         position: Point::new(rx0 + rw * 0.5, (plot.y - 11.0).max(6.0)),
                         color: hdr_col,
-                        size: iced::Pixels(9.5),
-                        font: crate::theme::mono_font(),
+                        size: iced::Pixels(caption_size),
+                        font: caption_font,
                         align_x: iced::alignment::Horizontal::Center.into(),
                         align_y: iced::alignment::Vertical::Center,
                         ..canvas::Text::default()
@@ -408,8 +491,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             frame.fill_rectangle(
                 Point::new(safety_x, plot.y),
                 Size::new(safety_w, plot.height),
-                rgba(p.hot, 0.14),
+                rgba(p.hot, if glass { 0.10 } else { 0.14 }),
             );
+            let hatch_a = if glass { 0.15 } else { 0.22 };
             if safety_w > 2.0 {
                 let step = 9.0;
                 let mut offset = -plot.height;
@@ -430,7 +514,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         frame.stroke(
                             &Path::line(Point::new(x0, y0), Point::new(x1, y1)),
                             Stroke::default()
-                                .with_color(rgba(p.hot, 0.22))
+                                .with_color(rgba(p.hot, hatch_a))
                                 .with_width(1.0),
                         );
                     }
@@ -459,8 +543,8 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     },
                     position: Point::new(safety_x + safety_w * 0.5, (plot.y - 11.0).max(6.0)),
                     color: rgba(p.hot, 0.96),
-                    size: iced::Pixels(9.5),
-                    font: crate::theme::mono_font(),
+                    size: iced::Pixels(caption_size),
+                    font: caption_font,
                     align_x: iced::alignment::Horizontal::Center.into(),
                     align_y: iced::alignment::Vertical::Center,
                     ..canvas::Text::default()
@@ -474,21 +558,31 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 let sw = (safety_lbl.len() as f32 * 5.8 + 10.0).min(safety_w - 6.0);
                 let sx = safety_x + ((safety_w - sw) * 0.5).max(3.0);
                 let sy = plot.y + 8.0;
-                let badge = Path::rounded_rectangle(
-                    Point::new(sx, sy),
-                    Size::new(sw, 17.0),
-                    iced::border::Radius::from(4.0),
-                );
-                frame.fill(&badge, rgba(p.ground, 0.80));
-                frame.stroke(
-                    &badge,
-                    Stroke::default()
-                        .with_color(rgba(p.hot, 0.52))
-                        .with_width(0.85),
-                );
+                if glass {
+                    glass_pill(
+                        frame,
+                        Point::new(sx, sy),
+                        Size::new(sw, 18.0),
+                        9.0,
+                        rgba(p.hot, 0.34),
+                    );
+                } else {
+                    let badge = Path::rounded_rectangle(
+                        Point::new(sx, sy),
+                        Size::new(sw, 17.0),
+                        iced::border::Radius::from(4.0),
+                    );
+                    frame.fill(&badge, rgba(p.ground, 0.80));
+                    frame.stroke(
+                        &badge,
+                        Stroke::default()
+                            .with_color(rgba(p.hot, 0.52))
+                            .with_width(0.85),
+                    );
+                }
                 frame.fill_text(canvas::Text {
                     content: safety_lbl.to_string(),
-                    position: Point::new(sx + sw * 0.5, sy + 8.5),
+                    position: Point::new(sx + sw * 0.5, sy + if glass { 9.0 } else { 8.5 }),
                     color: rgba(p.hot, 0.95),
                     size: iced::Pixels(9.2),
                     font: crate::theme::mono_font(),
@@ -503,12 +597,16 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             frame.fill_rectangle(
                 Point::new(plot.x, floor_y),
                 Size::new(plot.width, (plot_b - floor_y).max(0.0)),
-                rgba(p.line, 0.16),
+                if glass {
+                    glass_shade(0.16)
+                } else {
+                    rgba(p.line, 0.16)
+                },
             );
             frame.stroke(
                 &Path::line(Point::new(plot.x, floor_y), Point::new(plot_r, floor_y)),
                 Stroke {
-                    style: canvas::Style::Solid(rgba(p.line, 0.48)),
+                    style: canvas::Style::Solid(grid_line(0.48)),
                     width: 1.0,
                     line_dash: LineDash {
                         segments: &[3.0, 4.0],
@@ -521,7 +619,12 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 content: "20% stall protection floor".to_string(),
                 position: Point::new(plot.x + 8.0, (plot_b - 15.0).max(plot.y)),
                 color: rgba(p.ink_3, 0.78),
-                size: iced::Pixels(9.8),
+                size: iced::Pixels(if glass { 10.5 } else { 9.8 }),
+                font: if glass {
+                    crate::theme::ui_font(DesignId::Aurora)
+                } else {
+                    Font::default()
+                },
                 ..canvas::Text::default()
             });
 
@@ -531,7 +634,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 frame.stroke(
                     &Path::line(Point::new(x, plot.y), Point::new(x, plot_b)),
                     Stroke::default()
-                        .with_color(rgba(p.line, if t % 20 == 0 { 0.34 } else { 0.18 }))
+                        .with_color(grid_line(if t % 20 == 0 { 0.34 } else { 0.18 }))
                         .with_width(1.0),
                 );
                 let disp = self.temp_unit.convert(t as f32).round() as i32;
@@ -552,7 +655,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     frame.stroke(
                         &Path::line(Point::new(plot.x, ym), Point::new(plot_r, ym)),
                         Stroke {
-                            style: canvas::Style::Solid(rgba(p.line, 0.12)),
+                            style: canvas::Style::Solid(grid_line(0.12)),
                             width: 0.85,
                             line_dash: LineDash {
                                 segments: &[2.0, 5.0],
@@ -568,7 +671,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 frame.stroke(
                     &Path::line(Point::new(plot.x, y), Point::new(plot_r, y)),
                     Stroke::default()
-                        .with_color(rgba(p.line, if d % 40 == 0 { 0.34 } else { 0.20 }))
+                        .with_color(grid_line(if d % 40 == 0 { 0.34 } else { 0.20 }))
                         .with_width(1.0),
                 );
                 frame.fill_text(canvas::Text {
@@ -587,7 +690,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             frame.stroke(
                 &Path::rectangle(Point::new(plot.x, plot.y), plot.size()),
                 Stroke::default()
-                    .with_color(rgba(p.line, 0.48))
+                    .with_color(grid_line(0.48))
                     .with_width(1.0),
             );
         });
@@ -684,21 +787,22 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 Point::new(plot.x, curve_min_y.min(plot_b - 6.0)),
                 Point::new(plot.x, plot_b),
             )
-            .add_stop(0.0, Color { a: 0.34, ..accent })
-            .add_stop(0.42, Color { a: 0.18, ..cool_tint })
-            .add_stop(0.80, Color { a: 0.06, ..cool_tint })
+            .add_stop(0.0, Color { a: if glass { 0.30 } else { 0.34 }, ..accent })
+            .add_stop(0.42, Color { a: if glass { 0.13 } else { 0.18 }, ..cool_tint })
+            .add_stop(0.80, Color { a: if glass { 0.03 } else { 0.06 }, ..cool_tint })
             .add_stop(1.0, Color { a: 0.0, ..cool_tint });
             frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
 
             // Subtle horizontal regime warmth kiss over the curve area
+            let kiss = if glass { 0.6 } else { 1.0 };
             let area_horiz = gradient::Linear::new(
                 Point::new(plot.x, plot.y),
                 Point::new(plot_r, plot.y),
             )
-            .add_stop(0.0, Color { a: 0.05, ..rgb(p.ok) })
-            .add_stop(0.55, Color { a: 0.04, ..accent })
-            .add_stop(0.82, Color { a: 0.08, ..rgb(p.warm) })
-            .add_stop(1.0, Color { a: 0.12, ..rgb(p.hot) });
+            .add_stop(0.0, Color { a: 0.05 * kiss, ..rgb(p.ok) })
+            .add_stop(0.55, Color { a: 0.04 * kiss, ..accent })
+            .add_stop(0.82, Color { a: 0.08 * kiss, ..rgb(p.warm) })
+            .add_stop(1.0, Color { a: 0.12 * kiss, ..rgb(p.hot) });
             frame.fill(&area, Fill::from(Gradient::Linear(area_horiz)));
 
             let curve_path = Path::new(|b| {
@@ -717,22 +821,27 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             .add_stop(0.88, rgb(p.warm))
             .add_stop(1.0, rgb(p.hot));
 
-            // Multi-pass living-light bloom behind curve
+            // Multi-pass living-light bloom behind curve (one soft halo on glass: thinner, crisper)
+            if !glass {
+                frame.stroke(
+                    &curve_path,
+                    Stroke {
+                        style: canvas::Style::Solid(Color { a: 0.11, ..accent }),
+                        width: 11.5,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
+                );
+            }
             frame.stroke(
                 &curve_path,
                 Stroke {
-                    style: canvas::Style::Solid(Color { a: 0.11, ..accent }),
-                    width: 11.5,
-                    line_cap: LineCap::Round,
-                    line_join: LineJoin::Round,
-                    ..Stroke::default()
-                },
-            );
-            frame.stroke(
-                &curve_path,
-                Stroke {
-                    style: canvas::Style::Solid(Color { a: 0.24, ..accent }),
-                    width: 5.5,
+                    style: canvas::Style::Solid(Color {
+                        a: if glass { 0.16 } else { 0.24 },
+                        ..accent
+                    }),
+                    width: if glass { 6.5 } else { 5.5 },
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -742,7 +851,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 &curve_path,
                 Stroke {
                     style: canvas::Style::Gradient(Gradient::Linear(stroke_grad)),
-                    width: 2.8,
+                    width: if glass { 2.2 } else { 2.8 },
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -751,8 +860,13 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             frame.stroke(
                 &curve_path,
                 Stroke {
-                    style: canvas::Style::Solid(Color::from_rgba(1.0, 1.0, 1.0, 0.34)),
-                    width: 0.95,
+                    style: canvas::Style::Solid(Color::from_rgba(
+                        1.0,
+                        1.0,
+                        1.0,
+                        if glass { 0.42 } else { 0.34 },
+                    )),
+                    width: if glass { 0.8 } else { 0.95 },
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
                     ..Stroke::default()
@@ -871,23 +985,35 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             } else {
                 (now_pt.y - ph - 14.0).max(plot.y + 6.0)
             };
-            let pill_rad = iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.5 });
-            frame.fill(
-                &Path::rounded_rectangle(
-                    Point::new(lx, ly + 2.0),
+            if glass {
+                glass_pill(
+                    &mut frame,
+                    Point::new(lx, ly),
                     Size::new(pw, ph),
-                    pill_rad,
-                ),
-                Color::from_rgba(0.0, 0.0, 0.0, 0.36),
-            );
-            let pill = Path::rounded_rectangle(Point::new(lx, ly), Size::new(pw, ph), pill_rad);
-            frame.fill(&pill, rgba(p.ground, 0.94));
-            frame.stroke(
-                &pill,
-                Stroke::default()
-                    .with_color(Color { a: 0.72, ..now_col })
-                    .with_width(1.1),
-            );
+                    ph * 0.5,
+                    glass_fill(0.16),
+                );
+            } else {
+                let pill_rad =
+                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.5 });
+                frame.fill(
+                    &Path::rounded_rectangle(
+                        Point::new(lx, ly + 2.0),
+                        Size::new(pw, ph),
+                        pill_rad,
+                    ),
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.36),
+                );
+                let pill =
+                    Path::rounded_rectangle(Point::new(lx, ly), Size::new(pw, ph), pill_rad);
+                frame.fill(&pill, rgba(p.ground, 0.94));
+                frame.stroke(
+                    &pill,
+                    Stroke::default()
+                        .with_color(Color { a: 0.72, ..now_col })
+                        .with_width(1.1),
+                );
+            }
             frame.fill(&Path::circle(Point::new(lx + 10.0, ly + ph * 0.5), 3.1), now_col);
             frame.fill_text(canvas::Text {
                 content: label,
@@ -927,11 +1053,19 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 },
             );
             fill_radial_glow(&mut frame, on_curve, 9.5, accent_hi, 0.35, 3);
-            frame.fill(&Path::circle(on_curve, 5.0), rgb(p.well));
-            frame.stroke(
-                &Path::circle(on_curve, 4.3),
-                Stroke::default().with_color(accent_hi).with_width(1.8),
-            );
+            if glass {
+                frame.fill(&Path::circle(on_curve, 4.6), accent_hi);
+                frame.stroke(
+                    &Path::circle(on_curve, 4.6),
+                    Stroke::default().with_color(glass_fill(0.92)).with_width(1.5),
+                );
+            } else {
+                frame.fill(&Path::circle(on_curve, 5.0), rgb(p.well));
+                frame.stroke(
+                    &Path::circle(on_curve, 4.3),
+                    Stroke::default().with_color(accent_hi).with_width(1.8),
+                );
+            }
 
             let tip = format!("{} → {:.0}%", self.temp_unit.format_temp(h_temp), h_duty);
             let tw = (tip.chars().count() as f32 * 6.5 + 16.0).max(78.0);
@@ -941,22 +1075,32 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 on_curve.x + 10.0
             };
             let ty = (on_curve.y + 10.0).min(plot_b - 24.0);
-            let tip_rect = Path::rounded_rectangle(
-                Point::new(tx, ty),
-                Size::new(tw, 21.0),
-                iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.0 }),
-            );
-            frame.fill(&tip_rect, rgba(p.raised, 0.95));
-            frame.stroke(
-                &tip_rect,
-                Stroke::default()
-                    .with_color(Color { a: 0.72, ..accent })
-                    .with_width(1.05),
-            );
+            if glass {
+                glass_pill(
+                    &mut frame,
+                    Point::new(tx, ty),
+                    Size::new(tw, 21.0),
+                    10.5,
+                    glass_fill(0.16),
+                );
+            } else {
+                let tip_rect = Path::rounded_rectangle(
+                    Point::new(tx, ty),
+                    Size::new(tw, 21.0),
+                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.0 }),
+                );
+                frame.fill(&tip_rect, rgba(p.raised, 0.95));
+                frame.stroke(
+                    &tip_rect,
+                    Stroke::default()
+                        .with_color(Color { a: 0.72, ..accent })
+                        .with_width(1.05),
+                );
+            }
             frame.fill_text(canvas::Text {
                 content: tip,
                 position: Point::new(tx + tw * 0.5, ty + 10.5),
-                color: accent_hi,
+                color: if glass { rgb(p.ink) } else { accent_hi },
                 size: iced::Pixels(10.5),
                 font: crate::theme::mono_font(),
                 align_x: iced::alignment::Horizontal::Center.into(),
@@ -995,37 +1139,64 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 4,
             );
 
-            // Grounded drop shadow
-            frame.fill(
-                &Path::circle(Point::new(sp.x, sp.y + 1.8), r + 0.6),
-                Color::from_rgba(0.0, 0.0, 0.0, 0.42),
-            );
+            if glass {
+                // Glass handle: soft contact shadow, accent disc with a crisp light rim and a
+                // bright centre pip (no milled bevel).
+                let r = r - 0.6;
+                frame.fill(
+                    &Path::circle(Point::new(sp.x, sp.y + 1.4), r + 0.4),
+                    Color::from_rgba(0.0, 0.0, 0.02, 0.30),
+                );
+                let disc_g = gradient::Linear::new(
+                    Point::new(sp.x, sp.y - r),
+                    Point::new(sp.x, sp.y + r),
+                )
+                .add_stop(0.0, mix_color(accent_hi, Color::WHITE, if active { 0.30 } else { 0.14 }))
+                .add_stop(1.0, accent);
+                frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(disc_g)));
+                frame.stroke(
+                    &Path::circle(sp, r),
+                    Stroke::default()
+                        .with_color(glass_fill(if active || hovered { 0.95 } else { 0.78 }))
+                        .with_width(1.5),
+                );
+                frame.fill(
+                    &Path::circle(sp, r * 0.30),
+                    glass_fill(if active || hovered { 1.0 } else { 0.88 }),
+                );
+            } else {
+                // Grounded drop shadow
+                frame.fill(
+                    &Path::circle(Point::new(sp.x, sp.y + 1.8), r + 0.6),
+                    Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+                );
 
-            // Outer vertical bevel knob ring
-            let knob_g = gradient::Linear::new(
-                Point::new(sp.x, sp.y - r),
-                Point::new(sp.x, sp.y + r),
-            )
-            .add_stop(0.0, mix_color(accent_hi, Color::WHITE, if active { 0.42 } else { 0.22 }))
-            .add_stop(1.0, accent);
-            frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(knob_g)));
-            frame.stroke(
-                &Path::circle(sp, r),
-                Stroke::default()
-                    .with_color(mix_color(accent_hi, Color::WHITE, 0.35))
-                    .with_width(0.95),
-            );
+                // Outer vertical bevel knob ring
+                let knob_g = gradient::Linear::new(
+                    Point::new(sp.x, sp.y - r),
+                    Point::new(sp.x, sp.y + r),
+                )
+                .add_stop(0.0, mix_color(accent_hi, Color::WHITE, if active { 0.42 } else { 0.22 }))
+                .add_stop(1.0, accent);
+                frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(knob_g)));
+                frame.stroke(
+                    &Path::circle(sp, r),
+                    Stroke::default()
+                        .with_color(mix_color(accent_hi, Color::WHITE, 0.35))
+                        .with_width(0.95),
+                );
 
-            // Recessed dark inner well + luminous jewel pip
-            frame.fill(&Path::circle(sp, r * 0.56), rgb(p.ground));
-            frame.fill(
-                &Path::circle(sp, r * 0.28),
-                if active || hovered {
-                    Color::WHITE
-                } else {
-                    accent_hi
-                },
-            );
+                // Recessed dark inner well + luminous jewel pip
+                frame.fill(&Path::circle(sp, r * 0.56), rgb(p.ground));
+                frame.fill(
+                    &Path::circle(sp, r * 0.28),
+                    if active || hovered {
+                        Color::WHITE
+                    } else {
+                        accent_hi
+                    },
+                );
+            }
 
             if active {
                 let drag_lbl = format!(
@@ -1040,16 +1211,26 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 } else {
                     (sp.y + 14.0).min(plot_b - 24.0)
                 };
-                let d_pill = Path::rounded_rectangle(
-                    Point::new(dx, dy),
-                    Size::new(dw, 21.0),
-                    iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.0 }),
-                );
-                frame.fill(&d_pill, rgba(p.raised, 0.96));
-                frame.stroke(
-                    &d_pill,
-                    Stroke::default().with_color(accent_hi).with_width(1.2),
-                );
+                if glass {
+                    glass_pill(
+                        &mut frame,
+                        Point::new(dx, dy),
+                        Size::new(dw, 21.0),
+                        10.5,
+                        Color { a: 0.55, ..accent_hi },
+                    );
+                } else {
+                    let d_pill = Path::rounded_rectangle(
+                        Point::new(dx, dy),
+                        Size::new(dw, 21.0),
+                        iced::border::Radius::from(if p.square_corners { 0.0 } else { 6.0 }),
+                    );
+                    frame.fill(&d_pill, rgba(p.raised, 0.96));
+                    frame.stroke(
+                        &d_pill,
+                        Stroke::default().with_color(accent_hi).with_width(1.2),
+                    );
+                }
                 frame.fill_text(canvas::Text {
                     content: drag_lbl,
                     position: Point::new(dx + dw * 0.5, dy + 10.5),
