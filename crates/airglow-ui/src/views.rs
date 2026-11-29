@@ -1186,8 +1186,11 @@ fn wrap_tile<'a>(
         inner
     };
 
+    // Glass tiles breathe with 16px all round once rows are tall enough; short rows keep the
+    // 14px top and bottom so meters and curves still get their room.
+    let roomy_rows = compute_bento_row_height(app.window_size.height) >= 200.0;
     let card = container(content)
-        .padding(if t.glass {
+        .padding(if t.glass && roomy_rows {
             Padding::from(t.pad(16))
         } else {
             Padding::from([t.pad(14), t.pad(16)])
@@ -1841,10 +1844,12 @@ fn render_fans_tile<'a>(
         );
     }
 
+    let fans_word = |n: usize| if n == 1 { "fan" } else { "fans" };
     let rpm_badge = if !app.snapshot.fan_rpms.is_empty() {
         let sum: u32 = app.snapshot.fan_rpms.iter().map(|(_, r)| *r as u32).sum();
-        let avg = sum / app.snapshot.fan_rpms.len() as u32;
-        format!("{avg} rpm · {} fans", app.snapshot.fan_rpms.len())
+        let n = app.snapshot.fan_rpms.len();
+        let avg = sum / n as u32;
+        format!("{avg} rpm · {n} {}", fans_word(n))
     } else if !app.snapshot.lhm_channels.is_empty() {
         let rpms: Vec<u16> = app
             .snapshot
@@ -1856,7 +1861,7 @@ fn render_fans_tile<'a>(
             format!("{} channels", app.snapshot.lhm_channels.len())
         } else {
             let avg = rpms.iter().map(|&r| r as u32).sum::<u32>() / rpms.len() as u32;
-            format!("{avg} rpm · {} fans", rpms.len())
+            format!("{avg} rpm · {} {}", rpms.len(), fans_word(rpms.len()))
         }
     } else {
         "Quiet curve".to_string()
@@ -1890,7 +1895,7 @@ fn render_fans_tile<'a>(
     // Keep the mini curve above the 54px it needs for its axis labels.
     let (num_sz, unit_sz) = match (t.glass, tile_h >= 200.0) {
         (true, true) => (40.0, 16.0),
-        (true, false) => (34.0, 14.0),
+        (true, false) => (32.0, 14.0),
         (false, true) => (38.0, 16.0),
         (false, false) => (32.0, 14.0),
     };
@@ -2898,7 +2903,7 @@ fn render_sensor_tile<'a>(
         TileStyle::Bar => {
             let (num_sz, unit_sz) = match (t.glass, spacious) {
                 (true, true) => (52.0, 18.0),
-                (true, false) => (42.0, 16.0),
+                (true, false) => (40.0, 15.0),
                 (false, true) => (50.0, 19.0),
                 (false, false) => (40.0, 16.0),
             };
@@ -2967,8 +2972,13 @@ fn render_sensor_tile<'a>(
             ]
             .align_y(Alignment::Center);
 
+            // Short tiles keep the meter above the 18px it needs for its segmented look.
             column![top_row, bar, footer_row]
-                .spacing(if t.glass { 8 } else { 6 })
+                .spacing(match (t.glass, spacious) {
+                    (true, true) => 8,
+                    (true, false) => 5,
+                    _ => 6,
+                })
                 .height(Length::Fill)
                 .into()
         }
@@ -3096,11 +3106,12 @@ pub fn view_overview<'a>(
     font: iced::Font,
 ) -> Element<'a, Message> {
     let p = t.p;
-    let grid_gap = 14.0_f32;
+    // Glass keeps the 8/16 rhythm: 16px gutters between panes and sections.
+    let grid_gap = if t.glass { 16.0_f32 } else { 14.0_f32 };
     let cols: usize = if app.window_size.width >= 960.0 { 4 } else { 2 };
     let row_h = compute_bento_row_height(app.window_size.height);
 
-    let mut page = column![].spacing(14);
+    let mut page = column![].spacing(if t.glass { 16 } else { 14 });
     if let Some(conflict_banner) = view_conflict_banner(app, t, font) {
         page = page.push(conflict_banner);
     }
