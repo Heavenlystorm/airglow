@@ -548,6 +548,12 @@ fn overlay_time(app: &AirglowApp) -> f32 {
     1.0 - (1.0 - eased).cbrt()
 }
 
+/// Linear landing time of the toast on its own clock.
+fn toast_time(app: &AirglowApp) -> f32 {
+    let eased = app.motion.toast().clamp(0.0, 1.0);
+    1.0 - (1.0 - eased).cbrt()
+}
+
 /// Drop (px) of the `index`-th of `count` sheet rows while a floating layer enters: rows
 /// follow one another up into place within the sheet's own entrance, so the cascade lands
 /// with the sheet. Full motion only; 0 once settled.
@@ -959,7 +965,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             ),
             category: "Profile",
             icon: UiIcon::Sparkle,
-            swatch: Some(preset_dot_color(preset.effect, preset.params.color)),
+            swatch: Some(crate::views::scene_dot_color(preset.effect, &preset.params)),
             message: Message::ApplyPreset(preset.id.clone()),
         });
     }
@@ -1667,7 +1673,6 @@ pub fn view_shortcuts_modal<'a>(t: DesignTokens, font: iced::Font) -> Element<'a
 
 /// Keyboard shortcuts sheet whose rows cascade in, column by column, as the sheet rises.
 /// Same sheet as [`view_shortcuts_modal`]; main.rs switches to this one to get the motion.
-#[allow(dead_code)]
 pub fn view_shortcuts_sheet<'a>(
     app: &AirglowApp,
     t: DesignTokens,
@@ -2076,7 +2081,6 @@ pub fn view_toast_overlay<'a>(
 
 /// Floating toast whose accent dot pops and flashes its glow as the toast lands. Same toast
 /// as [`view_toast_overlay`]; main.rs switches to this one to get the motion.
-#[allow(dead_code)]
 pub fn view_toast<'a>(
     app: &AirglowApp,
     message: &'a str,
@@ -2120,7 +2124,7 @@ fn toast<'a>(
     // Landing: the dot swells past full size and settles while its glow flashes and fades.
     let landing = app
         .filter(|app| app.motion.level == MotionLevel::Full)
-        .map(overlay_time)
+        .map(toast_time)
         .filter(|&t| t < 1.0);
     let dot = match landing {
         Some(lt) => {

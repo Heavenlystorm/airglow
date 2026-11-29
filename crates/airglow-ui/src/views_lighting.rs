@@ -28,7 +28,7 @@ use crate::canvas_widgets::EffectThumbCanvas;
 use crate::motion::MotionLevel;
 use crate::theme::{self, DesignTokens};
 use crate::views::{
-    CURATED_SWATCHES, color_dot, pill_toggle, preset_dot_color, truncate_str,
+    CURATED_SWATCHES, color_dot, pill_toggle, truncate_str,
 };
 use crate::views_palette::{FlarePulse, flare_pulse, mix, shift};
 use crate::{AirglowApp, Message};
@@ -797,7 +797,7 @@ fn lighting_studio_looks_grid<'a>(
                     accent_override: t.accent_override,
                     anim_t: app.anim_t,
                     // Glass: the tile alone carries the selection ring.
-                    selected: active && !t.glass,
+                    selected: active,
                     animated: active,
                 }
                 .with_custom_colors(c1, c2),
@@ -1400,7 +1400,7 @@ pub fn view_lighting<'a>(
                         accent_override: t.accent_override,
                         anim_t: app.anim_t,
                         // Glass: the tile alone carries the selection ring.
-                        selected: active && !t.glass,
+                        selected: active,
                         animated: active,
                     })
                     .width(Length::Fill)
@@ -1542,7 +1542,7 @@ pub fn view_lighting<'a>(
                     preset.id.as_str(),
                     "silent" | "balanced" | "gaming" | "night" | "heatmap"
                 );
-            let dot_col = preset_dot_color(preset.effect, preset.params.color);
+            let dot_col = crate::views::scene_dot_color(preset.effect, &preset.params);
 
             // Glass: the ring marks the active tile, so its name stays in ink.
             let (name_font, name_col, sub_size) = if t.glass {

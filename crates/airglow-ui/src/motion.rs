@@ -122,6 +122,7 @@ pub struct Motion {
     epoch: Instant,
     page_since: Instant,
     overlay_since: Instant,
+    toast_since: Instant,
     flare_since: Option<Instant>,
     sample_since: Instant,
     sample_secs: f32,
@@ -141,6 +142,7 @@ impl Motion {
             epoch: now,
             page_since: now,
             overlay_since: now,
+            toast_since: now,
             flare_since: None,
             sample_since: now,
             sample_secs: 2.0,
@@ -209,6 +211,17 @@ impl Motion {
     /// A floating layer (palette, profile menu, shortcuts, toast) appeared.
     pub fn overlay_opened(&mut self, now: Instant) {
         self.overlay_since = now;
+    }
+
+    /// A toast appeared (its own clock, so it never restarts an open sheet's entrance).
+    pub fn toast_opened(&mut self, now: Instant) {
+        self.toast_since = now;
+    }
+
+    /// The window (re)opened: replay the page entrance without a stale navigation glide.
+    pub fn window_opened(&mut self, now: Instant) {
+        self.nav_from = self.nav_to;
+        self.page_changed(now);
     }
 
     /// The lighting changed (profile, effect or colour): flare the backdrop and accents.
@@ -311,6 +324,11 @@ impl Motion {
         ease_out(self.progress(self.overlay_since, OVERLAY_SECS, Instant::now()))
     }
 
+    /// Toast entrance progress, eased (0 → 1).
+    pub fn toast(&self) -> f32 {
+        ease_out(self.progress(self.toast_since, OVERLAY_SECS, Instant::now()))
+    }
+
     /// Flare intensity (1 at the moment of change → 0).
     pub fn flare_level(&self) -> f32 {
         match self.flare_since {
@@ -350,8 +368,10 @@ impl Motion {
         let s = self.scale();
         let page_end = self.page_since + Duration::from_secs_f32((REVEAL_SECS + 0.8) * s);
         let overlay_end = self.overlay_since + Duration::from_secs_f32(OVERLAY_SECS * s + 0.05);
+        let toast_end = self.toast_since + Duration::from_secs_f32(OVERLAY_SECS * s + 0.35);
         now < page_end
             || now < overlay_end
+            || now < toast_end
             || self.flare_level() > 0.0
             || self.tweens.values().any(|tw| !tw.done(now))
     }

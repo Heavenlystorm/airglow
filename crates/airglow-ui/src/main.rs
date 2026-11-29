@@ -1280,7 +1280,7 @@ impl AirglowApp {
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, accent: u32) {
-        self.motion.overlay_opened(Instant::now());
+        self.motion.toast_opened(Instant::now());
         self.toast = Some((msg.into(), accent, Instant::now()));
     }
 
@@ -1782,7 +1782,7 @@ impl AirglowApp {
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
                 // Launch reveal: the first page enters like any page change.
-                self.motion.page_changed(Instant::now());
+                self.motion.window_opened(Instant::now());
                 self.titlebar_applied = false;
                 self.sync_window_titlebar();
                 if self.tray.is_none() {
@@ -3833,7 +3833,12 @@ impl AirglowApp {
         }
 
         if let Some((msg, accent, _)) = &self.toast {
-            layers.push(rise(views_palette::view_toast_overlay(msg, *accent, t, font), 26.0, 0.0));
+            layers.push(motion_rise(
+                views_palette::view_toast(self, msg, *accent, t, font),
+                self.motion.toast(),
+                26.0,
+                0.0,
+            ));
         }
 
         if self.palette_open {
@@ -3841,7 +3846,7 @@ impl AirglowApp {
         }
 
         if self.show_shortcuts {
-            layers.push(rise(views_palette::view_shortcuts_modal(t, font), 14.0, 0.0));
+            layers.push(rise(views_palette::view_shortcuts_sheet(self, t, font), 14.0, 0.0));
         }
 
         stack(layers).width(Length::Fill).height(Length::Fill).into()
