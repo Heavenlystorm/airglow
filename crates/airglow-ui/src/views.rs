@@ -1516,7 +1516,13 @@ fn render_lighting_tile<'a>(
         ambient_rgb: app.snapshot.average_rgb,
         eyebrow: None,
         animate_lighting: appr.overview_stage_animated,
-    })
+    }
+    .with_flare(crate::canvas_stage::StageFlare {
+        level: if eff.on { app.motion.flare_level() } else { 0.0 },
+        color: eff.params.color,
+        secondary: eff.params.secondary,
+        sweep: app.motion.level == crate::motion::MotionLevel::Full,
+    }))
     .width(Length::Fill)
     .height(Length::Fill);
     let stage_el = Element::from(stage).map(Message::Stage);
