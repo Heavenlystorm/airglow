@@ -28,7 +28,7 @@
 <p>
   <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.5.1</strong></a>
   &nbsp;·&nbsp;
-  <a href="https://airglowrgb.com">Website</a>
+  <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
   <a href="docs/RELEASE_NOTES_v2.5.1.md">v2.5.1 Release Notes</a>
   &nbsp;·&nbsp;
@@ -309,13 +309,15 @@ MIT — see [LICENSE](LICENSE).
 <div align="center">
   <br />
   <sub>
-    <a href="https://airglowrgb.com">airglowrgb.com</a>
+    <a href="https://airglowrgb.com/">airglowrgb.com</a>
+    &nbsp;·&nbsp;
+    <a href="https://airglowrgb.com/supported-hardware/">Supported Hardware</a>
+    &nbsp;·&nbsp;
+    <a href="https://airglowrgb.com/fan-control/">Fan Control</a>
+    &nbsp;·&nbsp;
+    <a href="https://airglowrgb.com/download/">Download</a>
     &nbsp;·&nbsp;
     <a href="https://github.com/Heavenlystorm/airglow/releases">Releases</a>
-    &nbsp;·&nbsp;
-    <a href="docs/RELEASE_NOTES_v2.1.0.md">v2.1.0 Release Notes</a>
-    &nbsp;·&nbsp;
-    <a href="docs/RELEASE_NOTES_v2.0.0.md">v2.0.0 Release Notes</a>
     &nbsp;·&nbsp;
     <a href="LICENSE">MIT License</a>
   </sub>
