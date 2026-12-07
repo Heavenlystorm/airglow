@@ -1,5 +1,6 @@
 //! OpenRGB SDK TCP client (discovery, controller metadata parsing, and UpdateLEDs streaming).
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -27,6 +28,22 @@ pub struct OpenRgbStatus {
     pub controller_count: u32,
     pub message: String,
     pub controllers: Vec<OpenRgbControllerInfo>,
+}
+
+/// Lower-case, hyphen-separated form of a controller name, as used inside zone ids.
+pub fn slugify(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 pub fn encode_packet_into(device_idx: u32, pkt_type: u32, payload: &[u8], out: &mut Vec<u8>) {
@@ -231,6 +248,46 @@ impl OpenRgbClient {
         }
     }
 
+    /// Sends every controller only the LEDs of its own zones. `by_slug` is keyed by the
+    /// controller-name slug used in zone ids (`gigabyte-geforce-rtx-5080-gaming-oc`);
+    /// controllers without zones are left alone.
+    pub fn push_controller_colors(&mut self, by_slug: &HashMap<String, Vec<[u8; 3]>>) {
+        if self.stream.is_none() || self.controllers.is_empty() || by_slug.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
+        let mut any_failed = false;
+        if let Some(stream) = self.stream.as_mut() {
+            for (i, ctrl) in self.controllers.iter().enumerate() {
+                let Some(colors) = by_slug.get(&slugify(&ctrl.name)) else {
+                    continue;
+                };
+                if colors.is_empty()
+                    || (!force && self.last_sent.get(i).is_some_and(|prev| prev == colors))
+                {
+                    continue;
+                }
+                encode_update_leds_into(colors, ColorOrder::Rgb, &mut self.payload_buf);
+                encode_packet_into(ctrl.index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
+                if stream.write_all(&self.pkt_buf).is_err() {
+                    any_failed = true;
+                    break;
+                }
+                if let Some(slot) = self.last_sent.get_mut(i) {
+                    slot.clear();
+                    slot.extend_from_slice(colors);
+                }
+            }
+        }
+        if force {
+            self.last_keepalive = now;
+        }
+        if any_failed {
+            self.disconnect();
+        }
+    }
+
     pub fn push_colors(&mut self, colors: &[[u8; 3]], order: ColorOrder) {
         if self.stream.is_none() || self.controllers.is_empty() || colors.is_empty() {
             return;
@@ -339,6 +396,13 @@ mod tests {
         assert_eq!(u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]), 50);
         assert_eq!(u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]), 2);
         assert_eq!(&pkt[16..], b"AB");
+    }
+
+    #[test]
+    fn controller_names_slug_like_zone_ids() {
+        assert_eq!(slugify("Gigabyte GeForce RTX 5080 Gaming OC"), "gigabyte-geforce-rtx-5080-gaming-oc");
+        assert_eq!(slugify("Keychron K2 HE"), "keychron-k2-he");
+        assert_eq!(slugify("  ASUS  Aura (Motherboard)  "), "asus-aura-motherboard");
     }
 
     #[test]

@@ -13,6 +13,23 @@ pub const ASUS_AURA_19AF_PID: u16 = 0x19AF;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
+/// NZXT HUE 2 / Control Hub expect each LED as green, red, blue on the wire. A zone's
+/// `color_order` is a correction on top of that (RGB = LEDs behave normally), so the hub
+/// swap lives here and a stock zone comes out right without anyone touching its order.
+const NZXT_WIRE_ORDER: ColorOrder = ColorOrder::Grb;
+
+/// Index of the zone that drives hardware channel `ch` (0-based) of a controller family.
+/// Zones are matched by id (`nzxt-hub/ch3`, `asus-aura/argb2`) so a reordered, disabled or
+/// extended zone list can no longer shift colours onto the wrong header. Configs with no
+/// id for the family at all (hand-built rigs) keep the old positional mapping.
+fn zone_for_channel(zone_ids: &[String], prefix: &str, ch: usize) -> Option<usize> {
+    if !zone_ids.iter().any(|id| id.starts_with(prefix)) {
+        return (ch < zone_ids.len() || zone_ids.is_empty()).then_some(ch);
+    }
+    let want = format!("{prefix}{}", ch + 1);
+    zone_ids.iter().position(|id| *id == want)
+}
+
 /// Streams 64-byte HID packets for NZXT HUE 2 direct mode via stack arrays (zero heap allocs).
 fn for_each_nzxt_stream_packet(
     colors: &[[u8; 3]],
@@ -31,7 +48,7 @@ fn for_each_nzxt_stream_packet(
         pkt[2] = 1 << channel;
         pkt[3] = 0x00;
         for (i, &rgb) in colors[idx..idx + count].iter().enumerate() {
-            let reordered = order.reorder(rgb);
+            let reordered = NZXT_WIRE_ORDER.reorder(order.reorder(rgb));
             let off = 4 + i * 3;
             pkt[off] = reordered[0];
             pkt[off + 1] = reordered[1];
@@ -342,7 +359,12 @@ impl HidOutputManager {
 
     /// Zero-allocation 30 FPS direct HID color writer using per-controller channel slots
     /// and stack-allocated HID packets.
-    pub fn write_zone_colors(&mut self, zone_colors: &[Vec<[u8; 3]>], zone_orders: &[ColorOrder]) {
+    pub fn write_zone_colors(
+        &mut self,
+        zone_colors: &[Vec<[u8; 3]>],
+        zone_orders: &[ColorOrder],
+        zone_ids: &[String],
+    ) {
         if self.controllers.is_empty() {
             return;
         }
@@ -360,13 +382,13 @@ impl HidOutputManager {
                 Family::Nzxt { channels, .. } => {
                     for ch in 0..channels {
                         let ch_idx = ch as usize;
-                        let Some(colors) = zone_colors.get(ch_idx) else {
-                            break;
+                        let Some(zi) = zone_for_channel(zone_ids, "nzxt-hub/ch", ch_idx) else {
+                            continue;
                         };
-                        let order = zone_orders
-                            .get(ch_idx)
-                            .copied()
-                            .unwrap_or(ColorOrder::Grb);
+                        let Some(colors) = zone_colors.get(zi) else {
+                            continue;
+                        };
+                        let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
                         if let Some((prev, Some(ts))) = ctrl.last_sent.get(ch_idx)
                             && prev.as_slice() == colors.as_slice()
                             && now.duration_since(*ts) < KEEPALIVE_INTERVAL
@@ -396,8 +418,14 @@ impl HidOutputManager {
                     }
                 }
                 Family::AsusAura => {
-                    for (idx, colors) in zone_colors.iter().take(3).enumerate() {
-                        let order = zone_orders.get(idx).copied().unwrap_or(ColorOrder::Rgb);
+                    for idx in 0..3usize {
+                        let Some(zi) = zone_for_channel(zone_ids, "asus-aura/argb", idx) else {
+                            continue;
+                        };
+                        let Some(colors) = zone_colors.get(zi) else {
+                            continue;
+                        };
+                        let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
                         if let Some((prev, Some(ts))) = ctrl.last_sent.get(idx)
                             && prev.as_slice() == colors.as_slice()
                             && now.duration_since(*ts) < KEEPALIVE_INTERVAL
@@ -444,7 +472,8 @@ impl HidOutputManager {
         }
         let zone_colors: Vec<Vec<[u8; 3]>> = frames.iter().map(|f| f.colors.clone()).collect();
         let zone_orders: Vec<ColorOrder> = zones.iter().map(|z| z.color_order).collect();
-        self.write_zone_colors(&zone_colors, &zone_orders);
+        let zone_ids: Vec<String> = zones.iter().map(|z| z.id.clone()).collect();
+        self.write_zone_colors(&zone_colors, &zone_orders, &zone_ids);
     }
 
     pub fn write_fan_duty(&mut self, duty: u8) {
@@ -597,12 +626,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nzxt_packets_reorder_grb_and_append_commit() {
-        let pkts = nzxt_stream_packets(&[[255, 10, 20]], 2, ColorOrder::Grb);
+    fn nzxt_packets_send_grb_on_the_wire_and_append_commit() {
+        // A stock (RGB) zone goes out green-first, because that is what the hub expects.
+        let pkts = nzxt_stream_packets(&[[255, 10, 20]], 2, ColorOrder::Rgb);
         assert_eq!(pkts.len(), 2);
         assert_eq!(pkts[0][0..4], [0x22, 0x10, 1 << 2, 0x00]);
         assert_eq!(pkts[0][4..7], [10, 255, 20]);
         assert_eq!(pkts[1][0..3], [0x22, 0xA0, 1 << 2]);
+        // The zone order corrects on top of the hub's own order: GRB LEDs cancel the swap.
+        let pkts = nzxt_stream_packets(&[[255, 10, 20]], 2, ColorOrder::Grb);
+        assert_eq!(pkts[0][4..7], [255, 10, 20]);
+    }
+
+    #[test]
+    fn channels_follow_zone_ids_not_list_position() {
+        let ids: Vec<String> = ["asus-aura/argb1", "asus-aura/argb2", "nzxt-hub/ch2", "nzxt-hub/ch1"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(zone_for_channel(&ids, "nzxt-hub/ch", 0), Some(3));
+        assert_eq!(zone_for_channel(&ids, "nzxt-hub/ch", 1), Some(2));
+        assert_eq!(zone_for_channel(&ids, "nzxt-hub/ch", 2), None);
+        assert_eq!(zone_for_channel(&ids, "asus-aura/argb", 1), Some(1));
+        // Hand-built rigs without any hub ids keep positional mapping.
+        let plain: Vec<String> = vec!["front-intake".into(), "psu-strip".into()];
+        assert_eq!(zone_for_channel(&plain, "nzxt-hub/ch", 1), Some(1));
+        assert_eq!(zone_for_channel(&plain, "nzxt-hub/ch", 2), None);
     }
 
     #[test]
@@ -629,7 +678,7 @@ mod tests {
         assert!(!mgr.has_error());
         assert!(!mgr.needs_fast_rescan());
         // Writing zone colors with no controllers is a zero-cost no-op
-        mgr.write_zone_colors(&[vec![[224, 122, 71]; 8]], &[ColorOrder::Rgb]);
+        mgr.write_zone_colors(&[vec![[224, 122, 71]; 8]], &[ColorOrder::Rgb], &["z".to_string()]);
         let mut rpms = Vec::new();
         assert!(!mgr.poll_fan_rpms_into(&mut rpms));
         assert!(rpms.is_empty());

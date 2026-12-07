@@ -552,6 +552,7 @@ struct WorkerSharedConfig {
 struct HwDesiredState {
     zone_colors: Vec<Vec<[u8; 3]>>,
     zone_orders: Vec<ColorOrder>,
+    zone_ids: Vec<String>,
     frame_gen: u64,
     fan_duty: Option<u8>,
     openrgb_enabled: bool,
@@ -825,10 +826,12 @@ fn render_zone_frame_colors_into(
     out: &mut Vec<[u8; 3]>,
 ) {
     if identify_zone == Some(z.id.as_str()) {
-        let phase = (uptime_t * 4.0).rem_euclid(std::f64::consts::TAU);
-        let pulse = if phase.sin() >= 0.0 { 255 } else { 40 };
+        // Pure red, green, blue, then white, ~0.7 s each: a zone whose real colours don't
+        // follow this sequence has the wrong colour order (or is mapped to the wrong header).
+        let step = (uptime_t * 1.4).floor().rem_euclid(4.0) as usize;
+        let colour = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]][step];
         out.clear();
-        out.resize(geom.len(), [pulse, pulse, pulse]);
+        out.resize(geom.len(), colour);
     } else if z.enabled {
         if let Some(ov) = scene.zone_overrides.get(&z.id) {
             let stack = ov.studio_stack.as_ref().unwrap_or(&scene.studio_stack);
@@ -1067,6 +1070,24 @@ fn push_ring(buf: &mut VecDeque<f32>, val: f32) {
         buf.pop_front();
     }
     buf.push_back(val);
+}
+
+/// Splits zone ids shaped `openrgb:<controller-slug>:<location>/z<N>` into
+/// `(controller slug, zone number, zone index)`, ordered so a controller's zones come out in
+/// the order OpenRGB lists them.
+fn openrgb_zone_routes(zone_ids: &[String]) -> Vec<(String, u32, usize)> {
+    let mut out: Vec<(String, u32, usize)> = zone_ids
+        .iter()
+        .enumerate()
+        .filter_map(|(zi, id)| {
+            let rest = id.strip_prefix("openrgb:")?;
+            let slug = rest.split(':').next().filter(|s| !s.is_empty())?;
+            let n = id.rsplit_once("/z")?.1.parse::<u32>().ok()?;
+            Some((slug.to_string(), n, zi))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
 }
 
 fn cycle_order(cur: ColorOrder) -> ColorOrder {
@@ -1623,6 +1644,7 @@ fn run_engine(
         Mutex::new(HwDesiredState {
             zone_colors: Vec::new(),
             zone_orders: initial_zone_orders,
+            zone_ids: config.zones.iter().map(|z| z.id.clone()).collect(),
             frame_gen: 0,
             fan_duty: None,
             openrgb_enabled: config.settings.openrgb_enabled,
@@ -1663,7 +1685,9 @@ fn run_engine(
                 let mut hid_devices: Vec<DiscoveredDevice> = Vec::new();
                 let mut cur_zone_colors: Vec<Vec<[u8; 3]>> = Vec::new();
                 let mut cur_zone_orders: Vec<ColorOrder> = Vec::new();
+                let mut cur_zone_ids: Vec<String> = Vec::new();
                 let mut flat_colors: Vec<[u8; 3]> = Vec::with_capacity(512);
+                let mut openrgb_by_slug: HashMap<String, Vec<[u8; 3]>> = HashMap::new();
                 let mut last_pushed_colors: Vec<Vec<[u8; 3]>> = Vec::new();
                 let mut cached_fan_rpms: Vec<(String, u16)> = Vec::new();
                 let mut last_frame_gen = 0u64;
@@ -1699,6 +1723,7 @@ fn run_engine(
                             copy_zone_colors_into(&guard.zone_colors, &mut cur_zone_colors);
                             cur_zone_orders.clear();
                             cur_zone_orders.extend_from_slice(&guard.zone_orders);
+                            cur_zone_ids.clone_from(&guard.zone_ids);
                         }
                         (
                             has_frame,
@@ -1778,13 +1803,27 @@ fn run_engine(
                         let keepalive_due =
                             now.duration_since(last_push_time) >= HW_KEEPALIVE_INTERVAL;
                         if hw_changed || keepalive_due {
-                            hid_mgr.write_zone_colors(&cur_zone_colors, &cur_zone_orders);
+                            hid_mgr.write_zone_colors(&cur_zone_colors, &cur_zone_orders, &cur_zone_ids);
                             if orgb_en && openrgb_status.connected {
-                                flat_colors.clear();
-                                for zone in &cur_zone_colors {
-                                    flat_colors.extend_from_slice(zone);
+                                if cur_zone_ids.iter().any(|id| id.starts_with("openrgb:")) {
+                                    // Each controller gets its own zones' LEDs, not the whole rig.
+                                    openrgb_by_slug.clear();
+                                    for (slug, _n, zi) in openrgb_zone_routes(&cur_zone_ids) {
+                                        if let Some(colors) = cur_zone_colors.get(zi) {
+                                            openrgb_by_slug
+                                                .entry(slug)
+                                                .or_default()
+                                                .extend_from_slice(colors);
+                                        }
+                                    }
+                                    openrgb_client.push_controller_colors(&openrgb_by_slug);
+                                } else {
+                                    flat_colors.clear();
+                                    for zone in &cur_zone_colors {
+                                        flat_colors.extend_from_slice(zone);
+                                    }
+                                    openrgb_client.push_colors(&flat_colors, ColorOrder::Rgb);
                                 }
-                                openrgb_client.push_colors(&flat_colors, ColorOrder::Rgb);
                                 if !openrgb_client.is_connected() {
                                     openrgb_status.connected = false;
                                     openrgb_status.message = "OpenRGB disconnected".to_string();
@@ -3932,6 +3971,8 @@ fn run_engine(
                 hw.zone_orders.clear();
                 hw.zone_orders
                     .extend(config.zones.iter().map(|z| z.color_order));
+                hw.zone_ids.clear();
+                hw.zone_ids.extend(config.zones.iter().map(|z| z.id.clone()));
                 hw.fan_duty = Some(stepped);
                 hw.frame_gen = hw.frame_gen.wrapping_add(1);
                 cvar.notify_one();
