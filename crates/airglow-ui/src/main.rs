@@ -3992,10 +3992,13 @@ impl AirglowApp {
                 } else {
                     FanChannelMode::Auto
                 };
+                // Pumps keep whatever mode they have: a bulk switch must not hand an AIO pump to
+                // a temperature curve (it could idle at the 20% floor).
                 let ids: Vec<String> = self
                     .snapshot
                     .lhm_channels
                     .iter()
+                    .filter(|ch| !ch.is_pump)
                     .map(|ch| ch.id.clone())
                     .collect();
                 let mut all_ok = true;

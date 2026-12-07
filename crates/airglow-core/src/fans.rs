@@ -106,6 +106,16 @@ pub fn target_duty(points: &[CurvePoint], temp: Option<f32>, failsafe: u8) -> f3
     }
 }
 
+/// What the fans should aim for when the temperature reading is unknown (sensor program
+/// crashed, simulated demo data, ...). Never below `target` (the failsafe duty) and never below
+/// what the fans are already doing: losing sight of the temperature must not slow them down.
+pub fn hold_when_blind(target: f32, temp: Option<f32>, current: Option<u8>) -> f32 {
+    if temp.is_some() {
+        return target;
+    }
+    target.max(current.map_or(0.0, f32::from)).min(100.0)
+}
+
 pub fn step_toward(current: Option<u8>, target: f32, max_step: u8) -> u8 {
     let target_rounded = target.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8;
     match current {
@@ -183,5 +193,15 @@ mod tests {
         assert_eq!(target_duty(&zero_curve, Some(90.0), 0), 100.0);
         assert_eq!(step_toward(None, 0.0, 5), MIN_FAN_DUTY);
         assert_eq!(step_toward(Some(25), 0.0, 10), MIN_FAN_DUTY);
+    }
+
+    #[test]
+    fn losing_the_temperature_never_slows_the_fans() {
+        // 85 C game load, fans at 80%, sensors vanish: hold 80, don't drop to the 30% failsafe.
+        assert_eq!(hold_when_blind(30.0, None, Some(80)), 80.0);
+        // Nothing running yet: use the failsafe.
+        assert_eq!(hold_when_blind(30.0, None, None), 30.0);
+        // A known temperature is left to the curve.
+        assert_eq!(hold_when_blind(35.0, Some(40.0), Some(80)), 35.0);
     }
 }
