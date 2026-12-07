@@ -130,10 +130,16 @@ impl Knob {
         } else {
             motion::ease_out(p)
         };
-        let pos = (
+        let raw_pos = (
             self.from.0 + (to.0 - self.from.0) * e,
             self.from.1 + (to.1 - self.from.1) * e,
         );
+        let mag = raw_pos.0.hypot(raw_pos.1);
+        let pos = if mag > 1.0 {
+            (raw_pos.0 / mag, raw_pos.1 / mag)
+        } else {
+            raw_pos
+        };
         // The puck shows the colour it is passing over (brightness blending from the old
         // colour to the new), rather than a muddy mix of the two ends.
         let value = |c: Color| c.r.max(c.g).max(c.b);
@@ -518,8 +524,13 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             .filter(|k| self.knob_secs > 0.0 && (k.since.is_some() || k.to != self.rgb));
         let (current_col, puck, lift) = match travel {
             Some(k) => {
-                let ((ox, oy), col, lift) =
+                let ((mut ox, mut oy), col, lift) =
                     k.at(Instant::now(), self.knob_secs, self.knob_overshoot);
+                let mag = ox.hypot(oy);
+                if mag > 1.0 {
+                    ox /= mag;
+                    oy /= mag;
+                }
                 let reach = radius - 2.0;
                 (col, Point::new(center.x + ox * reach, center.y + oy * reach), lift)
             }
@@ -619,5 +630,41 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             }
         }
         mouse::Interaction::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn back_ease_travel_stays_within_unit_disc() {
+        let start = Instant::now();
+        let secs = 0.38;
+        let pairs = [
+            ([0, 255, 255], [255, 0, 0]),
+            ([255, 0, 0], [0, 255, 255]),
+            ([0, 255, 0], [255, 0, 255]),
+            ([255, 255, 0], [0, 0, 255]),
+        ];
+        for (from_rgb, to_rgb) in pairs {
+            let knob = Knob {
+                from: knob_offset(from_rgb),
+                from_col: rgb_color(from_rgb),
+                to: to_rgb,
+                since: Some(start),
+            };
+            for step in 0..=200 {
+                let t = step as f32 / 200.0;
+                let now = start + Duration::from_secs_f32(t * secs);
+                let ((ox, oy), _, _) = knob.at(now, secs, true);
+                let r = ox.hypot(oy);
+                assert!(
+                    r <= 1.0 + 1e-5,
+                    "puck overshot unit disc at t={t} ({from_rgb:?} -> {to_rgb:?}): r={r}"
+                );
+            }
+        }
     }
 }

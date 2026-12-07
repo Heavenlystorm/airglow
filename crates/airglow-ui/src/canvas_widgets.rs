@@ -11,8 +11,8 @@ use airglow_core::config::{DesignId, DesignPalette, TempUnit};
 use airglow_core::effects::EffectId;
 use iced::mouse;
 use iced::widget::canvas::{
-    self, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path, Stroke, gradient,
-    path::Arc,
+    self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path,
+    Stroke, gradient, path::Arc,
 };
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
@@ -22,6 +22,14 @@ use crate::theme::{glass_fill, glass_shade, rgb, rgba};
 pub struct CachedLayerState {
     cache: canvas::Cache,
     key: Cell<u64>,
+}
+
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct PulseGraphState {
+    cache: canvas::Cache,
+    key: Cell<u64>,
+    hover_pos: Option<Point>,
 }
 
 #[derive(Default)]
@@ -36,6 +44,7 @@ pub struct PowerGraphState {
     probe_key: Cell<u64>,
     cpu_glide: GlideTracker,
     gpu_glide: GlideTracker,
+    hover_pos: Option<Point>,
 }
 
 /// Sparkline layers: grid (static), body (redrawn when samples change or the glide steps) and
@@ -1070,7 +1079,36 @@ pub struct PulseGraphCanvas<'a> {
 }
 
 impl<'a, Message> canvas::Program<Message> for PulseGraphCanvas<'a> {
-    type State = CachedLayerState;
+    type State = PulseGraphState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        match event {
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hover_pos.take().is_some() {
+                    return Some(Action::request_redraw());
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let next = cursor.position_in(bounds);
+                if next != state.hover_pos
+                    && (self.series_a.len() >= 2
+                        || self.series_b.len() >= 2
+                        || state.hover_pos.is_some())
+                {
+                    state.hover_pos = next;
+                    return Some(Action::request_redraw());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
 
     fn draw(
         &self,
@@ -1511,6 +1549,7 @@ impl<'a> SparklineCanvas<'a> {
                 );
             }
             if glow > 0.05 {
+                let bloom_cap = if split { LineCap::Butt } else { LineCap::Round };
                 for &(bw, ba) in &[
                     (9.5 * scale_h.sqrt(), 0.055_f32),
                     (5.2 * scale_h.sqrt(), 0.12),
@@ -1524,7 +1563,7 @@ impl<'a> SparklineCanvas<'a> {
                                 ..stroke_col
                             }),
                             width: bw,
-                            line_cap: LineCap::Round,
+                            line_cap: bloom_cap,
                             line_join: LineJoin::Round,
                             ..Stroke::default()
                         },
@@ -1547,38 +1586,11 @@ impl<'a> SparklineCanvas<'a> {
                     Stroke {
                         style: canvas::Style::Solid(Color::from_rgba(1.0, 1.0, 1.0, 0.34 * glow)),
                         width: (0.85 * scale_h.sqrt()).clamp(0.75, 1.25),
-                        line_cap: LineCap::Round,
+                        line_cap: if split { LineCap::Butt } else { LineCap::Round },
                         line_join: LineJoin::Round,
                         ..Stroke::default()
                     },
                 );
-            }
-
-            // Periodic traveling shimmer glint along the curve
-            if glow > 0.05 && plot_w > 32.0 {
-                let cycle = (self.anim_t * 0.16).fract();
-                if cycle < 0.30 {
-                    let sh = cycle / 0.30;
-                    let centre = pad_l + plot_w * (-0.08 + 1.16 * sh);
-                    let band = (plot_w * 0.18).max(34.0);
-                    let sweep = gradient::Linear::new(
-                        Point::new(centre - band, 0.0),
-                        Point::new(centre + band, 0.0),
-                    )
-                    .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0))
-                    .add_stop(0.5, Color::from_rgba(1.0, 1.0, 1.0, 0.48 * glow))
-                    .add_stop(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0));
-                    frame.stroke(
-                        &curve,
-                        Stroke {
-                            style: canvas::Style::Gradient(Gradient::Linear(sweep)),
-                            width: stroke_w + 0.8,
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                    );
-                }
             }
 
             // Subtle peak marker on the highest reading (glass skips a peak sitting on the
@@ -1676,31 +1688,15 @@ impl<'a> SparklineCanvas<'a> {
             }
         };
 
-        if self.show_halo {
-            // Halo charts animate every frame anyway: one live frame, one continuous line.
-            let mut frame = Frame::new(renderer, bounds.size());
-            draw_grid(&mut frame);
-            if n >= 2 {
-                if let Some((body, head)) = &layout {
-                    let mut pts = body.clone();
-                    pts.push(*head);
-                    draw_series(&mut frame, &pts, false);
-                    draw_head(&mut frame, *head);
-                }
-            } else {
-                draw_flat(&mut frame);
-            }
-            return vec![frame.into_geometry()];
-        }
-
         let mut style_hasher = DefaultHasher::new();
         ((w * 2.0).round() as i32).hash(&mut style_hasher);
         ((h * 2.0).round() as i32).hash(&mut style_hasher);
         hash_palette_visuals(self.palette, &mut style_hasher);
-        let grid_key = style_hasher.finish();
+        self.show_halo.hash(&mut style_hasher);
         self.color.hash(&mut style_hasher);
         self.accent_override.hash(&mut style_hasher);
-        let style_key = style_hasher.finish();
+        let grid_key = style_hasher.finish();
+        let style_key = grid_key;
 
         if state.grid_key.get() != grid_key {
             state.grid.clear();
@@ -1708,7 +1704,8 @@ impl<'a> SparklineCanvas<'a> {
         }
         let grid_geom = state.grid.draw(renderer, bounds.size(), draw_grid);
 
-        // Body: everything but the newest segment. Steady between glide steps.
+        // Body: everything but the newest segment. Steady between glide steps (and between
+        // samples on halo charts, so 3-pass bloom & smooth paths stay cached at 24 FPS).
         let mut body_hasher = DefaultHasher::new();
         style_key.hash(&mut body_hasher);
         sample_key.hash(&mut body_hasher);
@@ -1732,7 +1729,7 @@ impl<'a> SparklineCanvas<'a> {
             }
         });
 
-        // Tail + live head: a short segment and a dot, the only layer that moves every frame
+        // Tail + live head (plus occasional halo shimmer): the only layer that moves every frame
         // while the graph glides or the head pulses.
         let pulse_q = motion.pulse.map(|t| {
             (
@@ -1740,9 +1737,20 @@ impl<'a> SparklineCanvas<'a> {
                 sample_ripple(motion.phase).map(|(s, a)| ((s * 32.0) as i32, (a * 32.0) as i32)),
             )
         });
+        let shimmer_cycle = (self.anim_t * 0.16).fract();
+        let halo_q = (glow > 0.05).then(|| {
+            let pulse = ((0.5 + 0.5 * (self.anim_t * 2.6).sin()) * 32.0).round() as i32;
+            let shimmer = (shimmer_cycle < 0.30 && plot_w > 32.0)
+                .then(|| ((shimmer_cycle / 0.30) * 48.0).round() as i32);
+            (pulse, shimmer)
+        });
         let mut head_hasher = DefaultHasher::new();
         style_key.hash(&mut head_hasher);
         pulse_q.hash(&mut head_hasher);
+        halo_q.hash(&mut head_hasher);
+        if halo_q.is_some_and(|(_, sh)| sh.is_some()) {
+            sample_key.hash(&mut head_hasher);
+        }
         ((fill_k * 200.0).round() as i32).hash(&mut head_hasher);
         if let Some((body, head)) = &layout {
             for pt in body.iter().rev().take(2).chain(std::iter::once(head)) {
@@ -1768,7 +1776,7 @@ impl<'a> SparklineCanvas<'a> {
                 frame.fill(&area, Fill::from(Gradient::Linear(wash())));
             }
             if let Some(tail) = live_tail_path(body, *head, None) {
-                if glass {
+                if glass && glow <= 0.05 {
                     frame.stroke(
                         &tail,
                         Stroke {
@@ -1779,6 +1787,27 @@ impl<'a> SparklineCanvas<'a> {
                         },
                     );
                 }
+                if glow > 0.05 {
+                    for &(bw, ba) in &[
+                        (9.5 * scale_h.sqrt(), 0.055_f32),
+                        (5.2 * scale_h.sqrt(), 0.12),
+                        (3.0 * scale_h.sqrt(), 0.22),
+                    ] {
+                        frame.stroke(
+                            &tail,
+                            Stroke {
+                                style: canvas::Style::Solid(Color {
+                                    a: (ba * glow).clamp(0.0, 0.42),
+                                    ..stroke_col
+                                }),
+                                width: bw,
+                                line_cap: LineCap::Butt,
+                                line_join: LineJoin::Round,
+                                ..Stroke::default()
+                            },
+                        );
+                    }
+                }
                 frame.stroke(
                     &tail,
                     Stroke {
@@ -1788,6 +1817,51 @@ impl<'a> SparklineCanvas<'a> {
                         ..Stroke::default()
                     },
                 );
+                if glow > 0.05 && !self.palette.is_light {
+                    frame.stroke(
+                        &tail,
+                        Stroke {
+                            style: canvas::Style::Solid(Color::from_rgba(
+                                1.0,
+                                1.0,
+                                1.0,
+                                0.34 * glow,
+                            )),
+                            width: (0.85 * scale_h.sqrt()).clamp(0.75, 1.25),
+                            line_cap: LineCap::Butt,
+                            line_join: LineJoin::Round,
+                            ..Stroke::default()
+                        },
+                    );
+                }
+            }
+            // Periodic traveling shimmer glint along the curve (only during the 30% sweep window)
+            if glow > 0.05 && plot_w > 32.0 && shimmer_cycle < 0.30 {
+                let mut pts = body.clone();
+                pts.push(*head);
+                if pts.len() >= 2 {
+                    let curve = build_smooth_curve_path(&pts, None);
+                    let sh = shimmer_cycle / 0.30;
+                    let centre = pad_l + plot_w * (-0.08 + 1.16 * sh);
+                    let band = (plot_w * 0.18).max(34.0);
+                    let sweep = gradient::Linear::new(
+                        Point::new(centre - band, 0.0),
+                        Point::new(centre + band, 0.0),
+                    )
+                    .add_stop(0.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0))
+                    .add_stop(0.5, Color::from_rgba(1.0, 1.0, 1.0, 0.48 * glow))
+                    .add_stop(1.0, Color::from_rgba(1.0, 1.0, 1.0, 0.0));
+                    frame.stroke(
+                        &curve,
+                        Stroke {
+                            style: canvas::Style::Gradient(Gradient::Linear(sweep)),
+                            width: stroke_w + 0.8,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            ..Stroke::default()
+                        },
+                    );
+                }
             }
             draw_head(frame, *head);
         });
@@ -3050,10 +3124,49 @@ impl<'a> PowerGraphCanvas<'a> {
 
         vec![static_geom, curves_geom, heads_geom, probe_geom]
     }
+
+    fn update_hover<Message>(
+        &self,
+        state: &mut PowerGraphState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        match event {
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hover_pos.take().is_some() {
+                    return Some(Action::request_redraw());
+                }
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let next = cursor.position_in(bounds);
+                if next != state.hover_pos
+                    && (self.cpu_w.len() >= 2
+                        || self.gpu_w.len() >= 2
+                        || state.hover_pos.is_some())
+                {
+                    state.hover_pos = next;
+                    return Some(Action::request_redraw());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
 }
 
 impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
     type State = PowerGraphState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        self.update_hover(state, event, bounds, cursor)
+    }
 
     fn draw(
         &self,
@@ -3084,6 +3197,16 @@ impl<'a, Message> canvas::Program<Message> for PowerGraphCanvas<'a> {
 
 impl<'a, Message> canvas::Program<Message> for Moving<PowerGraphCanvas<'a>> {
     type State = PowerGraphState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        self.inner.update_hover(state, event, bounds, cursor)
+    }
 
     fn draw(
         &self,
@@ -4220,7 +4343,7 @@ impl MiniFanCurveCanvas {
     }
 }
 
-/// Live-animated miniature gallery artwork swatch for all 16 built-in effects + Studio effects.
+/// Live-animated miniature gallery artwork swatch for all 20 built-in effects + Studio effects.
 pub struct EffectThumbCanvas {
     pub effect: EffectId,
     pub color: [u8; 3],
@@ -4566,6 +4689,310 @@ impl EffectThumbCanvas {
                         },
                     );
                 }
+            }
+            EffectId::CelestialOdyssey => {
+                // Deep space indigo sky, violet/cyan nebula veils, radiant supernova core & concentric rings
+                let sky = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, Color::from_rgb8(6, 7, 22))
+                    .add_stop(0.55, Color::from_rgb8(20, 12, 46))
+                    .add_stop(1.0, Color::from_rgb8(9, 18, 36));
+                frame.fill(&bg, Fill::from(Gradient::Linear(sky)));
+
+                let cx = w * (0.50 + 0.04 * (t * 0.6).sin());
+                let cy = h * (0.50 + 0.04 * (t * 0.5).cos());
+                let center = Point::new(cx, cy);
+
+                // Soft diagonal violet & cyan nebula washes kept inside thumbnail bounds
+                fill_radial_glow(
+                    frame,
+                    Point::new(w * 0.28, h * 0.62),
+                    h * 0.44,
+                    Color::from_rgb8(168, 72, 232),
+                    0.46,
+                    3,
+                );
+                fill_radial_glow(
+                    frame,
+                    Point::new(w * 0.74, h * 0.36),
+                    h * 0.42,
+                    Color::from_rgb8(54, 210, 255),
+                    0.42,
+                    3,
+                );
+
+                // Expanding supernova shockwave rings
+                for (offset, col) in [
+                    (0.0_f32, Color::from_rgb8(92, 236, 255)),
+                    (0.5_f32, Color::from_rgb8(244, 126, 204)),
+                ] {
+                    let u = (t * 0.36 + offset).fract();
+                    let rad = (h * 0.14 + u * h * 0.32).min(h * 0.44);
+                    let alpha = (1.0 - u).powf(0.85) * 0.62;
+                    frame.stroke(
+                        &Path::circle(center, rad),
+                        Stroke::default()
+                            .with_color(Color { a: alpha, ..col })
+                            .with_width(1.35),
+                    );
+                }
+
+                // Luminous golden-white supernova starburst core
+                fill_radial_glow(
+                    frame,
+                    center,
+                    h * 0.32,
+                    Color::from_rgb8(255, 208, 134),
+                    0.68,
+                    4,
+                );
+                frame.fill(
+                    &Path::circle(center, 2.8),
+                    Color::from_rgba(1.0, 0.98, 0.92, 0.96),
+                );
+
+                // Twinkling cosmic micro-stars
+                for i in 0..10 {
+                    let sx = ((i * 37 + 13) % 86 + 7) as f32 / 100.0 * w;
+                    let sy = ((i * 23 + 9) % 78 + 11) as f32 / 100.0 * h;
+                    let tw = 0.35 + 0.65 * (0.5 + 0.5 * (t * (1.7 + i as f32 * 0.25) + i as f32).sin());
+                    frame.fill(
+                        &Path::circle(Point::new(sx, sy), 0.95),
+                        Color::from_rgba(0.96, 0.97, 1.0, 0.80 * tw),
+                    );
+                }
+            }
+            EffectId::AbyssalReef => {
+                // Midnight-to-teal ocean depth gradient + aqua caustic ribbons + bioluminescent jellyfish
+                let sea = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                    .add_stop(0.0, Color::from_rgb8(12, 74, 96))
+                    .add_stop(0.45, Color::from_rgb8(8, 34, 68))
+                    .add_stop(1.0, Color::from_rgb8(5, 11, 28));
+                frame.fill(&bg, Fill::from(Gradient::Linear(sea)));
+
+                // Sunlit aqua caustic crest along upper water
+                let pad_x = if self.palette.square_corners { 1.0 } else { 5.0 };
+                let samples = 12;
+                let mut caustic_pts = Vec::with_capacity(samples + 1);
+                for i in 0..=samples {
+                    let fx = i as f32 / samples as f32;
+                    let py = (0.20 + 0.06 * (fx * 7.0 + t * 1.4).sin() + 0.04 * (fx * 11.0 - t * 1.1).cos()) * h;
+                    caustic_pts.push(Point::new(pad_x + fx * (w - pad_x * 2.0).max(4.0), py.clamp(4.0, h * 0.42)));
+                }
+                let crest = Path::new(|b| {
+                    b.move_to(caustic_pts[0]);
+                    for &pt in &caustic_pts[1..] {
+                        b.line_to(pt);
+                    }
+                });
+                frame.stroke(
+                    &crest,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(0.42, 0.98, 0.94, 0.52))
+                        .with_width(1.6)
+                        .with_line_cap(LineCap::Round),
+                );
+
+                // 3 drifting bioluminescent jellyfish domes with glowing tentacles
+                let jellies = [
+                    (0.26_f32, 0.52_f32, 0.0_f32, Color::from_rgb8(48, 240, 224)),
+                    (0.56_f32, 0.44_f32, 2.1_f32, Color::from_rgb8(102, 206, 255)),
+                    (0.80_f32, 0.56_f32, 4.0_f32, Color::from_rgb8(176, 118, 255)),
+                ];
+                for (jx, jy, ph, col) in jellies {
+                    let pulse = 0.5 + 0.5 * (t * 1.5 + ph).sin();
+                    let cx = (jx + 0.03 * (t * 0.8 + ph).sin()) * w;
+                    let cy = (jy + 0.06 * (t * 1.1 + ph).cos()) * h;
+                    let r = (h * (0.11 + 0.02 * pulse)).min(7.5);
+                    fill_radial_glow(frame, Point::new(cx, cy), h * 0.28, col, 0.46 + 0.16 * pulse, 3);
+                    let dome = Path::new(|b| {
+                        b.arc(Arc {
+                            center: Point::new(cx, cy),
+                            radius: r,
+                            start_angle: iced::Radians(std::f32::consts::PI),
+                            end_angle: iced::Radians(std::f32::consts::TAU),
+                        });
+                        b.close();
+                    });
+                    frame.fill(
+                        &dome,
+                        Color {
+                            a: 0.78,
+                            ..mix_color(col, Color::WHITE, 0.35)
+                        },
+                    );
+                    for k in -1..=1 {
+                        let tx = cx + k as f32 * (r * 0.52);
+                        let sway = (t * 2.2 + ph + k as f32).sin() * 2.0;
+                        let bot_y = (cy + h * 0.24).min(h - 4.0);
+                        frame.stroke(
+                            &Path::line(Point::new(tx, cy + 1.0), Point::new(tx + sway, bot_y)),
+                            Stroke::default()
+                                .with_color(Color { a: 0.46, ..col })
+                                .with_width(1.0)
+                                .with_line_cap(LineCap::Round),
+                        );
+                    }
+                }
+
+                // Rising pearl micro-bubbles
+                for i in 0..6 {
+                    let bx = ((i * 23 + 12) % 84 + 8) as f32 / 100.0 * w;
+                    let by = (1.0 - ((t * 0.22 + i as f32 * 0.19).fract())) * (h - 10.0) + 5.0;
+                    frame.fill(
+                        &Path::circle(Point::new(bx, by), 1.0),
+                        Color::from_rgba(0.80, 0.99, 1.0, 0.60),
+                    );
+                }
+            }
+            EffectId::TempestNocturne => {
+                // Stormy slate-indigo sky warming subtly to a dusky amber horizon + rain + forked lightning
+                let storm = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                    .add_stop(0.0, Color::from_rgb8(10, 14, 34))
+                    .add_stop(0.68, Color::from_rgb8(24, 30, 58))
+                    .add_stop(1.0, Color::from_rgb8(96, 54, 48));
+                frame.fill(&bg, Fill::from(Gradient::Linear(storm)));
+
+                // Soft atmospheric storm glow behind bolt
+                let bolt_x = w * 0.54;
+                let flash = 0.58 + 0.42 * (0.5 + 0.5 * (t * 2.6).sin()).powi(2);
+                fill_radial_glow(
+                    frame,
+                    Point::new(bolt_x, h * 0.44),
+                    h * 0.46,
+                    Color::from_rgb8(120, 170, 255),
+                    0.48 * flash,
+                    4,
+                );
+
+                // Slanted silver-cyan rain streaks
+                for i in 0..7 {
+                    let rx = ((i * 19 + 8) % 84 + 8) as f32 / 100.0 * w;
+                    let ry0 = ((t * 0.9 + i as f32 * 0.23).fract() * (h - 14.0)) + 4.0;
+                    let ry1 = (ry0 + h * 0.18).min(h - 4.0);
+                    frame.stroke(
+                        &Path::line(Point::new(rx, ry0), Point::new(rx - 2.6, ry1)),
+                        Stroke::default()
+                            .with_color(Color::from_rgba(0.68, 0.86, 1.0, 0.28))
+                            .with_width(0.9)
+                            .with_line_cap(LineCap::Round),
+                    );
+                }
+
+                // Crisp forked lightning bolt kept cleanly inside thumbnail bounds
+                let p0 = Point::new(bolt_x + 3.0, 4.0);
+                let p1 = Point::new(bolt_x - 4.0, h * 0.34);
+                let p2 = Point::new(bolt_x + 4.5, h * 0.54);
+                let p3 = Point::new(bolt_x - 3.0, h - 5.0);
+                let bolt = Path::new(|b| {
+                    b.move_to(p0);
+                    b.line_to(p1);
+                    b.line_to(p2);
+                    b.line_to(p3);
+                });
+                let fork = Path::new(|b| {
+                    b.move_to(p2);
+                    b.line_to(Point::new((bolt_x + 14.0).min(w - 6.0), h * 0.80));
+                });
+                frame.stroke(
+                    &bolt,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(0.58, 0.78, 1.0, 0.55 * flash))
+                        .with_width(3.4)
+                        .with_line_cap(LineCap::Round)
+                        .with_line_join(LineJoin::Round),
+                );
+                frame.stroke(
+                    &bolt,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(0.98, 0.99, 1.0, 0.95 * flash))
+                        .with_width(1.5)
+                        .with_line_cap(LineCap::Round)
+                        .with_line_join(LineJoin::Round),
+                );
+                frame.stroke(
+                    &fork,
+                    Stroke::default()
+                        .with_color(Color::from_rgba(0.84, 0.92, 1.0, 0.78 * flash))
+                        .with_width(1.1)
+                        .with_line_cap(LineCap::Round),
+                );
+            }
+            EffectId::SolarGenesis => {
+                // Volcanic obsidian-crimson backdrop + coronal flare + dark eclipsing disc & diamond-ring corona
+                let forge = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+                    .add_stop(0.0, Color::from_rgb8(26, 6, 8))
+                    .add_stop(0.55, Color::from_rgb8(64, 16, 10))
+                    .add_stop(1.0, Color::from_rgb8(18, 6, 8));
+                frame.fill(&bg, Fill::from(Gradient::Linear(forge)));
+
+                let center = Point::new(w * 0.50, h * 0.50);
+                let disc_r = (h * 0.27).min(w * 0.22);
+
+                // Warm coronal halo behind the eclipsed disc
+                fill_radial_glow(
+                    frame,
+                    center,
+                    h * 0.46,
+                    Color::from_rgb8(255, 118, 36),
+                    0.66,
+                    4,
+                );
+                fill_radial_glow(
+                    frame,
+                    center,
+                    h * 0.34,
+                    Color::from_rgb8(255, 206, 106),
+                    0.58,
+                    3,
+                );
+
+                // Swirling coronal prominence arcs
+                for (sign, rad_mul, col) in [
+                    (1.0_f32, 1.28_f32, Color::from_rgb8(255, 146, 52)),
+                    (-1.0_f32, 1.44_f32, Color::from_rgb8(244, 72, 62)),
+                ] {
+                    let start = t * 0.7 * sign;
+                    let arc = Path::new(|b| {
+                        b.arc(Arc {
+                            center,
+                            radius: (disc_r * rad_mul).min(h * 0.44),
+                            start_angle: iced::Radians(start),
+                            end_angle: iced::Radians(start + 2.2),
+                        });
+                    });
+                    frame.stroke(
+                        &arc,
+                        Stroke::default()
+                            .with_color(Color { a: 0.62, ..col })
+                            .with_width(1.4)
+                            .with_line_cap(LineCap::Round),
+                    );
+                }
+
+                // Dark eclipsing lunar umbra + crisp golden coronal rim
+                frame.fill(&Path::circle(center, disc_r), Color::from_rgb8(10, 6, 12));
+                frame.stroke(
+                    &Path::circle(center, disc_r),
+                    Stroke::default()
+                        .with_color(Color::from_rgba(1.0, 0.90, 0.64, 0.88))
+                        .with_width(1.35),
+                );
+
+                // Blazing diamond-ring flare on eastern limb
+                let dia = Point::new(center.x + disc_r * 0.92, center.y - disc_r * 0.36);
+                let pulse = 0.78 + 0.22 * (t * 2.0).sin();
+                fill_radial_glow(
+                    frame,
+                    dia,
+                    h * 0.22,
+                    Color::from_rgb8(255, 232, 168),
+                    0.85 * pulse,
+                    3,
+                );
+                frame.fill(
+                    &Path::circle(dia, 2.3),
+                    Color::from_rgba(1.0, 0.99, 0.94, 0.98),
+                );
             }
             EffectId::MeteorShower => {
                 // Deep starfield + 4 diagonally streaking comets with glowing ember trails

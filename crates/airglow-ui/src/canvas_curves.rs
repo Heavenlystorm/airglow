@@ -65,6 +65,7 @@ pub struct FanCurveCanvas<'a> {
 pub struct CurveDragState {
     dragging_idx: Option<usize>,
     last_click: Option<(std::time::Instant, Point)>,
+    hover_pos: Option<Point>,
     static_cache: canvas::Cache,
     static_key: Cell<u64>,
 }
@@ -202,7 +203,58 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> Option<Action<CurveMessage>> {
         let plot = plot_rect(bounds);
-        let pos = cursor.position_in(bounds)?;
+        let pos_in_bounds = cursor.position_in(bounds);
+
+        match event {
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hover_pos.take().is_some() {
+                    return Some(Action::request_redraw());
+                }
+                return None;
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                if let Some(idx) = state.dragging_idx
+                    && idx < self.points.len()
+                    && let Some(pos) = pos_in_bounds
+                {
+                    state.hover_pos = Some(pos);
+                    let (mut new_temp, new_duty) = from_screen(plot, pos);
+                    let min_t = if idx > 0 {
+                        self.points[idx - 1].temp.saturating_add(2)
+                    } else {
+                        20
+                    };
+                    let max_t = if idx + 1 < self.points.len() {
+                        self.points[idx + 1].temp.saturating_sub(2)
+                    } else {
+                        100
+                    };
+                    new_temp = new_temp.clamp(min_t, max_t.max(min_t));
+                    let mut updated = self.points.to_vec();
+                    updated[idx] = CurvePoint {
+                        temp: new_temp,
+                        duty: new_duty,
+                    };
+                    return Some(
+                        Action::publish(CurveMessage::PointsChanged(updated)).and_capture(),
+                    );
+                }
+                if pos_in_bounds != state.hover_pos {
+                    state.hover_pos = pos_in_bounds;
+                    return Some(Action::request_redraw());
+                }
+                return None;
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                if state.dragging_idx.take().is_some() {
+                    return Some(Action::capture());
+                }
+                return None;
+            }
+            _ => {}
+        }
+
+        let pos = pos_in_bounds?;
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -256,37 +308,6 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                             );
                         }
                     }
-                }
-            }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(idx) = state.dragging_idx
-                    && idx < self.points.len()
-                {
-                    let (mut new_temp, new_duty) = from_screen(plot, pos);
-                    let min_t = if idx > 0 {
-                        self.points[idx - 1].temp.saturating_add(2)
-                    } else {
-                        20
-                    };
-                    let max_t = if idx + 1 < self.points.len() {
-                        self.points[idx + 1].temp.saturating_sub(2)
-                    } else {
-                        100
-                    };
-                    new_temp = new_temp.clamp(min_t, max_t.max(min_t));
-                    let mut updated = self.points.to_vec();
-                    updated[idx] = CurvePoint {
-                        temp: new_temp,
-                        duty: new_duty,
-                    };
-                    return Some(
-                        Action::publish(CurveMessage::PointsChanged(updated)).and_capture(),
-                    );
-                }
-            }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.dragging_idx.take().is_some() {
-                    return Some(Action::capture());
                 }
             }
             _ => {}

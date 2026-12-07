@@ -1,10 +1,11 @@
 //! Sensor polling: LibreHardwareMonitor JSON tree (with Basic Auth) + native Windows sysinfo + demo fallback.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
@@ -114,15 +115,262 @@ pub fn format_throughput(bps: Option<f32>) -> String {
     }
 }
 
+const LHM_MAX_HEADER_BYTES: usize = 16 * 1024;
+const LHM_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Persistent HTTP/1.1 keep-alive client for LibreHardwareMonitor (`http://127.0.0.1:8085/data.json`).
+/// Reuses one loopback TCP socket across 2s polls (eliminating ephemeral `TIME_WAIT` churn)
+/// and transparently reconnects once if LHM closes an idle socket.
+struct LhmKeepAliveClient {
+    conn: Option<(SocketAddr, TcpStream)>,
+    raw_buf: Vec<u8>,
+    body_buf: Vec<u8>,
+}
+
+impl LhmKeepAliveClient {
+    fn new() -> Self {
+        Self {
+            conn: None,
+            raw_buf: Vec::with_capacity(80 * 1024),
+            body_buf: Vec::with_capacity(80 * 1024),
+        }
+    }
+
+    fn disconnect(&mut self) {
+        self.conn = None;
+    }
+
+    fn fetch_bytes<'a>(&'a mut self, base_url: &str, auth_header: Option<&str>) -> Option<&'a [u8]> {
+        let (addr, host, path) = parse_lhm_url(base_url)?;
+        let mut req = String::with_capacity(128);
+        req.push_str("GET ");
+        req.push_str(&path);
+        req.push_str(" HTTP/1.1\r\nHost: ");
+        req.push_str(&host);
+        req.push_str("\r\nConnection: keep-alive\r\n");
+        if let Some(auth) = auth_header
+            && !auth.is_empty()
+            && !auth.contains('\r')
+            && !auth.contains('\n')
+        {
+            req.push_str("Authorization: ");
+            req.push_str(auth);
+            req.push_str("\r\n");
+        }
+        req.push_str("\r\n");
+
+        // Try reusing an existing keep-alive socket first; if stale/reset, retry once on a fresh socket.
+        let had_existing = self
+            .conn
+            .as_ref()
+            .is_some_and(|(cached_addr, _)| *cached_addr == addr);
+        if !had_existing {
+            self.conn = None;
+        }
+
+        let max_attempts = if had_existing { 2 } else { 1 };
+        for attempt in 0..max_attempts {
+            if self.conn.is_none() {
+                let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+                self.conn = Some((addr, stream));
+            }
+
+            let ok = self.exchange_once(req.as_bytes());
+            if ok {
+                return Some(&self.body_buf);
+            }
+            self.disconnect();
+            if attempt + 1 >= max_attempts {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn exchange_once(&mut self, req_bytes: &[u8]) -> bool {
+        let Some((_, mut stream)) = self.conn.take() else {
+            return false;
+        };
+        let addr = stream.peer_addr().ok();
+
+        if stream.write_all(req_bytes).is_err() {
+            return false;
+        }
+
+        self.raw_buf.clear();
+        let mut tmp = [0u8; 8192];
+        let split = loop {
+            if let Some(pos) = self.raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            if self.raw_buf.len() >= LHM_MAX_HEADER_BYTES {
+                return false;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+
+        let Ok(head_str) = std::str::from_utf8(&self.raw_buf[..split]) else {
+            return false;
+        };
+        let mut lines = head_str.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_ok = status_line
+            .split_whitespace()
+            .nth(1)
+            .is_some_and(|code| code == "200");
+        if !status_ok {
+            return false;
+        }
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut server_close = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().ok();
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && contains_ascii_icase(val, "chunked")
+                {
+                    is_chunked = true;
+                } else if key.eq_ignore_ascii_case("connection")
+                    && contains_ascii_icase(val, "close")
+                {
+                    server_close = true;
+                }
+            }
+        }
+
+        let body_start = split + 4;
+        let mut keep_socket = !server_close;
+
+        if is_chunked {
+            self.body_buf.clear();
+            let mut cursor = body_start;
+            loop {
+                let line_end = loop {
+                    if let Some(rel) = self.raw_buf[cursor..].windows(2).position(|w| w == b"\r\n")
+                    {
+                        break cursor + rel;
+                    }
+                    if self.raw_buf.len() >= LHM_MAX_BODY_BYTES {
+                        return false;
+                    }
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                let Ok(size_str) = std::str::from_utf8(&self.raw_buf[cursor..line_end]) else {
+                    return false;
+                };
+                let size_hex = size_str.split(';').next().unwrap_or("").trim();
+                let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+                    return false;
+                };
+                cursor = line_end + 2;
+                if chunk_len == 0 {
+                    // Consume trailing CRLF after terminating zero-length chunk
+                    while self.raw_buf.len() < cursor + 2 {
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => {
+                                keep_socket = false;
+                                break;
+                            }
+                            Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    break;
+                }
+                if self.body_buf.len().saturating_add(chunk_len) > LHM_MAX_BODY_BYTES {
+                    return false;
+                }
+                let needed = cursor + chunk_len + 2;
+                while self.raw_buf.len() < needed {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => return false,
+                        Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                self.body_buf
+                    .extend_from_slice(&self.raw_buf[cursor..cursor + chunk_len]);
+                cursor += chunk_len + 2;
+            }
+        } else if let Some(cl) = content_length {
+            if cl > LHM_MAX_BODY_BYTES {
+                return false;
+            }
+            let have = self.raw_buf.len().saturating_sub(body_start);
+            self.body_buf.clear();
+            self.body_buf.reserve(cl);
+            let copy_now = have.min(cl);
+            self.body_buf
+                .extend_from_slice(&self.raw_buf[body_start..body_start + copy_now]);
+            if copy_now < cl {
+                let start = self.body_buf.len();
+                self.body_buf.resize(cl, 0);
+                if stream.read_exact(&mut self.body_buf[start..]).is_err() {
+                    return false;
+                }
+            }
+        } else {
+            // Unknown framing: read until EOF and do not reuse the socket.
+            keep_socket = false;
+            self.body_buf.clear();
+            self.body_buf.extend_from_slice(&self.raw_buf[body_start..]);
+            if stream.read_to_end(&mut self.body_buf).is_err() {
+                return false;
+            }
+        }
+
+        if keep_socket && let Some(peer) = addr {
+            self.conn = Some((peer, stream));
+        }
+        true
+    }
+}
+
+fn parse_lhm_url(base_url: &str) -> Option<(SocketAddr, String, String)> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let host_port = trimmed.strip_prefix("http://")?;
+    let (host, path) = match host_port.split_once('/') {
+        Some((hp, p)) => (hp, format!("/{p}/data.json")),
+        None => (host_port, "/data.json".to_string()),
+    };
+    let normalized_host = if let Some(rest) = host.strip_prefix("localhost")
+        && (rest.is_empty() || rest.starts_with(':'))
+    {
+        format!("127.0.0.1{rest}")
+    } else {
+        host.to_string()
+    };
+    let addr_str = if normalized_host.contains(':') {
+        normalized_host
+    } else {
+        format!("{normalized_host}:8085")
+    };
+    let addr: SocketAddr = addr_str.parse().ok()?;
+    Some((addr, host.to_string(), path))
+}
+
 pub struct SensorPoller {
     sys: System,
     networks: Networks,
     last_net_poll: Instant,
     current_pid: Option<Pid>,
+    cached_cpu_name: String,
     ever_connected_lhm: bool,
     missed_lhm_polls: u8,
-    last_lhm_snap: Option<SensorSnapshot>,
-    lhm_buf: Vec<u8>,
+    last_lhm_snap: Option<Arc<SensorSnapshot>>,
+    lhm_client: LhmKeepAliveClient,
 }
 
 impl SensorPoller {
@@ -138,16 +386,23 @@ impl SensorPoller {
                 ProcessRefreshKind::nothing().with_cpu().with_memory(),
             );
         }
+        let cached_cpu_name = sys
+            .cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Processor".to_string());
         let networks = Networks::new_with_refreshed_list();
         Self {
             sys,
             networks,
             last_net_poll: Instant::now(),
             current_pid,
+            cached_cpu_name,
             ever_connected_lhm: false,
             missed_lhm_polls: 0,
             last_lhm_snap: None,
-            lhm_buf: Vec::with_capacity(64 * 1024),
+            lhm_client: LhmKeepAliveClient::new(),
         }
     }
 
@@ -170,13 +425,16 @@ impl SensorPoller {
         }
     }
 
-    pub fn poll(
+    /// Polls LHM over a persistent HTTP/1.1 keep-alive connection using zero-DOM borrowed JSON
+    /// deserialization and returns a shared `Arc<SensorSnapshot>` to avoid deep-cloning 200+
+    /// sensor readings into `last_lhm_snap` and `airglow-engine`.
+    pub fn poll_arc(
         &mut self,
         lhm_url: &str,
         auth_header: Option<&str>,
         demo_mode: bool,
         elapsed_s: f32,
-    ) -> SensorSnapshot {
+    ) -> Arc<SensorSnapshot> {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         let (app_cpu_pct, app_mem_mb) = self.sample_self_process();
@@ -204,16 +462,20 @@ impl SensorPoller {
         let sys_net_down = rx_bytes as f32 / net_dt;
         let sys_net_up = tx_bytes as f32 / net_dt;
 
-        let cpu_name = self
-            .sys
-            .cpus()
-            .first()
-            .map(|c| c.brand().trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "Processor".to_string());
+        if self.cached_cpu_name == "Processor"
+            && let Some(brand) = self
+                .sys
+                .cpus()
+                .first()
+                .map(|c| c.brand().trim())
+                .filter(|s| !s.is_empty())
+        {
+            self.cached_cpu_name = brand.to_string();
+        }
 
-        if let Some(tree) = fetch_lhm_json_with_buf(lhm_url, auth_header, &mut self.lhm_buf) {
-            let mut snap = parse_lhm_tree(&tree);
+        if let Some(json_bytes) = self.lhm_client.fetch_bytes(lhm_url, auth_header)
+            && let Some(mut snap) = parse_lhm_bytes(json_bytes)
+        {
             snap.online = true;
             snap.lhm_connected = true;
             if snap.cpu_load == 0.0 {
@@ -235,14 +497,15 @@ impl SensorPoller {
                 snap.net_up_bps = Some(sys_net_up);
             }
             if snap.cpu_name == "Processor" {
-                snap.cpu_name = cpu_name;
+                snap.cpu_name = self.cached_cpu_name.clone();
             }
             snap.app_cpu_pct = app_cpu_pct;
             snap.app_mem_mb = app_mem_mb;
             self.ever_connected_lhm = true;
             self.missed_lhm_polls = 0;
-            self.last_lhm_snap = Some(snap.clone());
-            return snap;
+            let arc = Arc::new(snap);
+            self.last_lhm_snap = Some(Arc::clone(&arc));
+            return arc;
         }
 
         // Once real LHM telemetry has been observed, never fall back to synthetic demo sine waves:
@@ -250,8 +513,9 @@ impl SensorPoller {
         if self.ever_connected_lhm {
             self.missed_lhm_polls = self.missed_lhm_polls.saturating_add(1);
             if self.missed_lhm_polls <= 2
-                && let Some(mut prev) = self.last_lhm_snap.clone()
+                && let Some(prev_arc) = self.last_lhm_snap.as_ref()
             {
+                let mut prev = (**prev_arc).clone();
                 prev.cpu_load = cpu_load;
                 prev.ram_load = ram_load;
                 prev.ram_used_gb = ram_used_gb;
@@ -260,9 +524,9 @@ impl SensorPoller {
                 prev.net_up_bps = Some(sys_net_up);
                 prev.app_cpu_pct = app_cpu_pct;
                 prev.app_mem_mb = app_mem_mb;
-                return prev;
+                return Arc::new(prev);
             }
-            return SensorSnapshot {
+            return Arc::new(SensorSnapshot {
                 online: false,
                 lhm_connected: false,
                 cpu_load,
@@ -271,11 +535,11 @@ impl SensorPoller {
                 ram_total_gb,
                 net_down_bps: Some(sys_net_down),
                 net_up_bps: Some(sys_net_up),
-                cpu_name,
+                cpu_name: self.cached_cpu_name.clone(),
                 app_cpu_pct,
                 app_mem_mb,
                 ..SensorSnapshot::default()
-            };
+            });
         }
 
         if demo_mode {
@@ -292,7 +556,7 @@ impl SensorPoller {
             } else {
                 (1.8 + (wave_b + 1.0) * 2.4) * 1024.0 * 1024.0
             };
-            return SensorSnapshot {
+            return Arc::new(SensorSnapshot {
                 online: true,
                 lhm_connected: false,
                 cpu_temp: Some(cpu_temp),
@@ -310,16 +574,16 @@ impl SensorPoller {
                 cpu_power_w: Some(cpu_power),
                 gpu_power_w: Some(gpu_power),
                 total_power_w: Some(cpu_power + gpu_power + 35.0),
-                cpu_name,
+                cpu_name: self.cached_cpu_name.clone(),
                 gpu_name: "Demo GPU".to_string(),
                 lhm_fan_channels: Vec::new(),
                 readings: Vec::new(),
                 app_cpu_pct,
                 app_mem_mb,
-            };
+            });
         }
 
-        SensorSnapshot {
+        Arc::new(SensorSnapshot {
             online: false,
             lhm_connected: false,
             cpu_load,
@@ -328,24 +592,11 @@ impl SensorPoller {
             ram_total_gb,
             net_down_bps: Some(sys_net_down),
             net_up_bps: Some(sys_net_up),
-            cpu_name,
+            cpu_name: self.cached_cpu_name.clone(),
             app_cpu_pct,
             app_mem_mb,
             ..SensorSnapshot::default()
-        }
-    }
-
-    pub fn running_exe_names(&mut self) -> HashSet<String> {
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        self.sys
-            .processes()
-            .values()
-            .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
-            .collect()
+        })
     }
 
     /// Refreshes the persistent process table once (only when `collect_exes` or
@@ -377,107 +628,71 @@ impl SensorPoller {
     }
 }
 
-pub fn fetch_lhm_json(base_url: &str, auth_header: Option<&str>) -> Option<Value> {
-    let mut buf = Vec::with_capacity(64 * 1024);
-    fetch_lhm_json_with_buf(base_url, auth_header, &mut buf)
-}
-
-pub fn fetch_lhm_json_with_buf(
-    base_url: &str,
-    auth_header: Option<&str>,
-    raw: &mut Vec<u8>,
-) -> Option<Value> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let host_port = trimmed.strip_prefix("http://")?;
-    let (host, path) = match host_port.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}/data.json")),
-        None => (host_port, "/data.json".to_string()),
-    };
-    let addr_str = if host.contains(':') {
-        host.to_string()
-    } else {
-        format!("{host}:8085")
-    };
-    let addr: SocketAddr = addr_str.parse().ok()?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
-    if let Some(auth) = auth_header
-        && !auth.is_empty()
-        && !auth.contains('\r')
-        && !auth.contains('\n')
-    {
-        req.push_str(&format!("Authorization: {auth}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).ok()?;
-
-    raw.clear();
-    stream.read_to_end(raw).ok()?;
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
-    let body = &raw[split + 4..];
-    if headers.contains("transfer-encoding: chunked") {
-        let decoded = decode_chunked(body)?;
-        serde_json::from_slice(&decoded).ok()
-    } else {
-        serde_json::from_slice(body).ok()
-    }
-}
-
-fn decode_chunked(mut data: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    while !data.is_empty() {
-        let crlf = data.windows(2).position(|w| w == b"\r\n")?;
-        let size_str = std::str::from_utf8(&data[..crlf]).ok()?.trim();
-        let size_hex = size_str.split(';').next().unwrap_or(size_str).trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
-        data = &data[crlf + 2..];
-        if size == 0 {
-            break;
-        }
-        if data.len() < size {
-            return None;
-        }
-        out.extend_from_slice(&data[..size]);
-        data = &data[size..];
-        if data.starts_with(b"\r\n") {
-            data = &data[2..];
-        }
-    }
-    Some(out)
-}
-
 impl Default for SensorPoller {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline]
+fn starts_with_ascii_icase(haystack: &str, prefix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let pb = prefix_lower.as_bytes();
+    hb.len() >= pb.len() && hb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+#[inline]
+fn ends_with_ascii_icase(haystack: &str, suffix_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let sb = suffix_lower.as_bytes();
+    hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+}
+
 fn parse_number(s: &str) -> Option<f32> {
-    let mut buf = String::new();
+    let mut buf = [0u8; 32];
+    let mut len = 0usize;
     let mut started = false;
     for ch in s.chars() {
         if ch.is_ascii_digit() || (ch == '-' && !started) {
             started = true;
-            buf.push(ch);
+            if len < buf.len() {
+                buf[len] = ch as u8;
+                len += 1;
+            }
         } else if (ch == '.' || ch == ',') && started {
-            buf.push('.');
+            if len < buf.len() {
+                buf[len] = b'.';
+                len += 1;
+            }
         } else if started {
             break;
         }
     }
-    buf.parse::<f32>().ok()
+    if len == 0 {
+        return None;
+    }
+    std::str::from_utf8(&buf[..len]).ok()?.parse::<f32>().ok()
 }
 
 fn throughput_multiplier(val_str: &str) -> f32 {
-    let lower = val_str.to_ascii_lowercase();
-    if lower.contains("gb/s") {
+    if contains_ascii_icase(val_str, "gb/s") {
         1024.0 * 1024.0 * 1024.0
-    } else if lower.contains("mb/s") {
+    } else if contains_ascii_icase(val_str, "mb/s") {
         1024.0 * 1024.0
-    } else if lower.contains("kb/s") {
+    } else if contains_ascii_icase(val_str, "kb/s") {
         1024.0
     } else {
         1.0
@@ -503,62 +718,53 @@ fn sensor_unit(sensor_type: &str) -> &'static str {
 }
 
 fn is_igpu_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.contains("radeon(tm) graphics")
-        || n.contains("intel(r) graphics")
-        || n.contains("intel(r) uhd")
-        || n.contains("intel(r) iris")
-        || n.contains("arc(tm) graphics")
+    contains_ascii_icase(name, "radeon(tm) graphics")
+        || contains_ascii_icase(name, "intel(r) graphics")
+        || contains_ascii_icase(name, "intel(r) uhd")
+        || contains_ascii_icase(name, "intel(r) iris")
+        || contains_ascii_icase(name, "arc(tm) graphics")
 }
 
-fn classify_hw(node: &Value) -> Option<&'static str> {
-    let hid = node
-        .get("HardwareId")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let img = node
-        .get("ImageURL")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let text = node.get("Text").and_then(Value::as_str).unwrap_or("");
-    if hid.contains("cpu") || img.ends_with("cpu.png") {
+fn classify_hw_fields(hid: &str, img: &str, text: &str) -> Option<&'static str> {
+    if contains_ascii_icase(hid, "cpu") || ends_with_ascii_icase(img, "cpu.png") {
         return Some("cpu");
     }
-    if hid.contains("gpu")
-        || img.ends_with("nvidia.png")
-        || img.ends_with("ati.png")
-        || img.ends_with("amd.png")
+    if contains_ascii_icase(hid, "gpu")
+        || ends_with_ascii_icase(img, "nvidia.png")
+        || ends_with_ascii_icase(img, "ati.png")
+        || ends_with_ascii_icase(img, "amd.png")
     {
         return Some(if is_igpu_name(text) { "igpu" } else { "gpu" });
     }
-    if hid.contains("motherboard")
-        || hid.contains("lpc")
-        || img.ends_with("mainboard.png")
-        || img.ends_with("chip.png")
+    if contains_ascii_icase(hid, "motherboard")
+        || contains_ascii_icase(hid, "lpc")
+        || ends_with_ascii_icase(img, "mainboard.png")
+        || ends_with_ascii_icase(img, "chip.png")
     {
         return Some("board");
     }
-    if hid.starts_with("/ram")
-        || hid.starts_with("/vram")
-        || hid.starts_with("/memory")
-        || img.ends_with("ram.png")
+    if starts_with_ascii_icase(hid, "/ram")
+        || starts_with_ascii_icase(hid, "/vram")
+        || starts_with_ascii_icase(hid, "/memory")
+        || ends_with_ascii_icase(img, "ram.png")
     {
         return Some("memory");
     }
-    if hid.starts_with("/nvme")
-        || hid.starts_with("/hdd")
-        || hid.starts_with("/ssd")
-        || hid.starts_with("/storage")
-        || img.ends_with("hdd.png")
+    if starts_with_ascii_icase(hid, "/nvme")
+        || starts_with_ascii_icase(hid, "/hdd")
+        || starts_with_ascii_icase(hid, "/ssd")
+        || starts_with_ascii_icase(hid, "/storage")
+        || ends_with_ascii_icase(img, "hdd.png")
     {
         return Some("storage");
     }
-    if hid.starts_with("/nic") || img.ends_with("nic.png") {
+    if starts_with_ascii_icase(hid, "/nic") || ends_with_ascii_icase(img, "nic.png") {
         return Some("network");
     }
-    if hid.contains("cooler") || hid.contains("kraken") || hid.contains("nzxt") {
+    if contains_ascii_icase(hid, "cooler")
+        || contains_ascii_icase(hid, "kraken")
+        || contains_ascii_icase(hid, "nzxt")
+    {
         return Some("cooler");
     }
     if !hid.is_empty() {
@@ -567,49 +773,61 @@ fn classify_hw(node: &Value) -> Option<&'static str> {
     None
 }
 
-fn flatten_lhm(
-    node: &Value,
+#[derive(Deserialize)]
+struct LhmNode<'a> {
+    #[serde(rename = "Text", default, borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(rename = "HardwareId", default, borrow)]
+    hardware_id: Option<Cow<'a, str>>,
+    #[serde(rename = "ImageURL", default, borrow)]
+    image_url: Option<Cow<'a, str>>,
+    #[serde(rename = "SensorId", default, borrow)]
+    sensor_id: Option<Cow<'a, str>>,
+    #[serde(rename = "Type", default, borrow)]
+    sensor_type: Option<Cow<'a, str>>,
+    #[serde(rename = "Value", default, borrow)]
+    value: Option<Cow<'a, str>>,
+    #[serde(rename = "Children", default, borrow)]
+    children: Vec<LhmNode<'a>>,
+}
+
+fn flatten_lhm_node(
+    node: &LhmNode<'_>,
     hw_kind: &str,
     hw_name: &str,
     group: &str,
     out: &mut Vec<SensorReading>,
 ) {
-    let text = node.get("Text").and_then(Value::as_str).unwrap_or("");
-    let children = node.get("Children").and_then(Value::as_array);
-    let has_children = children.is_some_and(|c| !c.is_empty());
-
-    let mut cur_hw = hw_kind;
-    let mut cur_name = hw_name;
-    if has_children {
-        if let Some(kind) = classify_hw(node) {
+    let text = node.text.as_deref().unwrap_or("");
+    if !node.children.is_empty() {
+        let mut cur_hw = hw_kind;
+        let mut cur_name = hw_name;
+        let hid = node.hardware_id.as_deref().unwrap_or("");
+        let img = node.image_url.as_deref().unwrap_or("");
+        if let Some(kind) = classify_hw_fields(hid, img, text) {
             cur_hw = kind;
             cur_name = text;
         }
-        for child in children.unwrap() {
-            let child_has_kids = child
-                .get("Children")
-                .and_then(Value::as_array)
-                .is_some_and(|c| !c.is_empty());
-            let child_hid = child.get("HardwareId").and_then(Value::as_str);
-            let next_group = if child_has_kids && child_hid.is_none() {
-                child.get("Text").and_then(Value::as_str).unwrap_or(group)
+        for child in &node.children {
+            let next_group = if !child.children.is_empty() && child.hardware_id.is_none() {
+                child.text.as_deref().unwrap_or(group)
             } else {
                 group
             };
-            flatten_lhm(child, cur_hw, cur_name, next_group, out);
+            flatten_lhm_node(child, cur_hw, cur_name, next_group, out);
         }
         return;
     }
 
-    let Some(val_str) = node.get("Value").and_then(Value::as_str) else {
+    let Some(val_str) = node.value.as_deref() else {
         return;
     };
     let Some(mut val) = parse_number(val_str) else {
         return;
     };
     let sensor_type = node
-        .get("Type")
-        .and_then(Value::as_str)
+        .sensor_type
+        .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(group)
         .to_ascii_lowercase();
@@ -617,19 +835,20 @@ fn flatten_lhm(
         val *= throughput_multiplier(val_str);
     }
     let id = node
-        .get("SensorId")
-        .and_then(Value::as_str)
+        .sensor_id
+        .as_deref()
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| format!("{cur_name}/{group}/{text}"));
+        .unwrap_or_else(|| format!("{hw_name}/{group}/{text}"));
 
+    let unit = sensor_unit(&sensor_type).to_string();
     out.push(SensorReading {
         id,
         name: text.to_string(),
-        hardware: cur_name.to_string(),
-        hw_kind: cur_hw.to_string(),
-        sensor_type: sensor_type.clone(),
-        unit: sensor_unit(&sensor_type).to_string(),
+        hardware: hw_name.to_string(),
+        hw_kind: hw_kind.to_string(),
+        sensor_type,
+        unit,
         value: val,
     });
 }
@@ -640,26 +859,31 @@ fn pick_sensor<'a>(
     type_word: &str,
     prefer: &[&str],
 ) -> Option<&'a SensorReading> {
-    let pool: Vec<&SensorReading> = readings
-        .iter()
-        .filter(|r| r.hw_kind == hw_kind && r.sensor_type.contains(type_word))
-        .collect();
     for word in prefer {
-        if let Some(found) = pool
-            .iter()
-            .find(|r| r.name.to_ascii_lowercase().contains(word))
-        {
-            return Some(*found);
+        if let Some(found) = readings.iter().find(|r| {
+            r.hw_kind == hw_kind
+                && r.sensor_type.contains(type_word)
+                && contains_ascii_icase(&r.name, word)
+        }) {
+            return Some(found);
         }
     }
-    pool.into_iter()
+    readings
+        .iter()
+        .filter(|r| r.hw_kind == hw_kind && r.sensor_type.contains(type_word))
         .max_by(|a, b| a.value.total_cmp(&b.value))
 }
 
-pub fn parse_lhm_tree(root: &Value) -> SensorSnapshot {
-    let mut flat = Vec::new();
-    flatten_lhm(root, "other", "", "", &mut flat);
+/// Parses raw LibreHardwareMonitor `/data.json` bytes directly via zero-copy borrowed `LhmNode<'a>`
+/// without allocating an intermediate `serde_json::Value` DOM.
+pub fn parse_lhm_bytes(json_bytes: &[u8]) -> Option<SensorSnapshot> {
+    let root: LhmNode<'_> = serde_json::from_slice(json_bytes).ok()?;
+    let mut flat = Vec::with_capacity(256);
+    flatten_lhm_node(&root, "other", "", "", &mut flat);
+    Some(finalize_lhm_snapshot(flat))
+}
 
+fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
     let mut snap = SensorSnapshot::default();
     let has_discrete_gpu = flat.iter().any(|r| r.hw_kind == "gpu");
     let gpu_kind = if has_discrete_gpu { "gpu" } else { "igpu" };
@@ -715,10 +939,9 @@ pub fn parse_lhm_tree(root: &Value) -> SensorSnapshot {
                     r.hw_kind.as_str(),
                     "cpu" | "gpu" | "igpu" | "storage" | "memory" | "network"
                 )
-                && {
-                    let n = r.name.to_ascii_lowercase();
-                    n.contains("liquid") || n.contains("coolant") || n.contains("water")
-                }
+                && (contains_ascii_icase(&r.name, "liquid")
+                    || contains_ascii_icase(&r.name, "coolant")
+                    || contains_ascii_icase(&r.name, "water"))
                 && (5.0..=85.0).contains(&r.value)
         })
         .map(|r| r.value);
@@ -757,8 +980,8 @@ pub fn parse_lhm_tree(root: &Value) -> SensorSnapshot {
         let paired_fan = fan_candidate
             .as_deref()
             .and_then(|fid| by_id.get(fid).copied());
-        let is_pump = r.name.to_ascii_lowercase().contains("pump")
-            || paired_fan.is_some_and(|f| f.name.to_ascii_lowercase().contains("pump"));
+        let is_pump = contains_ascii_icase(&r.name, "pump")
+            || paired_fan.is_some_and(|f| contains_ascii_icase(&f.name, "pump"));
         snap.lhm_fan_channels.push(LhmFanReading {
             id: r.id.clone(),
             name: r.name.clone(),
@@ -826,7 +1049,8 @@ mod tests {
                 }
             ]
         });
-        let snap = parse_lhm_tree(&json);
+        let bytes = serde_json::to_vec(&json).expect("serialize LHM fixture");
+        let snap = parse_lhm_bytes(&bytes).expect("parse LHM bytes");
         assert_eq!(snap.cpu_temp, Some(62.5));
         assert_eq!(snap.gpu_temp, Some(51.0));
         assert_eq!(snap.gpu_hotspot, Some(63.4));
@@ -862,7 +1086,8 @@ mod tests {
                 }
             ]
         });
-        let snap = parse_lhm_tree(&json);
+        let bytes = serde_json::to_vec(&json).expect("serialize GPU fixture");
+        let snap = parse_lhm_bytes(&bytes).expect("parse LHM bytes");
         assert_eq!(snap.gpu_name, "NVIDIA GeForce RTX 5080");
         assert_eq!(snap.gpu_temp, Some(48.0));
         assert_eq!(snap.gpu_load, 14.0);
@@ -882,7 +1107,7 @@ mod tests {
         let mut poller = SensorPoller::new();
         // Simulate having already connected to real LHM with a known real reading
         poller.ever_connected_lhm = true;
-        poller.last_lhm_snap = Some(SensorSnapshot {
+        poller.last_lhm_snap = Some(Arc::new(SensorSnapshot {
             online: true,
             lhm_connected: true,
             cpu_temp: Some(54.0),
@@ -892,20 +1117,20 @@ mod tests {
             total_power_w: Some(140.0),
             gpu_name: "RTX 5080".to_string(),
             ..SensorSnapshot::default()
-        });
+        }));
 
         // Unreachable URL: first 2 transient misses hold last real LHM reading (never Demo GPU)
-        let s1 = poller.poll("http://127.0.0.1:1", None, true, 5.0);
+        let s1 = poller.poll_arc("http://127.0.0.1:1", None, true, 5.0);
         assert!(s1.lhm_connected);
         assert_eq!(s1.gpu_name, "RTX 5080");
         assert_eq!(s1.cpu_power_w, Some(68.0));
 
-        let s2 = poller.poll("http://127.0.0.1:1", None, true, 7.0);
+        let s2 = poller.poll_arc("http://127.0.0.1:1", None, true, 7.0);
         assert!(s2.lhm_connected);
         assert_eq!(s2.gpu_power_w, Some(42.0));
 
         // 3rd consecutive miss reports offline cleanly — NEVER synthetic "Demo GPU" sine waves
-        let s3 = poller.poll("http://127.0.0.1:1", None, true, 9.0);
+        let s3 = poller.poll_arc("http://127.0.0.1:1", None, true, 9.0);
         assert!(!s3.lhm_connected);
         assert!(!s3.online);
         assert_ne!(s3.gpu_name, "Demo GPU");
@@ -913,5 +1138,123 @@ mod tests {
         assert_eq!(s3.gpu_power_w, None);
         assert!(s3.app_cpu_pct.is_finite() && s3.app_cpu_pct >= 0.0 && s3.app_cpu_pct <= 100.0);
         assert!(s3.app_mem_mb.is_finite() && s3.app_mem_mb > 0.0);
+    }
+
+    #[test]
+    fn parse_lhm_bytes_handles_escaped_strings_and_fan_channels() {
+        // Includes escaped unicode (\u00b0) and escaped quotes to verify Cow<'a, str> handles both
+        // zero-copy borrowed strings and escaped owned strings cleanly.
+        let raw = br#"{
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "AMD Ryzen 7 \"9800X3D\"",
+                    "HardwareId": "/amdcpu/0",
+                    "Children": [
+                        { "SensorId": "/amdcpu/0/temperature/2", "Text": "Core (Tctl/Tdie)", "Type": "Temperature", "Value": "58,5 \u00b0C" },
+                        { "SensorId": "/amdcpu/0/power/0", "Text": "Package", "Type": "Power", "Value": "48.3 W" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 5080",
+                    "HardwareId": "/gpu-nvidia/0",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "44.0 \u00b0C" },
+                        { "SensorId": "/gpu-nvidia/0/temperature/2", "Text": "GPU Hot Spot", "Type": "Temperature", "Value": "52.5 \u00b0C" },
+                        { "SensorId": "/gpu-nvidia/0/power/0", "Text": "GPU Package", "Type": "Power", "Value": "32.0 W" }
+                    ]
+                },
+                {
+                    "Text": "Nuvoton NCT6701D",
+                    "HardwareId": "/lpc/nct6701d/0",
+                    "Children": [
+                        { "SensorId": "/lpc/nct6701d/0/fan/0", "Text": "Fan #1", "Type": "Fan", "Value": "920 RPM" },
+                        { "SensorId": "/lpc/nct6701d/0/control/0", "Text": "Fan #1", "Type": "Control", "Value": "35.0 %" }
+                    ]
+                }
+            ]
+        }"#;
+        let parsed = parse_lhm_bytes(raw).expect("borrowed parse succeeds");
+        assert_eq!(parsed.cpu_name, "AMD Ryzen 7 \"9800X3D\"");
+        assert_eq!(parsed.cpu_temp, Some(58.5));
+        assert_eq!(parsed.cpu_power_w, Some(48.3));
+        assert_eq!(parsed.gpu_name, "NVIDIA GeForce RTX 5080");
+        assert_eq!(parsed.gpu_temp, Some(44.0));
+        assert_eq!(parsed.gpu_hotspot, Some(52.5));
+        assert_eq!(parsed.gpu_power_w, Some(32.0));
+        assert_eq!(parsed.total_power_w, Some(48.3 + 32.0 + 30.0));
+        assert_eq!(parsed.lhm_fan_channels.len(), 1);
+        assert_eq!(parsed.lhm_fan_channels[0].rpm, Some(920));
+        assert_eq!(parsed.lhm_fan_channels[0].duty, Some(35.0));
+        assert!(!parsed.lhm_fan_channels[0].is_pump);
+    }
+
+    #[test]
+    fn keep_alive_client_reuses_single_tcp_connection_and_recovers_on_close() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let body1 = br#"{"Text":"Computer","Children":[{"Text":"AMD Ryzen 7 9800X3D","HardwareId":"/amdcpu/0","Children":[{"SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","Type":"Temperature","Value":"51.0 C"}]}]}"#;
+            let body2 = br#"{"Text":"Computer","Children":[{"Text":"AMD Ryzen 7 9800X3D","HardwareId":"/amdcpu/0","Children":[{"SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","Type":"Temperature","Value":"53.5 C"}]}]}"#;
+
+            // Connection #1 serves two Content-Length responses then closes the socket cleanly.
+            if let Ok((mut s, _)) = listener.accept() {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 512];
+                for body in [body1.as_slice(), body2.as_slice()] {
+                    let _ = s.read(&mut req_buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                    let _ = s.write_all(body);
+                    let _ = s.flush();
+                }
+            }
+
+            // Connection #2 serves a chunked keep-alive response after the first socket closed.
+            if let Ok((mut s, _)) = listener.accept() {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = [0u8; 512];
+                let _ = s.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n",
+                    body1.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body1);
+                let _ = s.write_all(b"\r\n0\r\n\r\n");
+                let _ = s.flush();
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut client = LhmKeepAliveClient::new();
+
+        let b1 = client.fetch_bytes(&url, None).expect("1st fetch");
+        assert_eq!(parse_lhm_bytes(b1).unwrap().cpu_temp, Some(51.0));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 2nd fetch must reuse the exact same TCP connection (still 1 accept!)
+        let b2 = client.fetch_bytes(&url, None).expect("2nd keep-alive fetch");
+        assert_eq!(parse_lhm_bytes(b2).unwrap().cpu_temp, Some(53.5));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Server closed conn #1 after 2nd response; 3rd fetch must auto-reconnect transparently
+        let b3 = client.fetch_bytes(&url, None).expect("3rd reconnect chunked fetch");
+        assert_eq!(parse_lhm_bytes(b3).unwrap().cpu_temp, Some(51.0));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        let _ = server.join();
     }
 }

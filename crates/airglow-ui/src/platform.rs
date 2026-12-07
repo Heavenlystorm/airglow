@@ -3,6 +3,12 @@
 //! via Win32 `comdlg32` (`GetOpenFileNameW`) with zero extra crate dependencies.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainWindowWin32State {
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GlobalHotkeyAction {
     ToggleLights,
     CycleProfile,
@@ -16,7 +22,7 @@ pub enum SingleInstanceResult {
 
 #[cfg(windows)]
 mod imp {
-    use super::{GlobalHotkeyAction, SingleInstanceResult};
+    use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver};
@@ -27,8 +33,10 @@ mod imp {
 
     const ERROR_ALREADY_EXISTS: u32 = 183;
     const WAIT_OBJECT_0: u32 = 0;
+    const INFINITE: u32 = 0xFFFF_FFFF;
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
     const UOI_NAME: i32 = 2;
+    const GW_OWNER: u32 = 4;
 
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
@@ -49,6 +57,15 @@ mod imp {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -104,13 +121,31 @@ mod imp {
         ) -> Handle;
         fn SetEvent(h_event: Handle) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
+        fn WaitForMultipleObjects(
+            n_count: u32,
+            lp_handles: *const Handle,
+            b_wait_all: i32,
+            dw_milliseconds: u32,
+        ) -> u32;
         fn CloseHandle(h_object: Handle) -> i32;
         fn GetLastError() -> u32;
+        fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
     }
 
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn EnumWindows(
+            lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
+            l_param: isize,
+        ) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindowVisible(h_wnd: isize) -> i32;
+        fn GetWindow(h_wnd: isize, u_cmd: u32) -> isize;
+        fn IsIconic(h_wnd: isize) -> i32;
+        fn IsZoomed(h_wnd: isize) -> i32;
+        fn GetWindowRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn RegisterHotKey(h_wnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(h_wnd: isize, id: i32) -> i32;
         fn PeekMessageW(
@@ -219,9 +254,98 @@ mod imp {
         decode_wide_null(&buf)
     }
 
+    /// Synchronously inspects the process's visible top-level Airglow window via Win32
+    /// (`IsZoomed` / `IsIconic`) so resize/close handlers can reliably distinguish maximized
+    /// and minimized states without racing asynchronous window queries.
+    pub fn query_main_window_state() -> Option<MainWindowWin32State> {
+        struct EnumCtx {
+            pid: u32,
+            titled_match: Option<MainWindowWin32State>,
+            fallback_match: Option<MainWindowWin32State>,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
+            const AIRGLOW_PREFIX: [u16; 7] = [
+                b'A' as u16,
+                b'i' as u16,
+                b'r' as u16,
+                b'g' as u16,
+                b'l' as u16,
+                b'o' as u16,
+                b'w' as u16,
+            ];
+            if lparam == 0 {
+                return 0;
+            }
+            let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+            let mut pid: u32 = 0;
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+            if pid != ctx.pid {
+                return 1;
+            }
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return 1;
+            }
+            if unsafe { GetWindow(hwnd, GW_OWNER) } != 0 {
+                return 1;
+            }
+            let minimized = unsafe { IsIconic(hwnd) } != 0;
+            let maximized = unsafe { IsZoomed(hwnd) } != 0;
+            let mut title_buf = [0u16; 32];
+            let title_len = unsafe {
+                GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32)
+            };
+            if title_len >= AIRGLOW_PREFIX.len() as i32
+                && title_buf[..AIRGLOW_PREFIX.len()] == AIRGLOW_PREFIX
+            {
+                ctx.titled_match = Some(MainWindowWin32State {
+                    maximized,
+                    minimized,
+                });
+                return 0;
+            }
+            if ctx.fallback_match.is_none() {
+                if minimized {
+                    ctx.fallback_match = Some(MainWindowWin32State {
+                        maximized,
+                        minimized,
+                    });
+                } else {
+                    let mut rect = Rect::default();
+                    if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                        && rect.right - rect.left >= 200
+                        && rect.bottom - rect.top >= 200
+                    {
+                        ctx.fallback_match = Some(MainWindowWin32State {
+                            maximized,
+                            minimized,
+                        });
+                    }
+                }
+            }
+            1
+        }
+
+        let mut ctx = EnumCtx {
+            pid: unsafe { GetCurrentProcessId() },
+            titled_match: None,
+            fallback_match: None,
+        };
+        unsafe {
+            EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
+        }
+        ctx.titled_match.or(ctx.fallback_match)
+    }
+
     pub struct SingleInstanceGuard {
         mutex: Handle,
         show_event: Handle,
+        stop_event: Handle,
+        show_requested: Arc<AtomicBool>,
+        watcher_started: bool,
+        watcher: Option<JoinHandle<()>>,
     }
 
     unsafe impl Send for SingleInstanceGuard {}
@@ -251,6 +375,10 @@ mod imp {
                 return SingleInstanceResult::Primary(Self {
                     mutex: 0,
                     show_event: 0,
+                    stop_event: 0,
+                    show_requested: Arc::new(AtomicBool::new(false)),
+                    watcher_started: false,
+                    watcher: None,
                 });
             }
             let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -275,10 +403,61 @@ mod imp {
                 return SingleInstanceResult::AlreadyRunning;
             }
 
-            SingleInstanceResult::Primary(Self { mutex, show_event })
+            SingleInstanceResult::Primary(Self {
+                mutex,
+                show_event,
+                stop_event: 0,
+                show_requested: Arc::new(AtomicBool::new(false)),
+                watcher_started: false,
+                watcher: None,
+            })
+        }
+
+        /// Starts a zero-polling background waiter thread blocked on the Win32
+        /// single-instance show event and invokes `on_show` whenever another launch
+        /// asks this instance to present its window.
+        pub fn start_show_watcher(&mut self, on_show: Arc<dyn Fn() + Send + Sync>) {
+            if self.show_event == 0 || self.watcher.is_some() {
+                return;
+            }
+            let stop_event =
+                unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+            if stop_event == 0 {
+                return;
+            }
+            let show_ev = self.show_event;
+            let flag = Arc::clone(&self.show_requested);
+            match thread::Builder::new()
+                .name("airglow-single-instance".to_string())
+                .spawn(move || {
+                    let handles = [show_ev, stop_event];
+                    loop {
+                        let res = unsafe {
+                            WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE)
+                        };
+                        if res == WAIT_OBJECT_0 {
+                            flag.store(true, Ordering::Release);
+                            on_show();
+                        } else {
+                            break;
+                        }
+                    }
+                }) {
+                Ok(handle) => {
+                    self.stop_event = stop_event;
+                    self.watcher = Some(handle);
+                    self.watcher_started = true;
+                }
+                Err(_) => unsafe {
+                    CloseHandle(stop_event);
+                },
+            }
         }
 
         pub fn poll_show_requested(&self) -> bool {
+            if self.watcher_started {
+                return self.show_requested.swap(false, Ordering::AcqRel);
+            }
             if self.show_event == 0 {
                 return false;
             }
@@ -288,6 +467,20 @@ mod imp {
 
     impl Drop for SingleInstanceGuard {
         fn drop(&mut self) {
+            if self.stop_event != 0 {
+                unsafe {
+                    let _ = SetEvent(self.stop_event);
+                }
+            }
+            if let Some(h) = self.watcher.take() {
+                let _ = h.join();
+            }
+            if self.stop_event != 0 {
+                unsafe {
+                    CloseHandle(self.stop_event);
+                }
+                self.stop_event = 0;
+            }
             if self.show_event != 0 {
                 unsafe {
                     CloseHandle(self.show_event);
@@ -311,7 +504,12 @@ mod imp {
     }
 
     impl GlobalHotkeyManager {
+        #[allow(dead_code)]
         pub fn start() -> Self {
+            Self::start_with_wakeup(Arc::new(|| {}))
+        }
+
+        pub fn start_with_wakeup(on_event: Arc<dyn Fn() + Send + Sync>) -> Self {
             let (tx, rx) = mpsc::channel();
             let thread_id = Arc::new(AtomicU32::new(0));
             let stop = Arc::new(AtomicBool::new(false));
@@ -349,10 +547,11 @@ mod imp {
                                 HK_OPEN_WINDOW => Some(GlobalHotkeyAction::OpenWindow),
                                 _ => None,
                             };
-                            if let Some(act) = action
-                                && tx.send(act).is_err()
-                            {
-                                break;
+                            if let Some(act) = action {
+                                if tx.send(act).is_err() {
+                                    break;
+                                }
+                                on_event();
                             }
                         }
                     }
@@ -451,7 +650,12 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{GlobalHotkeyAction, SingleInstanceResult};
+    use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
+    use std::sync::Arc;
+
+    pub fn query_main_window_state() -> Option<MainWindowWin32State> {
+        None
+    }
 
     pub struct SingleInstanceGuard;
 
@@ -459,6 +663,8 @@ mod imp {
         pub fn acquire(_signal_existing_to_show: bool) -> SingleInstanceResult {
             SingleInstanceResult::Primary(Self)
         }
+
+        pub fn start_show_watcher(&mut self, _on_show: Arc<dyn Fn() + Send + Sync>) {}
 
         pub fn poll_show_requested(&self) -> bool {
             false
@@ -468,7 +674,12 @@ mod imp {
     pub struct GlobalHotkeyManager;
 
     impl GlobalHotkeyManager {
+        #[allow(dead_code)]
         pub fn start() -> Self {
+            Self
+        }
+
+        pub fn start_with_wakeup(_on_event: Arc<dyn Fn() + Send + Sync>) -> Self {
             Self
         }
 
@@ -482,7 +693,9 @@ mod imp {
     }
 }
 
-pub use imp::{GlobalHotkeyManager, SingleInstanceGuard, pick_json_backup_file};
+pub use imp::{
+    GlobalHotkeyManager, SingleInstanceGuard, pick_json_backup_file, query_main_window_state,
+};
 
 #[cfg(test)]
 mod tests {

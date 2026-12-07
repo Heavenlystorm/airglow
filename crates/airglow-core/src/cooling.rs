@@ -7,12 +7,15 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_SAMPLES: usize = 1800;
 pub const MAX_SESSIONS: usize = 12;
 pub const SAMPLE_INTERVAL_SECS: f64 = 2.0;
+pub const PERSIST_EVERY_SAMPLES: usize = 10;
+pub const PERSIST_INTERVAL_SECS: f64 = 15.0;
 pub const MAX_ANNOTATION_CHARS: usize = 1000;
 pub const COOLING_NOTE: &str =
     "Workload and ambient conditions affect comparisons. RPM is not a noise measurement.";
@@ -112,6 +115,8 @@ pub struct CoolingRecorder {
     active: Option<CoolingSession>,
     started_mono: Option<Instant>,
     last_sample_mono: Option<Instant>,
+    samples_since_persist: usize,
+    last_persist_elapsed_s: Option<f64>,
     load_error: Option<String>,
     save_error: Option<String>,
     seq: u64,
@@ -134,6 +139,8 @@ impl CoolingRecorder {
             active: None,
             started_mono: None,
             last_sample_mono: None,
+            samples_since_persist: 0,
+            last_persist_elapsed_s: None,
             load_error: None,
             save_error: None,
             seq: 0,
@@ -272,10 +279,13 @@ impl CoolingRecorder {
         self.active = Some(session);
         self.started_mono = Some(Instant::now());
         self.last_sample_mono = None;
+        self.samples_since_persist = 0;
+        self.last_persist_elapsed_s = Some(0.0);
 
         if let Err(e) = self.persist() {
             self.active = None;
             self.started_mono = None;
+            self.last_persist_elapsed_s = None;
             return Err(e);
         }
         Ok(id)
@@ -325,9 +335,30 @@ impl CoolingRecorder {
             channels: input.channels.into_iter().take(64).collect(),
         };
         active.samples.push(sample);
+        let sample_count = active.samples.len();
 
-        if active.samples.len() >= MAX_SAMPLES {
+        if sample_count >= MAX_SAMPLES {
             let _ = self.finish_active("sample_limit");
+            return true;
+        }
+
+        self.samples_since_persist += 1;
+        let elapsed_clamped = elapsed_s.max(0.0);
+        let elapsed_due = self
+            .last_persist_elapsed_s
+            .is_some_and(|prev| elapsed_clamped - prev >= PERSIST_INTERVAL_SECS);
+        if self.samples_since_persist >= PERSIST_EVERY_SAMPLES || elapsed_due {
+            match self.persist() {
+                Ok(()) => {
+                    self.samples_since_persist = 0;
+                    self.last_persist_elapsed_s = Some(elapsed_clamped);
+                }
+                Err(e) => {
+                    self.save_error = Some(format!(
+                        "Recording is kept in memory; checkpoint save failed: {e}"
+                    ));
+                }
+            }
         }
         true
     }
@@ -435,6 +466,8 @@ impl CoolingRecorder {
             .context("No cooling recording is running")?;
         self.started_mono = None;
         self.last_sample_mono = None;
+        self.samples_since_persist = 0;
+        self.last_persist_elapsed_s = None;
         session.ended_at = Some(round3(now_epoch_secs()));
         session.ended_reason = Some(reason.to_string());
         let cloned = session.clone();
@@ -508,7 +541,12 @@ impl CoolingRecorder {
         };
         let text = serde_json::to_string_pretty(&doc)?;
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).context("write temporary cooling sessions file")?;
+        let mut file = fs::File::create(&tmp).context("create temporary cooling sessions file")?;
+        file.write_all(text.as_bytes())
+            .context("write temporary cooling sessions file")?;
+        file.sync_all()
+            .context("sync temporary cooling sessions file")?;
+        drop(file);
         fs::rename(&tmp, &self.path).context("replace cooling-sessions.json")?;
         self.save_error = None;
         Ok(())
@@ -700,5 +738,69 @@ mod tests {
         assert!(reloaded.sessions()[0].recovery_note.is_some());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovers_periodically_persisted_samples_after_crash() {
+        let dir = temp_dir("recover_samples");
+        {
+            let mut rec = CoolingRecorder::new(&dir);
+            rec.start("crash mid-session").unwrap();
+            for i in 0..PERSIST_EVERY_SAMPLES {
+                rec.record_sample_at(
+                    CoolingSampleInput {
+                        cpu: Some(60.0 + i as f32),
+                        duty: Some(50.0),
+                        ..CoolingSampleInput::default()
+                    },
+                    i as f64,
+                    1_700_000_000.0 + i as f64,
+                );
+            }
+            // Drop without calling stop() to simulate a crash
+        }
+        let reloaded = CoolingRecorder::new(&dir);
+        assert!(!reloaded.is_recording());
+        assert_eq!(reloaded.sessions().len(), 1);
+        let recovered = &reloaded.sessions()[0];
+        assert_eq!(recovered.ended_reason.as_deref(), Some("interrupted"));
+        assert_eq!(recovered.samples.len(), PERSIST_EVERY_SAMPLES);
+        assert!(
+            recovered
+                .recovery_note
+                .as_deref()
+                .is_some_and(|n| n.contains("saved samples were recovered")),
+            "unexpected recovery note: {:?}",
+            recovered.recovery_note
+        );
+
+        // Also verify time-based checkpoint (elapsed >= PERSIST_INTERVAL_SECS)
+        let dir_time = temp_dir("recover_time");
+        {
+            let mut rec = CoolingRecorder::new(&dir_time);
+            rec.start("time checkpoint").unwrap();
+            rec.record_sample_at(
+                CoolingSampleInput {
+                    cpu: Some(55.0),
+                    ..CoolingSampleInput::default()
+                },
+                0.0,
+                1_700_000_000.0,
+            );
+            rec.record_sample_at(
+                CoolingSampleInput {
+                    cpu: Some(65.0),
+                    ..CoolingSampleInput::default()
+                },
+                PERSIST_INTERVAL_SECS + 1.0,
+                1_700_000_016.0,
+            );
+        }
+        let reloaded_time = CoolingRecorder::new(&dir_time);
+        assert_eq!(reloaded_time.sessions().len(), 1);
+        assert_eq!(reloaded_time.sessions()[0].samples.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_time);
     }
 }

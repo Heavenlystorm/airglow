@@ -11,6 +11,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use airglow_core::config::{DesignId, TempSource};
 use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind};
+use airglow_core::journeys;
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{
@@ -30,7 +31,7 @@ use crate::theme::{self, DesignTokens};
 use crate::views::{
     CURATED_SWATCHES, color_dot, pill_toggle, truncate_str,
 };
-use crate::views_palette::{FlarePulse, flare_pulse, mix, shift};
+use crate::views_palette::{FlarePulse, flare_pulse, mix, shift, watch_text_input};
 use crate::{AirglowApp, Message};
 
 /// The lighting flare as felt on this page: only while the lights are on, so switching them
@@ -253,13 +254,15 @@ fn glass_color_picker<'a>(
     .map(|msg| match msg {
         ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
     });
-    let hex_input = text_input("#F48FB1", &app.lighting_hex_draft)
-        .size(13)
-        .padding(8)
-        .font(theme::mono_font())
-        .style(theme::text_input_style(t))
-        .on_input(Message::LightingHexDraftChanged)
-        .width(Length::Fill);
+    let hex_input = watch_text_input(
+        text_input("#F48FB1", &app.lighting_hex_draft)
+            .size(13)
+            .padding(8)
+            .font(theme::mono_font())
+            .style(theme::text_input_style(t))
+            .on_input(Message::LightingHexDraftChanged)
+            .width(Length::Fill),
+    );
     // The wheel's puck already shows the colour; the dot only earns its room when wide.
     let hex_field: Element<'a, Message> = if wide {
         row![color_dot(params.color, 12.0), hex_input]
@@ -267,7 +270,7 @@ fn glass_color_picker<'a>(
             .align_y(Alignment::Center)
             .into()
     } else {
-        hex_input.into()
+        hex_input
     };
     let swatches = glass_swatch_grid(t, &CURATED_SWATCHES, params.color, sw, gap, per_row, pick);
 
@@ -1017,7 +1020,7 @@ pub fn view_lighting<'a>(
         sweep: app.motion.level == MotionLevel::Full,
     };
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: &app.snapshot.frames,
+        frames: app.snapshot.frames.as_slice(),
         zone_overrides: &scene.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -1807,13 +1810,15 @@ pub fn view_lighting<'a>(
                 profiles_title,
                 presets_grid,
                 row![
-                    text_input("New profile name…", &app.preset_name_draft)
-                        .size(12.5)
-                        .padding(if t.glass { 8 } else { 5 })
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::PresetNameDraftChanged)
-                        .on_submit(Message::SaveCurrentPreset)
-                        .width(Length::Fill),
+                    watch_text_input(
+                        text_input("New profile name…", &app.preset_name_draft)
+                            .size(12.5)
+                            .padding(if t.glass { 8 } else { 5 })
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::PresetNameDraftChanged)
+                            .on_submit(Message::SaveCurrentPreset)
+                            .width(Length::Fill),
+                    ),
                     save_btn,
                 ]
                 .spacing(if t.glass { 8 } else { 7 })
@@ -1880,12 +1885,14 @@ pub fn view_lighting<'a>(
                     .color(theme::rgb(p.ink_3)),
                 row![
                     color_dot(active_params.color, 13.0),
-                    text_input("#F48FB1", &app.lighting_hex_draft)
-                        .size(12.5)
-                        .font(mono)
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::LightingHexDraftChanged)
-                        .width(Length::Fill),
+                    watch_text_input(
+                        text_input("#F48FB1", &app.lighting_hex_draft)
+                            .size(12.5)
+                            .font(mono)
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::LightingHexDraftChanged)
+                            .width(Length::Fill),
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -2297,6 +2304,205 @@ pub fn view_lighting<'a>(
                 ));
         }
         EffectId::Off => {}
+        EffectId::CelestialOdyssey
+        | EffectId::AbyssalReef
+        | EffectId::TempestNocturne
+        | EffectId::SolarGenesis => {
+            if let Some(meta) = active_effect.journey_meta() {
+                const ROMAN: [&str; 5] = ["I", "II", "III", "IV", "V"];
+                let fmt_mmss = |secs: f32| -> String {
+                    let s = secs.max(0.0).round() as u32;
+                    format!("{}:{:02}", s / 60, s % 60)
+                };
+                let elapsed = match app.selected_zone.as_deref() {
+                    Some(zid) => {
+                        if let Some(ov) = eff.zone_overrides.get(zid) {
+                            if ov.effect == active_effect {
+                                app.snapshot
+                                    .zone_effect_elapsed
+                                    .get(zid)
+                                    .copied()
+                                    .unwrap_or(0.0)
+                                    .rem_euclid(meta.duration_s)
+                            } else {
+                                0.0
+                            }
+                        } else if eff.effect == active_effect {
+                            app.snapshot.effect_elapsed.rem_euclid(meta.duration_s)
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => {
+                        if eff.effect == active_effect {
+                            app.snapshot.effect_elapsed.rem_euclid(meta.duration_s)
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                let (act_idx, act, _) = meta.current_act(elapsed);
+                let frac = (elapsed / meta.duration_s).clamp(0.0, 1.0);
+                let fill_units = ((frac * 1000.0).round() as u16).clamp(1, 1000);
+                let rem_units = 1000u16.saturating_sub(fill_units);
+
+                let mut act_pills = row![].spacing(3);
+                for (idx, a) in meta.acts.iter().enumerate() {
+                    let is_cur = idx == act_idx;
+                    let start_s = a.start_s;
+                    act_pills = act_pills.push(
+                        button(
+                            container(
+                                text(ROMAN[idx.min(4)])
+                                    .size(if t.glass { 11.5 } else { 11.0 })
+                                    .font(if is_cur {
+                                        theme::ui_semibold(t.design)
+                                    } else {
+                                        font
+                                    }),
+                            )
+                            .center_x(Length::Fill),
+                        )
+                        .padding(if t.glass { [5, 6] } else { [4, 6] })
+                        .width(Length::Fill)
+                        .style(theme::segmented_pill_style(t, is_cur))
+                        .on_press(Message::SeekEffect(start_s)),
+                    );
+                }
+
+                let bar_accent = theme::rgb(p.brass_hi);
+                let bar_track_bg = if t.glass {
+                    Color::from_rgba(1.0, 1.0, 1.0, 0.12)
+                } else {
+                    theme::rgba(p.line, 0.75)
+                };
+                let mut prog_row = row![
+                    container(Space::new().height(3.5))
+                        .width(Length::FillPortion(fill_units))
+                        .style(move |_| iced::widget::container::Style {
+                            background: Some(Background::Color(bar_accent)),
+                            border: Border {
+                                radius: Radius::from(2.0),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                ];
+                if rem_units > 0 {
+                    prog_row = prog_row.push(Space::new().width(Length::FillPortion(rem_units)));
+                }
+                let progress_track = container(prog_row)
+                    .width(Length::Fill)
+                    .style(move |_| iced::widget::container::Style {
+                        background: Some(Background::Color(bar_track_bg)),
+                        border: Border {
+                            radius: Radius::from(2.0),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    });
+
+                let journey_header = row![
+                    text(format!("Act {} · {}", ROMAN[act_idx.min(4)], act.name))
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink))
+                        .width(Length::Fill),
+                    text(format!(
+                        "{} / {}",
+                        fmt_mmss(elapsed),
+                        fmt_mmss(meta.duration_s)
+                    ))
+                    .size(11.5)
+                    .font(mono)
+                    .color(theme::rgb(p.ink_3)),
+                    button(icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.0))
+                        .padding([4, 6])
+                        .style(theme::btn_ghost(t, false))
+                        .on_press(Message::SeekEffect(0.0)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                let journey_body = column![
+                    journey_header,
+                    container(act_pills)
+                        .padding(3)
+                        .width(Length::Fill)
+                        .style(theme::segmented_track_style(t)),
+                    progress_track,
+                    text(act.summary)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(9);
+
+                let journey_card = container(journey_body)
+                    .padding(if t.glass { [11, 12] } else { [9, 11] })
+                    .width(Length::Fill);
+                let journey_card = if t.glass {
+                    journey_card.style(glass_recess(0.16))
+                } else {
+                    journey_card.style(theme::well_style(t))
+                };
+
+                inspector_col = inspector_col
+                    .push(journey_card)
+                    .push(hairline_divider(t));
+
+                let eff_dur = journeys::effective_duration_s(meta.duration_s, active_params.speed);
+                let p_spd = active_params.clone();
+                let p_ang = active_params.clone();
+                let p_hue = active_params.clone();
+                controls_col = controls_col
+                    .push(inspector_pill_slider(
+                        t,
+                        font,
+                        "Speed",
+                        format!("{}% · {}", active_params.speed, fmt_mmss(eff_dur)),
+                        0,
+                        100,
+                        active_params.speed as u16,
+                        Some(t.data_primary),
+                        move |v| {
+                            let mut n = p_spd.clone();
+                            n.speed = v as u8;
+                            Message::UpdateSceneParams(n)
+                        },
+                    ))
+                    .push(inspector_pill_slider(
+                        t,
+                        font,
+                        "Direction",
+                        format!("{}°", active_params.angle),
+                        0,
+                        359,
+                        active_params.angle,
+                        Some(t.data_secondary),
+                        move |v| {
+                            let mut n = p_ang.clone();
+                            n.angle = v;
+                            Message::UpdateSceneParams(n)
+                        },
+                    ))
+                    .push(inspector_pill_slider(
+                        t,
+                        font,
+                        "Colour shift",
+                        format!("{}°", active_params.hue_shift),
+                        0,
+                        359,
+                        active_params.hue_shift,
+                        Some(t.pink_rose),
+                        move |v| {
+                            let mut n = p_hue.clone();
+                            n.hue_shift = v;
+                            Message::UpdateSceneParams(n)
+                        },
+                    ));
+            }
+        }
         _ => {
             let p_spd = active_params.clone();
             let p_ang = active_params.clone();
@@ -2673,10 +2879,12 @@ pub fn view_studio<'a>(
             .font(theme::ui_semibold(t.design))
             .color(theme::rgb(t.p.ink)),
         row![
-            text_input("Effect name", &app.studio_save_name)
-                .style(theme::text_input_style(t))
-                .on_input(Message::StudioSaveNameChanged)
-                .width(Length::Fill),
+            watch_text_input(
+                text_input("Effect name", &app.studio_save_name)
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::StudioSaveNameChanged)
+                    .width(Length::Fill),
+            ),
             button(text("Save").size(11.5).font(theme::ui_semibold(t.design)))
                 .padding([7, 13])
                 .style(theme::btn_primary(t))
@@ -2771,9 +2979,9 @@ pub fn view_studio<'a>(
     let preview_frames = if !app.snapshot.studio_preview_frames.is_empty()
         && app.snapshot.effective_scene.effect != EffectId::Studio
     {
-        &app.snapshot.studio_preview_frames
+        app.snapshot.studio_preview_frames.as_slice()
     } else {
-        &app.snapshot.frames
+        app.snapshot.frames.as_slice()
     };
     let active_zones = preview_frames.iter().filter(|f| f.enabled).count();
     let total_leds: usize = preview_frames
@@ -2973,12 +3181,14 @@ pub fn view_studio<'a>(
                         column![
                         row![
                             color_dot(layer.color, 12.0),
-                            text_input("#F48FB1", &app.studio_hex_draft)
-                                .size(12)
-                                .font(theme::mono_font())
-                                .style(theme::text_input_style(t))
-                                .on_input(Message::StudioHexDraftChanged)
-                                .width(Length::Fill),
+                            watch_text_input(
+                                text_input("#F48FB1", &app.studio_hex_draft)
+                                    .size(12)
+                                    .font(theme::mono_font())
+                                    .style(theme::text_input_style(t))
+                                    .on_input(Message::StudioHexDraftChanged)
+                                    .width(Length::Fill),
+                            ),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),

@@ -51,6 +51,10 @@ pub fn preset_dot_color(effect: EffectId, color: [u8; 3]) -> [u8; 3] {
         EffectId::Heatmap => [70, 185, 255],
         EffectId::Aurora => [110, 232, 196],
         EffectId::FireflySwarm => [255, 195, 139],
+        eff if eff.is_journey() => eff
+            .signature_colors()
+            .map(|(c1, _)| c1)
+            .unwrap_or(color),
         EffectId::Screen => [255, 145, 60],
         EffectId::Spectrum => [0, 224, 160],
         EffectId::Studio => [0, 224, 200],
@@ -476,6 +480,91 @@ pub fn view_conflict_banner<'a>(
     )
 }
 
+pub fn view_engine_dead_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    if !app.engine_dead {
+        return None;
+    }
+    let p = t.p;
+    let detail = app.engine_error.as_deref().unwrap_or(
+        "The background hardware engine stopped unexpectedly. Restart Airglow to resume lighting and fan control.",
+    );
+    Some(
+        container(
+            row![
+                column![
+                    text("Hardware engine stopped")
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.hot)),
+                    text(detail)
+                        .size(12)
+                        .font(font)
+                        .color(theme::rgb(p.ink)),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(
+                    text("Quit Airglow")
+                        .size(11.5)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .padding([6, 12])
+                .style(theme::btn_danger(t))
+                .on_press(Message::QuitApp),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.hot))
+        .into(),
+    )
+}
+
+pub fn view_corrupt_config_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    if !app.snapshot.loaded_from_corrupt_config || app.corrupt_config_banner_dismissed {
+        return None;
+    }
+    let p = t.p;
+    Some(
+        container(
+            row![
+                column![
+                    text("Recovered from unreadable configuration")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.warm)),
+                    text("Airglow could not parse your previous config.json and started with safe defaults. Your original file was backed up beside config.json as config.json.corrupt-* before any changes are written.")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink)),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                button(text("Dismiss").size(11).font(font))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::DismissCorruptConfigBanner),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.warm))
+        .into(),
+    )
+}
+
 fn sleep_pill_label(remaining_s: Option<u32>) -> String {
     match remaining_s {
         Some(rem) => format!("☾ {:02}:{:02}", rem / 60, rem % 60),
@@ -589,11 +678,13 @@ fn view_workspace_bar<'a>(
 
         bar_col = bar_col.push(
             row![
-                text_input("New workspace name…", &app.workspace_name_draft)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::WorkspaceNameDraftChanged)
-                    .on_submit(Message::CreateWorkspace)
-                    .width(Length::Fixed(190.0)),
+                views_palette::watch_text_input(
+                    text_input("New workspace name…", &app.workspace_name_draft)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::WorkspaceNameDraftChanged)
+                        .on_submit(Message::CreateWorkspace)
+                        .width(Length::Fixed(190.0)),
+                ),
                 tpl_row,
                 Space::new().width(Length::Fill),
                 button(
@@ -621,11 +712,13 @@ fn view_workspace_bar<'a>(
                     .size(11.5)
                     .font(font)
                     .color(theme::rgb(p.ink_2)),
-                text_input("Workspace name…", &app.workspace_rename_draft)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::WorkspaceRenameDraftChanged)
-                    .on_submit(Message::ConfirmWorkspaceRename)
-                    .width(Length::Fixed(220.0)),
+                views_palette::watch_text_input(
+                    text_input("Workspace name…", &app.workspace_rename_draft)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::WorkspaceRenameDraftChanged)
+                        .on_submit(Message::ConfirmWorkspaceRename)
+                        .width(Length::Fixed(220.0)),
+                ),
                 button(
                     text("Save")
                         .size(11.5)
@@ -1090,13 +1183,15 @@ fn view_add_tile_catalog<'a>(
 
             let total_matches = matches.len();
             let search_bar = row![
-                text_input(
-                    "Search live LHM sensors (e.g. Vcore, Clock, Fan, NVMe, Coolant, Voltage)…",
-                    &app.sensor_search_query
-                )
-                .style(theme::text_input_style(t))
-                .on_input(Message::SensorSearchChanged)
-                .width(Length::Fill),
+                views_palette::watch_text_input(
+                    text_input(
+                        "Search live LHM sensors (e.g. Vcore, Clock, Fan, NVMe, Coolant, Voltage)…",
+                        &app.sensor_search_query
+                    )
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SensorSearchChanged)
+                    .width(Length::Fill),
+                ),
                 container(
                     text(format!("{total_matches} match(es)"))
                         .size(11)
@@ -1491,7 +1586,7 @@ fn render_lighting_tile<'a>(
     };
 
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: &app.snapshot.frames,
+        frames: app.snapshot.frames.as_slice(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -1632,6 +1727,10 @@ fn profile_preview_colors(preset: &airglow_core::config::Preset) -> ([u8; 3], [u
         EffectId::FireflySwarm if list.len() >= 3 => list[1],
         EffectId::Aurora => [196, 132, 255],
         EffectId::FireflySwarm => [244, 143, 177],
+        eff if eff.is_journey() => eff
+            .signature_colors()
+            .map(|(_, c2)| c2)
+            .unwrap_or(preset.params.secondary),
         EffectId::MeteorShower => preset.params.hot_color,
         EffectId::Spectrum | EffectId::Pulse => [165, 222, 206],
         EffectId::Studio => [244, 143, 177],
@@ -3578,7 +3677,7 @@ pub fn view_theater_rig<'a>(
     .align_y(Alignment::Center);
 
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: &app.snapshot.frames,
+        frames: app.snapshot.frames.as_slice(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -3879,7 +3978,7 @@ pub fn view_compact_companion<'a>(
 
     // Compact Live Living Rig preview + Brightness slider
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: &app.snapshot.frames,
+        frames: app.snapshot.frames.as_slice(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -4094,10 +4193,18 @@ pub fn view_compact_companion<'a>(
         theme::activity_strip_style(t),
     ));
 
+    let mut body_col = column![]
+        .spacing(if t.glass { 8 } else { 7 })
+        .width(Length::Fill);
+    if let Some(dead) = view_engine_dead_banner(app, t, font) {
+        body_col = body_col.push(dead);
+    }
     let body = container(
-        column![rig_card, profile_chips, bottom_bar, compact_footer]
-            .spacing(if t.glass { 8 } else { 7 })
-            .width(Length::Fill),
+        body_col
+            .push(rig_card)
+            .push(profile_chips)
+            .push(bottom_bar)
+            .push(compact_footer),
     )
     .padding([8, 10])
     .width(Length::Fill)
@@ -4750,10 +4857,12 @@ pub fn view_studio<'a>(
                     .font(medium_or_semibold)
                     .color(theme::rgb(t.p.ink)),
                 row![
-                    text_input("Effect name", &app.studio_save_name)
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::StudioSaveNameChanged)
-                        .width(Length::Fill),
+                    views_palette::watch_text_input(
+                        text_input("Effect name", &app.studio_save_name)
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::StudioSaveNameChanged)
+                            .width(Length::Fill),
+                    ),
                     button(
                         row![
                             icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 12.0),
@@ -4818,9 +4927,9 @@ pub fn view_studio<'a>(
     let preview_frames = if !app.snapshot.studio_preview_frames.is_empty()
         && app.snapshot.effective_scene.effect != EffectId::Studio
     {
-        &app.snapshot.studio_preview_frames
+        app.snapshot.studio_preview_frames.as_slice()
     } else {
-        &app.snapshot.frames
+        app.snapshot.frames.as_slice()
     };
     let active_zones = preview_frames.iter().filter(|f| f.enabled).count();
     let total_leds: usize = preview_frames
@@ -5106,12 +5215,14 @@ pub fn view_studio<'a>(
 
         let hex_row = row![
             color_dot(layer.color, 13.0),
-            text_input("#F48FB1", &app.studio_hex_draft)
-                .size(12)
-                .font(theme::mono_font())
-                .style(theme::text_input_style(t))
-                .on_input(Message::StudioHexDraftChanged)
-                .width(Length::Fill),
+            views_palette::watch_text_input(
+                text_input("#F48FB1", &app.studio_hex_draft)
+                    .size(12)
+                    .font(theme::mono_font())
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::StudioHexDraftChanged)
+                    .width(Length::Fill),
+            ),
         ]
         .spacing(7)
         .align_y(Alignment::Center);
@@ -5640,7 +5751,7 @@ mod tests {
         let h_1080 = compute_bento_row_height(1040.0);
         let h_1152 = compute_bento_row_height(1152.0);
         let h_1440 = compute_bento_row_height(1370.0);
-        assert!(h_900 >= 150.0 && h_900 <= 290.0);
+        assert!((150.0..=290.0).contains(&h_900));
         assert!(h_1080 > h_900);
         assert!(h_1152 > h_1080);
         assert!(h_1440 > h_1152 && h_1440 <= 290.0);

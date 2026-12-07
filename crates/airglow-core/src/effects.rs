@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
+use std::f64::consts::TAU as TAU64;
 
 use crate::config::TempSource;
 use crate::fans;
@@ -21,6 +22,10 @@ pub enum EffectId {
     Comet,
     Aurora,
     FireflySwarm,
+    CelestialOdyssey,
+    AbyssalReef,
+    TempestNocturne,
+    SolarGenesis,
     MeteorShower,
     Heatmap,
     Temperature,
@@ -32,7 +37,7 @@ pub enum EffectId {
 }
 
 impl EffectId {
-    pub const ALL: [EffectId; 16] = [
+    pub const ALL: [EffectId; 20] = [
         Self::Solid,
         Self::Breathing,
         Self::Cycle,
@@ -41,6 +46,10 @@ impl EffectId {
         Self::Comet,
         Self::Aurora,
         Self::FireflySwarm,
+        Self::CelestialOdyssey,
+        Self::AbyssalReef,
+        Self::TempestNocturne,
+        Self::SolarGenesis,
         Self::MeteorShower,
         Self::Heatmap,
         Self::Temperature,
@@ -61,6 +70,10 @@ impl EffectId {
             Self::Comet => "Comet",
             Self::Aurora => "Aurora",
             Self::FireflySwarm => "Firefly swarm",
+            Self::CelestialOdyssey => "Celestial odyssey",
+            Self::AbyssalReef => "Abyssal reef",
+            Self::TempestNocturne => "Tempest nocturne",
+            Self::SolarGenesis => "Solar genesis",
             Self::MeteorShower => "Meteor shower",
             Self::Heatmap => "Heat map",
             Self::Temperature => "Temperature",
@@ -82,6 +95,18 @@ impl EffectId {
             Self::Comet => "A bright head with a fading tail races around each fan.",
             Self::Aurora => "Silky multi-ribbon northern lights drifting with twinkling stars.",
             Self::FireflySwarm => "Warm lantern fireflies drifting and pulsing softly across the rig.",
+            Self::CelestialOdyssey => {
+                "A 3½-minute 5-act voyage from starlit nebula birth to pulsar rings and supernova bloom."
+            }
+            Self::AbyssalReef => {
+                "A 3⅓-minute 5-act ocean dive from sunlit aqua caustics to midnight bioluminescence."
+            }
+            Self::TempestNocturne => {
+                "A 3⅔-minute 5-act atmospheric storm from golden dusk through lightning to dawn."
+            }
+            Self::SolarGenesis => {
+                "A 3½-minute 5-act stellar forge from volcanic embers to coronal flares and eclipse."
+            }
             Self::MeteorShower => "Diagonal shooting stars with glowing ember tails across the rig.",
             Self::Heatmap => "Spatial thermal gradient shifting with live CPU and GPU temperatures.",
             Self::Temperature => "Shifts from cool blue to hot red with PC temperature.",
@@ -90,6 +115,30 @@ impl EffectId {
             Self::Pulse => "The whole rig flashes with the beat in your chosen colour.",
             Self::Studio => "Multi-layer composited effect built in Studio.",
             Self::Off => "All LEDs dark.",
+        }
+    }
+
+    pub fn journey_meta(self) -> Option<&'static crate::journeys::JourneyMeta> {
+        match self {
+            Self::CelestialOdyssey => Some(&crate::journeys::CELESTIAL_ODYSSEY_META),
+            Self::AbyssalReef => Some(&crate::journeys::ABYSSAL_REEF_META),
+            Self::TempestNocturne => Some(&crate::journeys::TEMPEST_NOCTURNE_META),
+            Self::SolarGenesis => Some(&crate::journeys::SOLAR_GENESIS_META),
+            _ => None,
+        }
+    }
+
+    pub fn is_journey(self) -> bool {
+        self.journey_meta().is_some()
+    }
+
+    pub fn signature_colors(self) -> Option<([u8; 3], [u8; 3])> {
+        match self {
+            Self::CelestialOdyssey => Some(([154, 108, 255], [76, 228, 255])),
+            Self::AbyssalReef => Some(([46, 224, 212], [74, 118, 255])),
+            Self::TempestNocturne => Some(([116, 178, 255], [255, 166, 98])),
+            Self::SolarGenesis => Some(([255, 152, 54], [238, 62, 74])),
+            _ => None,
         }
     }
 
@@ -552,7 +601,8 @@ pub fn surprise_me_stack(seed: u64) -> LayerStack {
         }
     }
 
-    const PALETTES: &[([u8; 3], [u8; 3], [u8; 3], &str)] = &[
+    type SurprisePalette = ([u8; 3], [u8; 3], [u8; 3], &'static str);
+    const PALETTES: &[SurprisePalette] = &[
         ([0, 255, 163], [47, 91, 255], [138, 61, 255], "Northern Pulse"),
         ([255, 47, 180], [255, 178, 26], [255, 90, 31], "Solar Flare"),
         ([0, 224, 200], [0, 180, 255], [216, 244, 255], "Arctic Current"),
@@ -713,6 +763,19 @@ fn blend_pixel(dst: [f32; 3], src: [f32; 3], mode: BlendMode, alpha: f32) -> [f3
     lerp3(dst, mixed, alpha)
 }
 
+/// Reusable scratch buffers for zero-allocation per-zone effect rendering.
+#[derive(Debug, Default)]
+pub struct EffectScratch {
+    pub stops: Vec<[f32; 3]>,
+    pub studio_buf: Vec<[f32; 3]>,
+}
+
+impl EffectScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_zone(
     effect: EffectId,
@@ -749,47 +812,91 @@ pub fn render_zone_with_inputs(
     sensors: &SensorSnapshot,
     inputs: &InputContext,
 ) -> Vec<[u8; 3]> {
+    let mut scratch = EffectScratch::new();
+    let mut out = Vec::with_capacity(geom.len());
+    render_effect_into(
+        effect,
+        params,
+        studio,
+        geom,
+        t as f64,
+        brightness,
+        on,
+        sensors,
+        inputs,
+        &mut scratch,
+        &mut out,
+    );
+    out
+}
+
+/// Renders a single zone's RGB colors directly into `out`, reusing `out` and `scratch` with
+/// zero per-zone heap allocations once warmed up. Accepts `t` in `f64` seconds so long uptimes
+/// retain sub-frame phase precision.
+#[allow(clippy::too_many_arguments)]
+pub fn render_effect_into(
+    effect: EffectId,
+    params: &SceneParams,
+    studio: &LayerStack,
+    geom: &ZoneGeometry,
+    t: f64,
+    brightness: u8,
+    on: bool,
+    sensors: &SensorSnapshot,
+    inputs: &InputContext,
+    scratch: &mut EffectScratch,
+    out: &mut Vec<[u8; 3]>,
+) {
     let n = geom.len();
+    out.clear();
     if !on || brightness == 0 || effect == EffectId::Off {
-        return vec![[0, 0, 0]; n];
+        out.resize(n, [0, 0, 0]);
+        return;
     }
 
     let bright = brightness as f32 / 100.0;
-    let mut out = Vec::with_capacity(n);
+    out.reserve(n);
 
     match effect {
-        EffectId::Off => return vec![[0, 0, 0]; n],
+        EffectId::Off => {
+            out.resize(n, [0, 0, 0]);
+        }
         EffectId::Solid => {
             let c = scale3(rgb_f(params.color), bright);
             out.resize(n, to_u8(c));
         }
         EffectId::Breathing => {
-            let k = 0.5 - 0.5 * (2.0 * PI * speed_hz(params.speed, 0.05, 0.6) * t).cos();
+            let phase =
+                (TAU64 * speed_hz(params.speed, 0.05, 0.6) as f64 * t).rem_euclid(TAU64) as f32;
+            let k = 0.5 - 0.5 * phase.cos();
             let factor = (0.06 + 0.94 * k * k) * bright;
             let c = scale3(rgb_f(params.color), factor);
             out.resize(n, to_u8(c));
         }
         EffectId::Cycle => {
-            let h = speed_hz(params.speed, 0.005, 0.25) * t;
+            let h = (speed_hz(params.speed, 0.005, 0.25) as f64 * t).rem_euclid(1.0) as f32;
             let c = scale3(hsv_to_rgb(h, params.saturation as f32 / 100.0, 1.0), bright);
             out.resize(n, to_u8(c));
         }
         EffectId::Rainbow => {
             let scale = 0.4 + 2.6 * (1.0 - params.size as f32 / 100.0);
             let sat = params.saturation as f32 / 100.0;
-            let shift = speed_hz(params.speed, 0.02, 0.8) * t;
+            let shift = (speed_hz(params.speed, 0.02, 0.8) as f64 * t).rem_euclid(1.0) as f32;
             for &pos in &geom.norm_pos {
                 let h = along(pos, params.angle) * scale - shift;
                 out.push(to_u8(scale3(hsv_to_rgb(h, sat, 1.0), bright)));
             }
         }
         EffectId::Gradient => {
-            let stops: Vec<[f32; 3]> = if params.colors.len() >= 2 {
-                params.colors.iter().copied().map(rgb_f).collect()
+            scratch.stops.clear();
+            if params.colors.len() >= 2 {
+                scratch.stops.extend(params.colors.iter().copied().map(rgb_f));
             } else {
-                vec![rgb_f(params.color), rgb_f(params.secondary)]
-            };
-            let drift = speed_hz(params.speed, 0.005, 0.2) * t;
+                scratch.stops.push(rgb_f(params.color));
+                scratch.stops.push(rgb_f(params.secondary));
+            }
+            let stops = &scratch.stops;
+            let drift = (speed_hz(params.speed, 0.005, 0.2) as f64 * t).rem_euclid(1.0) as f32;
             for &pos in &geom.norm_pos {
                 let mut s = (along(pos, params.angle) * 0.8 + drift).rem_euclid(1.0);
                 s = 1.0 - (2.0 * s - 1.0).abs();
@@ -800,7 +907,7 @@ pub fn render_zone_with_inputs(
             }
         }
         EffectId::Comet => {
-            let head = (speed_hz(params.speed, 0.08, 2.0) * t).rem_euclid(1.0);
+            let head = (speed_hz(params.speed, 0.08, 2.0) as f64 * t).rem_euclid(1.0) as f32;
             let tail = 0.04 + 0.9 * (params.tail as f32 / 100.0);
             let fg = rgb_f(params.color);
             let bg = rgb_f(params.secondary);
@@ -830,17 +937,21 @@ pub fn render_zone_with_inputs(
             } else {
                 ([0.26, 0.96, 0.72], [0.96, 0.56, 0.70], [0.56, 0.36, 1.0])
             };
-            let sp = speed_hz(params.speed, 0.08, 0.95) * t;
+            let sp64 = speed_hz(params.speed, 0.08, 0.95) as f64 * t;
+            let sp_11 = (sp64 * 1.1).rem_euclid(TAU64) as f32;
+            let sp_06 = (sp64 * 0.6).rem_euclid(TAU64) as f32;
+            let sp_085 = (sp64 * 0.85).rem_euclid(TAU64) as f32;
+            let sp_05 = (sp64 * 0.5).rem_euclid(TAU64) as f32;
+            let sp_04 = (sp64 * 0.4).rem_euclid(TAU64) as f32;
             let sky = scale3(c2, 0.14);
             for (i, &pos) in geom.norm_pos.iter().enumerate() {
                 let u = along_norm(pos, params.angle);
                 let v = pos[1];
-                let w1 = 0.5 + 0.5 * (u * 4.2 + sp * 1.1 + (v * 3.1 - sp * 0.6).sin() * 1.4).sin();
+                let w1 = 0.5 + 0.5 * (u * 4.2 + sp_11 + (v * 3.1 - sp_06).sin() * 1.4).sin();
                 let w2 = 0.5
                     + 0.5
-                        * (u * 6.5 - sp * 0.85 + (pos[0] * 2.7 + v * 4.0 + sp * 0.5).cos() * 1.2)
-                            .sin();
-                let ridge = 0.36 + 0.24 * (u * 3.0 + sp * 0.4).sin();
+                        * (u * 6.5 - sp_085 + (pos[0] * 2.7 + v * 4.0 + sp_05).cos() * 1.2).sin();
+                let ridge = 0.36 + 0.24 * (u * 3.0 + sp_04).sin();
                 let curtain = 0.32 + 0.68 * (1.0 - (v - ridge).abs() * 1.35).clamp(0.0, 1.0);
                 let mut col = sky;
                 let a1 = w1.powf(1.6) * curtain;
@@ -850,12 +961,13 @@ pub fn render_zone_with_inputs(
                     (col[1] + c0[1] * a1 + c1[1] * a2).min(1.0),
                     (col[2] + c0[2] * a1 + c1[2] * a2).min(1.0),
                 ];
-                let star_hash = ((i as f32 * 12.9898 + 78.233).sin() * 43758.5453)
+                let star_hash = ((i as f32 * 12.9898 + 78.233).sin() * 43758.547)
                     .fract()
                     .abs();
                 if star_hash > 0.78 {
-                    let twinkle =
-                        (0.5 + 0.5 * (t * (1.2 + star_hash * 2.4) + i as f32).sin()).powi(4) * 0.65;
+                    let tw_phase =
+                        (t * (1.2 + star_hash as f64 * 2.4) + i as f64).rem_euclid(TAU64) as f32;
+                    let twinkle = (0.5 + 0.5 * tw_phase.sin()).powi(4) * 0.65;
                     col = [
                         (col[0] + twinkle).min(1.0),
                         (col[1] + twinkle * 0.96).min(1.0),
@@ -885,15 +997,17 @@ pub fn render_zone_with_inputs(
                     [0.65, 0.92, 0.80], // soft bioluminescent mint
                 ]
             };
-            let rate = speed_hz(params.speed, 0.12, 1.05);
+            let rate = speed_hz(params.speed, 0.12, 1.05) as f64;
             let rad = 0.15 + 0.24 * (params.size as f32 / 100.0);
             let mut flies = [([0.0f32; 2], 0.0f32, [0.0f32; 3]); 6];
             for (k, slot) in flies.iter_mut().enumerate() {
-                let kf = k as f32;
-                let fx = 0.5 + 0.44 * (t * rate * (0.62 + kf * 0.13) + kf * 1.73).sin();
-                let fy = 0.5 + 0.42 * (t * rate * (0.49 + kf * 0.17) + kf * 2.41).cos();
-                let pulse = 0.24
-                    + 0.76 * (0.5 + 0.5 * (t * (0.85 + kf * 0.27) + kf * 1.15).sin()).powi(2);
+                let kf = k as f64;
+                let px = (t * rate * (0.62 + kf * 0.13) + kf * 1.73).rem_euclid(TAU64) as f32;
+                let py = (t * rate * (0.49 + kf * 0.17) + kf * 2.41).rem_euclid(TAU64) as f32;
+                let pp = (t * (0.85 + kf * 0.27) + kf * 1.15).rem_euclid(TAU64) as f32;
+                let fx = 0.5 + 0.44 * px.sin();
+                let fy = 0.5 + 0.42 * py.cos();
+                let pulse = 0.24 + 0.76 * (0.5 + 0.5 * pp.sin()).powi(2);
                 *slot = ([fx, fy], pulse, palette[k % 3]);
             }
             for &pos in &geom.norm_pos {
@@ -910,6 +1024,15 @@ pub fn render_zone_with_inputs(
                     }
                 }
                 out.push(to_u8(scale3(col, bright)));
+            }
+        }
+        EffectId::CelestialOdyssey
+        | EffectId::AbyssalReef
+        | EffectId::TempestNocturne
+        | EffectId::SolarGenesis => {
+            if !crate::journeys::render_journey_into(effect, params, geom, t, bright, out) {
+                out.clear();
+                out.resize(n, [0, 0, 0]);
             }
         }
         EffectId::MeteorShower => {
@@ -936,15 +1059,15 @@ pub fn render_zone_with_inputs(
             } else {
                 rgb_f(params.hot_color)
             };
-            let base_rate = speed_hz(params.speed, 0.24, 1.85);
+            let base_rate = speed_hz(params.speed, 0.24, 1.85) as f64;
 
             // Precompute 5 diagonal meteor streaks for this frame
             let mut meteors = [(0.0f32, 0.0f32); 5];
             for (m, slot) in meteors.iter_mut().enumerate() {
-                let mf = m as f32;
-                let lane = -0.30 + 0.22 * mf;
+                let mf = m as f64;
+                let lane = -0.30 + 0.22 * m as f32;
                 let rate = base_rate * (0.82 + 0.12 * mf);
-                let head = ((t * rate + mf * 0.41).rem_euclid(1.85) - 0.25) * dir_sign;
+                let head = ((t * rate + mf * 0.41).rem_euclid(1.85) as f32 - 0.25) * dir_sign;
                 *slot = (head, lane);
             }
 
@@ -976,7 +1099,8 @@ pub fn render_zone_with_inputs(
                 }
                 let star_hash = ((i as f32 * 19.31 + 31.7).sin() * 14753.17).fract().abs();
                 if star_hash > 0.84 {
-                    let glint = (0.5 + 0.5 * (t * 2.2 + i as f32 * 0.7).sin()).powi(4) * 0.35;
+                    let glint_phase = (t * 2.2 + i as f64 * 0.7).rem_euclid(TAU64) as f32;
+                    let glint = (0.5 + 0.5 * glint_phase.sin()).powi(4) * 0.35;
                     col[0] = (col[0] + glint).min(1.0);
                     col[1] = (col[1] + glint * 0.95).min(1.0);
                     col[2] = (col[2] + glint).min(1.0);
@@ -989,7 +1113,9 @@ pub fn render_zone_with_inputs(
             let gpu_t = sensors.gpu_temp.unwrap_or(42.0);
             let lo = params.cool_temp as f32;
             let hi = (params.hot_temp as f32).max(lo + 1.0);
-            let wave_sp = speed_hz(params.speed, 0.08, 0.75) * t;
+            let wave_sp =
+                (speed_hz(params.speed, 0.08, 0.75) as f64 * t).rem_euclid(TAU64) as f32;
+            let hot_phase = (TAU64 * 1.1 * t).rem_euclid(TAU64) as f32;
             let stops: [[f32; 3]; 4] = [
                 [0.36, 0.88, 0.78], // cool mint
                 [0.38, 0.70, 1.00], // cool sky blue
@@ -1007,7 +1133,7 @@ pub fn render_zone_with_inputs(
                 let idx = (x.floor() as usize).min(stops.len() - 2);
                 let mut col = lerp3(stops[idx], stops[idx + 1], x - idx as f32);
                 if local_temp >= hi {
-                    col = scale3(col, 0.78 + 0.22 * (2.0 * PI * 1.1 * t).cos());
+                    col = scale3(col, 0.78 + 0.22 * hot_phase.cos());
                 }
                 out.push(to_u8(scale3(col, bright)));
             }
@@ -1021,7 +1147,8 @@ pub fn render_zone_with_inputs(
                 .unwrap_or(0.0);
             let mut c = lerp3(rgb_f(params.color), rgb_f(params.hot_color), frac);
             if temp.is_some_and(|v| v >= hi) {
-                c = scale3(c, 0.75 + 0.25 * (2.0 * PI * 1.2 * t).cos());
+                let hot_phase = (TAU64 * 1.2 * t).rem_euclid(TAU64) as f32;
+                c = scale3(c, 0.75 + 0.25 * hot_phase.cos());
             }
             out.resize(n, to_u8(scale3(c, bright)));
         }
@@ -1054,10 +1181,12 @@ pub fn render_zone_with_inputs(
             out.resize(n, to_u8(c));
         }
         EffectId::Studio => {
-            let master_rate = studio.master_speed as f32 / 100.0;
+            let master_rate = studio.master_speed as f64 / 100.0;
             let st = t * master_rate;
             let aud = inputs.audio_frame();
-            let mut buf = vec![[0.0f32; 3]; n];
+            scratch.studio_buf.clear();
+            scratch.studio_buf.resize(n, [0.0f32; 3]);
+            let buf = &mut scratch.studio_buf;
             for layer in &studio.layers {
                 if !layer.enabled || layer.opacity == 0 {
                     continue;
@@ -1074,18 +1203,20 @@ pub fn render_zone_with_inputs(
                 } else {
                     base_alpha
                 };
-                for i in 0..n {
-                    let src = eval_layer(layer, geom.norm_pos[i], geom.local[i], i, st, &aud);
-                    buf[i] = blend_pixel(buf[i], src, layer.blend, alpha);
+                for ((dst, &pos), (i, &loc)) in buf
+                    .iter_mut()
+                    .zip(geom.norm_pos.iter())
+                    .zip(geom.local.iter().enumerate())
+                {
+                    let src = eval_layer(layer, pos, loc, i, st, &aud);
+                    *dst = blend_pixel(*dst, src, layer.blend, alpha);
                 }
             }
-            for c in buf {
+            for &c in buf.iter() {
                 out.push(to_u8(scale3(c, bright)));
             }
         }
     }
-
-    out
 }
 
 fn eval_layer(
@@ -1093,7 +1224,7 @@ fn eval_layer(
     pos: [f32; 2],
     local: f32,
     idx: usize,
-    t: f32,
+    t: f64,
     audio: &AudioFrame,
 ) -> [f32; 3] {
     let fg = rgb_f(layer.color);
@@ -1102,33 +1233,38 @@ fn eval_layer(
         LayerKind::Solid => fg,
         LayerKind::Gradient => {
             let scale = 0.3 + 1.4 * (layer.scale as f32 / 100.0);
-            let drift = speed_hz(layer.speed, 0.005, 0.25) * t;
+            let drift = (speed_hz(layer.speed, 0.005, 0.25) as f64 * t).rem_euclid(1.0) as f32;
             let mut s = (along(pos, layer.angle) * scale + drift).rem_euclid(1.0);
             s = 1.0 - (2.0 * s - 1.0).abs();
             lerp3(fg, bg, s)
         }
         LayerKind::Rainbow => {
             let scale = 0.4 + 2.4 * (1.0 - layer.scale as f32 / 100.0);
-            let h = along(pos, layer.angle) * scale - speed_hz(layer.speed, 0.02, 0.8) * t;
+            let shift = (speed_hz(layer.speed, 0.02, 0.8) as f64 * t).rem_euclid(1.0) as f32;
+            let h = along(pos, layer.angle) * scale - shift;
             hsv_to_rgb(h, 1.0, 1.0)
         }
         LayerKind::Plasma => {
-            let sp = speed_hz(layer.speed, 0.2, 1.8) * t;
+            let sp64 = speed_hz(layer.speed, 0.2, 1.8) as f64 * t;
+            let sp1 = sp64.rem_euclid(TAU64) as f32;
+            let sp2 = (sp64 * 0.7).rem_euclid(TAU64) as f32;
+            let sp3 = (sp64 * 1.1).rem_euclid(TAU64) as f32;
             let sc = 2.0 + 6.0 * (layer.scale as f32 / 100.0);
-            let v1 = (pos[0] * sc + sp).sin();
-            let v2 = (pos[1] * sc - sp * 0.7).cos();
-            let v3 = ((pos[0] + pos[1]) * sc * 0.7 + sp * 1.1).sin();
+            let v1 = (pos[0] * sc + sp1).sin();
+            let v2 = (pos[1] * sc - sp2).cos();
+            let v3 = ((pos[0] + pos[1]) * sc * 0.7 + sp3).sin();
             let mix = ((v1 + v2 + v3) / 3.0) * 0.5 + 0.5;
             lerp3(fg, bg, mix)
         }
         LayerKind::Wave => {
             let freq = 2.0 + 10.0 * (1.0 - layer.scale as f32 / 100.0);
-            let phase = along(pos, layer.angle) * freq - speed_hz(layer.speed, 0.2, 2.5) * t;
+            let shift = (speed_hz(layer.speed, 0.2, 2.5) as f64 * t).rem_euclid(1.0) as f32;
+            let phase = along(pos, layer.angle) * freq - shift;
             let wave = (0.5 + 0.5 * (phase * 2.0 * PI).sin()).powi(2);
             scale3(fg, wave)
         }
         LayerKind::Scanner => {
-            let p = (speed_hz(layer.speed, 0.1, 1.0) * t).rem_euclid(1.0);
+            let p = (speed_hz(layer.speed, 0.1, 1.0) as f64 * t).rem_euclid(1.0) as f32;
             let bar = 1.0 - (2.0 * p - 1.0).abs();
             let width = (layer.scale as f32 / 100.0).clamp(0.05, 0.6);
             let dist = (along_norm(pos, layer.angle) - bar).abs();
@@ -1136,7 +1272,7 @@ fn eval_layer(
             scale3(fg, k)
         }
         LayerKind::Comet => {
-            let head = (speed_hz(layer.speed, 0.08, 2.0) * t).rem_euclid(1.0);
+            let head = (speed_hz(layer.speed, 0.08, 2.0) as f64 * t).rem_euclid(1.0) as f32;
             let d = if layer.reverse {
                 (local - head).rem_euclid(1.0)
             } else {
@@ -1147,17 +1283,18 @@ fn eval_layer(
             lerp3(bg, fg, k)
         }
         LayerKind::Chase => {
-            let head = (speed_hz(layer.speed, 0.08, 1.8) * t).rem_euclid(1.0);
+            let head = (speed_hz(layer.speed, 0.08, 1.8) as f64 * t).rem_euclid(1.0) as f32;
             let phase = if layer.reverse { local + head } else { local - head };
             let bands = (phase * 3.0).rem_euclid(1.0);
             let k = (0.5 + 0.5 * (bands * 2.0 * PI).cos()).powi(2);
             scale3(fg, k)
         }
         LayerKind::Sparkles => {
-            let rate = speed_hz(layer.speed, 0.5, 5.0);
-            let bucket = (t * rate + (idx as f32) * 0.37).floor();
-            let frac = (t * rate + (idx as f32) * 0.37).fract();
-            let hash = ((idx as f32 * 12.9898 + bucket * 78.233).sin() * 43758.5453)
+            let rate = speed_hz(layer.speed, 0.5, 5.0) as f64;
+            let phase = t * rate + (idx as f64) * 0.37;
+            let bucket = phase.floor().rem_euclid(10_000.0) as f32;
+            let frac = phase.rem_euclid(1.0) as f32;
+            let hash = ((idx as f32 * 12.9898 + bucket * 78.233).sin() * 43758.547)
                 .fract()
                 .abs();
             let threshold = 1.0 - (layer.scale as f32 / 120.0).clamp(0.05, 0.75);
@@ -1168,7 +1305,9 @@ fn eval_layer(
             }
         }
         LayerKind::Breathing => {
-            let k = 0.5 - 0.5 * (2.0 * PI * speed_hz(layer.speed, 0.05, 0.7) * t).cos();
+            let phase =
+                (TAU64 * speed_hz(layer.speed, 0.05, 0.7) as f64 * t).rem_euclid(TAU64) as f32;
+            let k = 0.5 - 0.5 * phase.cos();
             scale3(fg, 0.1 + 0.9 * k * k)
         }
         LayerKind::Beat => {
@@ -1309,7 +1448,7 @@ mod tests {
 
     #[test]
     fn four_new_effects_and_ten_harmonies_render_vividly() {
-        assert_eq!(EffectId::ALL.len(), 16);
+        assert_eq!(EffectId::ALL.len(), 20);
         assert_eq!(HARMONIES.len(), 10);
         for h in HARMONIES {
             assert!(!h.name.is_empty());
@@ -1373,5 +1512,122 @@ mod tests {
         let cool_r: u32 = cool_hm.iter().map(|c| c[0] as u32).sum();
         let hot_r: u32 = hot_hm.iter().map(|c| c[0] as u32).sum();
         assert!(hot_r > cool_r + 1000, "hot heatmap should be much warmer than cool");
+    }
+
+    #[test]
+    fn render_effect_into_reuses_buffers_across_all_effects_without_reallocating() {
+        let geom = ZoneGeometry::from_layout(&sample_case_zones()[0]);
+        let params = SceneParams {
+            colors: HARMONIES[0].colors.to_vec(),
+            ..SceneParams::default()
+        };
+        let stack = LayerStack::default();
+        let sensors = SensorSnapshot::default();
+        let inputs = InputContext::empty();
+        let mut scratch = EffectScratch::new();
+        let mut out = Vec::with_capacity(geom.len());
+
+        // Warm up Gradient, Studio, and output buffer
+        render_effect_into(
+            EffectId::Gradient,
+            &params,
+            &stack,
+            &geom,
+            0.25,
+            100,
+            true,
+            &sensors,
+            &inputs,
+            &mut scratch,
+            &mut out,
+        );
+        render_effect_into(
+            EffectId::Studio,
+            &params,
+            &stack,
+            &geom,
+            0.25,
+            100,
+            true,
+            &sensors,
+            &inputs,
+            &mut scratch,
+            &mut out,
+        );
+
+        let out_ptr = out.as_ptr();
+        let out_cap = out.capacity();
+        let stops_ptr = scratch.stops.as_ptr();
+        let studio_ptr = scratch.studio_buf.as_ptr();
+
+        for eff in EffectId::ALL {
+            render_effect_into(
+                eff,
+                &params,
+                &stack,
+                &geom,
+                1.5,
+                100,
+                true,
+                &sensors,
+                &inputs,
+                &mut scratch,
+                &mut out,
+            );
+            assert_eq!(out.len(), geom.len(), "{eff:?} must always emit geom.len() colors");
+            assert_eq!(out.as_ptr(), out_ptr, "{eff:?} reallocated out buffer");
+            assert_eq!(out.capacity(), out_cap);
+        }
+        assert_eq!(scratch.stops.as_ptr(), stops_ptr);
+        assert_eq!(scratch.studio_buf.as_ptr(), studio_ptr);
+    }
+
+    #[test]
+    fn render_effect_into_retains_sub_frame_precision_after_ten_days() {
+        let geom = ZoneGeometry::from_layout(&sample_case_zones()[0]);
+        let params = SceneParams {
+            speed: 80,
+            ..SceneParams::default()
+        };
+        let stack = LayerStack::default();
+        let sensors = SensorSnapshot::default();
+        let inputs = InputContext::empty();
+        let mut scratch = EffectScratch::new();
+        let mut f1 = Vec::with_capacity(geom.len());
+        let mut f2 = Vec::with_capacity(geom.len());
+
+        let ten_days_s = 864_000.0_f64;
+        for eff in [EffectId::Rainbow, EffectId::Comet, EffectId::Studio] {
+            render_effect_into(
+                eff,
+                &params,
+                &stack,
+                &geom,
+                ten_days_s,
+                100,
+                true,
+                &sensors,
+                &inputs,
+                &mut scratch,
+                &mut f1,
+            );
+            render_effect_into(
+                eff,
+                &params,
+                &stack,
+                &geom,
+                ten_days_s + 0.033,
+                100,
+                true,
+                &sensors,
+                &inputs,
+                &mut scratch,
+                &mut f2,
+            );
+            assert_ne!(
+                f1, f2,
+                "{eff:?} should still advance smoothly across a 33ms frame at 10 days uptime"
+            );
+        }
     }
 }

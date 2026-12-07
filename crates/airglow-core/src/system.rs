@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -820,7 +821,7 @@ pub fn scrub_diagnostics_text(text: &str) -> String {
 /// Scrubs explicit secret strings (longest-first recommended) and OpenRGB serial numbers.
 pub fn scrub_diagnostics_with_secrets(text: &str, secrets: &[String]) -> String {
     let mut ordered: Vec<&String> = secrets.iter().filter(|s| s.len() > 2).collect();
-    ordered.sort_by(|a, b| b.len().cmp(&a.len()));
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut cleaned = text.to_string();
     for secret in ordered {
         cleaned = replace_ascii_case_insensitive(&cleaned, secret, "<redacted>");
@@ -868,6 +869,18 @@ fn local_timestamp_compact() -> (String, String) {
     (format!("{secs}"), format!("{secs}"))
 }
 
+fn write_file_durable(tmp: &Path, dest: &Path, bytes: &[u8], label: &str) -> Result<()> {
+    let mut file =
+        fs::File::create(tmp).with_context(|| format!("create temp {label}"))?;
+    file.write_all(bytes)
+        .with_context(|| format!("write temp {label}"))?;
+    file.sync_all()
+        .with_context(|| format!("sync temp {label}"))?;
+    drop(file);
+    fs::rename(tmp, dest).with_context(|| format!("save {label}"))?;
+    Ok(())
+}
+
 /// Writes a privacy-scrubbed timestamped JSON diagnostics report to `dir` and returns its path.
 pub fn export_diagnostics_report(dir: &Path, summary_json: &Value) -> Result<PathBuf> {
     fs::create_dir_all(dir).context("create diagnostics directory")?;
@@ -887,8 +900,7 @@ pub fn export_diagnostics_report(dir: &Path, summary_json: &Value) -> Result<Pat
     let scrubbed = scrub_diagnostics_text(&pretty);
     let path = dir.join(format!("airglow-diagnostics-{stamp}.json"));
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, scrubbed).context("write temp diagnostics report")?;
-    fs::rename(&tmp, &path).context("save diagnostics report")?;
+    write_file_durable(&tmp, &path, scrubbed.as_bytes(), "diagnostics report")?;
     Ok(path)
 }
 
@@ -1064,8 +1076,7 @@ pub fn export_rig_bundle_to_dir(cfg: &AppConfig, dir: &Path) -> Result<PathBuf> 
     let pretty = serde_json::to_string_pretty(&bundle).context("serialize rig backup")?;
     let path = dir.join(format!("airglow-rig-backup-{stamp}.json"));
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, pretty).context("write temp rig backup")?;
-    fs::rename(&tmp, &path).context("save rig backup")?;
+    write_file_durable(&tmp, &path, pretty.as_bytes(), "rig backup")?;
     Ok(path)
 }
 
@@ -1259,9 +1270,11 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
 
-        let mut cfg = AppConfig::default();
-        cfg.fullscreen_fill_width = true;
-        cfg.update_channel = crate::config::UpdateChannel::Beta;
+        let mut cfg = AppConfig {
+            fullscreen_fill_width: true,
+            update_channel: crate::config::UpdateChannel::Beta,
+            ..AppConfig::default()
+        };
         let ws_id = cfg.create_workspace("Studio Backup", Some("quiet-studio"));
         cfg.add_overview_tile(crate::config::OverviewTileKind::NetUp);
 
@@ -1292,6 +1305,61 @@ mod tests {
         // Reject unsafe URL schemes
         assert!(open_url("file:///C:/Windows/System32/cmd.exe").is_err());
         assert!(open_url("javascript:alert(1)").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_rig_bundle_clamps_fan_duty_floor_and_zone_bounds() {
+        use crate::config::{CurvePoint, MIN_FAN_DUTY};
+        use crate::geometry::{MAX_ZONE_FANS, MAX_ZONE_LEDS_PER_FAN, ZoneLayout};
+
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_bundle_clamp_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.settings.fan_failsafe_duty = 0;
+        cfg.fan_curves.insert(
+            "unsafe".to_string(),
+            vec![
+                CurvePoint { temp: 30, duty: 0 },
+                CurvePoint { temp: 70, duty: 5 },
+            ],
+        );
+        cfg.zones[0].layout = ZoneLayout::Fans {
+            fans: 1_000_000_000,
+            leds_per_fan: 50_000,
+            x: 0.5,
+            y: 0.5,
+            angle: 0.0,
+            size: 0.2,
+            reverse: false,
+        };
+        let path = dir.join("unsafe-config.json");
+        fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+        let restored = import_rig_bundle(&path).expect("import unsafe config");
+        assert_eq!(restored.settings.fan_failsafe_duty, MIN_FAN_DUTY);
+        assert!(
+            restored.fan_curves["unsafe"]
+                .iter()
+                .all(|pt| pt.duty >= MIN_FAN_DUTY)
+        );
+        match restored.zones[0].layout {
+            ZoneLayout::Fans {
+                fans,
+                leds_per_fan,
+                ..
+            } => {
+                assert_eq!(fans, MAX_ZONE_FANS);
+                assert_eq!(leds_per_fan, MAX_ZONE_LEDS_PER_FAN);
+            }
+            _ => panic!("expected fans layout"),
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -29,28 +29,40 @@ pub struct OpenRgbStatus {
     pub controllers: Vec<OpenRgbControllerInfo>,
 }
 
+pub fn encode_packet_into(device_idx: u32, pkt_type: u32, payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(16 + payload.len());
+    out.extend_from_slice(ORGB_MAGIC);
+    out.extend_from_slice(&device_idx.to_le_bytes());
+    out.extend_from_slice(&pkt_type.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
 pub fn encode_packet(device_idx: u32, pkt_type: u32, payload: &[u8]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(16 + payload.len());
-    buf.extend_from_slice(ORGB_MAGIC);
-    buf.extend_from_slice(&device_idx.to_le_bytes());
-    buf.extend_from_slice(&pkt_type.to_le_bytes());
-    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-    buf.extend_from_slice(payload);
+    encode_packet_into(device_idx, pkt_type, payload, &mut buf);
     buf
 }
 
-pub fn encode_update_leds(colors: &[[u8; 3]], order: ColorOrder) -> Vec<u8> {
+pub fn encode_update_leds_into(colors: &[[u8; 3]], order: ColorOrder, out: &mut Vec<u8>) {
     let count = colors.len().min(u16::MAX as usize);
     let body_len = 2 + count * 4;
     let total_size = 4 + body_len as u32;
-    let mut buf = Vec::with_capacity(total_size as usize);
-    buf.extend_from_slice(&total_size.to_le_bytes());
-    buf.extend_from_slice(&(count as u16).to_le_bytes());
+    out.clear();
+    out.reserve(total_size as usize);
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
     for &rgb in &colors[..count] {
         let [r, g, b] = order.reorder(rgb);
         let packed: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-        buf.extend_from_slice(&packed.to_le_bytes());
+        out.extend_from_slice(&packed.to_le_bytes());
     }
+}
+
+pub fn encode_update_leds(colors: &[[u8; 3]], order: ColorOrder) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(6 + colors.len().min(u16::MAX as usize) * 4);
+    encode_update_leds_into(colors, order, &mut buf);
     buf
 }
 
@@ -60,6 +72,8 @@ pub struct OpenRgbClient {
     controllers: Vec<OpenRgbControllerInfo>,
     last_sent: Vec<Vec<[u8; 3]>>,
     last_keepalive: Instant,
+    payload_buf: Vec<u8>,
+    pkt_buf: Vec<u8>,
 }
 
 impl OpenRgbClient {
@@ -70,7 +84,13 @@ impl OpenRgbClient {
             controllers: Vec::new(),
             last_sent: Vec::new(),
             last_keepalive: Instant::now(),
+            payload_buf: Vec::with_capacity(2048),
+            pkt_buf: Vec::with_capacity(2064),
         }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.stream.is_some()
     }
 
     pub fn disconnect(&mut self) {
@@ -80,7 +100,7 @@ impl OpenRgbClient {
     }
 
     pub fn ensure_connected(&mut self, host: &str, port: u16) -> OpenRgbStatus {
-        if self.stream.is_some() {
+        if self.stream.is_some() && !self.controllers.is_empty() {
             return OpenRgbStatus {
                 connected: true,
                 controller_count: self.controllers.len() as u32,
@@ -88,6 +108,7 @@ impl OpenRgbClient {
                 controllers: self.controllers.clone(),
             };
         }
+        self.disconnect();
 
         let addr_str = format!("{host}:{port}");
         let Ok(addr) = addr_str.parse::<SocketAddr>() else {
@@ -136,12 +157,34 @@ impl OpenRgbClient {
             };
         }
 
-        let count = match read_packet(&mut stream) {
-            Some((_, PKT_REQUEST_CONTROLLER_COUNT, body)) if body.len() >= 4 => {
-                u32::from_le_bytes([body[0], body[1], body[2], body[3]])
-            }
-            _ => 0,
+        let Some((_, PKT_REQUEST_CONTROLLER_COUNT, body)) = read_packet(&mut stream) else {
+            self.disconnect();
+            return OpenRgbStatus {
+                connected: false,
+                controller_count: 0,
+                message: "OpenRGB controller count read failed".to_string(),
+                controllers: Vec::new(),
+            };
         };
+        if body.len() < 4 {
+            self.disconnect();
+            return OpenRgbStatus {
+                connected: false,
+                controller_count: 0,
+                message: "OpenRGB invalid controller count packet".to_string(),
+                controllers: Vec::new(),
+            };
+        }
+        let count = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if count == 0 {
+            self.disconnect();
+            return OpenRgbStatus {
+                connected: false,
+                controller_count: 0,
+                message: "OpenRGB SDK online (0 controllers)".to_string(),
+                controllers: Vec::new(),
+            };
+        }
 
         let mut controllers = Vec::new();
         for idx in 0..count.min(32) {
@@ -153,7 +196,8 @@ impl OpenRgbClient {
                 break;
             }
             if let Some((_, PKT_REQUEST_CONTROLLER_DATA, body)) = read_packet(&mut stream) {
-                let name = parse_controller_name(&body).unwrap_or_else(|| format!("Controller {}", idx + 1));
+                let name = parse_controller_name(&body)
+                    .unwrap_or_else(|| format!("Controller {}", idx + 1));
                 let _ = stream.write_all(&encode_packet(idx, PKT_SET_CUSTOM_MODE, &[]));
                 controllers.push(OpenRgbControllerInfo {
                     index: idx,
@@ -163,6 +207,17 @@ impl OpenRgbClient {
             }
         }
 
+        if controllers.is_empty() {
+            self.disconnect();
+            return OpenRgbStatus {
+                connected: false,
+                controller_count: 0,
+                message: "OpenRGB controller enumeration failed".to_string(),
+                controllers: Vec::new(),
+            };
+        }
+
+        let loaded_count = controllers.len() as u32;
         self.protocol = protocol;
         self.controllers = controllers.clone();
         self.last_sent = vec![Vec::new(); controllers.len()];
@@ -170,35 +225,51 @@ impl OpenRgbClient {
 
         OpenRgbStatus {
             connected: true,
-            controller_count: count,
-            message: format!("Connected ({count} controllers)"),
+            controller_count: loaded_count,
+            message: format!("Connected ({loaded_count} controllers)"),
             controllers,
         }
     }
 
     pub fn push_colors(&mut self, colors: &[[u8; 3]], order: ColorOrder) {
-        let Some(stream) = self.stream.as_mut() else {
-            return;
-        };
-        if self.controllers.is_empty() || colors.is_empty() {
+        if self.stream.is_none() || self.controllers.is_empty() || colors.is_empty() {
             return;
         }
         let now = Instant::now();
         let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
-        let mut any_failed = false;
+        let any_needed = force
+            || self
+                .controllers
+                .iter()
+                .enumerate()
+                .any(|(i, _)| self.last_sent.get(i).is_none_or(|prev| prev.as_slice() != colors));
+        if !any_needed {
+            return;
+        }
 
-        for (i, ctrl) in self.controllers.iter().enumerate() {
-            if !force && self.last_sent.get(i).is_some_and(|prev| prev == colors) {
-                continue;
-            }
-            let payload = encode_update_leds(colors, order);
-            let pkt = encode_packet(ctrl.index, PKT_UPDATE_LEDS, &payload);
-            if stream.write_all(&pkt).is_err() {
-                any_failed = true;
-                break;
-            }
-            if let Some(slot) = self.last_sent.get_mut(i) {
-                *slot = colors.to_vec();
+        // Encode UpdateLEDs body once per frame outside the controller loop into reusable scratch.
+        encode_update_leds_into(colors, order, &mut self.payload_buf);
+
+        let mut any_failed = false;
+        if let Some(stream) = self.stream.as_mut() {
+            for (i, ctrl) in self.controllers.iter().enumerate() {
+                if !force && self.last_sent.get(i).is_some_and(|prev| prev.as_slice() == colors) {
+                    continue;
+                }
+                encode_packet_into(
+                    ctrl.index,
+                    PKT_UPDATE_LEDS,
+                    &self.payload_buf,
+                    &mut self.pkt_buf,
+                );
+                if stream.write_all(&self.pkt_buf).is_err() {
+                    any_failed = true;
+                    break;
+                }
+                if let Some(slot) = self.last_sent.get_mut(i) {
+                    slot.clear();
+                    slot.extend_from_slice(colors);
+                }
             }
         }
         if force {
@@ -279,5 +350,188 @@ mod tests {
         assert_eq!(u16::from_le_bytes([body[4], body[5]]), 1);
         // GRB -> [20, 10, 30, 0]
         assert_eq!(&body[6..10], &[20, 10, 30, 0]);
+    }
+
+    #[test]
+    fn push_colors_encodes_once_dedups_identical_frames_and_reuses_buffers() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OpenRGB");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept client");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut received = Vec::new();
+            while let Some((dev, pkt_type, body)) = read_packet(&mut s) {
+                received.push((dev, pkt_type, body));
+                if received.len() == 4 {
+                    break;
+                }
+            }
+            received
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect mock OpenRGB");
+        let mut client = OpenRgbClient::new();
+        client.stream = Some(stream);
+        client.controllers = vec![
+            OpenRgbControllerInfo {
+                index: 0,
+                name: "RTX 5080".to_string(),
+                led_count: 4,
+            },
+            OpenRgbControllerInfo {
+                index: 1,
+                name: "Keychron K2 HE".to_string(),
+                led_count: 4,
+            },
+        ];
+        client.last_sent = vec![Vec::new(); 2];
+
+        let frame_a = [[0xE0, 0x7A, 0x47], [0x8F, 0xA8, 0x8B]];
+        client.push_colors(&frame_a, ColorOrder::Rgb);
+        // Identical frame within keepalive window must send zero packets
+        client.push_colors(&frame_a, ColorOrder::Rgb);
+
+        let payload_cap = client.payload_buf.capacity();
+        let pkt_cap = client.pkt_buf.capacity();
+        let last_ptr0 = client.last_sent[0].as_ptr();
+
+        let frame_b = [[0x60, 0xA5, 0xFA], [0xF5, 0x9E, 0x0B]];
+        client.push_colors(&frame_b, ColorOrder::Rgb);
+
+        // Scratch & last_sent buffers were reused in place without reallocating
+        assert_eq!(client.payload_buf.capacity(), payload_cap);
+        assert_eq!(client.pkt_buf.capacity(), pkt_cap);
+        assert_eq!(client.last_sent[0].as_ptr(), last_ptr0);
+
+        client.disconnect();
+        let received = server.join().expect("server thread");
+        assert_eq!(received.len(), 4);
+        assert_eq!(received[0].0, 0);
+        assert_eq!(received[1].0, 1);
+        assert_eq!(received[0].1, PKT_UPDATE_LEDS);
+        assert_eq!(received[0].2, received[1].2);
+        assert_eq!(received[2].0, 0);
+        assert_eq!(received[3].0, 1);
+        assert_eq!(received[2].2, received[3].2);
+        assert_ne!(received[0].2, received[2].2);
+    }
+
+    #[test]
+    fn ensure_connected_disconnects_on_failed_count_read_or_zero_controllers_and_recovers() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock OpenRGB");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // Attempt 1: drop connection before sending controller count
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_packet(&mut s); // protocol version
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_PROTOCOL_VERSION,
+                    &3u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s); // client name
+                let _ = read_packet(&mut s); // controller count -> close without replying
+            }
+
+            // Attempt 2: reply with 0 controllers (OpenRGB still initializing)
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_PROTOCOL_VERSION,
+                    &3u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s);
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_CONTROLLER_COUNT,
+                    &0u32.to_le_bytes(),
+                ));
+            }
+
+            // Attempt 3: reply count = 2, then close before sending controller data
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_PROTOCOL_VERSION,
+                    &3u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s);
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_CONTROLLER_COUNT,
+                    &2u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s); // controller data 0 -> close
+            }
+
+            // Attempt 4: reply with 1 valid controller so periodic rescan recovers cleanly
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_PROTOCOL_VERSION,
+                    &3u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s);
+                let _ = read_packet(&mut s);
+                let _ = s.write_all(&encode_packet(
+                    0,
+                    PKT_REQUEST_CONTROLLER_COUNT,
+                    &1u32.to_le_bytes(),
+                ));
+                let _ = read_packet(&mut s); // controller data 0
+                let name = b"RTX 5080\0";
+                let mut data = Vec::with_capacity(10 + name.len());
+                data.extend_from_slice(&((10 + name.len()) as u32).to_le_bytes());
+                data.extend_from_slice(&0i32.to_le_bytes());
+                data.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                data.extend_from_slice(name);
+                let _ = s.write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_DATA, &data));
+                let _ = read_packet(&mut s); // set custom mode
+            }
+        });
+
+        let mut client = OpenRgbClient::new();
+
+        let st1 = client.ensure_connected("127.0.0.1", addr.port());
+        assert!(!st1.connected);
+        assert!(!client.is_connected());
+        assert_eq!(st1.controller_count, 0);
+
+        let st2 = client.ensure_connected("127.0.0.1", addr.port());
+        assert!(!st2.connected);
+        assert!(!client.is_connected());
+        assert_eq!(st2.controller_count, 0);
+
+        let st3 = client.ensure_connected("127.0.0.1", addr.port());
+        assert!(!st3.connected);
+        assert!(!client.is_connected());
+        assert!(st3.controllers.is_empty());
+
+        let st4 = client.ensure_connected("127.0.0.1", addr.port());
+        assert!(st4.connected);
+        assert!(client.is_connected());
+        assert_eq!(st4.controller_count, 1);
+        assert_eq!(st4.controllers.len(), 1);
+        assert_eq!(st4.controllers[0].name, "RTX 5080");
+
+        client.disconnect();
+        server.join().expect("mock server thread");
     }
 }

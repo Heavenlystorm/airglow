@@ -10,6 +10,13 @@ use crate::config::{ColorOrder, ZoneConfig};
 pub const CANVAS_W: f32 = 1.6;
 pub const CANVAS_H: f32 = 1.0;
 
+pub const MAX_ZONE_FANS: usize = 32;
+pub const MAX_ZONE_LEDS_PER_FAN: usize = 64;
+pub const MAX_ZONE_STRIP_LEDS: usize = 512;
+pub const MAX_ZONE_MATRIX_DIM: usize = 64;
+pub const MAX_ZONE_MATRIX_LEDS: usize = MAX_ZONE_MATRIX_DIM * MAX_ZONE_MATRIX_DIM;
+pub const MAX_ZONE_MATRIX_MAP_LEN: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "lowercase")]
 pub enum ZoneLayout {
@@ -45,14 +52,48 @@ pub enum ZoneLayout {
 }
 
 impl ZoneLayout {
+    /// Clamps LED/fan/matrix counts to safe upper bounds so corrupt configs cannot OOM or hang.
+    pub fn normalize(&mut self) {
+        match self {
+            Self::Fans {
+                fans,
+                leds_per_fan,
+                ..
+            } => {
+                *fans = (*fans).min(MAX_ZONE_FANS);
+                *leds_per_fan = (*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN);
+            }
+            Self::Strip { leds, .. } => {
+                *leds = (*leds).min(MAX_ZONE_STRIP_LEDS);
+            }
+            Self::Matrix {
+                leds,
+                rows,
+                cols,
+                map,
+                ..
+            } => {
+                *rows = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
+                *cols = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
+                *leds = (*leds).min(MAX_ZONE_MATRIX_LEDS);
+                if map.len() > MAX_ZONE_MATRIX_MAP_LEN {
+                    map.truncate(MAX_ZONE_MATRIX_MAP_LEN);
+                }
+            }
+        }
+    }
+
     pub fn total_leds(&self) -> usize {
         match self {
             Self::Fans {
                 fans,
                 leds_per_fan,
                 ..
-            } => fans.saturating_mul(*leds_per_fan),
-            Self::Strip { leds, .. } | Self::Matrix { leds, .. } => *leds,
+            } => (*fans)
+                .min(MAX_ZONE_FANS)
+                .saturating_mul((*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN)),
+            Self::Strip { leds, .. } => (*leds).min(MAX_ZONE_STRIP_LEDS),
+            Self::Matrix { leds, .. } => (*leds).min(MAX_ZONE_MATRIX_LEDS),
         }
     }
 
@@ -115,17 +156,19 @@ impl ZoneGeometry {
                 size,
                 reverse,
             } => {
+                let fan_count = (*fans).min(MAX_ZONE_FANS);
+                let per_fan = (*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN);
                 let rad = angle.to_radians();
                 let (dx, dy) = (rad.cos(), rad.sin());
                 let r = *size * 0.5;
                 let gap = *size * 1.14;
-                for f in 0..*fans {
-                    let off = (f as f32 - (*fans as f32 - 1.0) * 0.5) * gap;
+                for f in 0..fan_count {
+                    let off = (f as f32 - (fan_count as f32 - 1.0) * 0.5) * gap;
                     let cx = *x + dx * off;
                     let cy = *y + dy * off;
                     fan_rings.push(([cx, cy], r));
-                    for i in 0..*leds_per_fan {
-                        let t = i as f32 / (*leds_per_fan).max(1) as f32;
+                    for i in 0..per_fan {
+                        let t = i as f32 / per_fan.max(1) as f32;
                         let th = -PI * 0.5 + t * 2.0 * PI;
                         canvas_pos.push([cx + r * th.cos(), cy + r * th.sin()]);
                         local.push(t);
@@ -146,11 +189,12 @@ impl ZoneGeometry {
                 length,
                 reverse,
             } => {
+                let led_count = (*leds).min(MAX_ZONE_STRIP_LEDS);
                 let rad = angle.to_radians();
                 let (dx, dy) = (rad.cos(), rad.sin());
-                for i in 0..*leds {
-                    let t = if *leds > 1 {
-                        i as f32 / (*leds - 1) as f32
+                for i in 0..led_count {
+                    let t = if led_count > 1 {
+                        i as f32 / (led_count - 1) as f32
                     } else {
                         0.5
                     };
@@ -175,9 +219,9 @@ impl ZoneGeometry {
                 reverse,
                 map,
             } => {
-                let n = *leds;
-                let r_cnt = (*rows).max(1);
-                let c_cnt = (*cols).max(1);
+                let n = (*leds).min(MAX_ZONE_MATRIX_LEDS);
+                let r_cnt = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
+                let c_cnt = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
                 let rad = angle.to_radians();
                 let (dx, dy) = (rad.cos(), rad.sin());
                 let height = *length * r_cnt as f32 / c_cnt as f32;
@@ -190,7 +234,7 @@ impl ZoneGeometry {
                         cell.insert(led, (r, c));
                     }
                 } else {
-                    for (idx, &led_val) in map.iter().enumerate() {
+                    for (idx, &led_val) in map.iter().take(MAX_ZONE_MATRIX_MAP_LEN).enumerate() {
                         if led_val >= 0 {
                             let led = led_val as usize;
                             if led < n {
@@ -353,5 +397,81 @@ mod tests {
         // LED 2 is col 0, row 1 -> y2 > y0
         assert!(geom.canvas_pos[2][1] > geom.canvas_pos[0][1]);
         assert_eq!(zone.layout.total_leds(), 4);
+    }
+
+    #[test]
+    fn clamps_absurd_zone_counts_without_oom() {
+        let huge_fans = ZoneConfig {
+            id: "huge-fans".to_string(),
+            name: "Corrupt Fans".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Fans {
+                fans: 1_000_000_000,
+                leds_per_fan: 500_000,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                size: 0.2,
+                reverse: false,
+            },
+        };
+        let geom = ZoneGeometry::from_layout(&huge_fans);
+        assert_eq!(geom.fan_rings.len(), MAX_ZONE_FANS);
+        assert_eq!(geom.len(), MAX_ZONE_FANS * MAX_ZONE_LEDS_PER_FAN);
+        assert_eq!(huge_fans.layout.total_leds(), MAX_ZONE_FANS * MAX_ZONE_LEDS_PER_FAN);
+
+        let mut huge_strip = ZoneConfig {
+            id: "huge-strip".to_string(),
+            name: "Corrupt Strip".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Grb,
+            layout: ZoneLayout::Strip {
+                leds: 1_000_000_000,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.8,
+                reverse: false,
+            },
+        };
+        assert_eq!(ZoneGeometry::from_layout(&huge_strip).len(), MAX_ZONE_STRIP_LEDS);
+        huge_strip.layout.normalize();
+        assert_eq!(huge_strip.layout.total_leds(), MAX_ZONE_STRIP_LEDS);
+
+        let mut huge_matrix = ZoneConfig {
+            id: "huge-matrix".to_string(),
+            name: "Corrupt Matrix".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Matrix {
+                leds: 1_000_000_000,
+                rows: 500,
+                cols: 500,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.6,
+                reverse: false,
+                map: vec![0; MAX_ZONE_MATRIX_MAP_LEN + 100],
+            },
+        };
+        assert_eq!(ZoneGeometry::from_layout(&huge_matrix).len(), MAX_ZONE_MATRIX_LEDS);
+        huge_matrix.layout.normalize();
+        match huge_matrix.layout {
+            ZoneLayout::Matrix {
+                leds,
+                rows,
+                cols,
+                map,
+                ..
+            } => {
+                assert_eq!(leds, MAX_ZONE_MATRIX_LEDS);
+                assert_eq!(rows, MAX_ZONE_MATRIX_DIM);
+                assert_eq!(cols, MAX_ZONE_MATRIX_DIM);
+                assert_eq!(map.len(), MAX_ZONE_MATRIX_MAP_LEN);
+            }
+            _ => panic!("expected matrix layout"),
+        }
     }
 }

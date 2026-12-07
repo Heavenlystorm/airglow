@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::automations::{ALL_DAYS_MASK, Action, AutomationRule, Trigger, default_rules};
@@ -659,6 +660,13 @@ pub fn parse_effect_id(s: &str) -> EffectId {
         "comet" => EffectId::Comet,
         "aurora" => EffectId::Aurora,
         "fireflyswarm" | "firefly_swarm" | "firefly-swarm" | "firefly" => EffectId::FireflySwarm,
+        "celestialodyssey" | "celestial_odyssey" | "celestial-odyssey" | "celestial"
+        | "odyssey" => EffectId::CelestialOdyssey,
+        "abyssalreef" | "abyssal_reef" | "abyssal-reef" | "abyssal" => EffectId::AbyssalReef,
+        "tempestnocturne" | "tempest_nocturne" | "tempest-nocturne" | "tempest" => {
+            EffectId::TempestNocturne
+        }
+        "solargenesis" | "solar_genesis" | "solar-genesis" | "solar" => EffectId::SolarGenesis,
         "meteorshower" | "meteor_shower" | "meteor-shower" | "meteor" => EffectId::MeteorShower,
         "heatmap" | "heat_map" | "heat-map" => EffectId::Heatmap,
         "temperature" => EffectId::Temperature,
@@ -1056,6 +1064,8 @@ pub struct AppSettings {
     pub minimize_to_tray_on_close: bool,
     #[serde(default = "default_true")]
     pub global_hotkeys_enabled: bool,
+    #[serde(default = "default_true")]
+    pub ipc_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -1078,6 +1088,7 @@ impl Default for AppSettings {
             start_with_windows: false,
             minimize_to_tray_on_close: true,
             global_hotkeys_enabled: true,
+            ipc_enabled: true,
         }
     }
 }
@@ -1879,11 +1890,26 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
-    /// Normalizes config invariants: valid appearance bounds, hysteresis range, at least one
-    /// Overview workspace, valid tile spans/IDs, and a valid `active_workspace_id`.
+    /// Normalizes config invariants: valid appearance bounds, fan safety floor, zone LED bounds,
+    /// hysteresis range, at least one Overview workspace, valid tile spans/IDs, and a valid
+    /// `active_workspace_id`.
     pub fn normalize(&mut self) {
         self.appearance.normalize();
         self.settings.fan_hysteresis_c = self.settings.fan_hysteresis_c.clamp(0.0, 10.0);
+        self.settings.fan_failsafe_duty = self.settings.fan_failsafe_duty.clamp(MIN_FAN_DUTY, 100);
+        for points in self.fan_curves.values_mut() {
+            for pt in points.iter_mut() {
+                pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
+            }
+        }
+        for mode in self.fan_channels.values_mut() {
+            if let FanChannelMode::Steady { duty } = mode {
+                *duty = (*duty).clamp(MIN_FAN_DUTY, 100);
+            }
+        }
+        for zone in &mut self.zones {
+            zone.layout.normalize();
+        }
         self.window_state = self.window_state.clone().normalized();
 
         if self.overview_workspaces.is_empty() {
@@ -2345,6 +2371,45 @@ pub fn python_airglow_data_dir() -> PathBuf {
         .join("Airglow")
 }
 
+#[derive(Debug, Clone)]
+pub struct ConfigLoadOutcome {
+    pub config: AppConfig,
+    pub notice: Option<String>,
+    pub loaded_from_corrupt: bool,
+}
+
+fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let base = parent.join(format!("{file_name}.corrupt-{unix_secs}"));
+    let candidate = if !base.exists() {
+        base
+    } else {
+        let mut chosen = None;
+        for suffix in 1u32..=999 {
+            let alt = parent.join(format!("{file_name}.corrupt-{unix_secs}-{suffix}"));
+            if !alt.exists() {
+                chosen = Some(alt);
+                break;
+            }
+        }
+        chosen.unwrap_or_else(|| {
+            parent.join(format!(
+                "{file_name}.corrupt-{unix_secs}-{}",
+                std::process::id()
+            ))
+        })
+    };
+    fs::rename(path, &candidate).ok().map(|()| candidate)
+}
+
 pub struct ConfigStore {
     dir: PathBuf,
     path: PathBuf,
@@ -2365,21 +2430,82 @@ impl ConfigStore {
         self.path.exists()
     }
 
-    pub fn load_or_default(&self) -> AppConfig {
-        let mut cfg = match fs::read_to_string(&self.path) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => AppConfig::default(),
-        };
-        cfg.normalize();
-        cfg
+    /// Loads `config.json`, returning a structured outcome. If an existing `config.json` fails
+    /// to read or parse, it is preserved by renaming to `config.json.corrupt-<unix_secs>` and
+    /// a user-facing notice is returned alongside normalized defaults.
+    pub fn load_with_report(&self) -> ConfigLoadOutcome {
+        if !self.path.exists() {
+            let mut cfg = AppConfig::default();
+            cfg.normalize();
+            return ConfigLoadOutcome {
+                config: cfg,
+                notice: None,
+                loaded_from_corrupt: false,
+            };
+        }
+
+        match fs::read_to_string(&self.path) {
+            Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                Ok(mut cfg) => {
+                    cfg.normalize();
+                    ConfigLoadOutcome {
+                        config: cfg,
+                        notice: None,
+                        loaded_from_corrupt: false,
+                    }
+                }
+                Err(err) => {
+                    let backup = backup_corrupt_config(&self.path);
+                    let notice = match backup {
+                        Some(ref bak) => format!(
+                            "Config file was corrupt ({err}); backed up to {} and loaded defaults.",
+                            bak.display()
+                        ),
+                        None => format!(
+                            "Config file was corrupt ({err}); loaded defaults (backup failed)."
+                        ),
+                    };
+                    let mut cfg = AppConfig::default();
+                    cfg.normalize();
+                    ConfigLoadOutcome {
+                        config: cfg,
+                        notice: Some(notice),
+                        loaded_from_corrupt: true,
+                    }
+                }
+            },
+            Err(err) => {
+                let backup = backup_corrupt_config(&self.path);
+                let notice = match backup {
+                    Some(ref bak) => format!(
+                        "Could not read config file ({err}); backed up to {} and loaded defaults.",
+                        bak.display()
+                    ),
+                    None => format!(
+                        "Could not read config file ({err}); loaded defaults."
+                    ),
+                };
+                let mut cfg = AppConfig::default();
+                cfg.normalize();
+                ConfigLoadOutcome {
+                    config: cfg,
+                    notice: Some(notice),
+                    loaded_from_corrupt: true,
+                }
+            }
+        }
     }
 
-    /// Loads `%APPDATA%\Airglow-rs\config.json` if present; otherwise on first launch,
-    /// attempts to auto-migrate from `%APPDATA%\Airglow` and persists the migrated config.
-    /// Returns `(config, did_auto_migrate)`.
-    pub fn load_or_migrate(&self) -> (AppConfig, bool) {
+    pub fn load_or_default(&self) -> AppConfig {
+        self.load_with_report().config
+    }
+
+    /// Loads `%APPDATA%\Airglow-rs\config.json` if present (preserving any corrupt file with a
+    /// report); otherwise on first launch attempts to auto-migrate from `%APPDATA%\Airglow`.
+    /// Returns `(outcome, did_auto_migrate)`.
+    pub fn load_or_migrate_with_report(&self) -> (ConfigLoadOutcome, bool) {
         if self.exists() {
-            return (self.load_or_default(), false);
+            return (self.load_with_report(), false);
         }
         let mut cfg = AppConfig::default();
         if let Some(py_dir) = default_python_airglow_dir()
@@ -2389,10 +2515,40 @@ impl ConfigStore {
             apply_migrated_data(&mut cfg, &migrated);
             cfg.normalize();
             let _ = self.save(&cfg);
-            return (cfg, true);
+            let notice = if migrated.warnings.is_empty() {
+                "Imported your existing settings from Python Airglow.".to_string()
+            } else {
+                format!(
+                    "Imported your existing settings from Python Airglow ({} warning(s)).",
+                    migrated.warnings.len()
+                )
+            };
+            return (
+                ConfigLoadOutcome {
+                    config: cfg,
+                    notice: Some(notice),
+                    loaded_from_corrupt: false,
+                },
+                true,
+            );
         }
         cfg.normalize();
-        (cfg, false)
+        (
+            ConfigLoadOutcome {
+                config: cfg,
+                notice: None,
+                loaded_from_corrupt: false,
+            },
+            false,
+        )
+    }
+
+    /// Loads `%APPDATA%\Airglow-rs\config.json` if present; otherwise on first launch,
+    /// attempts to auto-migrate from `%APPDATA%\Airglow` and persists the migrated config.
+    /// Returns `(config, did_auto_migrate)`.
+    pub fn load_or_migrate(&self) -> (AppConfig, bool) {
+        let (outcome, did_auto_migrate) = self.load_or_migrate_with_report();
+        (outcome.config, did_auto_migrate)
     }
 
     pub fn save(&self, cfg: &AppConfig) -> Result<()> {
@@ -2401,7 +2557,11 @@ impl ConfigStore {
         }
         let tmp = self.path.with_extension("json.tmp");
         let payload = serde_json::to_string_pretty(cfg)?;
-        fs::write(&tmp, payload).context("write temp config")?;
+        let mut file = fs::File::create(&tmp).context("create temp config")?;
+        file.write_all(payload.as_bytes())
+            .context("write temp config")?;
+        file.sync_all().context("sync temp config")?;
+        drop(file);
         fs::rename(&tmp, &self.path).context("replace config file")?;
         Ok(())
     }
@@ -2502,27 +2662,54 @@ fn convert_migrated_params(src: &MigratedSceneParams) -> SceneParams {
 /// Applies migrated Python Airglow settings, zones, presets, curves, fan channels,
 /// automations, active scene, and layered Studio effects onto `cfg`.
 pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
-    cfg.settings.design = parse_design_id(&data.design);
-    cfg.settings.lhm_url = data.lhm_url.clone();
-    cfg.settings.openrgb_enabled = data.openrgb_enabled;
-    cfg.settings.openrgb_host = data.openrgb_host.clone();
-    cfg.settings.openrgb_port = data.openrgb_port;
-    cfg.settings.temp_source = parse_temp_source(&data.temp_source);
-    cfg.settings.temp_unit = if data.temp_unit.eq_ignore_ascii_case("F") {
-        TempUnit::F
-    } else {
-        TempUnit::C
-    };
-    cfg.settings.energy_price_eur_kwh = data.energy_price;
-    cfg.settings.fan_failsafe_duty = data.fan_failsafe_duty;
-    cfg.settings.fan_max_step = data.fan_max_step;
-    cfg.settings.lights_off_on_sleep = data.lights_off_on_sleep;
-    cfg.settings.lights_off_on_lock = data.lights_off_on_lock;
+    if let Some(design) = &data.design {
+        cfg.settings.design = parse_design_id(design);
+    }
+    if let Some(lhm_url) = &data.lhm_url {
+        cfg.settings.lhm_url = lhm_url.clone();
+    }
+    if let Some(openrgb_enabled) = data.openrgb_enabled {
+        cfg.settings.openrgb_enabled = openrgb_enabled;
+    }
+    if let Some(openrgb_host) = &data.openrgb_host {
+        cfg.settings.openrgb_host = openrgb_host.clone();
+    }
+    if let Some(openrgb_port) = data.openrgb_port {
+        cfg.settings.openrgb_port = openrgb_port;
+    }
+    if let Some(temp_source) = &data.temp_source {
+        cfg.settings.temp_source = parse_temp_source(temp_source);
+    }
+    if let Some(temp_unit) = &data.temp_unit {
+        cfg.settings.temp_unit = if temp_unit.eq_ignore_ascii_case("F") {
+            TempUnit::F
+        } else {
+            TempUnit::C
+        };
+    }
+    if let Some(energy_price) = data.energy_price {
+        cfg.settings.energy_price_eur_kwh = energy_price;
+    }
+    if let Some(failsafe) = data.fan_failsafe_duty {
+        cfg.settings.fan_failsafe_duty = failsafe.clamp(MIN_FAN_DUTY, 100);
+    }
+    if let Some(max_step) = data.fan_max_step {
+        cfg.settings.fan_max_step = max_step;
+    }
+    if let Some(sleep_off) = data.lights_off_on_sleep {
+        cfg.settings.lights_off_on_sleep = sleep_off;
+    }
+    if let Some(lock_off) = data.lights_off_on_lock {
+        cfg.settings.lights_off_on_lock = lock_off;
+    }
 
     for (name, pts) in &data.fan_curves {
         let converted: Vec<CurvePoint> = pts
             .iter()
-            .map(|&[temp, duty]| CurvePoint { temp, duty })
+            .map(|&[temp, duty]| CurvePoint {
+                temp,
+                duty: duty.clamp(MIN_FAN_DUTY, 100),
+            })
             .collect();
         if converted.len() >= 2 {
             cfg.fan_curves.insert(name.clone(), converted);
@@ -2719,10 +2906,14 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
         cfg.scene.params = convert_migrated_params(&sc.params);
     }
 
-    if cfg.fan_curves.contains_key(&data.active_curve) {
-        cfg.active_curve = data.active_curve.clone();
+    if let Some(active_curve) = &data.active_curve
+        && cfg.fan_curves.contains_key(active_curve)
+    {
+        cfg.active_curve = active_curve.clone();
     }
-    cfg.active_preset = data.active_preset.clone();
+    if let Some(active_preset) = &data.active_preset {
+        cfg.active_preset = Some(active_preset.clone());
+    }
 
     for fx in &data.studio_effects {
         if !fx.is_layered || fx.layers.is_empty() {
@@ -2905,6 +3096,14 @@ mod tests {
 
         assert_eq!(parse_effect_id("aurora"), EffectId::Aurora);
         assert_eq!(parse_effect_id("firefly_swarm"), EffectId::FireflySwarm);
+        assert_eq!(parse_effect_id("celestialodyssey"), EffectId::CelestialOdyssey);
+        assert_eq!(parse_effect_id("celestial-odyssey"), EffectId::CelestialOdyssey);
+        assert_eq!(parse_effect_id("abyssalreef"), EffectId::AbyssalReef);
+        assert_eq!(parse_effect_id("abyssal_reef"), EffectId::AbyssalReef);
+        assert_eq!(parse_effect_id("tempestnocturne"), EffectId::TempestNocturne);
+        assert_eq!(parse_effect_id("tempest-nocturne"), EffectId::TempestNocturne);
+        assert_eq!(parse_effect_id("solargenesis"), EffectId::SolarGenesis);
+        assert_eq!(parse_effect_id("solar_genesis"), EffectId::SolarGenesis);
         assert_eq!(parse_effect_id("meteor_shower"), EffectId::MeteorShower);
         assert_eq!(parse_effect_id("heatmap"), EffectId::Heatmap);
     }
@@ -3048,35 +3247,37 @@ mod tests {
         assert!(!parsed_short.tall);
 
         // Unedited v2.1 "my-workspace" (Profiles tall == true, missing GpuLoad) upgrades cleanly
-        let mut legacy_cfg = AppConfig::default();
-        legacy_cfg.overview_workspaces = vec![OverviewWorkspace {
-            id: "my-workspace".to_string(),
-            name: "My workspace".to_string(),
-            tiles: vec![
-                OverviewTile::with_layout(
-                    "lighting-1",
-                    OverviewTileKind::Lighting,
-                    2,
-                    true,
-                    TileStyle::Auto,
-                ),
-                OverviewTile::with_layout(
-                    "profiles-1",
-                    OverviewTileKind::Profiles,
-                    2,
-                    true,
-                    TileStyle::Auto,
-                ),
-                OverviewTile::with_layout(
-                    "cpu-temp-1",
-                    OverviewTileKind::CpuTemp,
-                    1,
-                    false,
-                    TileStyle::Auto,
-                ),
-            ],
-        }];
-        legacy_cfg.active_workspace_id = "my-workspace".to_string();
+        let mut legacy_cfg = AppConfig {
+            overview_workspaces: vec![OverviewWorkspace {
+                id: "my-workspace".to_string(),
+                name: "My workspace".to_string(),
+                tiles: vec![
+                    OverviewTile::with_layout(
+                        "lighting-1",
+                        OverviewTileKind::Lighting,
+                        2,
+                        true,
+                        TileStyle::Auto,
+                    ),
+                    OverviewTile::with_layout(
+                        "profiles-1",
+                        OverviewTileKind::Profiles,
+                        2,
+                        true,
+                        TileStyle::Auto,
+                    ),
+                    OverviewTile::with_layout(
+                        "cpu-temp-1",
+                        OverviewTileKind::CpuTemp,
+                        1,
+                        false,
+                        TileStyle::Auto,
+                    ),
+                ],
+            }],
+            active_workspace_id: "my-workspace".to_string(),
+            ..AppConfig::default()
+        };
         legacy_cfg.normalize();
         assert_eq!(legacy_cfg.active_workspace().tiles.len(), 11);
         let upgraded_cells: usize = legacy_cfg
@@ -3333,5 +3534,230 @@ mod tests {
         let back: AppConfig = serde_json::from_str(&raw).unwrap();
         assert!(!back.settings.global_hotkeys_enabled);
         assert_eq!(back.window_state, custom.window_state);
+    }
+
+    #[test]
+    fn corrupt_config_is_backed_up_and_reported_instead_of_silently_wiped() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_corrupt_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+        let corrupt_bytes = "{ broken json ::: not valid";
+        fs::write(&cfg_path, corrupt_bytes).unwrap();
+
+        let store = ConfigStore::new(&dir);
+        let outcome = store.load_with_report();
+        assert!(outcome.loaded_from_corrupt);
+        let notice = outcome.notice.as_deref().expect("corrupt notice");
+        assert!(notice.contains("config.json.corrupt-"), "notice: {notice}");
+        assert!(!cfg_path.exists(), "corrupt config.json should be moved aside");
+
+        let backups: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), corrupt_bytes);
+
+        // Second corruption within the same second uses fallback suffix without overwriting backup
+        fs::write(&cfg_path, "{ still broken }").unwrap();
+        let second = store.load_with_report();
+        assert!(second.loaded_from_corrupt);
+        let backups_after: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("config.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups_after.len(), 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_enforces_fan_duty_floor_zone_bounds_and_ipc_default() {
+        use crate::geometry::{
+            MAX_ZONE_FANS, MAX_ZONE_LEDS_PER_FAN, MAX_ZONE_MATRIX_DIM, MAX_ZONE_MATRIX_LEDS,
+            MAX_ZONE_MATRIX_MAP_LEN, MAX_ZONE_STRIP_LEDS,
+        };
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.settings.ipc_enabled);
+
+        // Legacy JSON missing ipc_enabled defaults to true
+        let mut legacy = serde_json::to_value(&cfg).unwrap();
+        legacy["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("ipc_enabled");
+        let parsed: AppConfig = serde_json::from_value(legacy).unwrap();
+        assert!(parsed.settings.ipc_enabled);
+
+        cfg.settings.fan_failsafe_duty = 0;
+        cfg.fan_curves.insert(
+            "zeroed".to_string(),
+            vec![
+                CurvePoint { temp: 30, duty: 0 },
+                CurvePoint { temp: 70, duty: 10 },
+            ],
+        );
+        cfg.fan_channels.insert(
+            "/lpc/nct6701d/0/control/1".to_string(),
+            FanChannelMode::Steady { duty: 0 },
+        );
+        cfg.zones = vec![
+            ZoneConfig {
+                id: "z-fans".to_string(),
+                name: "Fans".to_string(),
+                enabled: true,
+                color_order: ColorOrder::Rgb,
+                layout: ZoneLayout::Fans {
+                    fans: 1_000_000_000,
+                    leds_per_fan: 9999,
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    size: 0.2,
+                    reverse: false,
+                },
+            },
+            ZoneConfig {
+                id: "z-strip".to_string(),
+                name: "Strip".to_string(),
+                enabled: true,
+                color_order: ColorOrder::Grb,
+                layout: ZoneLayout::Strip {
+                    leds: 50_000,
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.8,
+                    reverse: false,
+                },
+            },
+            ZoneConfig {
+                id: "z-matrix".to_string(),
+                name: "Matrix".to_string(),
+                enabled: true,
+                color_order: ColorOrder::Rgb,
+                layout: ZoneLayout::Matrix {
+                    leds: 99_999,
+                    rows: 200,
+                    cols: 200,
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.6,
+                    reverse: false,
+                    map: vec![0; MAX_ZONE_MATRIX_MAP_LEN + 50],
+                },
+            },
+        ];
+
+        cfg.normalize();
+
+        assert_eq!(cfg.settings.fan_failsafe_duty, MIN_FAN_DUTY);
+        assert!(
+            cfg.fan_curves["zeroed"]
+                .iter()
+                .all(|pt| pt.duty == MIN_FAN_DUTY)
+        );
+        assert_eq!(
+            cfg.fan_channels["/lpc/nct6701d/0/control/1"],
+            FanChannelMode::Steady { duty: MIN_FAN_DUTY }
+        );
+        assert!(matches!(
+            cfg.zones[0].layout,
+            ZoneLayout::Fans {
+                fans: MAX_ZONE_FANS,
+                leds_per_fan: MAX_ZONE_LEDS_PER_FAN,
+                ..
+            }
+        ));
+        assert!(matches!(
+            cfg.zones[1].layout,
+            ZoneLayout::Strip {
+                leds: MAX_ZONE_STRIP_LEDS,
+                ..
+            }
+        ));
+        match &cfg.zones[2].layout {
+            ZoneLayout::Matrix {
+                leds,
+                rows,
+                cols,
+                map,
+                ..
+            } => {
+                assert_eq!(*leds, MAX_ZONE_MATRIX_LEDS);
+                assert_eq!(*rows, MAX_ZONE_MATRIX_DIM);
+                assert_eq!(*cols, MAX_ZONE_MATRIX_DIM);
+                assert_eq!(map.len(), MAX_ZONE_MATRIX_MAP_LEN);
+            }
+            _ => panic!("expected matrix"),
+        }
+    }
+
+    #[test]
+    fn partial_python_migration_preserves_existing_settings_and_warnings() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_partial_mig_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Missing config.json and state.json; corrupt overview.json; valid presets.json
+        fs::write(dir.join("overview.json"), "{broken").unwrap();
+        fs::write(
+            dir.join("presets.json"),
+            r##"[{ "id": "ember", "name": "Ember", "effect": "solid", "params": { "color": "#ff6600" }, "brightness": 70 }]"##,
+        )
+        .unwrap();
+
+        let migrated = import_python_airglow(&dir).expect("partial migration succeeds");
+        assert_eq!(migrated.warnings.len(), 1);
+
+        let mut cfg = AppConfig {
+            settings: AppSettings {
+                design: DesignId::Midnight,
+                openrgb_enabled: false,
+                openrgb_host: "192.168.1.50".to_string(),
+                openrgb_port: 7777,
+                fan_failsafe_duty: 55,
+                lights_off_on_lock: true,
+                ..AppSettings::default()
+            },
+            active_curve: "performance".to_string(),
+            active_preset: Some("gaming".to_string()),
+            ..AppConfig::default()
+        };
+
+        apply_migrated_data(&mut cfg, &migrated);
+
+        assert_eq!(cfg.settings.design, DesignId::Midnight);
+        assert!(!cfg.settings.openrgb_enabled);
+        assert_eq!(cfg.settings.openrgb_host, "192.168.1.50");
+        assert_eq!(cfg.settings.openrgb_port, 7777);
+        assert_eq!(cfg.settings.fan_failsafe_duty, 55);
+        assert!(cfg.settings.lights_off_on_lock);
+        assert_eq!(cfg.active_curve, "performance");
+        assert_eq!(cfg.active_preset.as_deref(), Some("gaming"));
+        assert_eq!(cfg.presets.len(), 1);
+        assert_eq!(cfg.presets[0].id, "ember");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

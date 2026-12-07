@@ -10,7 +10,9 @@
 //! row to row, and the toast's dot pops as it lands. The small motion widgets the shell and
 //! the lighting views share ([`shift`], [`glide`], [`flare_pulse`]) live here too.
 
+use std::borrow::Cow;
 use std::f32::consts::PI;
+use std::fmt::Write as _;
 use std::time::Instant;
 
 use airglow_core::config::{ACCENT_SWATCHES, DesignId, RigStyle, UI_SCALE_PRESETS};
@@ -182,6 +184,133 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Shift<'_, Message> {
                 &(*viewport * inverse),
             );
         });
+    }
+}
+
+/// Transparent wrapper around a `text_input` that publishes [`Message::TextInputClicked`]
+/// whenever the user left-clicks inside its bounds (without consuming the event or changing
+/// layout/state), allowing global keyboard shortcuts (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+1-7`) to stay
+/// out of the way while a text field is focused.
+pub(crate) struct WatchTextInput<'a> {
+    content: Element<'a, Message>,
+}
+
+pub(crate) fn watch_text_input<'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(WatchTextInput {
+        content: content.into(),
+    })
+}
+
+impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn adv_widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &iced::Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if matches!(
+            event,
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+        ) && cursor.is_over(layout.bounds())
+        {
+            shell.publish(Message::TextInputClicked);
+        }
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
     }
 }
 
@@ -642,13 +771,15 @@ pub const PALETTE_INPUT_ID: &str = "airglow_command_palette_input";
 
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
-    pub title: String,
-    pub subtitle: String,
+    pub title: Cow<'static, str>,
+    pub subtitle: Cow<'static, str>,
     pub category: &'static str,
     pub icon: UiIcon,
     pub swatch: Option<[u8; 3]>,
     pub message: Message,
 }
+
+const MAX_PALETTE_RESULTS: usize = 16;
 
 fn tab_ui_icon(tab: Tab) -> UiIcon {
     match tab {
@@ -662,49 +793,66 @@ fn tab_ui_icon(tab: Tab) -> UiIcon {
     }
 }
 
+fn ascii_starts_with_ignore_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn ascii_find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return Some(0);
+    }
+    let hb = haystack.as_bytes();
+    if nb.len() > hb.len() {
+        return None;
+    }
+    hb.windows(nb.len())
+        .position(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn token_score(token: &str, title: &str, category: &str, subtitle: &str) -> Option<i32> {
-    if title == token {
+    if title.eq_ignore_ascii_case(token) {
         return Some(1000);
     }
-    if title.starts_with(token) {
+    if ascii_starts_with_ignore_case(title, token) {
         return Some(860 - title.len() as i32);
     }
     if title
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.starts_with(token))
+        .any(|w| ascii_starts_with_ignore_case(w, token))
     {
         return Some(760 - title.len() as i32);
     }
-    if let Some(idx) = title.find(token) {
+    if let Some(idx) = ascii_find_ignore_case(title, token) {
         return Some(640 - idx as i32 * 3);
     }
-    if category == token || category.starts_with(token) {
+    if category.eq_ignore_ascii_case(token) || ascii_starts_with_ignore_case(category, token) {
         return Some(520);
     }
     if subtitle
         .split(|c: char| !c.is_alphanumeric())
-        .any(|w| w.starts_with(token))
+        .any(|w| ascii_starts_with_ignore_case(w, token))
     {
         return Some(440);
     }
-    if let Some(idx) = subtitle.find(token) {
+    if let Some(idx) = ascii_find_ignore_case(subtitle, token) {
         return Some(340 - (idx as i32).min(80));
     }
     None
 }
 
 fn palette_match_score(query: &str, title: &str, category: &str, subtitle: &str) -> Option<i32> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = query.trim();
     if q.is_empty() {
         return Some(100);
     }
-    let t = title.to_ascii_lowercase();
-    let c = category.to_ascii_lowercase();
-    let s = subtitle.to_ascii_lowercase();
 
-    let phrase_bonus = if t.contains(&q) {
+    let phrase_bonus = if ascii_find_ignore_case(title, q).is_some() {
         260
-    } else if s.contains(&q) {
+    } else if ascii_find_ignore_case(subtitle, q).is_some() {
         100
     } else {
         0
@@ -714,229 +862,377 @@ fn palette_match_score(query: &str, title: &str, category: &str, subtitle: &str)
     let mut matched_any = false;
     for tok in q.split_whitespace() {
         matched_any = true;
-        let sc = token_score(tok, &t, &c, &s)?;
+        let sc = token_score(tok, title, category, subtitle)?;
         total += sc;
     }
     if matched_any { Some(total) } else { Some(100) }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_push_palette(
+    scored: &mut Vec<(i32, PaletteItem)>,
+    query: &str,
+    title: &str,
+    title_static: Option<&'static str>,
+    subtitle: &str,
+    subtitle_static: Option<&'static str>,
+    category: &'static str,
+    icon: UiIcon,
+    swatch: Option<[u8; 3]>,
+    make_msg: impl FnOnce() -> Message,
+) {
+    let sc = if query.is_empty() {
+        if scored.len() >= MAX_PALETTE_RESULTS {
+            return;
+        }
+        100
+    } else {
+        let Some(sc) = palette_match_score(query, title, category, subtitle) else {
+            return;
+        };
+        sc
+    };
+    scored.push((
+        sc,
+        PaletteItem {
+            title: match title_static {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(title.to_string()),
+            },
+            subtitle: match subtitle_static {
+                Some(s) => Cow::Borrowed(s),
+                None => Cow::Owned(subtitle.to_string()),
+            },
+            category,
+            icon,
+            swatch,
+            message: make_msg(),
+        },
+    ));
+}
+
 pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
-    let mut all = Vec::with_capacity(112);
+    let query = app.palette_query.trim();
+    let empty_query = query.is_empty();
+    let mut scored: Vec<(i32, PaletteItem)> = Vec::with_capacity(MAX_PALETTE_RESULTS);
+    let mut title_buf = String::with_capacity(64);
+    let mut sub_buf = String::with_capacity(96);
 
     // Quick actions
     let lights_on = app.snapshot.effective_scene.on;
-    all.push(PaletteItem {
-        title: if lights_on {
-            "Turn lights off".to_string()
-        } else {
-            "Turn lights on".to_string()
-        },
-        subtitle: "Toggle all RGB zones smoothly".to_string(),
-        category: "Action",
-        icon: UiIcon::Power,
-        swatch: Some(if lights_on {
+    let lights_title = if lights_on {
+        "Turn lights off"
+    } else {
+        "Turn lights on"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        lights_title,
+        Some(lights_title),
+        "Toggle all RGB zones smoothly",
+        Some("Toggle all RGB zones smoothly"),
+        "Action",
+        UiIcon::Power,
+        Some(if lights_on {
             [110, 100, 120]
         } else {
             [255, 195, 139]
         }),
-        message: Message::TogglePower,
-    });
+        || Message::TogglePower,
+    );
 
-    all.push(PaletteItem {
-        title: if app.is_fullscreen {
-            "Exit fullscreen (F11)".to_string()
-        } else {
-            "Toggle fullscreen (F11)".to_string()
-        },
-        subtitle: "Switch between crisp windowed mode and true fullscreen".to_string(),
-        category: "Viewport",
-        icon: UiIcon::Expand,
-        swatch: Some([165, 222, 206]),
-        message: Message::ToggleFullscreen,
-    });
+    let fs_title = if app.is_fullscreen {
+        "Exit fullscreen (F11)"
+    } else {
+        "Toggle fullscreen (F11)"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        fs_title,
+        Some(fs_title),
+        "Switch between crisp windowed mode and true fullscreen",
+        Some("Switch between crisp windowed mode and true fullscreen"),
+        "Viewport",
+        UiIcon::Expand,
+        Some([165, 222, 206]),
+        || Message::ToggleFullscreen,
+    );
 
-    all.push(PaletteItem {
-        title: if app.theater_rig {
-            "Exit theater rig mode (Shift+F11)".to_string()
-        } else {
-            "Theater rig mode (Shift+F11)".to_string()
-        },
-        subtitle: "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD"
-            .to_string(),
-        category: "Viewport",
-        icon: UiIcon::Lighting,
-        swatch: Some([255, 195, 139]),
-        message: Message::ToggleTheaterRig,
-    });
+    let theater_title = if app.theater_rig {
+        "Exit theater rig mode (Shift+F11)"
+    } else {
+        "Theater rig mode (Shift+F11)"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        theater_title,
+        Some(theater_title),
+        "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD",
+        Some("Cinematic full-viewport living rig with a floating CPU, GPU and power HUD"),
+        "Viewport",
+        UiIcon::Lighting,
+        Some([255, 195, 139]),
+        || Message::ToggleTheaterRig,
+    );
 
-    all.push(PaletteItem {
-        title: if app.edit_tiles_mode {
-            "Finish editing dashboard tiles".to_string()
-        } else {
-            "Customize dashboard tiles".to_string()
-        },
-        subtitle: "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles"
-            .to_string(),
-        category: "Workshop",
-        icon: UiIcon::Customize,
-        swatch: Some([244, 143, 177]),
-        message: Message::ToggleEditTilesMode,
-    });
+    let edit_tiles_title = if app.edit_tiles_mode {
+        "Finish editing dashboard tiles"
+    } else {
+        "Customize dashboard tiles"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        edit_tiles_title,
+        Some(edit_tiles_title),
+        "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles",
+        Some("Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles"),
+        "Workshop",
+        UiIcon::Customize,
+        Some([244, 143, 177]),
+        || Message::ToggleEditTilesMode,
+    );
 
-    all.push(PaletteItem {
-        title: if app.snapshot.config.appearance.overview_stage_animated {
-            "Lighting canvas animation: turn off".to_string()
-        } else {
-            "Lighting canvas animation: turn on".to_string()
-        },
-        subtitle:
-            "Pause Overview lighting canvas animation while keeping the rig board and temps visible"
-                .to_string(),
-        category: "Performance",
-        icon: UiIcon::Sparkle,
-        swatch: Some([165, 222, 206]),
-        message: Message::ToggleOverviewStageAnimation,
-    });
+    let stage_anim_title = if app.snapshot.config.appearance.overview_stage_animated {
+        "Lighting canvas animation: turn off"
+    } else {
+        "Lighting canvas animation: turn on"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        stage_anim_title,
+        Some(stage_anim_title),
+        "Pause Overview lighting canvas animation while keeping the rig board and temps visible",
+        Some("Pause Overview lighting canvas animation while keeping the rig board and temps visible"),
+        "Performance",
+        UiIcon::Sparkle,
+        Some([165, 222, 206]),
+        || Message::ToggleOverviewStageAnimation,
+    );
 
-    all.push(PaletteItem {
-        title: "Add Overview tile".to_string(),
-        subtitle: "Open the tile catalog (controls, 12 sensors and live LHM sensors)".to_string(),
-        category: "Workshop",
-        icon: UiIcon::Plus,
-        swatch: Some([197, 155, 255]),
-        message: Message::OpenAddTileFromPalette,
-    });
+    try_push_palette(
+        &mut scored,
+        query,
+        "Add Overview tile",
+        Some("Add Overview tile"),
+        "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
+        Some("Open the tile catalog (controls, 12 sensors and live LHM sensors)"),
+        "Workshop",
+        UiIcon::Plus,
+        Some([197, 155, 255]),
+        || Message::OpenAddTileFromPalette,
+    );
 
-    all.push(PaletteItem {
-        title: "Check for updates".to_string(),
-        subtitle: format!(
-            "Check GitHub releases for newer Airglow builds (v{})",
-            airglow_core::updates::current_version()
-        ),
-        category: "Updates",
-        icon: UiIcon::Refresh,
-        swatch: Some([107, 203, 247]),
-        message: Message::CheckForUpdates,
-    });
+    sub_buf.clear();
+    let _ = write!(
+        sub_buf,
+        "Check GitHub releases for newer Airglow builds (v{})",
+        airglow_core::updates::current_version()
+    );
+    try_push_palette(
+        &mut scored,
+        query,
+        "Check for updates",
+        Some("Check for updates"),
+        &sub_buf,
+        None,
+        "Updates",
+        UiIcon::Refresh,
+        Some([107, 203, 247]),
+        || Message::CheckForUpdates,
+    );
 
-    all.push(PaletteItem {
-        title: "Keyboard shortcuts".to_string(),
-        subtitle: "View all quick keys and UI zoom shortcuts (? or Ctrl+/)".to_string(),
-        category: "Action",
-        icon: UiIcon::Sparkle,
-        swatch: Some([209, 185, 240]),
-        message: Message::ToggleShortcuts,
-    });
+    try_push_palette(
+        &mut scored,
+        query,
+        "Keyboard shortcuts",
+        Some("Keyboard shortcuts"),
+        "View all quick keys and UI zoom shortcuts (? or Ctrl+/)",
+        Some("View all quick keys and UI zoom shortcuts (? or Ctrl+/)"),
+        "Action",
+        UiIcon::Sparkle,
+        Some([209, 185, 240]),
+        || Message::ToggleShortcuts,
+    );
 
-    all.push(PaletteItem {
-        title: if app.compact_window {
-            "Expand full Airglow window".to_string()
-        } else {
-            "Switch to compact mini-mode".to_string()
-        },
-        subtitle: "430×404 desktop companion widget (Ctrl+M)".to_string(),
-        category: "Viewport",
-        icon: UiIcon::Minimize,
-        swatch: Some([244, 143, 177]),
-        message: Message::ToggleCompactMode,
-    });
+    let compact_title = if app.compact_window {
+        "Expand full Airglow window"
+    } else {
+        "Switch to compact mini-mode"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        compact_title,
+        Some(compact_title),
+        "430×404 desktop companion widget (Ctrl+M)",
+        Some("430×404 desktop companion widget (Ctrl+M)"),
+        "Viewport",
+        UiIcon::Minimize,
+        Some([244, 143, 177]),
+        || Message::ToggleCompactMode,
+    );
 
-    all.push(PaletteItem {
-        title: if app.customize_open {
-            "Close control center drawer".to_string()
-        } else {
-            "Open control center drawer".to_string()
-        },
-        subtitle: "Accent colour, UI scale, rig style, FPS power mode and header pins".to_string(),
-        category: "Action",
-        icon: UiIcon::Sliders,
-        swatch: Some([244, 143, 177]),
-        message: Message::OpenCustomizeFromPalette,
-    });
+    let customize_title = if app.customize_open {
+        "Close control center drawer"
+    } else {
+        "Open control center drawer"
+    };
+    try_push_palette(
+        &mut scored,
+        query,
+        customize_title,
+        Some(customize_title),
+        "Accent colour, UI scale, rig style, FPS power mode and header pins",
+        Some("Accent colour, UI scale, rig style, FPS power mode and header pins"),
+        "Action",
+        UiIcon::Sliders,
+        Some([244, 143, 177]),
+        || Message::OpenCustomizeFromPalette,
+    );
 
-    all.push(PaletteItem {
-        title: "Surprise me (Studio)".to_string(),
-        subtitle: "Generate a fresh multi-layer Studio lighting scene".to_string(),
-        category: "Studio",
-        icon: UiIcon::Studio,
-        swatch: Some([197, 155, 255]),
-        message: Message::StudioSurpriseMe,
-    });
+    try_push_palette(
+        &mut scored,
+        query,
+        "Surprise me (Studio)",
+        Some("Surprise me (Studio)"),
+        "Generate a fresh multi-layer Studio lighting scene",
+        Some("Generate a fresh multi-layer Studio lighting scene"),
+        "Studio",
+        UiIcon::Studio,
+        Some([197, 155, 255]),
+        || Message::StudioSurpriseMe,
+    );
 
     // UI Scale / HiDPI Zoom commands (`Ctrl + / Ctrl - / Ctrl 0`)
     for &(pct, raw_lbl) in UI_SCALE_PRESETS {
-        let label = if pct == 0 {
-            "UI scale: auto (HiDPI), Ctrl+0".to_string()
-        } else {
-            format!("UI scale: {raw_lbl} zoom")
-        };
         let sub = if pct == 0 {
-            "Automatic 1.25× on 1440p and 1.50× on 4K displays".to_string()
+            "Automatic 1.25× on 1440p and 1.50× on 4K displays"
         } else {
-            "Set manual crisp vector UI scale factor (Ctrl + / Ctrl -)".to_string()
+            "Set manual crisp vector UI scale factor (Ctrl + / Ctrl -)"
         };
-        all.push(PaletteItem {
-            title: label,
-            subtitle: sub,
-            category: "Scale",
-            icon: UiIcon::Expand,
-            swatch: None,
-            message: Message::SetUiScalePct(pct),
-        });
+        if pct == 0 {
+            try_push_palette(
+                &mut scored,
+                query,
+                "UI scale: auto (HiDPI), Ctrl+0",
+                Some("UI scale: auto (HiDPI), Ctrl+0"),
+                sub,
+                Some(sub),
+                "Scale",
+                UiIcon::Expand,
+                None,
+                || Message::SetUiScalePct(pct),
+            );
+        } else {
+            title_buf.clear();
+            let _ = write!(title_buf, "UI scale: {raw_lbl} zoom");
+            try_push_palette(
+                &mut scored,
+                query,
+                &title_buf,
+                None,
+                sub,
+                Some(sub),
+                "Scale",
+                UiIcon::Expand,
+                None,
+                || Message::SetUiScalePct(pct),
+            );
+        }
+    }
+
+    if empty_query && scored.len() >= MAX_PALETTE_RESULTS {
+        return scored.into_iter().map(|(_, it)| it).collect();
     }
 
     if let Some(rem) = app.snapshot.sleep_timer_remaining_s {
-        all.push(PaletteItem {
-            title: "Cancel sleep timer".to_string(),
-            subtitle: format!("Counting down ({}m {:02}s left)", rem / 60, rem % 60),
-            category: "Sleep",
-            icon: UiIcon::Reset,
-            swatch: Some([255, 138, 117]),
-            message: Message::CancelSleepTimer,
-        });
+        sub_buf.clear();
+        let _ = write!(sub_buf, "Counting down ({}m {:02}s left)", rem / 60, rem % 60);
+        try_push_palette(
+            &mut scored,
+            query,
+            "Cancel sleep timer",
+            Some("Cancel sleep timer"),
+            &sub_buf,
+            None,
+            "Sleep",
+            UiIcon::Reset,
+            Some([255, 138, 117]),
+            || Message::CancelSleepTimer,
+        );
     }
     for mins in [15u16, 30, 60] {
-        all.push(PaletteItem {
-            title: format!("Sleep timer: {mins} min"),
-            subtitle: "Smoothly dim over the final 2 minutes, then turn lights off".to_string(),
-            category: "Sleep",
-            icon: UiIcon::Power,
-            swatch: Some([209, 185, 240]),
-            message: Message::StartSleepTimer(mins),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Sleep timer: {mins} min");
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            "Smoothly dim over the final 2 minutes, then turn lights off",
+            Some("Smoothly dim over the final 2 minutes, then turn lights off"),
+            "Sleep",
+            UiIcon::Power,
+            Some([209, 185, 240]),
+            || Message::StartSleepTimer(mins),
+        );
     }
 
-    all.push(PaletteItem {
-        title: "Rescan hardware".to_string(),
-        subtitle: "Refresh USB HID controllers, OpenRGB SDK and LHM fans".to_string(),
-        category: "Devices",
-        icon: UiIcon::Refresh,
-        swatch: Some([165, 222, 206]),
-        message: Message::RescanHardware,
-    });
+    try_push_palette(
+        &mut scored,
+        query,
+        "Rescan hardware",
+        Some("Rescan hardware"),
+        "Refresh USB HID controllers, OpenRGB SDK and LHM fans",
+        Some("Refresh USB HID controllers, OpenRGB SDK and LHM fans"),
+        "Devices",
+        UiIcon::Refresh,
+        Some([165, 222, 206]),
+        || Message::RescanHardware,
+    );
 
     // Tabs (all 7)
     for (idx, tab) in Tab::ALL.iter().enumerate() {
-        all.push(PaletteItem {
-            title: format!("Go to {}", tab.label()),
-            subtitle: format!("Switch workspace view (shortcut {})", idx + 1),
-            category: "Tab",
-            icon: tab_ui_icon(*tab),
-            swatch: None,
-            message: Message::SelectTab(*tab),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Go to {}", tab.label());
+        sub_buf.clear();
+        let _ = write!(sub_buf, "Switch workspace view (shortcut {})", idx + 1);
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            &sub_buf,
+            None,
+            "Tab",
+            tab_ui_icon(*tab),
+            None,
+            || Message::SelectTab(*tab),
+        );
     }
 
     // Settings Sections
     for sec in crate::SettingsSection::ALL {
-        all.push(PaletteItem {
-            title: format!("Settings: {}", sec.label()),
-            subtitle: sec.subtitle().to_string(),
-            category: "Settings",
-            icon: UiIcon::Settings,
-            swatch: None,
-            message: Message::JumpSettingsSection(sec),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Settings: {}", sec.label());
+        let sub = sec.subtitle();
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            sub,
+            Some(sub),
+            "Settings",
+            UiIcon::Settings,
+            None,
+            || Message::JumpSettingsSection(sec),
+        );
     }
 
     // Saved Looks
@@ -944,57 +1240,87 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         let swatch = look
             .accent_override
             .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass));
-        all.push(PaletteItem {
-            title: format!("Look: {}", look.name),
-            subtitle: format!("{} · {} rig", look.design.label(), look.rig_style.label()),
-            category: "Look",
-            icon: UiIcon::Customize,
-            swatch: Some(swatch),
-            message: Message::ApplyLook(look.id.clone()),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Look: {}", look.name);
+        sub_buf.clear();
+        let _ = write!(sub_buf, "{} · {} rig", look.design.label(), look.rig_style.label());
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            &sub_buf,
+            None,
+            "Look",
+            UiIcon::Customize,
+            Some(swatch),
+            || Message::ApplyLook(look.id.clone()),
+        );
     }
 
     // Profiles
     for preset in &app.snapshot.config.presets {
-        all.push(PaletteItem {
-            title: format!("Profile: {}", preset.name),
-            subtitle: format!(
-                "{} · {}% brightness",
-                preset.effect.label(),
-                preset.brightness
-            ),
-            category: "Profile",
-            icon: UiIcon::Sparkle,
-            swatch: Some(crate::views::scene_dot_color(preset.effect, &preset.params)),
-            message: Message::ApplyPreset(preset.id.clone()),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Profile: {}", preset.name);
+        sub_buf.clear();
+        let _ = write!(
+            sub_buf,
+            "{} · {}% brightness",
+            preset.effect.label(),
+            preset.brightness
+        );
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            &sub_buf,
+            None,
+            "Profile",
+            UiIcon::Sparkle,
+            Some(crate::views::scene_dot_color(preset.effect, &preset.params)),
+            || Message::ApplyPreset(preset.id.clone()),
+        );
     }
 
-    // All 16 Effects
+    // All 20 Effects
     for eff in EffectId::ALL {
-        all.push(PaletteItem {
-            title: format!("Effect: {}", eff.label()),
-            subtitle: eff.description().to_string(),
-            category: "Effect",
-            icon: UiIcon::Lighting,
-            swatch: Some(preset_dot_color(
+        title_buf.clear();
+        let _ = write!(title_buf, "Effect: {}", eff.label());
+        let sub = eff.description();
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            sub,
+            Some(sub),
+            "Effect",
+            UiIcon::Lighting,
+            Some(preset_dot_color(
                 eff,
                 app.snapshot.config.scene.params.color,
             )),
-            message: Message::SelectEffect(eff),
-        });
+            || Message::SelectEffect(eff),
+        );
     }
 
     // 10 Color Harmonies
     for (idx, h) in HARMONIES.iter().enumerate() {
-        all.push(PaletteItem {
-            title: format!("Palette: {}", h.name),
-            subtitle: "Apply 3-colour lighting harmony".to_string(),
-            category: "Harmony",
-            icon: UiIcon::Sparkle,
-            swatch: Some(h.colors[0]),
-            message: Message::ApplyHarmony(idx),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Palette: {}", h.name);
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            "Apply 3-colour lighting harmony",
+            Some("Apply 3-colour lighting harmony"),
+            "Harmony",
+            UiIcon::Sparkle,
+            Some(h.colors[0]),
+            || Message::ApplyHarmony(idx),
+        );
     }
 
     // Fan curves
@@ -1003,68 +1329,82 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         ("balanced", "Balanced", "Everyday quiet-to-cool ramp"),
         ("performance", "Performance", "Aggressive thermal headroom"),
     ] {
-        all.push(PaletteItem {
-            title: format!("Fan curve: {label}"),
-            subtitle: desc.to_string(),
-            category: "Fans",
-            icon: UiIcon::Fans,
-            swatch: Some([165, 222, 206]),
-            message: Message::SelectFanCurve(id.to_string()),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Fan curve: {label}");
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            desc,
+            Some(desc),
+            "Fans",
+            UiIcon::Fans,
+            Some([165, 222, 206]),
+            || Message::SelectFanCurve(id.to_string()),
+        );
     }
 
     // All Designs
     for d in DesignId::ALL {
-        all.push(PaletteItem {
-            title: format!("Design: {}", d.label()),
-            subtitle: d.tagline().to_string(),
-            category: "Design",
-            icon: UiIcon::Customize,
-            swatch: Some(theme::hex_to_rgb_arr(d.palette().brass)),
-            message: Message::SetDesign(d),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Design: {}", d.label());
+        let sub = d.tagline();
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            sub,
+            Some(sub),
+            "Design",
+            UiIcon::Customize,
+            Some(theme::hex_to_rgb_arr(d.palette().brass)),
+            || Message::SetDesign(d),
+        );
     }
 
     // Accent swatches
     for (name, rgb) in ACCENT_SWATCHES {
-        all.push(PaletteItem {
-            title: format!("Accent: {name}"),
-            subtitle: "Live accent colour override across all themes".to_string(),
-            category: "Accent",
-            icon: UiIcon::Sparkle,
-            swatch: Some(*rgb),
-            message: Message::SetAccentOverride(Some(*rgb)),
-        });
+        title_buf.clear();
+        let _ = write!(title_buf, "Accent: {name}");
+        try_push_palette(
+            &mut scored,
+            query,
+            &title_buf,
+            None,
+            "Live accent colour override across all themes",
+            Some("Live accent colour override across all themes"),
+            "Accent",
+            UiIcon::Sparkle,
+            Some(*rgb),
+            || Message::SetAccentOverride(Some(*rgb)),
+        );
     }
-    all.push(PaletteItem {
-        title: "Accent: design default".to_string(),
-        subtitle: "Reset accent colour override".to_string(),
-        category: "Accent",
-        icon: UiIcon::Reset,
-        swatch: None,
-        message: Message::SetAccentOverride(None),
-    });
+    try_push_palette(
+        &mut scored,
+        query,
+        "Accent: design default",
+        Some("Accent: design default"),
+        "Reset accent colour override",
+        Some("Reset accent colour override"),
+        "Accent",
+        UiIcon::Reset,
+        None,
+        || Message::SetAccentOverride(None),
+    );
 
-    if app.palette_query.trim().is_empty() {
-        all.truncate(16);
-        return all;
+    if empty_query {
+        scored.truncate(MAX_PALETTE_RESULTS);
+        return scored.into_iter().map(|(_, it)| it).collect();
     }
-
-    let mut scored: Vec<(i32, PaletteItem)> = all
-        .into_iter()
-        .filter_map(|item| {
-            palette_match_score(
-                &app.palette_query,
-                &item.title,
-                item.category,
-                &item.subtitle,
-            )
-            .map(|sc| (sc, item))
-        })
-        .collect();
 
     scored.sort_by(|a, b| b.0.cmp(&a.0));
-    scored.into_iter().take(16).map(|(_, it)| it).collect()
+    scored
+        .into_iter()
+        .take(MAX_PALETTE_RESULTS)
+        .map(|(_, it)| it)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1400,10 +1740,11 @@ pub fn view_command_palette<'a>(
     let p = t.p;
     let med = medium(t);
     let items = filtered_palette_items(app);
-    let sel_idx = if items.is_empty() {
+    let count = items.len();
+    let sel_idx = if count == 0 {
         0
     } else {
-        app.palette_selected.min(items.len() - 1)
+        app.palette_selected.min(count - 1)
     };
     let compact = app.compact_window;
     // The selection plate glides between rows (with a touch of overshoot on Full); motion off
@@ -1413,7 +1754,7 @@ pub fn view_command_palette<'a>(
         MotionLevel::Reduced => 0.12,
         MotionLevel::Off => 0.0,
     };
-    let plate_glides = glide_secs > 0.0 && !items.is_empty();
+    let plate_glides = glide_secs > 0.0 && count > 0;
 
     let top_pad = if compact {
         16.0
@@ -1424,7 +1765,7 @@ pub fn view_command_palette<'a>(
     // take about 150 px).
     let room = app.window_size.height - top_pad - 150.0 - 24.0;
     let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(3.0) as usize).min(9);
-    let visible_rows = items.len().clamp(1, max_rows);
+    let visible_rows = count.clamp(1, max_rows);
 
     let search_bar = row![
         icon_canvas(UiIcon::Search, theme::rgb(p.ink_3), 17.0),
@@ -1451,7 +1792,7 @@ pub fn view_command_palette<'a>(
 
     let sub_max = if compact { 34 } else { 74 };
     let mut list_col = column![].spacing(ROW_GAP);
-    if items.is_empty() {
+    if count == 0 {
         list_col = list_col.push(
             container(
                 text(format!("No commands match \"{}\"", app.palette_query))
@@ -1463,7 +1804,7 @@ pub fn view_command_palette<'a>(
             .center_x(Length::Fill),
         );
     } else {
-        for (idx, item) in items.iter().enumerate() {
+        for (idx, item) in items.into_iter().enumerate() {
             let selected = idx == sel_idx;
             let leading: Element<'a, Message> =
                 match item.swatch.filter(|_| swatch_is_subject(item.category)) {
@@ -1482,7 +1823,7 @@ pub fn view_command_palette<'a>(
             let mut r = row![
                 tile,
                 column![
-                    text(item.title.clone())
+                    text(item.title)
                         .size(13.5)
                         .font(if selected { med } else { font }),
                     text(truncate_str(&item.subtitle, sub_max))
@@ -1546,15 +1887,14 @@ pub fn view_command_palette<'a>(
     };
 
     let modal_w = if compact { 404.0 } else { 640.0 };
-    let scrolls = items.len() > visible_rows;
-    let list_height = if items.is_empty() {
+    let scrolls = count > visible_rows;
+    let list_height = if count == 0 {
         76.0
     } else {
         (visible_rows as f32) * ROW_H + (visible_rows.saturating_sub(1) as f32) * ROW_GAP
     };
 
     let hint_label = |s: &'static str| text(s).size(11.5).font(font).color(theme::rgb(p.ink_3));
-    let count = items.len();
     let mut footer = row![
         row![keycap(t, "↑"), keycap(t, "↓"), hint_label("Navigate")]
             .spacing(4)
@@ -2266,5 +2606,24 @@ mod tests {
             palette_match_score("firefly p", "Look: Firefly Pink", "Look", "Firefly").is_some()
         );
         assert!(palette_match_score("125%", "UI Scale: 125% Zoom", "Scale", "HiDPI").is_some());
+    }
+
+    #[test]
+    fn ascii_case_insensitive_matcher_ranks_matches_and_handles_utf8() {
+        let exact = palette_match_score("AURORA", "Aurora", "Design", "Frosted glass").unwrap();
+        let prefix =
+            palette_match_score("AURORA", "Aurora Sky", "Design", "Frosted glass").unwrap();
+        let substr =
+            palette_match_score("AURORA", "Design: Aurora", "Design", "Frosted glass").unwrap();
+        assert!(exact > prefix);
+        assert!(prefix > substr);
+        assert!(
+            palette_match_score("430×404", "Compact", "Viewport", "430×404 desktop widget")
+                .is_some()
+        );
+        assert_eq!(
+            palette_match_score("   ", "Anything", "Action", "Desc"),
+            Some(100)
+        );
     }
 }
