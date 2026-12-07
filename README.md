@@ -39,9 +39,9 @@
 
 <br />
 
-<img src="docs/screenshots/overview-aurora.png" alt="Airglow 2.5.0 Overview in the Aurora design: frosted glass over a glow tinted by the rig lighting" width="100%" />
+<img src="docs/screenshots/overview-aurora.png" alt="Airglow 2.6.0 Overview in the Aurora design: frosted glass over a glow tinted by the rig lighting, with live rig stage, gauges, and telemetry sparklines" width="100%" />
 
-<em>Airglow 2.5.0 Overview in the new default <strong>Aurora</strong> design: frosted glass over a glow that takes the colour of your lights, Geist type, live rig stage, gauges and charts that animate in.</em>
+<em>Airglow 2.6.0 Overview in the default <strong>Aurora</strong> design: frosted glass over a glow that takes the colour of your lights, Geist type, glowing live rig stage, live telemetry sparklines, gauges and charts.</em>
 
 </div>
 
@@ -51,7 +51,7 @@
 
 | Cold Startup | Active Lighting | System Tray Idle | Portable Binary |
 | :---: | :---: | :---: | :---: |
-| **`~600–700 ms`** | **`~1% CPU`** *(236 LEDs @ 30 FPS)* | **`~0.23% CPU`** | **`~17 MB .exe`** *(zero WebView2)* |
+| **`~600–700 ms`** | **`~1% CPU`** *(236 LEDs @ 30 FPS)* | **`~0.23% CPU`** | **`~24 MB .exe`** *(zero WebView2)* |
 
 </div>
 
@@ -116,15 +116,29 @@
   <tr>
     <td width="50%" valign="top">
       <a href="docs/screenshots/lighting-aurora.png">
-        <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.5.0 Lighting page in Aurora" width="100%" />
+        <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.6.0 Lighting page in Aurora running the Celestial odyssey 5-act Lighting Journey timeline with glowing 12-zone rig, 20 effects, and speed and brightness controls" width="100%" />
       </a>
-      <p><strong>Lighting</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 20 live-animated effects (incl. 4 multi-minute Lighting Journeys), 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
+      <p><strong>Lighting &amp; 4 Multi-Minute Journeys</strong> — 5-act journey timeline with live act pills and scrubbing, 20 live-animated effects, 10 Colour Harmonies, clickable Zone Filter bar, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/fans-aurora.png">
-        <img src="docs/screenshots/fans-aurora.png" alt="Airglow 2.5.0 Fans page in Aurora with blue lighting" width="100%" />
+      <a href="docs/screenshots/studio-aurora.png">
+        <img src="docs/screenshots/studio-aurora.png" alt="Airglow 2.6.0 Studio Multi-Layer Composer in Aurora with stacked visual layers and live rig preview" width="100%" />
       </a>
-      <p><strong>Fans</strong> (with blue lights, so Aurora's glow and accent turn blue) — Draggable curve editor with thermal regime bands (<em>Cool / Nominal / Warm / Critical</em>), live crosshair pill, <code>0–8 °C</code> acoustic hysteresis, 7 illuminated LHM fan bars &amp; CSV thermal session recorder.</p>
+      <p><strong>Studio Multi-Layer Composer</strong> — Stack visual &amp; audio-reactive layers with <code>Normal</code>, <code>Add</code>, <code>Screen</code>, and <code>Multiply</code> blend modes, curated palettes, coalesced 30-step Undo/Redo &amp; live 30&nbsp;FPS real-rig preview.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/fans-aurora.png">
+        <img src="docs/screenshots/fans-aurora.png" alt="Airglow 2.6.0 Fans page in Aurora tinted blue with draggable curve editor and seven live fan channels" width="100%" />
+      </a>
+      <p><strong>Fans &amp; Thermal Curves</strong> (tinted blue by the rig lights) — Draggable curve editor with thermal regime bands, end-to-end 20% hardware anti-stall floor, <code>0–8 °C</code> acoustic hysteresis, 7 live LHM fan bars &amp; crash-safe CSV thermal session recorder.</p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/settings-ipc-aurora.png">
+        <img src="docs/screenshots/settings-ipc-aurora.png" alt="Airglow 2.6.0 Settings page in Aurora showing the authenticated localhost IPC toggle on 127.0.0.1:17421" width="100%" />
+      </a>
+      <p><strong>Authenticated Localhost IPC &amp; Settings</strong> — Loopback-only <code>127.0.0.1:17421</code> HTTP JSON API guarded by per-install <code>ipc.token</code> bearer auth and toggleable in Settings, alongside the <code>SHA256SUMS.txt</code>-verified updater.</p>
     </td>
   </tr>
 </table>
@@ -133,15 +147,15 @@
   <tr>
     <td width="36%" valign="top">
       <a href="docs/screenshots/compact-mini.png">
-        <img src="docs/screenshots/compact-mini.png" alt="Airglow Compact Companion Mini-Mode" width="100%" />
+        <img src="docs/screenshots/compact-mini.png" alt="Airglow 2.6.0 Compact Companion Mini-Mode widget in Aurora" width="100%" />
       </a>
       <p><strong>Compact Companion (<code>Ctrl+M</code>)</strong> — Sleek <code>430×404</code> widget with live rig preview, brightness slider, profile pills, fan presets, Sleep timer &amp; live wattage.</p>
     </td>
     <td width="64%" valign="top">
       <a href="docs/screenshots/paper-light.png">
-        <img src="docs/screenshots/paper-light.png" alt="Airglow Paper Light Design" width="100%" />
+        <img src="docs/screenshots/paper-light.png" alt="Airglow 2.6.0 Overview in the Daylight Paper light design" width="100%" />
       </a>
-      <p><strong>15 Designs incl. Daylight Paper</strong> — Seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
+      <p><strong>15 Designs incl. Daylight Paper</strong> — Crisp borderless Overview in light mode with seamless Windows 11 DWM native titlebar tinting across dark, light, retro CRT, and high-contrast themes.</p>
     </td>
   </tr>
 </table>
@@ -157,7 +171,7 @@
       <ul>
         <li><strong>20 Live-Animated Effects</strong> — <em>Solid</em>, <em>Breathing</em>, <em>Colour cycle</em>, <em>Rainbow wave</em>, <em>Gradient</em>, <em>Comet</em>, <em>Aurora</em>, <em>Firefly swarm</em>, 4 multi-minute <em>Lighting Journeys</em> (<em>Celestial odyssey</em>, <em>Abyssal reef</em>, <em>Tempest nocturne</em>, <em>Solar genesis</em>), <em>Meteor shower</em>, <em>Heat map</em>, <em>Temperature</em>, <em>Screen ambience</em> (native Win32 GDI), <em>Music spectrum</em> &amp; <em>Music pulse</em> (native WASAPI loopback FFT), <em>Studio layers</em>, and <em>Off</em>.</li>
         <li><strong>10 Colour Harmonies &amp; 350 ms Crossfade</strong> — Smooth hardware crossfading paired with a cached GPU jewel-halo HSV Color Wheel, Secondary colour &amp; Swap.</li>
-        <li><strong>Studio Multi-Layer Workbench</strong> — Stack visual &amp; audio-reactive layers with <code>Normal</code>, <code>Add</code>, <code>Screen</code>, and <code>Multiply</code> blend modes, 30-step Undo/Redo, live 24-band EQ, and <strong>34 FPS real-rig previewing</strong> on a dedicated non-blocking hardware thread.</li>
+        <li><strong>Studio Multi-Layer Workbench</strong> — Stack visual &amp; audio-reactive layers with <code>Normal</code>, <code>Add</code>, <code>Screen</code>, and <code>Multiply</code> blend modes, coalesced 30-step Undo/Redo, live 24-band EQ, and <strong>30 FPS real-rig previewing</strong> on a dedicated non-blocking hardware thread.</li>
       </ul>
     </td>
     <td width="50%" valign="top">
@@ -283,7 +297,7 @@ crates/
         ├── bento_grid.rs       # Custom 60 FPS 2D Bento widget with drag-and-drop & corner resize
         ├── canvas_stage.rs     # Living PC rig stage, spinning fans, airflow ribbons & X-Ray tooltips
         ├── canvas_curves.rs    # Interactive draggable fan curves & cooling graphs
-        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 16 effect artworks & 15 design previews
+        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 20 effect artworks & 15 design previews
         ├── canvas_colorwheel.rs# Cached GPU HSV Color Wheel with ambient jewel halo
         ├── canvas_ambient.rs   # Firefly bokeh particles, WindowBackdropCanvas & 24-band EQ visualizer
         ├── views.rs            # Overview Bento dashboard, Tile Catalog & Workspace switcher
