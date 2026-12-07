@@ -4,6 +4,7 @@
 //! via LHM's local web server (`POST /Sensor?action=Set&id=...&value=...`), and cleanly
 //! hands channels back to BIOS/hardware control (`value=null`) when deselected or on exit.
 
+use crate::config::MIN_FAN_DUTY;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +18,7 @@ pub const RESEND_INTERVAL: Duration = Duration::from_secs(30);
 pub const RETRY_BACKOFF: Duration = Duration::from_secs(15);
 pub const SENDS_PER_TICK: usize = 6;
 pub const HTTP_TIMEOUT: Duration = Duration::from_millis(600);
+pub const DEFAULT_DROP_FAILSAFE_DUTY: u8 = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -196,7 +198,7 @@ pub fn parse_lhm_fan_channels(
     channels
 }
 
-/// Sends a duty percentage (`0..=100`) to a single LibreHardwareMonitor control sensor.
+/// Sends a duty percentage (`20..=100`) to a single LibreHardwareMonitor control sensor.
 pub fn set_channel_duty(
     lhm_url: &str,
     auth_header: Option<&str>,
@@ -204,7 +206,7 @@ pub fn set_channel_duty(
     duty: u8,
 ) -> Result<()> {
     validate_sensor_id(sensor_id)?;
-    let clamped = duty.min(100);
+    let clamped = duty.clamp(MIN_FAN_DUTY, 100);
     post_lhm_sensor_set(lhm_url, auth_header, sensor_id, &clamped.to_string())
 }
 
@@ -348,17 +350,18 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
             break;
         }
         let start = pos + 2;
-        if start + size > data.len() {
+        let Some(end) = start.checked_add(size) else {
+            out.extend_from_slice(&data[start..]);
+            break;
+        };
+        if end > data.len() {
             out.extend_from_slice(&data[start..]);
             break;
         }
-        out.extend_from_slice(&data[start..start + size]);
-        let next = start + size;
-        data = if data.get(next..next + 2) == Some(b"\r\n") {
-            &data[next + 2..]
-        } else {
-            &data[next..]
-        };
+        out.extend_from_slice(&data[start..end]);
+        data = data[end..]
+            .strip_prefix(b"\r\n")
+            .unwrap_or(&data[end..]);
     }
     out
 }
@@ -370,11 +373,29 @@ pub struct LhmFanController {
     errors: HashMap<String, String>,
     retry_at: HashMap<String, Instant>,
     release_retry_at: HashMap<String, Instant>,
+    last_lhm_url: Option<String>,
+    last_auth_header: Option<String>,
+    failsafe_duty: u8,
 }
 
 impl Default for LhmFanController {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for LhmFanController {
+    fn drop(&mut self) {
+        if self.sent.is_empty() {
+            return;
+        }
+        if let Some(url) = self.last_lhm_url.clone()
+            && !url.trim().is_empty()
+        {
+            let auth = self.last_auth_header.clone();
+            let duty = self.failsafe_duty.clamp(MIN_FAN_DUTY, 100);
+            let _ = self.failsafe(&url, auth.as_deref(), duty);
+        }
     }
 }
 
@@ -385,7 +406,15 @@ impl LhmFanController {
             errors: HashMap::new(),
             retry_at: HashMap::new(),
             release_retry_at: HashMap::new(),
+            last_lhm_url: None,
+            last_auth_header: None,
+            failsafe_duty: DEFAULT_DROP_FAILSAFE_DUTY,
         }
+    }
+
+    /// Configures the minimum emergency duty pushed on abnormal drop if driven channels remain unreleased.
+    pub fn set_failsafe_duty(&mut self, duty: u8) {
+        self.failsafe_duty = duty.clamp(MIN_FAN_DUTY, 100);
     }
 
     pub fn errors(&self) -> &HashMap<String, String> {
@@ -413,6 +442,10 @@ impl LhmFanController {
         auth_header: Option<&str>,
         targets: &BTreeMap<String, u8>,
     ) {
+        if !lhm_url.trim().is_empty() {
+            self.last_lhm_url = Some(lhm_url.to_string());
+            self.last_auth_header = auth_header.map(str::to_string);
+        }
         self.apply_with(targets, false, |sid, val| match val {
             Some(duty) => set_channel_duty(lhm_url, auth_header, sid, duty),
             None => restore_auto(lhm_url, auth_header, sid),
@@ -441,13 +474,14 @@ impl LhmFanController {
     where
         F: FnMut(&str, Option<u8>) -> Result<()>,
     {
+        let safe_duty = duty.clamp(MIN_FAN_DUTY, 100);
         let targets: BTreeMap<String, u8> = self
             .sent
             .iter()
             .map(|(sid, (last_duty, _))| {
                 let target = match last_duty {
-                    Some(d) => (*d).max(duty),
-                    None => duty,
+                    Some(d) => (*d).max(safe_duty),
+                    None => safe_duty,
                 };
                 (sid.clone(), target)
             })
@@ -484,7 +518,7 @@ impl LhmFanController {
             .map(|sid| (sid.clone(), None))
             .collect();
         for (sid, &duty) in targets {
-            pending.push((sid.clone(), Some(duty)));
+            pending.push((sid.clone(), Some(duty.clamp(MIN_FAN_DUTY, 100))));
         }
 
         // Urgent (100% thermal safety or forced failsafe) first, then oldest-sent first.
@@ -712,5 +746,84 @@ mod tests {
             vec!["/lpc/nct6701d/0/control/0", "/lpc/nct6701d/0/control/1"]
         );
         assert!(ctrl.driven_ids().is_empty());
+    }
+
+    #[test]
+    fn decode_chunked_handles_huge_chunk_size_without_overflow_or_panic() {
+        let huge = format!("{:x}\r\nhello", usize::MAX);
+        assert_eq!(decode_chunked(huge.as_bytes()), b"hello");
+
+        let huge_hex = b"ffffffffffffffff\r\npayload";
+        assert_eq!(decode_chunked(huge_hex), b"payload");
+    }
+
+    #[test]
+    fn controller_enforces_min_fan_duty_floor() {
+        let mut ctrl = LhmFanController::new();
+        let mut sent = Vec::new();
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 0);
+        ctrl.apply_with(&targets, false, |sid, val| {
+            sent.push((sid.to_string(), val));
+            Ok(())
+        });
+        assert_eq!(sent, vec![("/lpc/nct6701d/0/control/0".to_string(), Some(MIN_FAN_DUTY))]);
+
+        sent.clear();
+        ctrl.failsafe_with(0, |sid, val| {
+            sent.push((sid.to_string(), val));
+            Ok(())
+        });
+        assert_eq!(sent, vec![("/lpc/nct6701d/0/control/0".to_string(), Some(MIN_FAN_DUTY))]);
+    }
+
+    #[test]
+    fn drop_invokes_failsafe_when_channels_remain_unreleased() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = Arc::clone(&requests);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    req_log.lock().unwrap().push(line);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 35);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut ctrl = LhmFanController::new();
+            ctrl.set_failsafe_duty(65);
+            ctrl.apply(&url, None, &targets);
+            panic!("simulated fan thread panic without release_all");
+        }));
+
+        server.join().expect("mock LHM server finished");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        assert!(captured[0].contains("value=35"), "first req: {}", captured[0]);
+        assert!(captured[1].contains("value=65"), "drop failsafe req: {}", captured[1]);
     }
 }

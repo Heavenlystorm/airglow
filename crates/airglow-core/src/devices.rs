@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::config::{ColorOrder, ZoneConfig};
+use crate::config::{ColorOrder, MIN_FAN_DUTY, ZoneConfig};
 use crate::engine::ZoneFrame;
 
 pub const NZXT_VID: u16 = 0x1E71;
@@ -13,21 +13,35 @@ pub const ASUS_AURA_19AF_PID: u16 = 0x19AF;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Build 64-byte HID packets for NZXT HUE 2 direct streaming (20 LEDs/packet, commit packet).
-pub fn nzxt_stream_packets(colors: &[[u8; 3]], channel: u8, order: ColorOrder) -> Vec<[u8; 64]> {
-    let mut data = Vec::with_capacity(colors.len().min(40) * 3);
-    for &rgb in colors.iter().take(40) {
-        data.extend_from_slice(&order.reorder(rgb));
-    }
-    let mut packets = Vec::new();
-    for (n, chunk) in data.chunks(60).enumerate() {
+/// Streams 64-byte HID packets for NZXT HUE 2 direct mode via stack arrays (zero heap allocs).
+fn for_each_nzxt_stream_packet(
+    colors: &[[u8; 3]],
+    channel: u8,
+    order: ColorOrder,
+    mut emit: impl FnMut(&[u8; 64]) -> bool,
+) {
+    let total = colors.len().min(40);
+    let mut n = 0u8;
+    let mut idx = 0usize;
+    while idx < total {
+        let count = (total - idx).min(20);
         let mut pkt = [0u8; 64];
         pkt[0] = 0x22;
-        pkt[1] = 0x10 | (n as u8);
+        pkt[1] = 0x10 | n;
         pkt[2] = 1 << channel;
         pkt[3] = 0x00;
-        pkt[4..4 + chunk.len()].copy_from_slice(chunk);
-        packets.push(pkt);
+        for (i, &rgb) in colors[idx..idx + count].iter().enumerate() {
+            let reordered = order.reorder(rgb);
+            let off = 4 + i * 3;
+            pkt[off] = reordered[0];
+            pkt[off + 1] = reordered[1];
+            pkt[off + 2] = reordered[2];
+        }
+        if !emit(&pkt) {
+            return;
+        }
+        idx += count;
+        n += 1;
     }
     let mut commit = [0u8; 64];
     commit[..16].copy_from_slice(&[
@@ -48,7 +62,16 @@ pub fn nzxt_stream_packets(colors: &[[u8; 3]], channel: u8, order: ColorOrder) -
         0x00,
         0x01,
     ]);
-    packets.push(commit);
+    let _ = emit(&commit);
+}
+
+/// Build 64-byte HID packets for NZXT HUE 2 direct streaming (20 LEDs/packet, commit packet).
+pub fn nzxt_stream_packets(colors: &[[u8; 3]], channel: u8, order: ColorOrder) -> Vec<[u8; 64]> {
+    let mut packets = Vec::with_capacity(3);
+    for_each_nzxt_stream_packet(colors, channel, order, |pkt| {
+        packets.push(*pkt);
+        true
+    });
     packets
 }
 
@@ -59,7 +82,7 @@ pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
     for &(port, duty) in duties {
         if port < ports {
             pkt[2] |= 1 << port;
-            pkt[3 + port as usize] = duty.min(100);
+            pkt[3 + port as usize] = duty.clamp(MIN_FAN_DUTY, 100);
         }
     }
     pkt
@@ -80,12 +103,13 @@ pub fn nzxt_parse_fans(report: &[u8], ports: usize) -> Vec<(u16, u8)> {
         .collect()
 }
 
-pub fn aura_direct_packets(channel: u8, colors: &[[u8; 3]], order: ColorOrder) -> Vec<[u8; 65]> {
-    let mut flat = Vec::with_capacity(colors.len() * 3);
-    for &c in colors {
-        flat.extend_from_slice(&order.reorder(c));
-    }
-    let mut packets = Vec::new();
+/// Streams 65-byte HID packets for ASUS Aura USB direct mode via stack arrays (zero heap allocs).
+fn for_each_aura_direct_packet(
+    channel: u8,
+    colors: &[[u8; 3]],
+    order: ColorOrder,
+    mut emit: impl FnMut(&[u8; 65]) -> bool,
+) {
     let total = colors.len();
     let mut sent = 0usize;
     while sent < total {
@@ -97,11 +121,26 @@ pub fn aura_direct_packets(channel: u8, colors: &[[u8; 3]], order: ColorOrder) -
         pkt[2] = apply_flag | channel;
         pkt[3] = sent as u8;
         pkt[4] = count as u8;
-        let slice = &flat[sent * 3..(sent + count) * 3];
-        pkt[5..5 + slice.len()].copy_from_slice(slice);
-        packets.push(pkt);
+        for (i, &c) in colors[sent..sent + count].iter().enumerate() {
+            let reordered = order.reorder(c);
+            let off = 5 + i * 3;
+            pkt[off] = reordered[0];
+            pkt[off + 1] = reordered[1];
+            pkt[off + 2] = reordered[2];
+        }
+        if !emit(&pkt) {
+            return;
+        }
         sent += count;
     }
+}
+
+pub fn aura_direct_packets(channel: u8, colors: &[[u8; 3]], order: ColorOrder) -> Vec<[u8; 65]> {
+    let mut packets = Vec::with_capacity(colors.len().div_ceil(20));
+    for_each_aura_direct_packet(channel, colors, order, |pkt| {
+        packets.push(*pkt);
+        true
+    });
     packets
 }
 
@@ -125,27 +164,80 @@ struct OpenHidController {
     name: String,
     family: Family,
     dev: hidapi::HidDevice,
+    last_sent: Vec<(Vec<[u8; 3]>, Option<Instant>)>,
     last_fan_rpms: Vec<(u16, u8)>,
+    consecutive_write_failures: u8,
     last_error: Option<String>,
+}
+
+/// Evaluates one frame's per-channel HID write outcome for a controller.
+/// Partial channel failures keep the controller active so healthy channels are never left stale;
+/// a controller is only marked errored (for rescan recovery) when every attempted channel fails
+/// across multiple channels in one frame (disconnect) or on 2 consecutive frames (single-channel).
+fn record_controller_write_outcome(
+    attempted: usize,
+    failed: usize,
+    last_err: Option<String>,
+    consecutive_failures: &mut u8,
+    ctrl_error: &mut Option<String>,
+) {
+    if attempted == 0 {
+        return;
+    }
+    if failed < attempted {
+        *consecutive_failures = 0;
+        return;
+    }
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    if failed >= 2 || *consecutive_failures >= 2 {
+        *ctrl_error = last_err.or_else(|| Some("HID write failed".to_string()));
+    }
 }
 
 pub struct HidOutputManager {
     controllers: Vec<OpenHidController>,
-    last_sent: HashMap<(String, u8), (Vec<[u8; 3]>, Instant)>,
     last_duty: Option<u8>,
+    last_scan_had_offline: bool,
+    ever_found_controller: bool,
 }
 
 impl HidOutputManager {
     pub fn new() -> Self {
         Self {
             controllers: Vec::new(),
-            last_sent: HashMap::new(),
             last_duty: None,
+            last_scan_had_offline: false,
+            ever_found_controller: false,
         }
+    }
+
+    /// True when at least one HID controller is active and every discovered controller is
+    /// online with no write errors.
+    pub fn is_healthy(&self) -> bool {
+        !self.controllers.is_empty()
+            && !self.last_scan_had_offline
+            && self.controllers.iter().all(|c| c.last_error.is_none())
+    }
+
+    /// True when periodic rescans should run at the fast retry cadence (10s) rather than
+    /// the steady cadence (60s): a discovered device was busy/inaccessible, an open controller
+    /// hit a persistent I/O error, or previously detected controllers dropped to 0.
+    /// Returns `false` on rigs that have never had supported USB HID controllers so
+    /// OpenRGB-only or telemetry-only setups do not re-enumerate USB HID every 10s forever.
+    pub fn needs_fast_rescan(&self) -> bool {
+        self.last_scan_had_offline
+            || self.controllers.iter().any(|c| c.last_error.is_some())
+            || (self.ever_found_controller && self.controllers.is_empty())
+    }
+
+    /// True when any currently open HID controller encountered an I/O write error.
+    pub fn has_error(&self) -> bool {
+        self.controllers.iter().any(|c| c.last_error.is_some())
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
         let Ok(api) = hidapi::HidApi::new() else {
+            self.last_scan_had_offline = true;
             return Vec::new();
         };
 
@@ -157,6 +249,7 @@ impl HidOutputManager {
             .collect();
 
         let mut discovered = Vec::new();
+        let mut any_offline = false;
 
         for info in api.device_list() {
             let vid = info.vendor_id();
@@ -200,6 +293,11 @@ impl HidOutputManager {
                 continue;
             }
 
+            let channel_slots = match family {
+                Family::Nzxt { channels, .. } => channels as usize,
+                Family::AsusAura => 3,
+            };
+
             match info.open_device(&api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
@@ -216,11 +314,14 @@ impl HidOutputManager {
                         name: label,
                         family,
                         dev,
+                        last_sent: vec![(Vec::new(), None); channel_slots],
                         last_fan_rpms: Vec::new(),
+                        consecutive_write_failures: 0,
                         last_error: None,
                     });
                 }
                 Err(e) => {
+                    any_offline = true;
                     discovered.push(DiscoveredDevice {
                         id,
                         name: label,
@@ -232,10 +333,16 @@ impl HidOutputManager {
             }
         }
 
+        if !self.controllers.is_empty() || any_offline {
+            self.ever_found_controller = true;
+        }
+        self.last_scan_had_offline = any_offline;
         discovered
     }
 
-    pub fn write_zone_frames(&mut self, frames: &[ZoneFrame], zones: &[ZoneConfig]) {
+    /// Zero-allocation 30 FPS direct HID color writer using per-controller channel slots
+    /// and stack-allocated HID packets.
+    pub fn write_zone_colors(&mut self, zone_colors: &[Vec<[u8; 3]>], zone_orders: &[ColorOrder]) {
         if self.controllers.is_empty() {
             return;
         }
@@ -245,63 +352,103 @@ impl HidOutputManager {
             if ctrl.last_error.is_some() {
                 continue;
             }
+            let mut attempted = 0usize;
+            let mut failed = 0usize;
+            let mut last_err: Option<String> = None;
+
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
                     for ch in 0..channels {
-                        let Some(frame) = frames.get(ch as usize) else {
+                        let ch_idx = ch as usize;
+                        let Some(colors) = zone_colors.get(ch_idx) else {
                             break;
                         };
-                        let order = zones
-                            .get(ch as usize)
-                            .map(|z| z.color_order)
+                        let order = zone_orders
+                            .get(ch_idx)
+                            .copied()
                             .unwrap_or(ColorOrder::Grb);
-                        let key = (ctrl.id.clone(), ch);
-                        let unchanged = self.last_sent.get(&key).is_some_and(|(prev, ts)| {
-                            prev == &frame.colors && now.duration_since(*ts) < KEEPALIVE_INTERVAL
-                        });
-                        if unchanged {
+                        if let Some((prev, Some(ts))) = ctrl.last_sent.get(ch_idx)
+                            && prev.as_slice() == colors.as_slice()
+                            && now.duration_since(*ts) < KEEPALIVE_INTERVAL
+                        {
                             continue;
                         }
-                        for pkt in nzxt_stream_packets(&frame.colors, ch, order) {
-                            if let Err(e) = ctrl.dev.write(&pkt) {
-                                ctrl.last_error = Some(e.to_string());
-                                break;
+                        attempted += 1;
+                        let mut write_err: Option<String> = None;
+                        for_each_nzxt_stream_packet(colors, ch, order, |pkt| {
+                            if let Err(e) = ctrl.dev.write(pkt) {
+                                write_err = Some(e.to_string());
+                                false
+                            } else {
+                                true
                             }
+                        });
+                        if let Some(err) = write_err {
+                            failed += 1;
+                            last_err = Some(err);
+                            continue;
                         }
-                        if ctrl.last_error.is_none() {
-                            self.last_sent.insert(key, (frame.colors.clone(), now));
+                        if let Some((prev, ts)) = ctrl.last_sent.get_mut(ch_idx) {
+                            prev.clear();
+                            prev.extend_from_slice(colors);
+                            *ts = Some(now);
                         }
                     }
                 }
                 Family::AsusAura => {
-                    for (idx, frame) in frames.iter().take(3).enumerate() {
-                        let order = zones
-                            .get(idx)
-                            .map(|z| z.color_order)
-                            .unwrap_or(ColorOrder::Rgb);
-                        let key = (ctrl.id.clone(), idx as u8);
-                        let unchanged = self.last_sent.get(&key).is_some_and(|(prev, ts)| {
-                            prev == &frame.colors && now.duration_since(*ts) < KEEPALIVE_INTERVAL
-                        });
-                        if unchanged {
+                    for (idx, colors) in zone_colors.iter().take(3).enumerate() {
+                        let order = zone_orders.get(idx).copied().unwrap_or(ColorOrder::Rgb);
+                        if let Some((prev, Some(ts))) = ctrl.last_sent.get(idx)
+                            && prev.as_slice() == colors.as_slice()
+                            && now.duration_since(*ts) < KEEPALIVE_INTERVAL
+                        {
                             continue;
                         }
-                        for pkt in aura_direct_packets(idx as u8, &frame.colors, order) {
-                            if let Err(e) = ctrl.dev.write(&pkt) {
-                                ctrl.last_error = Some(e.to_string());
-                                break;
+                        attempted += 1;
+                        let mut write_err: Option<String> = None;
+                        for_each_aura_direct_packet(idx as u8, colors, order, |pkt| {
+                            if let Err(e) = ctrl.dev.write(pkt) {
+                                write_err = Some(e.to_string());
+                                false
+                            } else {
+                                true
                             }
+                        });
+                        if let Some(err) = write_err {
+                            failed += 1;
+                            last_err = Some(err);
+                            continue;
                         }
-                        if ctrl.last_error.is_none() {
-                            self.last_sent.insert(key, (frame.colors.clone(), now));
+                        if let Some((prev, ts)) = ctrl.last_sent.get_mut(idx) {
+                            prev.clear();
+                            prev.extend_from_slice(colors);
+                            *ts = Some(now);
                         }
                     }
                 }
             }
+
+            record_controller_write_outcome(
+                attempted,
+                failed,
+                last_err,
+                &mut ctrl.consecutive_write_failures,
+                &mut ctrl.last_error,
+            );
         }
     }
 
+    pub fn write_zone_frames(&mut self, frames: &[ZoneFrame], zones: &[ZoneConfig]) {
+        if self.controllers.is_empty() {
+            return;
+        }
+        let zone_colors: Vec<Vec<[u8; 3]>> = frames.iter().map(|f| f.colors.clone()).collect();
+        let zone_orders: Vec<ColorOrder> = zones.iter().map(|z| z.color_order).collect();
+        self.write_zone_colors(&zone_colors, &zone_orders);
+    }
+
     pub fn write_fan_duty(&mut self, duty: u8) {
+        let duty = duty.clamp(MIN_FAN_DUTY, 100);
         if self.last_duty == Some(duty) {
             return;
         }
@@ -327,8 +474,10 @@ impl HidOutputManager {
         }
     }
 
-    pub fn poll_fan_rpms(&mut self) -> Vec<(String, u16)> {
-        let mut out = Vec::new();
+    /// Reads pending NZXT fan RPM HID reports into `out` and returns `true` only if `out`
+    /// changed relative to its previous contents.
+    pub fn poll_fan_rpms_into(&mut self, out: &mut Vec<(String, u16)>) -> bool {
+        let mut next = Vec::with_capacity(out.len().max(5));
         let mut buf = [0u8; 64];
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
@@ -346,11 +495,22 @@ impl HidOutputManager {
                 }
                 for (i, &(rpm, _)) in ctrl.last_fan_rpms.iter().enumerate() {
                     if rpm > 0 {
-                        out.push((format!("Fan {}", i + 1), rpm));
+                        next.push((format!("Fan {}", i + 1), rpm));
                     }
                 }
             }
         }
+        if *out != next {
+            *out = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn poll_fan_rpms(&mut self) -> Vec<(String, u16)> {
+        let mut out = Vec::new();
+        let _ = self.poll_fan_rpms_into(&mut out);
         out
     }
 
@@ -460,5 +620,78 @@ mod tests {
         assert_eq!(pkts.len(), 2);
         assert_eq!(pkts[0][0..5], [0xEC, 0x40, 0x01, 0, 20]);
         assert_eq!(pkts[1][0..5], [0xEC, 0x40, 0x81, 20, 5]);
+    }
+
+    #[test]
+    fn hid_manager_starts_unhealthy_until_devices_discovered_and_handles_empty_writes() {
+        let mut mgr = HidOutputManager::new();
+        assert!(!mgr.is_healthy());
+        assert!(!mgr.has_error());
+        assert!(!mgr.needs_fast_rescan());
+        // Writing zone colors with no controllers is a zero-cost no-op
+        mgr.write_zone_colors(&[vec![[224, 122, 71]; 8]], &[ColorOrder::Rgb]);
+        let mut rpms = Vec::new();
+        assert!(!mgr.poll_fan_rpms_into(&mut rpms));
+        assert!(rpms.is_empty());
+    }
+
+    #[test]
+    fn nzxt_fan_packet_enforces_min_fan_duty_floor_and_upper_bound() {
+        let pkt = nzxt_fan_packet(&[(0, 0), (1, 10), (2, 19), (3, 55), (4, 150)], 5);
+        assert_eq!(pkt[2], 0b11111);
+        assert_eq!(pkt[3], MIN_FAN_DUTY);
+        assert_eq!(pkt[4], MIN_FAN_DUTY);
+        assert_eq!(pkt[5], MIN_FAN_DUTY);
+        assert_eq!(pkt[6], 55);
+        assert_eq!(pkt[7], 100);
+    }
+
+    #[test]
+    fn controller_write_outcome_tolerates_partial_and_transient_errors_before_marking_error() {
+        let mut consecutive = 0u8;
+        let mut err: Option<String> = None;
+
+        // Partial channel error (1 of 4 failed): controller stays active and consecutive resets
+        record_controller_write_outcome(4, 1, Some("ch0 glitch".into()), &mut consecutive, &mut err);
+        assert!(err.is_none());
+        assert_eq!(consecutive, 0);
+
+        // Single-channel transient error: 1st failure retries on next frame instead of wedging
+        record_controller_write_outcome(1, 1, Some("transient".into()), &mut consecutive, &mut err);
+        assert!(err.is_none());
+        assert_eq!(consecutive, 1);
+
+        // Next frame succeeds: clears streak
+        record_controller_write_outcome(1, 0, None, &mut consecutive, &mut err);
+        assert!(err.is_none());
+        assert_eq!(consecutive, 0);
+
+        // Two consecutive single-channel failures mark controller for rescan
+        record_controller_write_outcome(1, 1, Some("err 1".into()), &mut consecutive, &mut err);
+        assert!(err.is_none());
+        record_controller_write_outcome(1, 1, Some("err 2".into()), &mut consecutive, &mut err);
+        assert_eq!(err.as_deref(), Some("err 2"));
+
+        // Multi-channel total disconnect (all 3 channels fail in one frame) marks error immediately
+        let mut c2 = 0u8;
+        let mut e2: Option<String> = None;
+        record_controller_write_outcome(3, 3, Some("unplugged".into()), &mut c2, &mut e2);
+        assert_eq!(e2.as_deref(), Some("unplugged"));
+    }
+
+    #[test]
+    fn needs_fast_rescan_only_triggers_on_offline_error_or_dropped_controllers() {
+        let mut mgr = HidOutputManager::new();
+        // Rig with no HID controllers ever detected should NOT pin rescans to 10s forever
+        assert!(!mgr.needs_fast_rescan());
+
+        // Offline/inaccessible HID device on scan -> fast retry
+        mgr.last_scan_had_offline = true;
+        assert!(mgr.needs_fast_rescan());
+
+        // Previously detected controller later disappeared -> fast retry
+        mgr.last_scan_had_offline = false;
+        mgr.ever_found_controller = true;
+        assert!(mgr.needs_fast_rescan());
     }
 }

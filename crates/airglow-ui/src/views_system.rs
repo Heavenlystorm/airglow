@@ -29,6 +29,7 @@ use crate::views::{
     cap_first, color_dot, labeled_slider, pill_toggle, short_hw_name, status_dot,
     thermal_temp_color, truncate_str, view_conflict_banner,
 };
+use crate::views_palette::watch_text_input;
 use crate::{
     AirglowApp, AutoActionDraft, AutoTriggerDraft, Message, PulseSpan, SettingsSection, StarterIdea,
 };
@@ -1670,8 +1671,6 @@ pub fn view_automations<'a>(
                 ("Paused", p.warm)
             } else if !rule.enabled {
                 ("Off", p.ink_3)
-            } else if is_light_win && is_fan_win {
-                ("Running", p.brass_hi)
             } else if is_light_win {
                 ("Running", p.brass_hi)
             } else if is_fan_win {
@@ -2133,19 +2132,23 @@ pub fn view_automations<'a>(
             column![
                 row![
                     text("Start:").size(12).font(font),
-                    text_input("23:00", &app.auto_start_draft)
-                        .font(mono)
-                        .size(input_px(t))
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::SetAutoStartDraft)
-                        .width(Length::Fixed(80.0)),
+                    watch_text_input(
+                        text_input("23:00", &app.auto_start_draft)
+                            .font(mono)
+                            .size(input_px(t))
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::SetAutoStartDraft)
+                            .width(Length::Fixed(80.0)),
+                    ),
                     text("End:").size(12).font(font),
-                    text_input("07:00", &app.auto_end_draft)
-                        .font(mono)
-                        .size(input_px(t))
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::SetAutoEndDraft)
-                        .width(Length::Fixed(80.0)),
+                    watch_text_input(
+                        text_input("07:00", &app.auto_end_draft)
+                            .font(mono)
+                            .size(input_px(t))
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::SetAutoEndDraft)
+                            .width(Length::Fixed(80.0)),
+                    ),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -2159,23 +2162,27 @@ pub fn view_automations<'a>(
                 .size(11.5)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
-            text_input("Cyberpunk2077.exe", &app.auto_exe_draft)
-                .font(mono)
-                .size(input_px(t))
-                .style(theme::text_input_style(t))
-                .on_input(Message::SetAutoExeDraft)
-                .width(Length::Fill),
+            watch_text_input(
+                text_input("Cyberpunk2077.exe", &app.auto_exe_draft)
+                    .font(mono)
+                    .size(input_px(t))
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SetAutoExeDraft)
+                    .width(Length::Fill),
+            ),
         ]
         .spacing(6)
         .into(),
         AutoTriggerDraft::Idle => row![
             text("Trigger after").size(12).font(font),
-            text_input("10", &app.auto_idle_draft)
-                .font(mono)
-                .size(input_px(t))
-                .style(theme::text_input_style(t))
-                .on_input(Message::SetAutoIdleDraft)
-                .width(Length::Fixed(70.0)),
+            watch_text_input(
+                text_input("10", &app.auto_idle_draft)
+                    .font(mono)
+                    .size(input_px(t))
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SetAutoIdleDraft)
+                    .width(Length::Fixed(70.0)),
+            ),
             text(format!("minutes idle (now {}s)", app.snapshot.idle_secs))
                 .size(12)
                 .font(font)
@@ -2219,12 +2226,14 @@ pub fn view_automations<'a>(
                     .style(theme::segmented_track_style(t)),
                 row![
                     text("Exceeds").size(12).font(font),
-                    text_input("80", &app.auto_temp_draft)
-                        .font(mono)
-                        .size(input_px(t))
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::SetAutoTempDraft)
-                        .width(Length::Fixed(70.0)),
+                    watch_text_input(
+                        text_input("80", &app.auto_temp_draft)
+                            .font(mono)
+                            .size(input_px(t))
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::SetAutoTempDraft)
+                            .width(Length::Fixed(70.0)),
+                    ),
                     text(equiv).size(11.5).font(font).color(theme::rgb(p.ink_3)),
                 ]
                 .spacing(8)
@@ -3217,15 +3226,17 @@ pub fn view_devices<'a>(
                 .spacing(if t.glass { 8 } else { 7 })
                 .align_y(Alignment::Center),
                 row![
-                    text_input(
-                        "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
-                        &app.sensor_search_query
-                    )
-                    .size(if t.glass { 13.0 } else { 12.5 })
-                    .padding(if t.glass { [8, 12] } else { [5, 5] })
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::SensorSearchChanged)
-                    .width(Length::Fill),
+                    watch_text_input(
+                        text_input(
+                            "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
+                            &app.sensor_search_query
+                        )
+                        .size(if t.glass { 13.0 } else { 12.5 })
+                        .padding(if t.glass { [8, 12] } else { [5, 5] })
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::SensorSearchChanged)
+                        .width(Length::Fill),
+                    ),
                 ]
                 .align_y(Alignment::Center),
                 theme::styled_scrollable(
@@ -4023,13 +4034,15 @@ fn view_settings_appearance<'a>(
                     .font(font)
                     .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
                 color_dot(custom_hex_preview, 12.0),
-                text_input("#F48FB1", &app.accent_hex_draft)
-                    .font(mono)
-                    .size(input_px(t))
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::AccentHexDraftChanged)
-                    .on_submit(Message::ApplyAccentHex)
-                    .width(Length::Fill),
+                watch_text_input(
+                    text_input("#F48FB1", &app.accent_hex_draft)
+                        .font(mono)
+                        .size(input_px(t))
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::AccentHexDraftChanged)
+                        .on_submit(Message::ApplyAccentHex)
+                        .width(Length::Fill),
+                ),
                 button(
                     text("Apply")
                         .size(11.5)
@@ -4127,13 +4140,15 @@ fn view_settings_appearance<'a>(
                     .font(theme::ui_semibold(t.design))
                     .color(theme::rgb(t.p.ink)),
                 Space::new().width(Length::Fill),
-                text_input("Name this look…", &app.look_name_draft)
-                    .size(if t.glass { 12.5 } else { 12.0 })
-                    .padding(if t.glass { [6, 10] } else { [5, 5] })
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::LookNameDraftChanged)
-                    .on_submit(Message::SaveLook)
-                    .width(Length::Fixed(156.0)),
+                watch_text_input(
+                    text_input("Name this look…", &app.look_name_draft)
+                        .size(if t.glass { 12.5 } else { 12.0 })
+                        .padding(if t.glass { [6, 10] } else { [5, 5] })
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::LookNameDraftChanged)
+                        .on_submit(Message::SaveLook)
+                        .width(Length::Fixed(156.0)),
+                ),
                 button(
                     text(if t.glass { "Save" } else { "+ Save" })
                         .size(11.5)
@@ -5376,13 +5391,15 @@ fn view_settings_general<'a>(
                     )),
                     row![
                         text("€").size(13).font(font).color(theme::rgb(p.ink_3)),
-                        text_input("0.3797", &app.tariff_draft)
-                            .font(mono)
-                            .size(input_px(t))
-                            .padding([6, 10])
-                            .style(theme::text_input_style(t))
-                            .on_input(Message::SetTariffDraft)
-                            .width(Length::Fixed(96.0)),
+                        watch_text_input(
+                            text_input("0.3797", &app.tariff_draft)
+                                .font(mono)
+                                .size(input_px(t))
+                                .padding([6, 10])
+                                .style(theme::text_input_style(t))
+                                .on_input(Message::SetTariffDraft)
+                                .width(Length::Fixed(96.0)),
+                        ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -5435,12 +5452,14 @@ fn view_settings_general<'a>(
                         .spacing(2)
                         .width(Length::Fill),
                         text("€").size(13).font(mono).color(theme::rgb(p.ink_2)),
-                        text_input("0.3797", &app.tariff_draft)
-                            .font(mono)
-                            .size(input_px(t))
-                            .style(theme::text_input_style(t))
-                            .on_input(Message::SetTariffDraft)
-                            .width(Length::Fixed(96.0)),
+                        watch_text_input(
+                            text_input("0.3797", &app.tariff_draft)
+                                .font(mono)
+                                .size(input_px(t))
+                                .style(theme::text_input_style(t))
+                                .on_input(Message::SetTariffDraft)
+                                .width(Length::Fixed(96.0)),
+                        ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -5880,13 +5899,15 @@ fn view_settings_sensors_devices<'a>(
                     .size(12.5)
                     .font(font)
                     .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink })),
-                text_input("http://127.0.0.1:8085", &app.lhm_url_draft)
-                    .font(mono)
-                    .size(input_px(t))
-                    .padding(input_pad)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::SetLhmUrl)
-                    .width(Length::Fill),
+                watch_text_input(
+                    text_input("http://127.0.0.1:8085", &app.lhm_url_draft)
+                        .font(mono)
+                        .size(input_px(t))
+                        .padding(input_pad)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::SetLhmUrl)
+                        .width(Length::Fill),
+                ),
                 button(
                     row![
                         icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 12.5),
@@ -5986,21 +6007,25 @@ fn view_settings_sensors_devices<'a>(
             .align_y(Alignment::Center),
             row![
                 field_label("Host:"),
-                text_input("127.0.0.1", &app.openrgb_host_draft)
-                    .font(mono)
-                    .size(input_px(t))
-                    .padding(input_pad)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::SetOpenRgbHost)
-                    .width(Length::Fill),
+                watch_text_input(
+                    text_input("127.0.0.1", &app.openrgb_host_draft)
+                        .font(mono)
+                        .size(input_px(t))
+                        .padding(input_pad)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::SetOpenRgbHost)
+                        .width(Length::Fill),
+                ),
                 field_label("Port:"),
-                text_input("6742", &app.openrgb_port_draft)
-                    .font(mono)
-                    .size(input_px(t))
-                    .padding(input_pad)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::SetOpenRgbPort)
-                    .width(Length::Fixed(82.0)),
+                watch_text_input(
+                    text_input("6742", &app.openrgb_port_draft)
+                        .font(mono)
+                        .size(input_px(t))
+                        .padding(input_pad)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::SetOpenRgbPort)
+                        .width(Length::Fixed(82.0)),
+                ),
             ]
             .spacing(if t.glass { 10 } else { 8 })
             .align_y(Alignment::Center),
@@ -6048,6 +6073,53 @@ fn view_settings_sensors_devices<'a>(
             .into()
         };
 
+    let ipc_col = if settings.ipc_enabled { p.ok } else { p.ink_3 };
+    let ipc_card = container(
+        column![
+            card_header(t, UiIcon::Sliders, t.data_primary, "Local Stream Deck & HTTP IPC")
+                .push(Space::new().width(Length::Fill))
+                .push(status_dot(ipc_col, if t.glass { 6.0 } else { 7.5 }))
+                .push(
+                    text(if settings.ipc_enabled {
+                        "127.0.0.1:17421"
+                    } else {
+                        "Disabled"
+                    })
+                    .size(if t.glass { 12.0 } else { 11.0 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(if t.glass { p.ink_2 } else { ipc_col })),
+                ),
+            text("Exposes a loopback-only JSON control API for Stream Deck plugins and local scripts. Protected by strict Host verification and a per-user Bearer token in ipc.token.")
+                .size(if t.glass { 12.0 } else { 11.5 })
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+            row![
+                pill_toggle(
+                    t,
+                    settings.ipc_enabled,
+                    Message::ToggleIpcServer(!settings.ipc_enabled),
+                ),
+                text("Enable local HTTP IPC server")
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        font
+                    } else {
+                        theme::ui_semibold(t.design)
+                    }),
+            ]
+            .spacing(if t.glass { 10 } else { 8 })
+            .align_y(Alignment::Center),
+        ]
+        .spacing(if t.glass { 14 } else { 12 }),
+    )
+    .padding(gpad(t, 18, 20))
+    .width(Length::Fill)
+    .style(theme::rich_instrument_card_style(
+        t,
+        card_tint(t, t.data_primary),
+        false,
+    ));
+
     let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
         settings_heading(
@@ -6056,6 +6128,7 @@ fn view_settings_sensors_devices<'a>(
             "Where Airglow reads temperatures and how it reaches your RGB hardware.",
         ),
         row![lhm_card, orgb_card].spacing(gap),
+        ipc_card,
         conflict_card,
     ]
     .spacing(gap)
@@ -6082,17 +6155,19 @@ fn view_settings_backup<'a>(
                 })
                 .color(theme::rgb(p.ink)),
             row![
-                text_input(
-                    "C:\\Users\\...\\Desktop\\airglow-rig-backup-....json",
-                    &app.import_backup_path_draft
-                )
-                .font(mono)
-                .size(input_px(t))
-                .padding(if t.glass { [6, 10] } else { [5, 5] })
-                .style(theme::text_input_style(t))
-                .on_input(Message::ImportBackupPathChanged)
-                .on_submit(Message::ImportRigBundle)
-                .width(Length::Fill),
+                watch_text_input(
+                    text_input(
+                        "C:\\Users\\...\\Desktop\\airglow-rig-backup-....json",
+                        &app.import_backup_path_draft
+                    )
+                    .font(mono)
+                    .size(input_px(t))
+                    .padding(if t.glass { [6, 10] } else { [5, 5] })
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::ImportBackupPathChanged)
+                    .on_submit(Message::ImportRigBundle)
+                    .width(Length::Fill),
+                ),
                 button(
                     text("Browse…")
                         .size(12)

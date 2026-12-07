@@ -256,10 +256,10 @@ pub fn in_time_window_on_day(
     let now = now_hm.0 as u16 * 60 + now_hm.1 as u16;
     let start = start_hm.0 as u16 * 60 + start_hm.1 as u16;
     let end = end_hm.0 as u16 * 60 + end_hm.1 as u16;
-    if start == end {
-        return false;
-    }
     let today_bit = 1u8 << (weekday_mon0 % 7);
+    if start == end {
+        return (mask & today_bit) != 0;
+    }
     if start < end {
         now >= start && now < end && (mask & today_bit) != 0
     } else if now >= start {
@@ -381,6 +381,14 @@ mod tests {
         assert!(in_time_window_on_day((23, 30), 4, (23, 0), (7, 0), fri_only));
         assert!(in_time_window_on_day((2, 0), 5, (23, 0), (7, 0), fri_only));
         assert!(!in_time_window_on_day((2, 0), 4, (23, 0), (7, 0), fri_only));
+
+        // Equal start and end (e.g. 00:00 -> 00:00) matches all day on enabled weekdays
+        assert!(in_time_window((0, 0), (0, 0), (0, 0)));
+        assert!(in_time_window((14, 30), (0, 0), (0, 0)));
+        assert!(in_time_window((23, 59), (12, 0), (12, 0)));
+        let mon_to_fri = 0b001_1111;
+        assert!(in_time_window_on_day((9, 15), 0, (0, 0), (0, 0), mon_to_fri));
+        assert!(!in_time_window_on_day((9, 15), 5, (0, 0), (0, 0), mon_to_fri));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use airglow_core::config::{DesignId, DesignPalette};
@@ -663,24 +664,41 @@ pub fn mono_font() -> Font {
 }
 
 pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>) -> Theme {
-    let t = DesignTokens::for_appearance(design, accent_override, false);
-    let p = t.p;
-    let ground_hex = if design == DesignId::Firefly {
-        0x161222
-    } else {
-        p.ground
-    };
-    Theme::custom(
-        design.label().to_string(),
-        Palette {
-            background: rgb(ground_hex),
-            text: rgb(p.ink),
-            primary: rgb(p.brass),
-            success: rgb(p.ok),
-            warning: rgb(p.warm),
-            danger: rgb(p.hot),
-        },
-    )
+    type ThemeCacheKey = (DesignId, Option<[u8; 3]>);
+    type ThemeCacheEntry = (ThemeCacheKey, Theme);
+    thread_local! {
+        static CACHE: RefCell<Option<ThemeCacheEntry>> = const { RefCell::new(None) };
+    }
+    let key = (design, accent_override);
+    CACHE.with(|cell| {
+        if let Some(cached) = cell
+            .borrow()
+            .as_ref()
+            .and_then(|(k, th)| (*k == key).then(|| th.clone()))
+        {
+            return cached;
+        }
+        let t = DesignTokens::for_appearance(design, accent_override, false);
+        let p = t.p;
+        let ground_hex = if design == DesignId::Firefly {
+            0x161222
+        } else {
+            p.ground
+        };
+        let built = Theme::custom(
+            design.label().to_string(),
+            Palette {
+                background: rgb(ground_hex),
+                text: rgb(p.ink),
+                primary: rgb(p.brass),
+                success: rgb(p.ok),
+                warning: rgb(p.warm),
+                danger: rgb(p.hot),
+            },
+        );
+        *cell.borrow_mut() = Some((key, built.clone()));
+        built
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -4516,5 +4534,18 @@ mod tests {
                 assert!(sc_hov.vertical_rail.background.is_none());
             }
         }
+    }
+
+    #[test]
+    fn iced_theme_cache_reuses_same_key_and_updates_on_change() {
+        let a1 = iced_theme_with_accent(DesignId::Aurora, Some([100, 150, 200]));
+        let a2 = iced_theme_with_accent(DesignId::Aurora, Some([100, 150, 200]));
+        assert_eq!(a1.palette(), a2.palette());
+
+        let b = iced_theme_with_accent(DesignId::Aurora, Some([240, 80, 90]));
+        assert_ne!(a1.palette().primary, b.palette().primary);
+
+        let c = iced_theme_with_accent(DesignId::Paper, None);
+        assert_ne!(b.palette().background, c.palette().background);
     }
 }

@@ -529,23 +529,12 @@ pub struct AudioAnalyzer {
     worker: Option<JoinHandle<()>>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct AudioSharedState {
     frame: AudioFrame,
     last_packet: Option<Instant>,
     capturing: bool,
     error: Option<String>,
-}
-
-impl Default for AudioSharedState {
-    fn default() -> Self {
-        Self {
-            frame: AudioFrame::default(),
-            last_packet: None,
-            capturing: false,
-            error: None,
-        }
-    }
 }
 
 impl Default for AudioAnalyzer {

@@ -1,7 +1,7 @@
 //! Fan curve math: linear interpolation, source temperature selection, acoustic hysteresis,
 //! failsafe, and ramp limiting.
 
-use crate::config::{CurvePoint, SAFETY_TEMP, TempSource};
+use crate::config::{CurvePoint, MIN_FAN_DUTY, SAFETY_TEMP, TempSource};
 use crate::sensors::SensorSnapshot;
 
 /// Acoustic hysteresis filter for smooth, whisper-quiet fan control.
@@ -57,23 +57,29 @@ impl FanHysteresis {
 }
 
 pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
+    let min_duty = MIN_FAN_DUTY as f32;
     if points.is_empty() {
         return 50.0;
     }
     let mut sorted = points.to_vec();
     sorted.sort_by_key(|p| p.temp);
     if temp <= sorted[0].temp as f32 {
-        return sorted[0].duty as f32;
+        return (sorted[0].duty as f32).clamp(min_duty, 100.0);
     }
     for win in sorted.windows(2) {
         let (a, b) = (win[0], win[1]);
         if temp <= b.temp as f32 {
             let span = (b.temp as f32 - a.temp as f32).max(1.0);
             let t = (temp - a.temp as f32) / span;
-            return a.duty as f32 + (b.duty as f32 - a.duty as f32) * t;
+            let raw = a.duty as f32 + (b.duty as f32 - a.duty as f32) * t;
+            return raw.clamp(min_duty, 100.0);
         }
     }
-    sorted.last().map(|p| p.duty as f32).unwrap_or(100.0)
+    sorted
+        .last()
+        .map(|p| p.duty as f32)
+        .unwrap_or(100.0)
+        .clamp(min_duty, 100.0)
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {
@@ -94,21 +100,21 @@ fn max_known(s: &SensorSnapshot) -> Option<f32> {
 
 pub fn target_duty(points: &[CurvePoint], temp: Option<f32>, failsafe: u8) -> f32 {
     match temp {
-        None => failsafe as f32,
+        None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
         Some(t) if t >= SAFETY_TEMP => 100.0,
         Some(t) => curve_duty(points, t),
     }
 }
 
 pub fn step_toward(current: Option<u8>, target: f32, max_step: u8) -> u8 {
-    let target_rounded = target.round().clamp(0.0, 100.0) as u8;
+    let target_rounded = target.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8;
     match current {
         None => target_rounded,
         Some(_) if target >= 100.0 => 100,
         Some(cur) => {
             let delta = (target_rounded as i16 - cur as i16)
                 .clamp(-(max_step as i16), max_step as i16);
-            (cur as i16 + delta).clamp(0, 100) as u8
+            (cur as i16 + delta).clamp(MIN_FAN_DUTY as i16, 100) as u8
         }
     }
 }
@@ -160,5 +166,22 @@ mod tests {
         // None clears state
         assert_eq!(hyst.update(None, 2.0), None);
         assert_eq!(hyst.current(), None);
+    }
+
+    #[test]
+    fn enforces_minimum_fan_duty_floor_on_curve_failsafe_and_ramp() {
+        let zero_curve = vec![
+            CurvePoint { temp: 30, duty: 0 },
+            CurvePoint { temp: 60, duty: 10 },
+            CurvePoint { temp: 85, duty: 15 },
+        ];
+        assert_eq!(curve_duty(&zero_curve, 20.0), MIN_FAN_DUTY as f32);
+        assert_eq!(curve_duty(&zero_curve, 45.0), MIN_FAN_DUTY as f32);
+        assert_eq!(curve_duty(&zero_curve, 95.0), MIN_FAN_DUTY as f32);
+        assert_eq!(target_duty(&zero_curve, None, 0), MIN_FAN_DUTY as f32);
+        assert_eq!(target_duty(&zero_curve, Some(30.0), 0), MIN_FAN_DUTY as f32);
+        assert_eq!(target_duty(&zero_curve, Some(90.0), 0), 100.0);
+        assert_eq!(step_toward(None, 0.0, 5), MIN_FAN_DUTY);
+        assert_eq!(step_toward(Some(25), 0.0, 10), MIN_FAN_DUTY);
     }
 }

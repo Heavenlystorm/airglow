@@ -11,6 +11,8 @@ pub mod engine;
 pub mod fans;
 pub mod geometry;
 pub mod inputs;
+pub mod ipc;
+pub mod journeys;
 pub mod lhm_control;
 pub mod migrate;
 pub mod openrgb;

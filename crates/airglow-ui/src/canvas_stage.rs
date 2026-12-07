@@ -3,7 +3,7 @@
 //! screen, GPU micro-badge, airflow ribbons, hover Zone X-Ray tooltip, and Arrange snap
 //! crosshairs rendered smoothly per frame).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
@@ -53,12 +53,20 @@ pub struct CaseStageCanvas<'a> {
 }
 
 #[derive(Default)]
+struct CachedStageLabels {
+    key: Option<u64>,
+    labels: Vec<ResolvedZoneLabel>,
+}
+
+#[derive(Default)]
 pub struct StageDragState {
     dragging: Option<(String, [f32; 2])>,
+    hover_pos: Option<Point>,
     static_cache: canvas::Cache,
     static_key: Cell<u64>,
     board_overlay_cache: canvas::Cache,
     board_overlay_key: Cell<u64>,
+    labels_cache: RefCell<CachedStageLabels>,
 }
 
 /// Soft plum-lilac hardware tones (Firefly, and Aurora which shares its lilac family).
@@ -286,11 +294,85 @@ struct ResolvedZoneLabel {
     tag: String,
     anchor: Point,
     rect: Rectangle,
-    swatch_col: Color,
+    zone_indices: Vec<usize>,
     is_selected: bool,
     is_hovered: bool,
     has_override: bool,
     any_enabled: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_labels_hash(
+    frames: &[ZoneFrame],
+    zone_overrides: &BTreeMap<String, ZoneOverride>,
+    selected_zone: Option<&str>,
+    hovered_zone_id: Option<&str>,
+    show_labels: bool,
+    arrange_mode: bool,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    bounds: Rectangle,
+    has_eyebrow: bool,
+) -> u64 {
+    let mut h = DefaultHasher::new();
+    ((bounds.width * 2.0).round() as i32).hash(&mut h);
+    ((bounds.height * 2.0).round() as i32).hash(&mut h);
+    ((ox * 4.0).round() as i32).hash(&mut h);
+    ((oy * 4.0).round() as i32).hash(&mut h);
+    ((scale * 4.0).round() as i32).hash(&mut h);
+    show_labels.hash(&mut h);
+    arrange_mode.hash(&mut h);
+    has_eyebrow.hash(&mut h);
+    selected_zone.hash(&mut h);
+    hovered_zone_id.hash(&mut h);
+    frames.len().hash(&mut h);
+    for z in frames {
+        z.zone_id.hash(&mut h);
+        z.zone_name.hash(&mut h);
+        z.enabled.hash(&mut h);
+        zone_overrides.contains_key(&z.zone_id).hash(&mut h);
+        z.canvas_pos.len().hash(&mut h);
+        if let Some(first) = z.canvas_pos.first() {
+            ((first[0] * 1000.0).round() as i32).hash(&mut h);
+            ((first[1] * 1000.0).round() as i32).hash(&mut h);
+        }
+        if let Some(last) = z.canvas_pos.last() {
+            ((last[0] * 1000.0).round() as i32).hash(&mut h);
+            ((last[1] * 1000.0).round() as i32).hash(&mut h);
+        }
+        let (lx, ly) = z.layout.center();
+        ((lx * 1000.0).round() as i32).hash(&mut h);
+        ((ly * 1000.0).round() as i32).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn label_live_swatch_color(lbl: &ResolvedZoneLabel, frames: &[ZoneFrame], lights_on: bool) -> Color {
+    if !lights_on {
+        return Color::from_rgb8(146, 138, 164);
+    }
+    let (mut r, mut g, mut b, mut count) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for &idx in &lbl.zone_indices {
+        if let Some(zone) = frames.get(idx)
+            && zone.enabled
+        {
+            let c = zone_average_color(zone);
+            r += c.r;
+            g += c.g;
+            b += c.b;
+            count += 1.0;
+        }
+    }
+    if count > 0.0 {
+        Color::from_rgb(
+            (r / count).clamp(0.0, 1.0),
+            (g / count).clamp(0.0, 1.0),
+            (b / count).clamp(0.0, 1.0),
+        )
+    } else {
+        Color::from_rgb8(146, 138, 164)
+    }
 }
 
 /// Groups duplicate device sub-zones (e.g. 4 `RTX 5080 Gaming OC: ...` strips -> 1 clean pill)
@@ -304,7 +386,6 @@ fn resolve_stage_labels(
     hovered_zone_id: Option<&str>,
     show_labels: bool,
     arrange_mode: bool,
-    lights_on: bool,
     ox: f32,
     oy: f32,
     scale: f32,
@@ -320,10 +401,7 @@ fn resolve_stage_labels(
         by0: f32,
         bx1: f32,
         by1: f32,
-        r_sum: f32,
-        g_sum: f32,
-        b_sum: f32,
-        col_count: f32,
+        zone_indices: Vec<usize>,
         is_selected: bool,
         is_hovered: bool,
         has_override: bool,
@@ -332,7 +410,7 @@ fn resolve_stage_labels(
 
     let mut groups: Vec<RawGroup> = Vec::new();
 
-    for zone in frames {
+    for (frame_idx, zone) in frames.iter().enumerate() {
         if !zone.enabled && !arrange_mode {
             continue;
         }
@@ -352,7 +430,6 @@ fn resolve_stage_labels(
             center[0] + 0.035,
             center[1] + 0.035,
         ));
-        let avg_c = zone_average_color(zone);
         let w = (zone.canvas_pos.len().max(1) as f32).sqrt();
 
         let existing = if !arrange_mode {
@@ -369,12 +446,7 @@ fn resolve_stage_labels(
             g.by0 = g.by0.min(zb_y0);
             g.bx1 = g.bx1.max(zb_x1);
             g.by1 = g.by1.max(zb_y1);
-            if zone.enabled {
-                g.r_sum += avg_c.r;
-                g.g_sum += avg_c.g;
-                g.b_sum += avg_c.b;
-                g.col_count += 1.0;
-            }
+            g.zone_indices.push(frame_idx);
             g.is_selected |= is_sel;
             g.is_hovered |= is_hov;
             g.has_override |= has_ov;
@@ -389,10 +461,7 @@ fn resolve_stage_labels(
                 by0: zb_y0,
                 bx1: zb_x1,
                 by1: zb_y1,
-                r_sum: if zone.enabled { avg_c.r } else { 0.0 },
-                g_sum: if zone.enabled { avg_c.g } else { 0.0 },
-                b_sum: if zone.enabled { avg_c.b } else { 0.0 },
-                col_count: if zone.enabled { 1.0 } else { 0.0 },
+                zone_indices: vec![frame_idx],
                 is_selected: is_sel,
                 is_hovered: is_hov,
                 has_override: has_ov,
@@ -419,7 +488,7 @@ fn resolve_stage_labels(
         y: f32,
         w: f32,
         h: f32,
-        swatch_col: Color,
+        zone_indices: Vec<usize>,
         is_selected: bool,
         is_hovered: bool,
         has_override: bool,
@@ -464,7 +533,7 @@ fn resolve_stage_labels(
             // Fan central spine callouts gently outward when horizontal canvas room permits
             let horiz_bias = if on_center_spine && bounds.width >= 540.0 {
                 let spread = (bounds.width * 0.085).clamp(32.0, 96.0);
-                if rank % 2 == 0 { -spread } else { spread }
+                if rank.is_multiple_of(2) { -spread } else { spread }
             } else if cx_world < 0.32 {
                 -10.0
             } else if cx_world > 1.25 {
@@ -482,16 +551,6 @@ fn resolve_stage_labels(
                 (anchor.y - pill_h * 0.5).clamp(top_min_y, bot_max_y)
             };
 
-            let swatch_col = if lights_on && g.col_count > 0.0 {
-                Color::from_rgb(
-                    (g.r_sum / g.col_count).clamp(0.0, 1.0),
-                    (g.g_sum / g.col_count).clamp(0.0, 1.0),
-                    (g.b_sum / g.col_count).clamp(0.0, 1.0),
-                )
-            } else {
-                Color::from_rgb8(146, 138, 164)
-            };
-
             WorkPill {
                 tag,
                 anchor,
@@ -501,7 +560,7 @@ fn resolve_stage_labels(
                 y: pref_y,
                 w: pw,
                 h: pill_h,
-                swatch_col,
+                zone_indices: g.zone_indices,
                 is_selected: g.is_selected,
                 is_hovered: g.is_hovered,
                 has_override: g.has_override,
@@ -579,7 +638,7 @@ fn resolve_stage_labels(
                         let overlap_x = req_dx - dx.abs();
                         let dir_x = if dx.abs() > 1.0 {
                             dx.signum()
-                        } else if (i + pills[i].spine_rank) % 2 == 0 {
+                        } else if (i + pills[i].spine_rank).is_multiple_of(2) {
                             1.0
                         } else {
                             -1.0
@@ -604,7 +663,7 @@ fn resolve_stage_labels(
             tag: p.tag,
             anchor: p.anchor,
             rect: Rectangle::new(Point::new(p.x, p.y), Size::new(p.w, p.h)),
-            swatch_col: p.swatch_col,
+            zone_indices: p.zone_indices,
             is_selected: p.is_selected,
             is_hovered: p.is_hovered,
             has_override: p.has_override,
@@ -1643,32 +1702,21 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             self.frames,
             self.arrange_mode,
         );
-        let pos = cursor.position_in(bounds)?;
+        let pos_in_bounds = cursor.position_in(bounds);
 
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(zone) =
-                    hit_test_zone(self.frames, self.arrange_mode, ox, oy, scale, pos)
-                {
-                    let zid = zone.zone_id.clone();
-                    let center = zone_center(zone).unwrap_or([0.5, 0.5]);
-                    if self.arrange_mode {
-                        let cx = (pos.x - ox) / scale;
-                        let cy = (pos.y - oy) / scale;
-                        state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy]));
-                    }
-                    return Some(
-                        Action::publish(StageMessage::SelectZone(Some(zid))).and_capture(),
-                    );
+            Event::Mouse(mouse::Event::CursorLeft) => {
+                if state.hover_pos.take().is_some() {
+                    return Some(Action::request_redraw());
                 }
-                if self.selected_zone.is_some() {
-                    return Some(Action::publish(StageMessage::SelectZone(None)));
-                }
+                return None;
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if self.arrange_mode
                     && let Some((zid, offset)) = &state.dragging
+                    && let Some(pos) = pos_in_bounds
                 {
+                    state.hover_pos = Some(pos);
                     let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
                     let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
                     return Some(
@@ -1680,13 +1728,41 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         .and_capture(),
                     );
                 }
+                if pos_in_bounds != state.hover_pos {
+                    state.hover_pos = pos_in_bounds;
+                    return Some(Action::request_redraw());
+                }
+                return None;
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.dragging.take().is_some() {
                     return Some(Action::capture());
                 }
+                return None;
             }
             _ => {}
+        }
+
+        let pos = pos_in_bounds?;
+
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
+            if let Some(zone) =
+                hit_test_zone(self.frames, self.arrange_mode, ox, oy, scale, pos)
+            {
+                let zid = zone.zone_id.clone();
+                let center = zone_center(zone).unwrap_or([0.5, 0.5]);
+                if self.arrange_mode {
+                    let cx = (pos.x - ox) / scale;
+                    let cy = (pos.y - oy) / scale;
+                    state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy]));
+                }
+                return Some(
+                    Action::publish(StageMessage::SelectZone(Some(zid))).and_capture(),
+                );
+            }
+            if self.selected_zone.is_some() {
+                return Some(Action::publish(StageMessage::SelectZone(None)));
+            }
         }
         None
     }
@@ -1964,7 +2040,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             let mut ty = ch_y + 12.0;
                             let mut step_i = 0usize;
                             while ty < desk_y - 8.0 {
-                                let tl = if step_i % 3 == 0 { 6.5 } else { 3.5 };
+                                let tl = if step_i.is_multiple_of(3) { 6.5 } else { 3.5 };
                                 frame.stroke(
                                     &Path::line(
                                         Point::new(wx, ty),
@@ -1972,7 +2048,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                                     ),
                                     Stroke::default()
                                         .with_color(Color {
-                                            a: if step_i % 3 == 0 { 0.26 } else { 0.14 },
+                                            a: if step_i.is_multiple_of(3) { 0.26 } else { 0.14 },
                                             ..line_tint
                                         })
                                         .with_width(0.9),
@@ -2065,15 +2141,18 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 } else {
                     Color { a: 0.11, ..line_tint }
                 };
-                let mut gx = pitch * 0.5;
-                while gx < bounds.width {
-                    let mut gy = pitch * 0.5;
-                    while gy < bounds.height {
-                        frame.fill(&Path::circle(Point::new(gx, gy), 0.8), dot_col);
-                        gy += pitch;
+                let dots = Path::new(|b| {
+                    let mut gx = pitch * 0.5;
+                    while gx < bounds.width {
+                        let mut gy = pitch * 0.5;
+                        while gy < bounds.height {
+                            b.circle(Point::new(gx, gy), 0.8);
+                            gy += pitch;
+                        }
+                        gx += pitch;
                     }
-                    gx += pitch;
-                }
+                });
+                frame.fill(&dots, dot_col);
             }
 
             // Edge-to-edge top & bottom precision telemetry ruler ticks + outer stage corner brackets
@@ -2081,7 +2160,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 let mut rx = 20.0_f32;
                 let mut idx = 0usize;
                 while rx < bounds.width - 16.0 {
-                    let is_maj = idx % 4 == 0;
+                    let is_maj = idx.is_multiple_of(4);
                     let th = if is_maj { 4.8 } else { 2.4 };
                     let tc = Color {
                         a: if is_maj { 0.22 } else { 0.10 },
@@ -3252,159 +3331,181 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         }
 
         // 5a. De-duplicated, Zero-Overlap Zone Callout Pills + Crisp 1px Leader Lines
-        let resolved_labels = resolve_stage_labels(
-            self.frames,
-            self.zone_overrides,
-            self.selected_zone,
-            hovered_zone.map(|hz| hz.zone_id.as_str()),
-            self.show_labels,
-            self.arrange_mode,
-            self.lights_on,
-            ox,
-            oy,
-            scale,
-            bounds,
-            self.eyebrow.is_some(),
-        );
-
-        // Draw all 1px leader lines & anchor pips first so callout pills sit cleanly above them
-        for lbl in &resolved_labels {
-            let r = lbl.rect;
-            let attach_x = lbl.anchor.x.clamp(r.x + 5.0, r.x + r.width - 5.0);
-            let attach_y = lbl.anchor.y.clamp(r.y, r.y + r.height);
-            let dx = lbl.anchor.x - attach_x;
-            let dy = lbl.anchor.y - attach_y;
-            let dist = dx.hypot(dy);
-
-            if dist > 4.5 {
-                let leader_col = if lbl.is_selected || lbl.is_hovered || lbl.has_override {
-                    Color {
-                        a: 0.76,
-                        ..accent_hi
-                    }
-                } else if firefly {
-                    Color::from_rgba8(204, 192, 224, 0.44)
-                } else {
-                    rgba(p.ink_3, 0.46)
-                };
-
-                let attach_pt = Point::new(attach_x, attach_y);
-                let path = if dx.abs() > 14.0 && dy.abs() > 8.0 {
-                    let mid = Point::new(attach_x + dx * 0.45, attach_y);
-                    Path::new(|b| {
-                        b.move_to(attach_pt);
-                        b.line_to(mid);
-                        b.line_to(lbl.anchor);
-                    })
-                } else {
-                    Path::line(attach_pt, lbl.anchor)
-                };
-                frame.stroke(
-                    &path,
-                    Stroke::default()
-                        .with_color(leader_col)
-                        .with_width(1.0)
-                        .with_line_cap(LineCap::Round)
-                        .with_line_join(LineJoin::Round),
+        // Cached in `state.labels_cache` so animated frames don't re-run grouping, String
+        // formatting, or the 42-pass overlap solver; live RGB swatch dots refresh cheaply.
+        if self.show_labels || self.arrange_mode || self.selected_zone.is_some() {
+            let hovered_id = hovered_zone.map(|hz| hz.zone_id.as_str());
+            let labels_key = stage_labels_hash(
+                self.frames,
+                self.zone_overrides,
+                self.selected_zone,
+                hovered_id,
+                self.show_labels,
+                self.arrange_mode,
+                ox,
+                oy,
+                scale,
+                bounds,
+                self.eyebrow.is_some(),
+            );
+            let mut cached = state.labels_cache.borrow_mut();
+            if cached.key != Some(labels_key) {
+                cached.labels = resolve_stage_labels(
+                    self.frames,
+                    self.zone_overrides,
+                    self.selected_zone,
+                    hovered_id,
+                    self.show_labels,
+                    self.arrange_mode,
+                    ox,
+                    oy,
+                    scale,
+                    bounds,
+                    self.eyebrow.is_some(),
                 );
-                frame.fill(
-                    &Path::circle(lbl.anchor, 2.0),
-                    Color {
-                        a: (leader_col.a * 1.25).min(0.90),
-                        ..leader_col
-                    },
-                );
+                cached.key = Some(labels_key);
             }
-        }
+            let resolved_labels = &cached.labels;
 
-        // Draw frosted hardware callout pills
-        for lbl in &resolved_labels {
-            let r = lbl.rect;
-            let pill_rad = iced::border::Radius::from(if p.square_corners { 1.5 } else { 5.5 });
-            let highlighted = lbl.is_selected || lbl.is_hovered || lbl.has_override;
+            // Draw all 1px leader lines & anchor pips first so callout pills sit cleanly above them
+            for lbl in resolved_labels {
+                let r = lbl.rect;
+                let attach_x = lbl.anchor.x.clamp(r.x + 5.0, r.x + r.width - 5.0);
+                let attach_y = lbl.anchor.y.clamp(r.y, r.y + r.height);
+                let dx = lbl.anchor.x - attach_x;
+                let dy = lbl.anchor.y - attach_y;
+                let dist = dx.hypot(dy);
 
-            if glass {
-                glass_stage_pill(
-                    frame,
-                    r.position(),
-                    r.size(),
-                    r.height * 0.5,
-                    if highlighted {
-                        Color { a: 0.78, ..accent }
+                if dist > 4.5 {
+                    let leader_col = if lbl.is_selected || lbl.is_hovered || lbl.has_override {
+                        Color {
+                            a: 0.76,
+                            ..accent_hi
+                        }
+                    } else if firefly {
+                        Color::from_rgba8(204, 192, 224, 0.44)
                     } else {
-                        glass_light(0.16)
-                    },
-                );
-                if lbl.is_selected {
+                        rgba(p.ink_3, 0.46)
+                    };
+
+                    let attach_pt = Point::new(attach_x, attach_y);
+                    let path = if dx.abs() > 14.0 && dy.abs() > 8.0 {
+                        let mid = Point::new(attach_x + dx * 0.45, attach_y);
+                        Path::new(|b| {
+                            b.move_to(attach_pt);
+                            b.line_to(mid);
+                            b.line_to(lbl.anchor);
+                        })
+                    } else {
+                        Path::line(attach_pt, lbl.anchor)
+                    };
+                    frame.stroke(
+                        &path,
+                        Stroke::default()
+                            .with_color(leader_col)
+                            .with_width(1.0)
+                            .with_line_cap(LineCap::Round)
+                            .with_line_join(LineJoin::Round),
+                    );
                     frame.fill(
-                        &Path::rounded_rectangle(
-                            r.position(),
-                            r.size(),
-                            iced::border::Radius::from(r.height * 0.5),
-                        ),
-                        Color { a: 0.16, ..accent },
+                        &Path::circle(lbl.anchor, 2.0),
+                        Color {
+                            a: (leader_col.a * 1.25).min(0.90),
+                            ..leader_col
+                        },
                     );
                 }
-            } else {
-                // Subtle grounded pill drop shadow
-                frame.fill(
-                    &Path::rounded_rectangle(
-                        Point::new(r.x, r.y + 1.5),
-                        r.size(),
-                        pill_rad,
-                    ),
-                    Color::from_rgba(0.01, 0.01, 0.03, 0.48),
-                );
-
-                let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
-                let pill_bg = if lbl.is_selected {
-                    if firefly {
-                        Color::from_rgba8(54, 42, 74, 0.95)
-                    } else {
-                        rgba(p.raised, 0.95)
-                    }
-                } else if firefly {
-                    Color::from_rgba8(24, 19, 38, 0.88)
-                } else {
-                    Color::from_rgba8(14, 17, 23, 0.88)
-                };
-                frame.fill(&pill_path, pill_bg);
-                frame.stroke(
-                    &pill_path,
-                    Stroke::default()
-                        .with_color(if highlighted {
-                            Color { a: 0.78, ..accent }
-                        } else {
-                            Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                        })
-                        .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
-                );
             }
 
-            // Live zone RGB pip + crisp label text
-            let dot_c = if lbl.any_enabled {
-                lbl.swatch_col
-            } else {
-                rgb(p.ink_3)
-            };
-            frame.fill(
-                &Path::circle(Point::new(r.x + 8.0, r.y + r.height * 0.5), 2.5),
-                dot_c,
-            );
-            frame.fill_text(canvas::Text {
-                content: lbl.tag.clone(),
-                position: Point::new(r.x + 14.5, r.y + r.height * 0.5),
-                color: if highlighted {
-                    accent_hi
-                } else if firefly {
-                    Color::from_rgb8(232, 226, 240)
+            // Draw frosted hardware callout pills
+            for lbl in resolved_labels {
+                let r = lbl.rect;
+                let pill_rad = iced::border::Radius::from(if p.square_corners { 1.5 } else { 5.5 });
+                let highlighted = lbl.is_selected || lbl.is_hovered || lbl.has_override;
+
+                if glass {
+                    glass_stage_pill(
+                        frame,
+                        r.position(),
+                        r.size(),
+                        r.height * 0.5,
+                        if highlighted {
+                            Color { a: 0.78, ..accent }
+                        } else {
+                            glass_light(0.16)
+                        },
+                    );
+                    if lbl.is_selected {
+                        frame.fill(
+                            &Path::rounded_rectangle(
+                                r.position(),
+                                r.size(),
+                                iced::border::Radius::from(r.height * 0.5),
+                            ),
+                            Color { a: 0.16, ..accent },
+                        );
+                    }
                 } else {
-                    Color::from_rgb8(216, 222, 230)
-                },
-                size: iced::Pixels(10.2),
-                align_y: iced::alignment::Vertical::Center,
-                ..canvas::Text::default()
-            });
+                    // Subtle grounded pill drop shadow
+                    frame.fill(
+                        &Path::rounded_rectangle(
+                            Point::new(r.x, r.y + 1.5),
+                            r.size(),
+                            pill_rad,
+                        ),
+                        Color::from_rgba(0.01, 0.01, 0.03, 0.48),
+                    );
+
+                    let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
+                    let pill_bg = if lbl.is_selected {
+                        if firefly {
+                            Color::from_rgba8(54, 42, 74, 0.95)
+                        } else {
+                            rgba(p.raised, 0.95)
+                        }
+                    } else if firefly {
+                        Color::from_rgba8(24, 19, 38, 0.88)
+                    } else {
+                        Color::from_rgba8(14, 17, 23, 0.88)
+                    };
+                    frame.fill(&pill_path, pill_bg);
+                    frame.stroke(
+                        &pill_path,
+                        Stroke::default()
+                            .with_color(if highlighted {
+                                Color { a: 0.78, ..accent }
+                            } else {
+                                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                            })
+                            .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
+                    );
+                }
+
+                // Live zone RGB pip + crisp label text
+                let dot_c = if lbl.any_enabled {
+                    label_live_swatch_color(lbl, self.frames, self.lights_on)
+                } else {
+                    rgb(p.ink_3)
+                };
+                frame.fill(
+                    &Path::circle(Point::new(r.x + 8.0, r.y + r.height * 0.5), 2.5),
+                    dot_c,
+                );
+                frame.fill_text(canvas::Text {
+                    content: lbl.tag.clone(),
+                    position: Point::new(r.x + 14.5, r.y + r.height * 0.5),
+                    color: if highlighted {
+                        accent_hi
+                    } else if firefly {
+                        Color::from_rgb8(232, 226, 240)
+                    } else {
+                        Color::from_rgb8(216, 222, 230)
+                    },
+                    size: iced::Pixels(10.2),
+                    align_y: iced::alignment::Vertical::Center,
+                    ..canvas::Text::default()
+                });
+            }
         }
 
         // 5b. Living Mode AIO LCD Pump Screen & GPU Temp Micro-Badge (drawn ABOVE ribbons & hoses;
@@ -3658,7 +3759,6 @@ mod tests {
                 None,
                 true,
                 false,
-                true,
                 ox,
                 oy,
                 scale,
@@ -3703,5 +3803,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn stage_labels_hash_tracks_selection_and_live_swatch_updates() {
+        let mut frames = vec![ZoneFrame {
+            zone_id: "front".to_string(),
+            zone_name: "Front F420 RGB".to_string(),
+            enabled: true,
+            layout: ZoneLayout::Strip {
+                leds: 2,
+                x: 0.2,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.3,
+                reverse: false,
+            },
+            canvas_pos: Arc::new(vec![[0.2, 0.4], [0.2, 0.6]]),
+            fan_rings: Arc::new(vec![]),
+            colors: vec![[255, 0, 0], [255, 0, 0]],
+        }];
+        let overrides = BTreeMap::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(800.0, 280.0));
+        let (scale, ox, oy, _) = viewport(bounds, false, true, &frames, false);
+        let k1 = stage_labels_hash(
+            &frames, &overrides, None, None, true, false, ox, oy, scale, bounds, false,
+        );
+        let k2 = stage_labels_hash(
+            &frames,
+            &overrides,
+            Some("front"),
+            None,
+            true,
+            false,
+            ox,
+            oy,
+            scale,
+            bounds,
+            false,
+        );
+        assert_ne!(k1, k2);
+
+        let labels = resolve_stage_labels(
+            &frames,
+            &overrides,
+            Some("front"),
+            None,
+            false,
+            false,
+            ox,
+            oy,
+            scale,
+            bounds,
+            false,
+        );
+        assert_eq!(labels.len(), 1);
+        let c_red = label_live_swatch_color(&labels[0], &frames, true);
+        assert!(c_red.r > 0.9 && c_red.b < 0.1);
+        // Live LED color change updates swatch without re-running resolve_stage_labels
+        frames[0].colors = vec![[0, 0, 255], [0, 0, 255]];
+        let c_blue = label_live_swatch_color(&labels[0], &frames, true);
+        assert!(c_blue.b > 0.9 && c_blue.r < 0.1);
     }
 }

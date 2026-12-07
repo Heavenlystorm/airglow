@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.5.1</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.6.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.5.1.md">v2.5.1 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.6.0.md">v2.6.0 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -57,10 +57,19 @@
 
 ---
 
-## What's New in 2.5.0
+## What's New in 2.6.0
 
 > [!TIP]
-> **Airglow 2.5.0 brings Aurora, Geist and motion.** Read the [v2.5.0 Release Notes](docs/RELEASE_NOTES_v2.5.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.6.0 adds multi-minute Lighting Journeys, a hardened localhost IPC API, a lower-allocation engine/sensor pipeline, and a sweeping reliability &amp; safety pass.** Read the [v2.6.0 Release Notes](docs/RELEASE_NOTES_v2.6.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **4 Multi-Minute Lighting Journeys** — *Celestial Odyssey*, *Abyssal Reef*, *Tempest Nocturne*, and *Solar Genesis*: seamless 5-act visual symphonies (`3m20s–3m40s`) with live act pills, progress scrubbing, speed scaling, and per-zone journey timing.
+- **Authenticated Localhost IPC (`127.0.0.1:17421`)** — Loopback-only HTTP/1.1 JSON API (`GET /status`, `POST /preset`, `POST /palette`, `POST /mode`) protected by loopback `Host` validation, `Origin` rejection, strict JSON content-type checks, per-install bearer token (`ipc.token`), and a toggle in **Settings → Sensors and devices**.
+- **Lower-Allocation Engine, Sensors &amp; True Focus Pausing** — Persistent HTTP/1.1 keep-alive + zero-DOM LHM parsing, stack-streamed USB HID packets, pooled engine frames, event-driven tray/hotkey wakeups (zero idle timer), and real unfocused/minimized UI pausing behind games.
+- **Safety &amp; Reliability Hardening** — Corrupt `config.json` backup + autosave guard, `sync_all()` crash-durable writes, `airglow-crash.log` panic trace in release builds, end-to-end 20% fan/pump anti-stall enforcement, mandatory `SHA256SUMS.txt` update verification, and coalesced Studio undo.
+
+## Previously in 2.5.0
+
+> Read the [v2.5.1 Release Notes](docs/RELEASE_NOTES_v2.5.1.md) &amp; [v2.5.0 Release Notes](docs/RELEASE_NOTES_v2.5.0.md).
 
 - **Aurora, the new default design** — Frosted glass panels float over soft colour fields that take the colour your rig is showing. Calmer screens: fewer badges, open lists, one accent per card. Existing installs keep their design; switch in **Settings → Appearance**.
 - **Geist everywhere** — Geist and Geist Mono replace the system fonts on every design except the retro ones; big readings use Geist Light.
@@ -109,7 +118,7 @@
       <a href="docs/screenshots/lighting-aurora.png">
         <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.5.0 Lighting page in Aurora" width="100%" />
       </a>
-      <p><strong>Lighting</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 16 live-animated effects, 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
+      <p><strong>Lighting</strong> — Clickable Zone Filter bar, collision-free rig labels with leader lines, 20 live-animated effects (incl. 4 multi-minute Lighting Journeys), 10 Colour Harmonies, Saved Studio Looks, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/fans-aurora.png">
@@ -146,7 +155,7 @@
     <td width="50%" valign="top">
       <h3>Lighting &amp; Studio Composer</h3>
       <ul>
-        <li><strong>16 Live-Animated Effects</strong> — <em>Solid</em>, <em>Breathing</em>, <em>Colour cycle</em>, <em>Rainbow wave</em>, <em>Gradient</em>, <em>Comet</em>, <em>Aurora</em>, <em>Firefly swarm</em>, <em>Meteor shower</em>, <em>Heat map</em>, <em>Temperature</em>, <em>Screen ambience</em> (native Win32 GDI), <em>Music spectrum</em> &amp; <em>Music pulse</em> (native WASAPI loopback FFT), <em>Studio layers</em>, and <em>Off</em>.</li>
+        <li><strong>20 Live-Animated Effects</strong> — <em>Solid</em>, <em>Breathing</em>, <em>Colour cycle</em>, <em>Rainbow wave</em>, <em>Gradient</em>, <em>Comet</em>, <em>Aurora</em>, <em>Firefly swarm</em>, 4 multi-minute <em>Lighting Journeys</em> (<em>Celestial odyssey</em>, <em>Abyssal reef</em>, <em>Tempest nocturne</em>, <em>Solar genesis</em>), <em>Meteor shower</em>, <em>Heat map</em>, <em>Temperature</em>, <em>Screen ambience</em> (native Win32 GDI), <em>Music spectrum</em> &amp; <em>Music pulse</em> (native WASAPI loopback FFT), <em>Studio layers</em>, and <em>Off</em>.</li>
         <li><strong>10 Colour Harmonies &amp; 350 ms Crossfade</strong> — Smooth hardware crossfading paired with a cached GPU jewel-halo HSV Color Wheel, Secondary colour &amp; Swap.</li>
         <li><strong>Studio Multi-Layer Workbench</strong> — Stack visual &amp; audio-reactive layers with <code>Normal</code>, <code>Add</code>, <code>Screen</code>, and <code>Multiply</code> blend modes, 30-step Undo/Redo, live 24-band EQ, and <strong>34 FPS real-rig previewing</strong> on a dedicated non-blocking hardware thread.</li>
       </ul>
@@ -209,7 +218,7 @@
 
 ## Quick Start (Windows)
 
-1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.5.1-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
+1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.6.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
 2. **Verify (optional)** — Checksums for every release artifact are published in `SHA256SUMS.txt`.
 3. **Launch** `Airglow.exe` directly — no installer or runtime required. Existing Airglow 1.x settings in `%APPDATA%\Airglow` migrate automatically into `%APPDATA%\Airglow-rs\config.json` on first run, and **Settings → Updates** keeps future releases 1-click away.
 
@@ -248,8 +257,10 @@ crates/
 │       ├── devices.rs      # Native USB HID (NZXT HUE 2 / ASUS Aura) packet builders & scanner
 │       ├── openrgb.rs      # OpenRGB SDK TCP client & zone/matrix mapping
 │       ├── geometry.rs     # 1.6 × 1.0 PC case zone layouts (Fans, Strip, Matrix)
-│       ├── effects.rs      # 16 built-in effects, 10 Harmonies, Studio layer compositor & crossfader
+│       ├── effects.rs      # 20 built-in effects, 10 Harmonies, Studio layer compositor & crossfader
+│       ├── journeys.rs     # 4 multi-minute 5-act choreographed Lighting Journeys
 │       ├── inputs.rs       # Native Win32 GDI Screen Ambience & WASAPI loopback audio FFT
+│       ├── ipc.rs          # Authenticated loopback HTTP/1.1 JSON IPC server (127.0.0.1:17421)
 │       ├── fans.rs         # Fan curve interpolation, hysteresis, safety floor & emergency override
 │       ├── lhm_control.rs  # LibreHardwareMonitor fan duty write-back
 │       ├── sensors.rs      # LHM JSON telemetry, sysinfo CPU/RAM/app-resource metrics & demo fallback
@@ -291,6 +302,9 @@ crates/
 Requires **Rust 1.90+** (Edition 2024 via `rustup`) and the MSVC toolchain.
 
 ```powershell
+# Run Clippy with warnings denied
+cargo clippy --workspace --all-targets -- -D warnings
+
 # Run the full test suite
 cargo test --workspace
 
@@ -299,6 +313,11 @@ cargo build --release -p airglow-ui
 ```
 
 The standalone executable is written to `target/release/airglow-ui.exe` (rename or copy as `Airglow.exe`). Configuration is stored in `%APPDATA%\Airglow-rs\config.json`.
+
+### Localhost IPC & Environment Variables
+
+- **Localhost IPC (`127.0.0.1:17421`)** — Loopback-only HTTP/1.1 JSON API (`GET /status`, `POST /preset`, `POST /palette`, `POST /mode`) for external local integrations. To prevent cross-origin or DNS-rebinding abuse, requests must carry a loopback `Host` header, must not include an `Origin` header, must use `Content-Type: application/json` for `POST` requests, and must authenticate with `Authorization: Bearer <token>` using the per-install token stored in `%APPDATA%\Airglow-rs\ipc.token`. The IPC server can be disabled in **Settings** (`ipc_enabled`).
+- **`AIRGLOW_NO_HARDWARE`** — Set to any non-empty value other than `0` (e.g. `AIRGLOW_NO_HARDWARE=1`) for headless, test, or UI snapshot runs. Disables both physical hardware output (USB HID / OpenRGB) **and** the localhost IPC server (`127.0.0.1:17421`) so preview instances do not contend with a live installation.
 
 ---
 

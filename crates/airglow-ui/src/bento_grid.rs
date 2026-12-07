@@ -94,15 +94,9 @@ pub fn pack_bento_2d(
 
             let mut found_col = None;
             for c in 0..=(cols - w) {
-                let mut fits = true;
-                'check: for rr in r..(r + h) {
-                    for cc in c..(c + w) {
-                        if occupied[rr][cc] {
-                            fits = false;
-                            break 'check;
-                        }
-                    }
-                }
+                let fits = occupied[r..r + h]
+                    .iter()
+                    .all(|row| !row[c..c + w].contains(&true));
                 if fits {
                     found_col = Some(c);
                     break;
@@ -110,10 +104,8 @@ pub fn pack_bento_2d(
             }
 
             if let Some(c) = found_col {
-                for rr in r..(r + h) {
-                    for cc in c..(c + w) {
-                        occupied[rr][cc] = true;
-                    }
+                for row in &mut occupied[r..r + h] {
+                    row[c..c + w].fill(true);
                 }
                 break (c, r);
             }

@@ -253,65 +253,36 @@ pub struct MigratedStudioEffect {
 }
 
 /// Complete migrated snapshot of a Python Airglow user data directory.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Scalar settings and state fields are `Option<T>` and remain `None` when the corresponding
+/// legacy file or field is missing, so applying migration never clobbers existing settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct MigratedData {
     pub source_dir: PathBuf,
-    pub design: String,
-    pub lhm_url: String,
+    pub design: Option<String>,
+    pub lhm_url: Option<String>,
     pub lhm_auth_present: bool,
-    pub openrgb_enabled: bool,
-    pub openrgb_host: String,
-    pub openrgb_port: u16,
-    pub temp_source: String,
-    pub temp_unit: String,
-    pub energy_price: f32,
-    pub fan_failsafe_duty: u8,
-    pub fan_max_step: u8,
-    pub lights_off_on_sleep: bool,
-    pub lights_off_on_lock: bool,
+    pub openrgb_enabled: Option<bool>,
+    pub openrgb_host: Option<String>,
+    pub openrgb_port: Option<u16>,
+    pub temp_source: Option<String>,
+    pub temp_unit: Option<String>,
+    pub energy_price: Option<f32>,
+    pub fan_failsafe_duty: Option<u8>,
+    pub fan_max_step: Option<u8>,
+    pub lights_off_on_sleep: Option<bool>,
+    pub lights_off_on_lock: Option<bool>,
     pub fan_curves: BTreeMap<String, Vec<[u8; 2]>>,
     pub fan_channels: BTreeMap<String, MigratedFanChannel>,
     pub presets: Vec<MigratedPreset>,
     pub zones: Vec<MigratedZone>,
     pub automations: Vec<MigratedAutomation>,
     pub active_scene: Option<MigratedScene>,
-    pub active_curve: String,
+    pub active_curve: Option<String>,
     pub active_preset: Option<String>,
     pub overview: MigratedOverview,
     pub studio_effects: Vec<MigratedStudioEffect>,
     pub warnings: Vec<String>,
-}
-
-impl Default for MigratedData {
-    fn default() -> Self {
-        Self {
-            source_dir: PathBuf::new(),
-            design: "firefly".to_string(),
-            lhm_url: "http://127.0.0.1:8085".to_string(),
-            lhm_auth_present: false,
-            openrgb_enabled: true,
-            openrgb_host: "127.0.0.1".to_string(),
-            openrgb_port: 6742,
-            temp_source: "max".to_string(),
-            temp_unit: "C".to_string(),
-            energy_price: 0.3797,
-            fan_failsafe_duty: 30,
-            fan_max_step: 5,
-            lights_off_on_sleep: true,
-            lights_off_on_lock: false,
-            fan_curves: BTreeMap::new(),
-            fan_channels: BTreeMap::new(),
-            presets: Vec::new(),
-            zones: Vec::new(),
-            automations: Vec::new(),
-            active_scene: None,
-            active_curve: "balanced".to_string(),
-            active_preset: None,
-            overview: MigratedOverview::default(),
-            studio_effects: Vec::new(),
-            warnings: Vec::new(),
-        }
-    }
 }
 
 /// Imports Python Airglow configuration and user state from `src_dir` (e.g. `%APPDATA%\Airglow`).
@@ -427,59 +398,61 @@ fn parse_config_json(val: &Value, data: &mut MigratedData) {
     if let Some(s) = obj.get("design").and_then(Value::as_str)
         && !s.trim().is_empty()
     {
-        data.design = s.trim().to_ascii_lowercase();
+        data.design = Some(s.trim().to_ascii_lowercase());
     }
-    if let Some(s) = obj.get("lhm_url").and_then(Value::as_str) {
-        data.lhm_url = normalize_lhm_url(s);
+    if let Some(s) = obj.get("lhm_url").and_then(Value::as_str)
+        && !s.trim().is_empty()
+    {
+        data.lhm_url = Some(normalize_lhm_url(s));
     }
     if let Some(b) = obj.get("openrgb_enabled").and_then(Value::as_bool) {
-        data.openrgb_enabled = b;
+        data.openrgb_enabled = Some(b);
     }
     if let Some(s) = obj.get("openrgb_host").and_then(Value::as_str)
         && !s.trim().is_empty()
     {
-        data.openrgb_host = s.trim().to_string();
+        data.openrgb_host = Some(s.trim().to_string());
     }
     if let Some(p) = obj
         .get("openrgb_port")
         .and_then(|v| as_u16_clamped(v, 1, 65535))
     {
-        data.openrgb_port = p;
+        data.openrgb_port = Some(p);
     }
     if let Some(s) = obj.get("temp_source").and_then(Value::as_str) {
         let lower = s.trim().to_ascii_lowercase();
         if matches!(lower.as_str(), "max" | "cpu" | "gpu" | "liquid") {
-            data.temp_source = lower;
+            data.temp_source = Some(lower);
         }
     }
     if let Some(s) = obj.get("temp_unit").and_then(Value::as_str) {
         let upper = s.trim().to_ascii_uppercase();
         if matches!(upper.as_str(), "C" | "F") {
-            data.temp_unit = upper;
+            data.temp_unit = Some(upper);
         }
     }
     if let Some(p) = obj.get("energy_price").and_then(as_f32_finite)
         && (0.01..=5.0).contains(&p)
     {
-        data.energy_price = p;
+        data.energy_price = Some(p);
     }
     if let Some(d) = obj
         .get("fan_failsafe_duty")
         .and_then(|v| as_u8_clamped(v, 30, 100))
     {
-        data.fan_failsafe_duty = d;
+        data.fan_failsafe_duty = Some(d);
     }
     if let Some(s) = obj
         .get("fan_max_step")
         .and_then(|v| as_u8_clamped(v, 1, 25))
     {
-        data.fan_max_step = s;
+        data.fan_max_step = Some(s);
     }
     if let Some(b) = obj.get("lights_off_on_sleep").and_then(Value::as_bool) {
-        data.lights_off_on_sleep = b;
+        data.lights_off_on_sleep = Some(b);
     }
     if let Some(b) = obj.get("lights_off_on_lock").and_then(Value::as_bool) {
-        data.lights_off_on_lock = b;
+        data.lights_off_on_lock = Some(b);
     }
 
     if let Some(curves) = obj.get("fan_curves").and_then(Value::as_object) {
@@ -799,8 +772,10 @@ fn parse_presets_json(val: &Value, data: &mut MigratedData) {
                 .unwrap_or_default();
             (eff.trim().to_string(), p)
         } else if let Some(col_str) = obj.get("color").and_then(Value::as_str) {
-            let mut p = MigratedSceneParams::default();
-            p.color = parse_hex_color(col_str);
+            let p = MigratedSceneParams {
+                color: parse_hex_color(col_str),
+                ..MigratedSceneParams::default()
+            };
             ("solid".to_string(), p)
         } else {
             ("solid".to_string(), MigratedSceneParams::default())
@@ -866,8 +841,10 @@ fn parse_state_json(val: &Value, data: &mut MigratedData) {
         });
     } else if let Some(col) = obj.get("color").and_then(Value::as_str) {
         // Pre-2.0 state format
-        let mut params = MigratedSceneParams::default();
-        params.color = parse_hex_color(col);
+        let params = MigratedSceneParams {
+            color: parse_hex_color(col),
+            ..MigratedSceneParams::default()
+        };
         data.active_scene = Some(MigratedScene {
             effect: "solid".to_string(),
             params,
@@ -888,7 +865,7 @@ fn parse_state_json(val: &Value, data: &mut MigratedData) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        data.active_curve = curve.to_string();
+        data.active_curve = Some(curve.to_string());
     }
 
     data.active_preset = obj
@@ -1424,15 +1401,17 @@ mod tests {
         .unwrap();
 
         let migrated = import_python_airglow(&dir).expect("import succeeds");
-        assert_eq!(migrated.lhm_url, "http://127.0.0.1:8085");
-        assert_eq!(migrated.design, "kiln");
-        assert_eq!(migrated.temp_source, "gpu");
-        assert_eq!(migrated.temp_unit, "F");
-        assert!((migrated.energy_price - 0.42).abs() < 0.001);
-        assert_eq!(migrated.fan_failsafe_duty, 45);
-        assert_eq!(migrated.fan_max_step, 8);
-        assert_eq!(migrated.openrgb_port, 6743);
-        assert!(migrated.lights_off_on_lock);
+        assert_eq!(migrated.lhm_url.as_deref(), Some("http://127.0.0.1:8085"));
+        assert_eq!(migrated.design.as_deref(), Some("kiln"));
+        assert_eq!(migrated.temp_source.as_deref(), Some("gpu"));
+        assert_eq!(migrated.temp_unit.as_deref(), Some("F"));
+        assert!((migrated.energy_price.unwrap() - 0.42).abs() < 0.001);
+        assert_eq!(migrated.fan_failsafe_duty, Some(45));
+        assert_eq!(migrated.fan_max_step, Some(8));
+        assert_eq!(migrated.openrgb_enabled, Some(true));
+        assert_eq!(migrated.openrgb_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(migrated.openrgb_port, Some(6743));
+        assert_eq!(migrated.lights_off_on_lock, Some(true));
         assert_eq!(migrated.fan_channels.len(), 2);
         assert_eq!(
             migrated.fan_channels["/lpc/nct6701d/0/control/1"].duty,
@@ -1451,7 +1430,7 @@ mod tests {
         assert_eq!(migrated.presets.len(), 1);
         assert_eq!(migrated.presets[0].params.color, Some([255, 155, 82]));
         assert_eq!(migrated.automations.len(), 3);
-        assert_eq!(migrated.active_curve, "silent");
+        assert_eq!(migrated.active_curve.as_deref(), Some("silent"));
         assert_eq!(migrated.active_preset.as_deref(), Some("meteor"));
         assert_eq!(migrated.overview.pins.len(), 2);
         assert_eq!(migrated.studio_effects.len(), 1);
@@ -1470,7 +1449,12 @@ mod tests {
         fs::write(dir.join("overview.json"), "{broken json").unwrap();
 
         let migrated = import_python_airglow(&dir).expect("partial import succeeds");
-        assert_eq!(migrated.design, "paper");
+        assert_eq!(migrated.design.as_deref(), Some("paper"));
+        assert_eq!(migrated.openrgb_enabled, None);
+        assert_eq!(migrated.openrgb_host, None);
+        assert_eq!(migrated.fan_failsafe_duty, None);
+        assert_eq!(migrated.lights_off_on_lock, None);
+        assert_eq!(migrated.active_curve, None);
         assert_eq!(migrated.warnings.len(), 1);
         assert!(migrated.presets.is_empty());
 

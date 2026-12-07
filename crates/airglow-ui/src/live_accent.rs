@@ -25,6 +25,9 @@ fn scene_colour(scene: &SceneConfig) -> Option<[u8; 3]> {
             .find(|l| l.enabled)
             .or_else(|| scene.studio_stack.layers.first())
             .map(|l| l.color),
+        eff if eff.is_journey() => eff
+            .signature_colors()
+            .map(|(c1, _)| airglow_core::journeys::rotate_hue_u8(c1, scene.params.hue_shift)),
         _ => Some(scene.params.color),
     }
 }
@@ -92,7 +95,7 @@ fn rel_luminance(c: [f32; 3]) -> f32 {
 /// too little hue to be an accent (white, grey, near-black).
 pub fn tune_for_ui(c: [u8; 3]) -> Option<[u8; 3]> {
     let (h, s, l) = to_hsl(c);
-    if s < 0.16 || l < 0.06 || l > 0.97 {
+    if s < 0.16 || !(0.06..=0.97).contains(&l) {
         return None;
     }
     let s2 = s.clamp(0.58, 0.92);
@@ -221,9 +224,11 @@ mod tests {
     #[test]
     fn crossfade_settles_on_target() {
         let mut a = LiveAccent::new(0xffa66e);
-        let mut scene = SceneConfig::default();
-        scene.on = true;
-        scene.effect = EffectId::Solid;
+        let mut scene = SceneConfig {
+            on: true,
+            effect: EffectId::Solid,
+            ..Default::default()
+        };
         scene.params.color = [0x30, 0xc0, 0xff];
         a.retarget(&scene, 0xffa66e, false);
         assert!(a.animating());

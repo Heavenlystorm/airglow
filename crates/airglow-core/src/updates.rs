@@ -447,8 +447,8 @@ fn verify_sha256_windows(_path: &Path, _expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
-/// Downloads `exe_url` to `%LOCALAPPDATA%\Airglow\Airglow.new.exe`, verifies SHA-256 if
-/// `sha256_url` is provided, and returns `UpdateStatus::ReadyToRestart` or `UpdateStatus::Error`.
+/// Downloads `exe_url` to `%LOCALAPPDATA%\Airglow\Airglow.new.exe`, requires and verifies
+/// SHA-256 via `sha256_url`, and returns `UpdateStatus::ReadyToRestart` or `UpdateStatus::Error`.
 pub async fn download_update_async(
     exe_url: String,
     sha256_url: Option<String>,
@@ -470,9 +470,13 @@ where
     if !exe_url.starts_with("https://") {
         return UpdateStatus::Error("Update download URL must use HTTPS.".to_string());
     }
-    if let Some(ref s_url) = sha256_url
-        && !s_url.starts_with("https://")
-    {
+    let Some(ref s_url) = sha256_url else {
+        return UpdateStatus::Error(
+            "Release is missing SHA256SUMS.txt — refusing to stage an unverified update."
+                .to_string(),
+        );
+    };
+    if !s_url.starts_with("https://") {
         return UpdateStatus::Error("Checksum URL must use HTTPS.".to_string());
     }
 
@@ -483,34 +487,30 @@ where
 
     on_progress(0);
 
-    // Fetch SHA256SUMS.txt first if available.
-    let expected_sha256 = if let Some(ref s_url) = sha256_url {
-        match client.get(s_url).send().await {
-            Ok(resp) if resp.status().is_success() => match resp.text().await {
-                Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
-                    Some(hash) => Some(hash),
-                    None => {
-                        return UpdateStatus::Error(
-                            "SHA256SUMS.txt did not contain a valid Airglow.exe hash.".to_string(),
-                        );
-                    }
-                },
-                Err(e) => {
-                    return UpdateStatus::Error(format!("Failed reading SHA256SUMS.txt: {e}"));
+    // Fetch mandatory SHA256SUMS.txt before downloading the binary.
+    let expected_sha256 = match client.get(s_url).send().await {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
+                Some(hash) => hash,
+                None => {
+                    return UpdateStatus::Error(
+                        "SHA256SUMS.txt did not contain a valid Airglow.exe hash.".to_string(),
+                    );
                 }
             },
-            Ok(resp) => {
-                return UpdateStatus::Error(format!(
-                    "Failed fetching SHA256SUMS.txt (HTTP {})",
-                    resp.status().as_u16()
-                ));
-            }
             Err(e) => {
-                return UpdateStatus::Error(format!("Failed downloading SHA256SUMS.txt: {e}"));
+                return UpdateStatus::Error(format!("Failed reading SHA256SUMS.txt: {e}"));
             }
+        },
+        Ok(resp) => {
+            return UpdateStatus::Error(format!(
+                "Failed fetching SHA256SUMS.txt (HTTP {})",
+                resp.status().as_u16()
+            ));
         }
-    } else {
-        None
+        Err(e) => {
+            return UpdateStatus::Error(format!("Failed downloading SHA256SUMS.txt: {e}"));
+        }
     };
 
     let mut resp = match client.get(&exe_url).send().await {
@@ -575,9 +575,7 @@ where
         return UpdateStatus::Error("Downloaded file was unexpectedly small.".to_string());
     }
 
-    if let Some(expected) = expected_sha256
-        && let Err(e) = verify_sha256_windows(&part_path, &expected)
-    {
+    if let Err(e) = verify_sha256_windows(&part_path, &expected_sha256) {
         let _ = fs::remove_file(&part_path);
         return UpdateStatus::Error(format!("{e}"));
     }
@@ -845,6 +843,27 @@ mod tests {
         );
         assert_eq!(parse_sha256_sums(&hash_a, "Airglow.exe"), Some(hash_a));
         assert_eq!(parse_sha256_sums("invalid line", "Airglow.exe"), None);
+    }
+
+    #[test]
+    fn refuses_download_when_sha256_asset_is_missing() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build test tokio runtime");
+        let status = rt.block_on(download_update_async(
+            "https://example.com/Airglow.exe".to_string(),
+            None,
+            "2.6.0".to_string(),
+        ));
+        match status {
+            UpdateStatus::Error(msg) => {
+                assert!(
+                    msg.contains("SHA256SUMS.txt"),
+                    "unexpected error message: {msg}"
+                );
+            }
+            other => panic!("expected UpdateStatus::Error, got {other:?}"),
+        }
     }
 
     #[cfg(windows)]
