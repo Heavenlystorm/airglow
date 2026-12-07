@@ -680,7 +680,7 @@ pub fn view_fans<'a>(
                 .map(|v| format!("GPU {}", unit.format_temp(v as f32)))
                 .unwrap_or_else(|| "GPU —".to_string());
             let name = if sess.annotation.is_empty() {
-                format!("Run {}", &sess.id.chars().take(6).collect::<String>())
+                format!("Run {}", sess.id.chars().take(6).collect::<String>())
             } else {
                 truncate_str(&sess.annotation, 16)
             };
@@ -1377,7 +1377,7 @@ pub fn view_fans<'a>(
                     let snapped = (v * 2.0).round() / 2.0;
                     Message::SetFanHysteresis(snapped)
                 })
-                .step(0.5)
+                .step(0.5_f32)
                 .style(theme::slider_style(t))
                 .width(Length::Fill),
                 text("8°C").size(10.5).font(mono).color(theme::rgb(p.ink_3)),
@@ -5749,7 +5749,7 @@ fn view_settings_lighting_cooling<'a>(
                 let snapped = (v * 2.0).round() / 2.0;
                 Message::SetFanHysteresis(snapped)
             })
-            .step(0.5)
+            .step(0.5_f32)
             .style(theme::slider_style(t)),
         ]
         .spacing(if t.glass { 10 } else { 6 }),

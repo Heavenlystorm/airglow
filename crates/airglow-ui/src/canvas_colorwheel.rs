@@ -448,11 +448,9 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
                     );
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.dragging {
-                    state.dragging = false;
-                    return Some(Action::capture());
-                }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+                state.dragging = false;
+                return Some(Action::capture());
             }
             _ => {}
         }
