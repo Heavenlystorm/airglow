@@ -62,7 +62,7 @@ pub fn write_bmp(path: &PathBuf, shot: &window::Screenshot) -> std::io::Result<(
     for y in 0..h as usize {
         row.clear();
         let start = y * w as usize * 4;
-        for px in rgba[start..start + w as usize * 4].chunks_exact(4) {
+        for px in rgba[start..start + w as usize * 4].as_chunks::<4>().0 {
             row.extend_from_slice(&[px[2], px[1], px[0], 255]);
         }
         out.write_all(&row)?;

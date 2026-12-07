@@ -1165,7 +1165,7 @@ mod win_screen {
             }
 
             let mut rgb = Vec::with_capacity(width * height);
-            for px in bgra.chunks_exact(4) {
+            for px in bgra.as_chunks::<4>().0 {
                 rgb.push([
                     px[2] as f32 / 255.0,
                     px[1] as f32 / 255.0,
