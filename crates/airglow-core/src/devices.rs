@@ -253,6 +253,8 @@ impl HidOutputManager {
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
+        // Controllers may be reopened (USB reset, resume, hot-plug): resend the fan duty to them.
+        self.last_duty = None;
         let Ok(api) = hidapi::HidApi::new() else {
             self.last_scan_had_offline = true;
             return Vec::new();
@@ -482,6 +484,7 @@ impl HidOutputManager {
             return;
         }
         let mut any_sent = false;
+        let mut any_failed = false;
         for ctrl in &mut self.controllers {
             if ctrl.last_error.is_some() {
                 continue;
@@ -493,12 +496,14 @@ impl HidOutputManager {
                 let pkt = nzxt_fan_packet(&duties, fan_ports);
                 if let Err(e) = ctrl.dev.write(&pkt) {
                     ctrl.last_error = Some(e.to_string());
+                    any_failed = true;
                 } else {
                     any_sent = true;
                 }
             }
         }
-        if any_sent {
+        // Only remember the duty once every controller has it, so a failed one is retried.
+        if any_sent && !any_failed {
             self.last_duty = Some(duty);
         }
     }

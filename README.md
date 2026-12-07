@@ -57,7 +57,16 @@
 
 ---
 
-## What's New in 2.6.1
+## What's New in 2.6.2
+
+> [!TIP]
+> **Airglow 2.6.2 is a fan-safety and reliability release.** Read the [v2.6.2 Release Notes](docs/RELEASE_NOTES_v2.6.2.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Fans hold their speed when sensors drop out** — no more ramping down to the failsafe duty when LibreHardwareMonitor disappears.
+- **90 °C override covers the hub fans** and demo temperatures can no longer drive real fans; the bulk curve switch skips pumps.
+- **Safer imports and updates** — rig backups keep your LHM/OpenRGB/IPC settings, non-ASCII install paths update correctly, and a non-ASCII hex colour no longer crashes the app.
+
+## Previously in 2.6.1
 
 > [!TIP]
 > **Airglow 2.6.1 makes Lighting colours accurate on real hardware.** Read the [v2.6.1 Release Notes](docs/RELEASE_NOTES_v2.6.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).

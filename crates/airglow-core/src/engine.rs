@@ -2845,6 +2845,13 @@ fn run_engine(
                     } else {
                         match system::import_rig_bundle(std::path::Path::new(trimmed)) {
                             Ok(mut imported) => {
+                                // A backup is only ever a rig layout. It must not redirect where
+                                // Airglow sends credentials or LEDs, or switch the IPC server on.
+                                imported.settings.lhm_url = config.settings.lhm_url.clone();
+                                imported.settings.openrgb_host =
+                                    config.settings.openrgb_host.clone();
+                                imported.settings.openrgb_port = config.settings.openrgb_port;
+                                imported.settings.ipc_enabled = config.settings.ipc_enabled;
                                 let rescan = imported.settings.openrgb_enabled
                                     != config.settings.openrgb_enabled
                                     || imported.settings.openrgb_host
@@ -3647,7 +3654,13 @@ fn run_engine(
         }
         prev_scene_sig = Some(cur_scene_sig);
 
-        let fan_temp = fans::source_temp(&sensors, config.settings.temp_source);
+        // Only real LibreHardwareMonitor readings may drive fans. Simulated demo temperatures
+        // (shown before LHM first connects) are for the UI and must never set real fan speeds.
+        let fan_temp = if sensors.lhm_connected {
+            fans::source_temp(&sensors, config.settings.temp_source)
+        } else {
+            None
+        };
         let effective_fan_temp =
             fan_hysteresis.update(fan_temp, config.settings.fan_hysteresis_c);
         let curve_pts = config
@@ -3655,10 +3668,14 @@ fn run_engine(
             .get(&effective_curve)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let fan_target = fans::target_duty(
-            curve_pts,
+        let fan_target = fans::hold_when_blind(
+            fans::target_duty(
+                curve_pts,
+                effective_fan_temp,
+                config.settings.fan_failsafe_duty,
+            ),
             effective_fan_temp,
-            config.settings.fan_failsafe_duty,
+            fan_duty,
         );
         let stepped = fans::step_toward(fan_duty, fan_target, config.settings.fan_max_step);
         fan_duty = Some(stepped);
@@ -3667,6 +3684,14 @@ fn run_engine(
         let mut lhm_targets: BTreeMap<String, u8> = BTreeMap::new();
         let hottest_temp = fans::source_temp(&sensors, crate::config::TempSource::Max);
         let thermal_override = hottest_temp.is_some_and(|t| t >= crate::config::SAFETY_TEMP);
+        // The 90 C override covers every fan: the hub's HID fans too, whatever temp source
+        // the curve follows (e.g. a coolant-only curve while the GPU is cooking).
+        let stepped = if thermal_override {
+            fan_duty = Some(100);
+            100
+        } else {
+            stepped
+        };
         if thermal_override != prev_thermal_override {
             if thermal_override {
                 push_activity(
@@ -4750,8 +4775,15 @@ mod tests {
         assert_eq!(st2["active_preset"], "Kiln Ember");
         assert_eq!(st2["mode"], "normal");
 
-        // Wait briefly so debounced config save flushes Kiln Ember before palette test
-        thread::sleep(Duration::from_millis(700));
+        // Wait for the debounced config save to flush Kiln Ember before the palette test.
+        // Polls instead of sleeping a fixed time so a slow CI runner can't race it.
+        let flush_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < flush_deadline
+            && ConfigStore::new(&dir).load_or_default().active_preset.as_deref()
+                != Some("kiln-ember")
+        {
+            thread::sleep(Duration::from_millis(100));
+        }
         let disk_before_palette = ConfigStore::new(&dir).load_or_default();
         assert_eq!(
             disk_before_palette.active_preset.as_deref(),

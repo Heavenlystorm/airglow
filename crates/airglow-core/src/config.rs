@@ -687,6 +687,10 @@ pub fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
 pub fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
     let trimmed = input.trim();
     let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    // Byte slicing below is only valid for ASCII (a 3-byte "ö1" would split a character).
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         6 => {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -1897,6 +1901,8 @@ impl AppConfig {
         self.appearance.normalize();
         self.settings.fan_hysteresis_c = self.settings.fan_hysteresis_c.clamp(0.0, 10.0);
         self.settings.fan_failsafe_duty = self.settings.fan_failsafe_duty.clamp(MIN_FAN_DUTY, 100);
+        // 0 would freeze the fans at their current duty; very large steps defeat smoothing.
+        self.settings.fan_max_step = self.settings.fan_max_step.clamp(1, 25);
         for points in self.fan_curves.values_mut() {
             for pt in points.iter_mut() {
                 pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
@@ -2990,6 +2996,14 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hex_parsing_rejects_non_ascii_instead_of_panicking() {
+        assert_eq!(super::parse_hex_rgb("#ö1"), None);
+        assert_eq!(super::parse_hex_rgb("123ä4"), None);
+        assert_eq!(super::parse_hex_rgb("#f48fb1"), Some([0xf4, 0x8f, 0xb1]));
+        assert_eq!(super::parse_hex_rgb("fff"), Some([255, 255, 255]));
+    }
+
     use super::*;
 
     #[test]

@@ -602,6 +602,17 @@ const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 #[cfg(windows)]
 const UPDATE_SPAWNER_CREATION_FLAGS: u32 = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
 
+/// Windows PowerShell 5.1 reads a BOM-less `.ps1` as the ANSI code page, which mangles any
+/// non-ASCII character in the install path (`C:\Users\Jürgen\...`). A UTF-8 BOM makes it read
+/// the script as UTF-8.
+#[cfg(windows)]
+fn swap_script_bytes(script: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(script.len() + 3);
+    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    out.extend_from_slice(script.as_bytes());
+    out
+}
+
 #[cfg(windows)]
 fn build_swap_script(pid: u32, staged: &Path, target: &Path, self_script: &Path) -> String {
     let staged_q = ps_single_quote(&staged.to_string_lossy());
@@ -672,7 +683,7 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
             std::env::temp_dir().join(format!("airglow-apply-update-{pid}.ps1"));
         let script = build_swap_script(pid, &staged, &current, &script_path);
 
-        fs::write(&script_path, script).context("write update swap script")?;
+        fs::write(&script_path, swap_script_bytes(&script)).context("write update swap script")?;
         std::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
@@ -897,5 +908,19 @@ mod tests {
         assert!(backup_rm > target_if);
         assert!(script.contains("-WorkingDirectory $targetDir"));
         assert!(script.contains("update-last-error.log"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swap_script_is_written_with_a_utf8_bom_so_non_ascii_paths_survive() {
+        let script = build_swap_script(
+            1,
+            Path::new(r"C:\Users\Jürgen\AppData\Local\Airglow\Airglow.new.exe"),
+            Path::new(r"C:\Users\Jürgen\AppData\Local\Airglow\Airglow.exe"),
+            Path::new(r"C:\Temp\s.ps1"),
+        );
+        let bytes = swap_script_bytes(&script);
+        assert_eq!(bytes[..3], [0xEF, 0xBB, 0xBF]);
+        assert!(String::from_utf8(bytes[3..].to_vec()).unwrap().contains("Jürgen"));
     }
 }
