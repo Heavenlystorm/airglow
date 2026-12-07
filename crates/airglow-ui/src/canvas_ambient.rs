@@ -245,7 +245,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     }
 
     if design == DesignId::Contrast {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         return pixels;
@@ -1796,7 +1796,13 @@ mod tests {
         }
 
         let contrast = build_backdrop_rgba(DesignId::Contrast, Some([244, 143, 177]));
-        assert!(contrast.chunks_exact(4).all(|px| px == [0, 0, 0, 255]));
+        assert!(
+            contrast
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| *px == [0, 0, 0, 255])
+        );
     }
 
     #[test]

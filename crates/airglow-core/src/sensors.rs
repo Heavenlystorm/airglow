@@ -455,7 +455,7 @@ impl SensorPoller {
         self.networks.refresh(false);
         let mut rx_bytes = 0u64;
         let mut tx_bytes = 0u64;
-        for (_, data) in self.networks.iter() {
+        for data in self.networks.values() {
             rx_bytes = rx_bytes.saturating_add(data.received());
             tx_bytes = tx_bytes.saturating_add(data.transmitted());
         }
