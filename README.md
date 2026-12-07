@@ -57,7 +57,16 @@
 
 ---
 
-## What's New in 2.6.0
+## What's New in 2.6.1
+
+> [!TIP]
+> **Airglow 2.6.1 makes Lighting colours accurate on real hardware.** Read the [v2.6.1 Release Notes](docs/RELEASE_NOTES_v2.6.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **NZXT colour order fixed** — green no longer lights pink (and pink no longer lights green); the hub's GRB wire order is handled internally.
+- **Zones matched by id** — NZXT channels and ASUS ARGB headers follow `nzxt-hub/chN` / `asus-aura/argbN`, and OpenRGB controllers receive only their own zones' LEDs.
+- **Identify cycles R / G / B / white** — a quick colour-order test for any zone.
+
+## Previously in 2.6.0
 
 > [!TIP]
 > **Airglow 2.6.0 adds multi-minute Lighting Journeys, a hardened localhost IPC API, a lower-allocation engine/sensor pipeline, and a sweeping reliability &amp; safety pass.** Read the [v2.6.0 Release Notes](docs/RELEASE_NOTES_v2.6.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).

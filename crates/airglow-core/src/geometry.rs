@@ -294,7 +294,7 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
             id: "front-intake".to_string(),
             name: "Front intake (3×120mm)".to_string(),
             enabled: true,
-            color_order: ColorOrder::Grb,
+            color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Fans {
                 fans: 3,
                 leds_per_fan: 16,
@@ -309,7 +309,7 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
             id: "top-radiator".to_string(),
             name: "Top radiator (2×140mm)".to_string(),
             enabled: true,
-            color_order: ColorOrder::Grb,
+            color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Fans {
                 fans: 2,
                 leds_per_fan: 16,
@@ -324,7 +324,7 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
             id: "rear-exhaust".to_string(),
             name: "Rear exhaust (1×120mm)".to_string(),
             enabled: true,
-            color_order: ColorOrder::Grb,
+            color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Fans {
                 fans: 1,
                 leds_per_fan: 16,
@@ -339,7 +339,7 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
             id: "psu-strip".to_string(),
             name: "PSU shroud strip".to_string(),
             enabled: true,
-            color_order: ColorOrder::Grb,
+            color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Strip {
                 leds: 24,
                 x: 0.66,
@@ -425,7 +425,7 @@ mod tests {
             id: "huge-strip".to_string(),
             name: "Corrupt Strip".to_string(),
             enabled: true,
-            color_order: ColorOrder::Grb,
+            color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Strip {
                 leds: 1_000_000_000,
                 x: 0.5,
