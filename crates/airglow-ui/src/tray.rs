@@ -120,6 +120,8 @@ pub struct TrayMenuState<'a> {
     pub active_preset: Option<&'a str>,
     pub active_effect: EffectId,
     pub active_curve: &'a str,
+    /// An auto-tune has saved a "tuned" curve, so the Fan Curves submenu lists it too.
+    pub has_tuned_curve: bool,
     pub overview_stage_animated: bool,
 }
 
@@ -131,6 +133,7 @@ impl Default for TrayMenuState<'static> {
             active_preset: None,
             active_effect: EffectId::Gradient,
             active_curve: "balanced",
+            has_tuned_curve: false,
             overview_stage_animated: true,
         }
     }
@@ -170,6 +173,7 @@ pub struct TrayController {
     last_preset: Option<String>,
     last_effect: EffectId,
     last_curve: String,
+    last_has_tuned: bool,
     last_sync: Option<Instant>,
     last_icon_update: Option<Instant>,
     last_lights_for_icon: bool,
@@ -262,12 +266,16 @@ fn build_menu(presets: &[(String, String)], state: &TrayMenuState<'_>) -> (Menu,
 
     // Fan Curves submenu
     let curves_sub = Submenu::new("Fan Curves", true);
-    let mut curve_items = Vec::with_capacity(3);
+    let mut curve_items = Vec::with_capacity(4);
+    let tuned = state.has_tuned_curve.then_some(("tuned", "Tuned"));
     for (id, label) in [
         ("silent", "Silent"),
         ("balanced", "Balanced"),
         ("performance", "Performance"),
-    ] {
+    ]
+    .into_iter()
+    .chain(tuned)
+    {
         let item = CheckMenuItem::new(label, true, state.active_curve == id, None);
         curve_items.push((item.id().clone(), id.to_string(), item.clone()));
         let _ = curves_sub.append(&item);
@@ -319,6 +327,7 @@ impl TrayController {
             last_preset: state.active_preset.map(str::to_string),
             last_effect: state.active_effect,
             last_curve: state.active_curve.to_string(),
+            last_has_tuned: state.has_tuned_curve,
             last_sync: None,
             last_icon_update: None,
             last_lights_for_icon: state.lights_on,
@@ -342,7 +351,10 @@ impl TrayController {
         let next_overview_anim = state.overview_stage_animated;
         let next_bright = nearest_brightness_preset(state.brightness);
 
-        if !presets_match_borrowed(&self.presets_snapshot, presets.clone()) {
+        // A new preset list, or a Tuned curve appearing or going, needs a rebuilt menu.
+        if !presets_match_borrowed(&self.presets_snapshot, presets.clone())
+            || self.last_has_tuned != state.has_tuned_curve
+        {
             let owned: Vec<(String, String)> = presets
                 .into_iter()
                 .map(|(id, name)| (id.to_string(), name.to_string()))
@@ -357,6 +369,7 @@ impl TrayController {
             self.last_preset = state.active_preset.map(str::to_string);
             self.last_effect = state.active_effect;
             self.last_curve = state.active_curve.to_string();
+            self.last_has_tuned = state.has_tuned_curve;
             return;
         }
 

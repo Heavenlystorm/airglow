@@ -994,6 +994,10 @@ impl AirglowApp {
             active_preset: snapshot.config.active_preset.as_deref(),
             active_effect: snapshot.effective_scene.effect,
             active_curve: snapshot.effective_curve.as_str(),
+            has_tuned_curve: snapshot
+                .config
+                .fan_curves
+                .contains_key(airglow_core::engine::TUNED_CURVE),
             overview_stage_animated: snapshot.config.appearance.overview_stage_animated,
         };
         let tray = TrayController::new(&presets, &tray_state);
@@ -1641,6 +1645,11 @@ impl AirglowApp {
             active_preset: self.snapshot.config.active_preset.as_deref(),
             active_effect: self.snapshot.effective_scene.effect,
             active_curve: self.snapshot.effective_curve.as_str(),
+            has_tuned_curve: self
+                .snapshot
+                .config
+                .fan_curves
+                .contains_key(airglow_core::engine::TUNED_CURVE),
             overview_stage_animated: self.snapshot.config.appearance.overview_stage_animated,
         };
         if let Some(tray) = TrayController::new(&presets, &tray_state) {
@@ -1748,6 +1757,11 @@ impl AirglowApp {
                 active_preset: self.snapshot.config.active_preset.as_deref(),
                 active_effect: self.snapshot.effective_scene.effect,
                 active_curve: self.snapshot.effective_curve.as_str(),
+                has_tuned_curve: self
+                    .snapshot
+                    .config
+                    .fan_curves
+                    .contains_key(airglow_core::engine::TUNED_CURVE),
                 overview_stage_animated: self.snapshot.config.appearance.overview_stage_animated,
             };
             tray.sync_state_borrowed(
