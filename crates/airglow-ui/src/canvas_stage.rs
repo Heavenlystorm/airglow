@@ -755,10 +755,33 @@ fn fill_radial_bloom(
     peak_alpha: f32,
     steps: usize,
 ) {
-    if max_r <= 0.5 || peak_alpha <= 0.002 {
+    fill_bloom_bands(frame, center, max_r, color, peak_alpha, steps.clamp(3, 10));
+}
+
+/// Same glow with roughly one band per 5 px, for large glows in cached layers where the extra
+/// bands cost nothing per frame and keep wide washes free of visible steps.
+fn fill_radial_bloom_fine(
+    frame: &mut Frame,
+    center: Point,
+    max_r: f32,
+    color: Color,
+    peak_alpha: f32,
+    steps: usize,
+) {
+    fill_bloom_bands(frame, center, max_r, color, peak_alpha, bloom_bands(max_r, steps));
+}
+
+fn fill_bloom_bands(
+    frame: &mut Frame,
+    center: Point,
+    max_r: f32,
+    color: Color,
+    peak_alpha: f32,
+    n: usize,
+) {
+    if max_r <= 0.5 || peak_alpha <= 0.002 || n == 0 {
         return;
     }
-    let n = bloom_bands(max_r, steps);
     let peak = peak_alpha.clamp(0.0, 0.95);
     // Transmission left after compositing every band from `j` outwards: T_j = 1 - A(mid_j).
     // Each band's own alpha is then 1 - T_j / T_(j+1), with T_(n+1) = 1.
@@ -799,6 +822,25 @@ fn led_color(rgb: [u8; 3], alpha: f32) -> Color {
     Color::from_rgba8(rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0))
 }
 
+/// Tube layers as (width × LED radius, alpha × brightness, hot filament): halo, body, filament.
+fn light_layers(bloom: bool) -> [(f32, f32, bool); 3] {
+    if bloom {
+        [(4.8, 0.12, false), (2.3, 0.28, false), (1.0, 0.92, true)]
+    } else {
+        [(4.0, 0.11, false), (2.1, 0.27, false), (0.95, 0.90, true)]
+    }
+}
+
+/// Hot filament: a touch of white in bright sections, like a diffused LED strip.
+fn hot_filament(c: [u8; 3], k: f32) -> [u8; 3] {
+    let w = 0.30 * k * k;
+    [
+        (c[0] as f32 + (255.0 - c[0] as f32) * w) as u8,
+        (c[1] as f32 + (255.0 - c[1] as f32) * w) as u8,
+        (c[2] as f32 + (255.0 - c[2] as f32) * w) as u8,
+    ]
+}
+
 /// One glowing tube section between two LEDs: a stroke whose colour (and brightness) blends
 /// from one LED to the next, drawn in three widths for halo, body and hot filament.
 #[allow(clippy::too_many_arguments)]
@@ -816,23 +858,9 @@ fn stroke_light_section(
     if k0 < 0.02 && k1 < 0.02 {
         return;
     }
-    // Hot filament: a touch of white in bright sections, like a diffused LED strip.
-    let hot = |c: [u8; 3], k: f32| -> [u8; 3] {
-        let w = 0.30 * k * k;
-        [
-            (c[0] as f32 + (255.0 - c[0] as f32) * w) as u8,
-            (c[1] as f32 + (255.0 - c[1] as f32) * w) as u8,
-            (c[2] as f32 + (255.0 - c[2] as f32) * w) as u8,
-        ]
-    };
-    let layers: [(f32, f32, bool); 3] = if bloom {
-        [(4.4, 0.08, false), (2.3, 0.26, false), (1.0, 0.92, true)]
-    } else {
-        [(4.0, 0.08, false), (2.1, 0.26, false), (0.95, 0.90, true)]
-    };
-    for (w_mul, a_mul, filament) in layers {
+    for (w_mul, a_mul, filament) in light_layers(bloom) {
         let (a, b) = if filament {
-            (hot(c0, k0), hot(c1, k1))
+            (hot_filament(c0, k0), hot_filament(c1, k1))
         } else {
             (c0, c1)
         };
@@ -930,6 +958,8 @@ fn draw_fan_ring_light(
 
 /// Diffused-light rendering for a strip zone: neighbouring LEDs are joined by a glowing tube.
 /// Pairs much further apart than the strip's usual pitch (a wrapped or split strip) stay apart.
+/// Strips are straight, so few strokes cover them: gradients carry up to eight stops (Iced's
+/// limit), which keeps long strips cheap to tessellate every frame.
 fn draw_strip_light(
     frame: &mut Frame,
     pts: &[Point],
@@ -937,21 +967,118 @@ fn draw_strip_light(
     led_r: f32,
     bloom: bool,
 ) {
-    if pts.len() < 2 {
+    const MAX_STOPS: usize = 8;
+    if pts.len() < 2 || colors.len() < pts.len() {
         return;
     }
     let mut gaps: Vec<f32> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
     gaps.sort_by(f32::total_cmp);
     let pitch = gaps[gaps.len() / 2].max(0.5);
-    for (i, w) in pts.windows(2).enumerate() {
-        let (p0, p1) = (w[0], w[1]);
-        if p0.distance(p1) > pitch * 2.6 {
+    let joined = |i: usize| pts[i].distance(pts[i + 1]) <= pitch * 2.6;
+
+    // Each maximal chain of joined LEDs: halo and body as one round-capped stroke over the
+    // whole chain (colours sampled into the eight stops), the hot filament in exact runs.
+    let mut a = 0usize;
+    while a + 1 < pts.len() {
+        if !joined(a) {
+            a += 1;
             continue;
         }
-        let path = Path::line(p0, p1);
-        stroke_light_section(frame, &path, p0, p1, colors[i], colors[i + 1], led_r, bloom);
+        let mut b = a + 1;
+        while b + 1 < pts.len() && joined(b) {
+            b += 1;
+        }
+        let chain = &pts[a..=b];
+        let chain_colors = &colors[a..=b];
+        if chain_colors.iter().any(|&c| led_glow_level(c) >= 0.02) {
+            let (from, to) = (chain[0], chain[chain.len() - 1]);
+            let line = Path::new(|pb| {
+                pb.move_to(chain[0]);
+                for &p in &chain[1..] {
+                    pb.line_to(p);
+                }
+            });
+            let n = chain.len();
+            let picks: Vec<usize> = (0..MAX_STOPS.min(n))
+                .map(|j| j * (n - 1) / (MAX_STOPS.min(n) - 1).max(1))
+                .collect();
+            let offsets: Vec<f32> = picks
+                .iter()
+                .map(|&j| project_offset(from, to, chain[j]))
+                .collect();
+            let sampled: Vec<[u8; 3]> = picks.iter().map(|&j| chain_colors[j]).collect();
+            for (w_mul, a_mul, _) in light_layers(bloom).into_iter().filter(|l| !l.2) {
+                stroke_gradient(
+                    frame, &line, from, to, &offsets, &sampled, a_mul, false, led_r * w_mul,
+                    LineCap::Round,
+                );
+            }
+
+            let mut i = 0usize;
+            while i + 1 < n {
+                let end = (i + MAX_STOPS - 1).min(n - 1);
+                let run = &chain[i..=end];
+                let run_colors = &chain_colors[i..=end];
+                if run_colors.iter().any(|&c| led_glow_level(c) >= 0.02) {
+                    let (rf, rt) = (run[0], run[run.len() - 1]);
+                    let path = Path::new(|pb| {
+                        pb.move_to(run[0]);
+                        for &p in &run[1..] {
+                            pb.line_to(p);
+                        }
+                    });
+                    let offs: Vec<f32> = run.iter().map(|&p| project_offset(rf, rt, p)).collect();
+                    let (w_mul, a_mul, _) = light_layers(bloom)[2];
+                    stroke_gradient(
+                        frame, &path, rf, rt, &offs, run_colors, a_mul, true, led_r * w_mul,
+                        LineCap::Butt,
+                    );
+                }
+                i = end;
+            }
+        }
+        a = b;
     }
 }
+
+fn project_offset(from: Point, to: Point, p: Point) -> f32 {
+    let (dx, dy) = (to.x - from.x, to.y - from.y);
+    let len2 = (dx * dx + dy * dy).max(1e-3);
+    (((p.x - from.x) * dx + (p.y - from.y) * dy) / len2).clamp(0.0, 1.0)
+}
+
+/// Strokes `path` with a linear gradient carrying one stop per colour (at most eight).
+#[allow(clippy::too_many_arguments)]
+fn stroke_gradient(
+    frame: &mut Frame,
+    path: &Path,
+    from: Point,
+    to: Point,
+    offsets: &[f32],
+    colors: &[[u8; 3]],
+    alpha: f32,
+    filament: bool,
+    width: f32,
+    cap: LineCap,
+) {
+    let mut grad = gradient::Linear::new(from, to);
+    for (&off, &c) in offsets.iter().zip(colors) {
+        let k = led_glow_level(c);
+        let shown = if filament { hot_filament(c, k) } else { c };
+        grad = grad.add_stop(off, led_color(shown, alpha * k));
+    }
+    frame.stroke(
+        path,
+        Stroke {
+            style: canvas::Style::Gradient(Gradient::Linear(grad)),
+            width: width.max(1.0),
+            line_cap: cap,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        },
+    );
+}
+
 
 fn cubic_point(p0: Point, p1: Point, p2: Point, p3: Point, t: f32) -> Point {
     let u = 1.0 - t;
@@ -2111,7 +2238,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     accent
                 };
 
-                fill_radial_bloom(
+                fill_radial_bloom_fine(
                     frame,
                     Point::new(stage_cx, stage_cy),
                     (ch_w * 0.80).min(bounds.width * 0.52),
@@ -2119,7 +2246,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     if minimal { 0.06 } else { 0.11 },
                     3,
                 );
-                fill_radial_bloom(
+                fill_radial_bloom_fine(
                     frame,
                     Point::new(wide_margin * 0.55, bounds.height * 0.46),
                     (wide_margin * 1.15).max(90.0),
@@ -2127,7 +2254,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     if minimal { 0.045 } else { 0.085 },
                     3,
                 );
-                fill_radial_bloom(
+                fill_radial_bloom_fine(
                     frame,
                     Point::new(bounds.width - wide_margin * 0.55, bounds.height * 0.54),
                     (wide_margin * 1.15).max(90.0),
@@ -3463,19 +3590,13 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             if self.ambient_bloom { 0.30 } else { 0.22 } * k,
                             3,
                         );
-                    } else {
-                        // Smooth bell glow; neighbours overlap into one continuous wash, so
-                        // dense zones (where many glows stack) get a lighter touch each.
+                    } else if !dense {
+                        // Sparse LEDs get their own soft bell glow. Dense strips and rings skip
+                        // it: their tube halo already is one continuous wash, and dozens of
+                        // stacked per-LED glows were most of the canvas's per-frame cost.
                         let spread = if self.ambient_bloom { 5.0 } else { 3.8 };
                         let peak = if self.ambient_bloom { 0.26 } else { 0.28 };
-                        fill_radial_bloom(
-                            frame,
-                            pt,
-                            led_r * spread,
-                            c,
-                            peak * k * if dense { 0.4 } else { 1.0 },
-                            4,
-                        );
+                        fill_radial_bloom(frame, pt, led_r * spread, c, peak * k, 4);
                     }
                 }
 
