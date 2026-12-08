@@ -833,7 +833,7 @@ impl FanTune {
 /// temperature measured there. After a run stopped for heat, one step of margin is kept.
 fn find_knee(points: &[ThermalPoint], stopped_hot: bool) -> (u8, Option<f32>) {
     let mut pts: Vec<ThermalPoint> = points.to_vec();
-    pts.sort_by(|a, b| b.duty.cmp(&a.duty));
+    pts.sort_by_key(|p| std::cmp::Reverse(p.duty));
     let Some(first) = pts.first() else {
         return (100, None);
     };
