@@ -1,6 +1,11 @@
-# Airglow 2.7.1 — Config repair and smoother recordings
+# Airglow 2.7.1 — Smoother Screen ambience, config repair
 
-Airglow 2.7.1 is a small reliability release on top of [2.7.0](https://github.com/Heavenlystorm/airglow/releases/tag/v2.7.0). It fixes two problems left over from 2.7.0.
+Airglow 2.7.1 is a small reliability release on top of [2.7.0](https://github.com/Heavenlystorm/airglow/releases/tag/v2.7.0). Screen ambience no longer slows down the lighting and fan loop, one bad config value no longer resets all your settings, and cooling recordings no longer cause stutters.
+
+## Screen ambience no longer holds up lighting and fans
+
+- **Screen capture now runs on a separate background thread.** Screen ambience copies a scaled-down version of your desktop about 20 times a second. Each copy takes about 25–45 ms. Until now that ran on the same thread that renders LED frames and steers the fans, and the thread only has about 33 ms per frame. So with Screen ambience on, frames came late and every other effect step was delayed. The engine now just picks up the newest copy, which takes well under 0.1 ms.
+- The look is unchanged: same 20 captures per second, same smoothing, same colour boost. The capture thread sleeps while no zone uses Screen ambience.
 
 ## One bad setting no longer resets your whole config
 

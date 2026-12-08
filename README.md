@@ -60,8 +60,9 @@
 ## What's New in 2.7.1
 
 > [!TIP]
-> **Airglow 2.7.1 is a small reliability update.** Read the [v2.7.1 Release Notes](docs/RELEASE_NOTES_v2.7.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.7.1 makes Screen ambience lag-free and repairs configs instead of resetting them.** Read the [v2.7.1 Release Notes](docs/RELEASE_NOTES_v2.7.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
 
+- **Screen ambience without lag.** The desktop capture moved to its own thread, so it no longer delays LED frames and fan control.
 - **Config repair instead of reset.** One setting Airglow can't read (for example an effect from a newer version) is reset or removed on its own; the rest of your config stays, and the original is kept as `config.json.pre-repair-*`.
 - **No more recording stutters.** Cooling-recorder checkpoints are written on a background thread, so long recordings no longer interrupt the lighting and fan loop.
 
