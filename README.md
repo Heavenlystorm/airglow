@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.7.1</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.8.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.7.1.md">v2.7.1 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.8.0.md">v2.8.0 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -57,10 +57,19 @@
 
 ---
 
-## What's New in 2.7.1
+## What's New in 2.8.0
 
 > [!TIP]
-> **Airglow 2.7.1 makes Screen ambience lag-free and repairs configs instead of resetting them.** Read the [v2.7.1 Release Notes](docs/RELEASE_NOTES_v2.7.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.8.0 tunes your fans for you.** Read the [v2.8.0 Release Notes](docs/RELEASE_NOTES_v2.8.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Fan auto-tune.** Start it on the Fans page, then play a game or run a benchmark. Airglow finds where each fan with a speed reading stops and restarts, and the speed above which more airflow stops paying off.
+- **A Tuned curve you apply yourself.** The proposal shows dashed on the chart and is saved as **Tuned** next to Silent, Balanced and Performance, including in the tray.
+- **Safe by design.** The run stops at 85 °C or on sensor loss, pauses if your game closes, and always hands the fans back to your own curve.
+
+## Previously in 2.7.1
+
+> [!TIP]
+> **Airglow 2.7.1 makes Screen ambience lag-free and repairs configs instead of resetting them.** Read the [v2.7.1 Release Notes](docs/RELEASE_NOTES_v2.7.1.md).
 
 - **Screen ambience without lag.** The desktop capture moved to its own thread, so it no longer delays LED frames and fan control.
 - **Config repair instead of reset.** One setting Airglow can't read (for example an effect from a newer version) is reset or removed on its own; the rest of your config stays, and the original is kept as `config.json.pre-repair-*`.
@@ -215,6 +224,7 @@
       <h3>Cooling, Curves &amp; Telemetry</h3>
       <ul>
         <li><strong>Draggable Fan Curves</strong> — Piecewise curves with thermal regime bands, live hover crosshair probes, and configurable <strong>acoustic hysteresis (<code>0–8 °C</code>)</strong>.</li>
+        <li><strong>Fan Auto-tune</strong> — Measures stall and restart speeds, then finds the quiet knee under your own game load and proposes a <em>Tuned</em> curve; stops at 85 °C and always restores your fans.</li>
         <li><strong>Hardware Safety Guardrails</strong> — 20% anti-stall safety floor and automatic 90 °C emergency 100% override.</li>
         <li><strong>LibreHardwareMonitor Telemetry</strong> — Live motherboard/AIO fan channel control (<em>Curve / Steady / Auto</em>), 222+ searchable sensors, CPU/RAM/power graphs, and CSV thermal session recording.</li>
       </ul>
@@ -313,6 +323,7 @@ crates/
 │       ├── inputs.rs       # Native Win32 GDI Screen Ambience & WASAPI loopback audio FFT
 │       ├── ipc.rs          # Authenticated loopback HTTP/1.1 JSON IPC server (127.0.0.1:17421)
 │       ├── fans.rs         # Fan curve interpolation, hysteresis, safety floor & emergency override
+│       ├── autotune.rs     # Fan auto-tune: RPM sweep, under-load knee search & Tuned curve
 │       ├── lhm_control.rs  # LibreHardwareMonitor fan duty write-back
 │       ├── sensors.rs      # LHM JSON telemetry, sysinfo CPU/RAM/app-resource metrics & demo fallback
 │       ├── automations.rs  # Time, app, temperature & idle trigger rules engine
