@@ -41,7 +41,7 @@
 
 <img src="docs/screenshots/overview.png" alt="Airglow 2.8.0 Overview in the Nightlight design on the author's PC: the lighting canvas glowing pink with the Gradient effect across 12 zones, live processor and graphics temperature and load graphs, CPU and GPU power, the Tuned case-fan curve at 20 %, memory and drive readings" width="100%" />
 
-<em>Not a mock-up. This is my own desk on an ordinary day: Gradient drifting across 12 zones and 236 LEDs, the CPU idling in the high forties, and the case fans holding a near-silent 20 % on the Tuned curve.</em>
+<sub>The Overview on my PC, running the Gradient effect. The case fans are on the Tuned curve at 20 %.</sub>
 
 </div>
 
@@ -49,105 +49,86 @@
 
 <div align="center">
 
-| Cold Startup | Active Lighting | System Tray Idle | Portable Binary |
+| Cold start | Lighting running | Idle in the tray | Download |
 | :---: | :---: | :---: | :---: |
-| **`~600–700 ms`** | **`~1% CPU`** *(236 LEDs @ 30 FPS)* | **`~0.23% CPU`** | **`~24 MB .exe`** *(zero WebView2)* |
+| **`~600–700 ms`** | **`~1% CPU`** *(236 LEDs at 30 FPS)* | **`~0.23% CPU`** | **`~24 MB .exe`** |
 
 </div>
 
 <br />
 
-> Your PC already glows. Airglow makes it feel like it was meant to.
->
-> It lives in the tray and keeps the room right: the lights in the colour you chose, the fans as quiet as the heat allows, every temperature one glance away. No account, no subscription, no browser engine hiding underneath. One small executable that talks to your controllers over USB, and to the rest through OpenRGB and LibreHardwareMonitor.
+Airglow is a Windows app for RGB lighting and fan control. It runs from the tray and drives NZXT and ASUS Aura controllers directly over USB. Other devices, like my GPU and keyboard, go through OpenRGB, and temperatures and fan control come from LibreHardwareMonitor. It's free, MIT licensed and doesn't need an account.
 
 ---
 
-## What's New in 2.8.0
+## What's new in 2.8.0
 
-> [!TIP]
-> **Airglow 2.8.0 tunes your fans for you.** Read the [v2.8.0 Release Notes](docs/RELEASE_NOTES_v2.8.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+2.8.0 adds fan auto-tune. Start it on the Fans page, then play a game or run a benchmark for 10 to 15 minutes. Airglow measures where each fan stalls and restarts and how much extra speed actually lowers your temperatures. The result is saved as a curve called **Tuned**, next to Silent, Balanced and Performance, and it isn't applied until you pick it. The run stops at 85 °C or if a sensor drops out, pauses when your game closes, and puts your own curve back when it ends.
 
-- **Fan auto-tune.** Start it on the Fans page, then play a game or run a benchmark. Airglow finds where each fan with a speed reading stops and restarts, and the speed above which more airflow stops paying off.
-- **A Tuned curve you apply yourself.** The proposal shows dashed on the chart and is saved as **Tuned** next to Silent, Balanced and Performance, including in the tray.
-- **Safe by design.** The run stops at 85 °C or on sensor loss, pauses if your game closes, and always hands the fans back to your own curve.
+[Release notes for 2.8.0](docs/RELEASE_NOTES_v2.8.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
-<summary><strong>Earlier releases</strong></summary>
+<summary>Earlier releases</summary>
 
 <br />
 
-| Version | In one line |
+| Version | Main change |
 | --- | --- |
-| [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience on its own thread, and configs repaired instead of reset |
-| [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Diffused-light canvas with a 60 FPS colour glide, plus fan and config safety |
-| [2.6.2](docs/RELEASE_NOTES_v2.6.2.md) | Fans hold their speed when sensors drop out; 90 °C override covers hub fans |
-| [2.6.1](docs/RELEASE_NOTES_v2.6.1.md) | Accurate NZXT colour order and zones matched by id |
-| [2.6.0](docs/RELEASE_NOTES_v2.6.0.md) | Four multi-minute Lighting Journeys and the authenticated localhost IPC |
-| [2.5.1](docs/RELEASE_NOTES_v2.5.1.md) · [2.5.0](docs/RELEASE_NOTES_v2.5.0.md) | Aurora design, Geist type and the motion system |
+| [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience moved to its own thread; a config with one bad setting is repaired instead of reset |
+| [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Softer, diffused LEDs on the lighting canvas, smoother animation, more fan and config safety checks |
+| [2.6.2](docs/RELEASE_NOTES_v2.6.2.md) | Fans keep their speed when sensors drop out; the 90 °C override also covers hub fans |
+| [2.6.1](docs/RELEASE_NOTES_v2.6.1.md) | Correct colour order on NZXT hubs; zones matched by id |
+| [2.6.0](docs/RELEASE_NOTES_v2.6.0.md) | Four long Lighting Journeys and the localhost API |
+| [2.5.1](docs/RELEASE_NOTES_v2.5.1.md), [2.5.0](docs/RELEASE_NOTES_v2.5.0.md) | Aurora design, Geist font, animations |
 | [2.4.0](docs/RELEASE_NOTES_v2.4.0.md) | Nightlight design and the grouped sidebar |
-| [2.3.0](docs/RELEASE_NOTES_v2.3.0.md) | GPU, CPU and memory efficiency overhaul |
-| [2.2.0](docs/RELEASE_NOTES_v2.2.0.md) – [2.2.3](docs/RELEASE_NOTES_v2.2.3.md) | Low-GPU Overview, tray lifecycle, global hotkeys, updater fixes |
-| [2.1.0](docs/RELEASE_NOTES_v2.1.0.md) | HiDPI scaling, Bento Overview, Theater mode and the verified updater |
-| [2.0.0](docs/RELEASE_NOTES_v2.0.0.md) | The native Rust rewrite |
-
-All downloads live on the [Releases](https://github.com/Heavenlystorm/airglow/releases) page.
+| [2.3.0](docs/RELEASE_NOTES_v2.3.0.md) | Lower GPU, CPU and memory use |
+| [2.2.0](docs/RELEASE_NOTES_v2.2.0.md) to [2.2.3](docs/RELEASE_NOTES_v2.2.3.md) | Low-GPU Overview, tray fixes, global hotkeys, updater fixes |
+| [2.1.0](docs/RELEASE_NOTES_v2.1.0.md) | HiDPI scaling, drag-and-drop Overview, Theater mode, built-in updater |
+| [2.0.0](docs/RELEASE_NOTES_v2.0.0.md) | Rewritten in Rust |
 
 </details>
 
 ---
 
-## A Walk Through My Rig
+## Screenshots
 
-Every picture below was taken from the Airglow I use every day — the released 2.8.0 build on my own PC, with real sensors, real fans and real LEDs. No demo data, no staged config. The rig: Ryzen 7 9800X3D, RTX 5080, an NZXT Control Hub and ASUS Aura on USB, and a Keychron K2 HE through OpenRGB.
+These are all from my own PC, taken with the 2.8.0 release: Ryzen 7 9800X3D, RTX 5080, an NZXT Control Hub and an ASUS Aura controller on USB, and a Keychron K2 HE through OpenRGB. I use the Nightlight design, which takes its accent colour from whatever the lights are showing. My lights are pink at the moment, so the app is too.
 
-### Lighting — paint the whole case
-
-*One calm colour, a slow gradient, or a three-and-a-half-minute journey from a deep-sea reef to a solar sunrise.*
+### Lighting
 
 <a href="docs/screenshots/lighting.png"><img src="docs/screenshots/lighting.png" alt="Airglow Lighting page: the rig stage with 12 zones and 236 LEDs at 30 FPS, a zone filter bar, 20 effect tiles with Gradient selected, saved profiles, and a colour wheel with primary and secondary colours, speed, direction and brightness" width="100%" /></a>
 
-- **20 live effects**, from *Solid* and *Rainbow wave* to *Screen ambience* (your desktop's colours on your case), *Music spectrum* and *Music pulse*, and four multi-minute **Lighting Journeys** told in five acts.
-- **Aim it anywhere.** Light the whole rig or a single zone — CPU cooler, an ARGB header, the GPU, the keyboard.
-- **Colour that glides.** A 350 ms crossfade between looks, a colour wheel with swatches and harmonies, and profiles you can save in one click.
+There are 20 effects. Most of them are the usual ones (solid, breathing, rainbow wave, gradient, comet). Screen ambience copies the colours on your monitor to the case, the two music effects react to whatever is playing, and the four Lighting Journeys are long scenes of about three and a half minutes each. The bar above the stage picks which zones an effect goes to, and switching effects fades over 350 ms.
 
-### Fans — quiet until it matters
-
-*My case fans sit at 20 % and barely whisper. The curve only starts climbing once the hotter of CPU and GPU passes 60 °C.*
+### Fans
 
 <a href="docs/screenshots/fans.png"><img src="docs/screenshots/fans.png" alt="Airglow Fans page: the Tuned fan curve holding 20 % up to 60 °C and rising to 100 % near 80 °C over cool, nominal, warm and critical bands, seven Nuvoton fan channels, Ryzen 7 9800X3D, RTX 5080 and system power readings, the auto-tune card, thermal recorder and noise and safety settings" width="100%" /></a>
 
-- **Draw the curve you want.** Drag points, double-click to add one, follow CPU, GPU, coolant or whichever is hotter, and switch between Silent, Balanced, Performance and Tuned.
-- **Auto-tune** learns where your fans stall and where extra speed stops helping, under your own game load, then hands you a quiet curve to apply.
-- **Guardrails that never sleep.** A 20 % anti-stall floor, a 90 °C jump to full speed, adjustable hysteresis so fans don't hunt, and a thermal recorder that exports CSV.
+My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU reaches 60 °C, then up to 100 % by about 80 °C. You can drag points, double-click to add one and right-click to remove one. The curve can follow the CPU, the GPU, the coolant or whichever of CPU and GPU is hotter. A dead band (2 °C here) stops the fans from speeding up and slowing down every few seconds. Fans never go below 20 %, all of them go to full speed above 90 °C, and the recorder at the bottom saves temperatures and fan speeds to CSV.
 
 <table>
   <tr>
     <td width="50%" valign="top">
       <a href="docs/screenshots/studio.png"><img src="docs/screenshots/studio.png" alt="Airglow Studio: the Kiln Ember look built from a Gradient layer and a Breathing layer in Screen blend mode, with a real-rig preview, blend modes, colour wheel, speed and music reactivity sliders and curated colour palettes" width="100%" /></a>
-      <h3>Studio — layer light like paint</h3>
-      <p><em>Kiln Ember: a warm gradient with a slow breath screened over it at 38 %.</em></p>
-      <p>Stack visual and music-reactive layers with <code>Normal</code>, <code>Add</code>, <code>Screen</code> and <code>Multiply</code> blends, curated palettes and undo/redo. The preview runs on the real rig layout; press <strong>Use on my lights</strong> when it feels right.</p>
+      <h3>Studio</h3>
+      <p>For making your own effects out of layers. This one is Kiln Ember, a gradient with a breathing layer blended over it at 38&nbsp;%. Some layers react to music. The preview uses your real zone layout, and nothing changes on the lights until you press <strong>Use on my lights</strong>.</p>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/devices.png"><img src="docs/screenshots/devices.png" alt="Airglow Devices page: two USB controllers (ASUS AURA LED Controller and NZXT Control Hub), two OpenRGB controllers (Gigabyte GeForce RTX 5080 and Keychron K2 HE), 236 LEDs, 227 live sensors, the zone list with colour order and identify buttons, and the conflict guard showing all clear" width="100%" /></a>
-      <h3>Devices — everything it found</h3>
-      <p><em>Two controllers over USB, two through OpenRGB, 236 LEDs and 227 live sensors. Nothing else fighting for the lights.</em></p>
-      <p>Native, driverless USB HID for <strong>NZXT HUE 2 / Control Hub</strong> and <strong>ASUS Aura</strong>, the OpenRGB SDK for everything else, per-zone colour order with an <strong>Identify</strong> test, and a conflict guard that spots iCUE, Armoury Crate and friends.</p>
+      <h3>Devices</h3>
+      <p>Everything Airglow found on my PC: two controllers on USB, two devices through OpenRGB, 236 LEDs and 227 sensors. Each zone has a colour-order setting and an Identify button that flashes red, green, blue and white, which helps when you don't know which header is which. The box at the bottom warns you if iCUE, Armoury Crate, SignalRGB or NZXT CAM is running and would fight Airglow for the same hardware.</p>
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
       <a href="docs/screenshots/automations.png"><img src="docs/screenshots/automations.png" alt="Airglow Automations page: recipe cards for Sunset dim, Gaming boost, Quiet when idle and Thermal boost, three prioritised rules, a new-rule builder and the live status panel" width="100%" /></a>
-      <h3>Automations — let the evening take over</h3>
-      <p><em>Lights out at eleven. The Gaming profile the moment Cyberpunk launches. Full airflow when things run hot.</em></p>
-      <p>Rules react to the time, a running app, idle time, a locked screen or a temperature, and can switch a profile, dim, turn the lights off or change the fan curve. The highest-priority rule wins and everything returns cleanly when it ends.</p>
+      <h3>Automations</h3>
+      <p>Rules that change things for you. I have three set up, switched off at the moment: lights off from 23:00 to 07:00, the Gaming profile while Cyberpunk 2077 is running, and Performance fans above 80&nbsp;°C. Rules can react to the time, a running program, idle time, a locked screen or a temperature. When a rule stops matching, your previous settings come back.</p>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="Airglow Settings, Appearance section: Nightlight design in use with the accent matching the lights, saved looks, interface scale, motion, UI frame rate, rig style and the design gallery" width="100%" /></a>
-      <h3>Appearance — make it yours</h3>
-      <p><em>Nightlight borrows its accent from whatever colour the rig is showing, so the window always matches the case.</em></p>
-      <p>15 designs from frosted Aurora to an ASCII serial console, accent colours or your own <code>#HEX</code>, saved looks, HiDPI scaling, motion that follows Windows, and a frame-rate cap down to 15 FPS.</p>
+      <h3>Appearance</h3>
+      <p>There are 15 designs. New installs start on Aurora, which puts frosted panels over a glow in the colour of your lights. You can also pick your own accent colour, save combinations you like, change the interface scale, turn animations down or off, and limit the window to 15, 30 or 60 FPS.</p>
     </td>
   </tr>
 </table>
@@ -158,73 +139,63 @@ Every picture below was taken from the Airglow I use every day — the released 
       <a href="docs/screenshots/compact.png"><img src="docs/screenshots/compact.png" alt="Airglow compact window: a small rig preview, Gradient brightness at 100 %, profile buttons, fan presets with Tuned selected, a sleep timer and live power of 154 W" width="100%" /></a>
     </td>
     <td width="64%" valign="top">
-      <h3>Compact — small enough to leave open</h3>
-      <p><em>The whole rig in a window the size of a coaster.</em></p>
-      <p><code>Ctrl+M</code> folds Airglow into a <code>430×404</code> companion: live rig preview, brightness, your profiles, fan presets, a sleep timer and the power your PC is drawing right now. <code>Ctrl+M</code> again opens it back up.</p>
-      <p>Close the window and Airglow keeps running in the tray, where its menu holds your profiles, effects, brightness and fan curves.</p>
+      <h3>Compact window</h3>
+      <p><code>Ctrl+M</code> shrinks the main window to this 430×404 one, and pressing it again brings the full window back. It has brightness, your profiles, fan presets, a sleep timer and the current power draw.</p>
+      <p>Closing the window leaves Airglow running in the tray by default. The tray menu has profiles, effects, brightness and fan curves too.</p>
     </td>
   </tr>
 </table>
 
 ---
 
-## Under the Hood
+## Features
 
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Light</h3>
-      <ul>
-        <li><strong>20 effects</strong> — <em>Solid</em>, <em>Breathing</em>, <em>Colour cycle</em>, <em>Rainbow wave</em>, <em>Gradient</em>, <em>Comet</em>, <em>Aurora</em>, <em>Firefly swarm</em>, <em>Meteor shower</em>, <em>Heat map</em>, <em>Temperature</em>, <em>Screen ambience</em> (Win32 GDI), <em>Music spectrum</em> and <em>Music pulse</em> (WASAPI loopback FFT), <em>Studio layers</em>, <em>Off</em>, and four Lighting Journeys: <em>Celestial odyssey</em>, <em>Abyssal reef</em>, <em>Tempest nocturne</em>, <em>Solar genesis</em>.</li>
-        <li><strong>Studio compositor</strong> with four blend modes, 30-step undo, a 24-band EQ and real-rig preview on its own thread.</li>
-        <li><strong>Diffused-light canvas</strong> — fan rings glow as continuous rings and strips as soft light tubes, gliding at 60 FPS between engine frames.</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Air</h3>
-      <ul>
-        <li><strong>Fan curves</strong> per channel (<em>Curve / Steady / Auto</em>) through LibreHardwareMonitor, with thermal bands, hover probes and <code>0–8 °C</code> hysteresis.</li>
-        <li><strong>Auto-tune</strong> that stops at 85 °C or on sensor loss and always restores your own curve.</li>
-        <li><strong>Safety first</strong> — 20 % anti-stall floor, 90 °C emergency override, fans that hold their speed if sensors drop out, and hub fans parked at a safe speed when Airglow stops.</li>
-      </ul>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>Rig</h3>
-      <ul>
-        <li><strong>Native USB HID</strong> for NZXT HUE 2 / Control Hub and ASUS Aura, plus an <strong>OpenRGB SDK</strong> client for GPUs, keyboards and the rest.</li>
-        <li><strong>222+ sensors</strong> from LibreHardwareMonitor, searchable and pinnable to the Overview.</li>
-        <li><strong>Rig backups</strong> as JSON, automatic migration from Airglow 1.x, and config repair that fixes one bad setting instead of resetting everything.</li>
-      </ul>
-    </td>
-    <td width="50%" valign="top">
-      <h3>Desk</h3>
-      <ul>
-        <li><strong>Bento Overview</strong> with drag-and-drop tiles, resizable from <code>1×1</code> to <code>4×3</code>, across multiple workspaces.</li>
-        <li><strong>Tray, hotkeys and Theater mode</strong> — a live-tinted tray icon, global hotkeys (<code>Ctrl+Alt+Shift+L / P / A</code>) and a full-screen rig view on <code>Shift+F11</code>.</li>
-        <li><strong>Updates you can trust</strong> — Stable and Beta channels, verified against <code>SHA256SUMS.txt</code> before the one-click restart.</li>
-      </ul>
-    </td>
-  </tr>
-</table>
+### Lighting
+
+- 20 effects: Solid, Breathing, Colour cycle, Rainbow wave, Gradient, Comet, Aurora, Firefly swarm, Meteor shower, Heat map, Temperature, Screen ambience, Music spectrum, Music pulse, Studio layers, Off, and the four Lighting Journeys (Celestial odyssey, Abyssal reef, Tempest nocturne, Solar genesis).
+- Screen ambience captures the desktop with Win32 GDI. The music effects use WASAPI loopback and an FFT, so they work with any audio.
+- Studio layers blend with Normal, Add, Screen or Multiply, with 30 steps of undo and a 24-band EQ view.
+- Colour wheel, swatches, colour harmonies and saved profiles.
+
+### Fans and sensors
+
+- Fan control per channel through LibreHardwareMonitor, set to Curve, Steady or Auto.
+- Curves can follow the CPU, the GPU, the coolant or the hotter of CPU and GPU, with 0 to 8 °C of hysteresis.
+- Auto-tune, which stops at 85 °C or when a sensor is lost and always restores your curve.
+- A 20 % minimum, full speed above 90 °C, fans that hold their speed if sensors disappear, and hub fans set to a safe speed when Airglow exits.
+- Over 220 sensors you can search and pin to the Overview.
+- A thermal recorder with CSV export.
+
+### Hardware
+
+- NZXT HUE 2 and Control Hub, and ASUS Aura, over USB HID without extra drivers.
+- Anything OpenRGB supports, through the OpenRGB SDK server.
+- A check for other RGB software that would conflict.
+
+### Everything else
+
+- Overview tiles you can drag, resize from 1×1 to 4×3 and spread over several workspaces.
+- Tray menu, global hotkeys (`Ctrl+Alt+Shift+L / P / A`), Theater mode (`Shift+F11`) and a command palette (`Ctrl+K`).
+- Updates from GitHub releases (Stable or Beta), checked against `SHA256SUMS.txt` before they install.
+- Rig backups as JSON, automatic import from Airglow 1.x, and a config file that gets repaired instead of reset when one setting can't be read.
+- A localhost API for your own scripts (see [below](#localhost-api)).
 
 <details>
-<summary><strong>Browse all 15 built-in Interface Designs</strong></summary>
+<summary>All 15 designs</summary>
 
 <br />
 
-| Design | Aesthetic |
+| Design | Look |
 | --- | --- |
-| **Aurora** *(default)* | Frosted glass over the glow of your rig |
-| **Nightlight** | Ink-violet calm, lit by the colour of your rig |
+| **Aurora** (default) | Frosted glass over the glow of your rig |
+| **Nightlight** | Ink-violet, lit by the colour of your rig |
 | **Firefly** | Dusk plum, glowing lantern moth, apricot and mint |
 | **Graphite** | Charcoal workshop, warm ivory and brass |
 | **Paper** | Daylight paper and dark ink |
-| **Midnight** | Deep navy and azure signal |
+| **Midnight** | Deep navy and azure |
 | **Kiln** | Near-black studio and ember orange |
 | **Lumen** | Violet-black and blueprint brass |
-| **Neon** | Deep indigo and magenta signal |
+| **Neon** | Deep indigo and magenta |
 | **Spore** | Warm espresso and oyster pink |
 | **Amber CRT** | Warm amber phosphor CRT |
 | **ASCII** | P1 phosphor serial console |
@@ -236,40 +207,41 @@ Every picture below was taken from the Airglow I use every day — the released 
 
 ---
 
-## Quick Start (Windows)
+## Getting started
 
-1. **Download** `Airglow.exe` (standalone portable executable) or `Airglow-2.8.0-windows-x64-portable.zip` from the [Latest Release](https://github.com/Heavenlystorm/airglow/releases/latest).
-2. **Verify (optional)** — Checksums for every release artifact are published in `SHA256SUMS.txt`.
-3. **Launch** `Airglow.exe` directly — no installer or runtime required. Existing Airglow 1.x settings in `%APPDATA%\Airglow` migrate automatically into `%APPDATA%\Airglow-rs\config.json` on first run, and **Settings → Updates** keeps future releases one click away.
+1. Download `Airglow.exe` from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). The same program is also there as `Airglow-2.8.0-windows-x64-portable.zip`, with `SHA256SUMS.txt` if you want to check the download.
+2. Run it. There's no installer. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts. Windows may warn you because the exe isn't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
+3. For fan control and most temperatures, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) with its web server on (port 8085). For devices Airglow doesn't drive itself, such as most GPUs and keyboards, run [OpenRGB](https://openrgb.org/) with its SDK server on.
 
-> [!NOTE]
-> Fan control and most sensors come from [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) with its web server on. GPUs, keyboards and other devices without a native driver light up through [OpenRGB](https://openrgb.org/) with its SDK server running.
+Later versions can be installed from **Settings → Updates and about**.
 
 ---
 
-## Keyboard Shortcuts
+## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
 | `1` – `7` / `Ctrl+1` – `Ctrl+7` | Switch pages |
-| `Ctrl +` / `Ctrl -` | Zoom UI scale up / down |
-| `Ctrl + 0` | Reset UI scale to Auto (HiDPI) |
-| `F11` | Toggle Fullscreen |
-| `Shift + F11` | Toggle Theater Rig mode |
-| `Ctrl + M` | Toggle the Compact window (`430×404`) |
-| `Ctrl + K` | Open Command Palette |
-| `Ctrl + B` | Show the full sidebar (narrow windows) / fold it to the icon rail |
-| `?` / `Ctrl + /` | Open Keyboard Shortcuts sheet |
-| `↑` / `↓` / `Enter` | Navigate &amp; run Command Palette item |
-| `Ctrl + Z` / `Ctrl + Y` | Studio Undo / Redo (30 steps) |
-| `Esc` | Close active overlay |
+| `Ctrl +` / `Ctrl -` | Make the interface bigger / smaller |
+| `Ctrl + 0` | Reset the interface scale to Auto |
+| `F11` | Fullscreen |
+| `Shift + F11` | Theater mode |
+| `Ctrl + M` | Compact window |
+| `Ctrl + K` | Command palette |
+| `Ctrl + B` | Show the full sidebar in narrow windows, or fold it to icons |
+| `?` / `Ctrl + /` | List of shortcuts |
+| `↑` / `↓` / `Enter` | Move through and run command palette items |
+| `Ctrl + Z` / `Ctrl + Y` | Undo / redo in Studio |
+| `Esc` | Close the open overlay |
 
 ---
 
 <details>
-<summary><strong>Workspace Architecture (2-crate Rust workspace)</strong></summary>
+<summary>Code layout</summary>
 
 <br />
+
+Two crates: `airglow-core` does the hardware, sensors, effects, fans and rules without any UI, and `airglow-ui` is the Iced window and the tray.
 
 ```text
 crates/
@@ -321,33 +293,38 @@ crates/
 
 ---
 
-## Building from Source (Windows)
+## Building from source (Windows)
 
-Requires **Rust 1.90+** (Edition 2024 via `rustup`) and the MSVC toolchain.
+You need Rust 1.90 or newer (edition 2024, through `rustup`) and the MSVC toolchain.
 
 ```powershell
-# Run Clippy with warnings denied
+# Lint, with warnings as errors
 cargo clippy --workspace --all-targets -- -D warnings
 
-# Run the full test suite
+# Tests
 cargo test --workspace
 
-# Build optimized standalone release binary (no console window)
+# Release build (no console window)
 cargo build --release -p airglow-ui
 ```
 
-The standalone executable is written to `target/release/airglow-ui.exe` (rename or copy as `Airglow.exe`). Configuration is stored in `%APPDATA%\Airglow-rs\config.json`.
+The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.
 
-### Localhost IPC & Environment Variables
+### Localhost API
 
-- **Localhost IPC (`127.0.0.1:17421`)** — Loopback-only HTTP/1.1 JSON API (`GET /status`, `POST /preset`, `POST /palette`, `POST /mode`) for external local integrations. To prevent cross-origin or DNS-rebinding abuse, requests must carry a loopback `Host` header, must not include an `Origin` header, must use `Content-Type: application/json` for `POST` requests, and must authenticate with `Authorization: Bearer <token>` using the per-install token stored in `%APPDATA%\Airglow-rs\ipc.token`. The IPC server can be disabled in **Settings** (`ipc_enabled`).
-- **`AIRGLOW_NO_HARDWARE`** — Set to any non-empty value other than `0` (e.g. `AIRGLOW_NO_HARDWARE=1`) for headless, test, or UI snapshot runs. Disables both physical hardware output (USB HID / OpenRGB) **and** the localhost IPC server (`127.0.0.1:17421`) so preview instances do not contend with a live installation.
+Airglow listens on `127.0.0.1:17421` so scripts on your own PC can read its status and change the preset, palette or mode: `GET /status`, `POST /preset`, `POST /palette` and `POST /mode`, all JSON.
+
+Requests have to use a loopback `Host` header, can't include an `Origin` header (so web pages in your browser can't reach it), need `Content-Type: application/json` for POST, and must send `Authorization: Bearer <token>`. The token is in `%APPDATA%\Airglow-rs\ipc.token`. You can turn the API off under **Settings → Sensors and devices**.
+
+### Running without hardware
+
+Set `AIRGLOW_NO_HARDWARE=1` (any value except `0` works) to start Airglow without USB, OpenRGB or the localhost API. That's useful for tests and screenshots, and for running a second copy next to the installed one.
 
 ---
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
 
 <div align="center">
   <br />
