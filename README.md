@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.6.0</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.7.0</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.6.0.md">v2.6.0 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.7.0.md">v2.7.0 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -39,9 +39,9 @@
 
 <br />
 
-<img src="docs/screenshots/overview-aurora.png" alt="Airglow 2.6.0 Overview in the Aurora design: frosted glass over a glow tinted by the rig lighting, with live rig stage, gauges, and telemetry sparklines" width="100%" />
+<img src="docs/screenshots/overview-aurora.png" alt="Airglow 2.7.0 Overview in the Aurora design: frosted glass over a glow tinted by the rig lighting, with the diffused-light rig canvas running Rainbow wave, gauges, and telemetry sparklines" width="100%" />
 
-<em>Airglow 2.6.0 Overview in the default <strong>Aurora</strong> design: frosted glass over a glow that takes the colour of your lights, Geist type, glowing live rig stage, live telemetry sparklines, gauges and charts.</em>
+<em>Airglow 2.7.0 Overview in the default <strong>Aurora</strong> design: frosted glass over a glow that takes the colour of your lights, Geist type, a lighting canvas where fan rings and strips glow like real diffused LEDs, live telemetry sparklines, gauges and charts.</em>
 
 </div>
 
@@ -57,10 +57,20 @@
 
 ---
 
-## What's New in 2.6.2
+## What's New in 2.7.0
 
 > [!TIP]
-> **Airglow 2.6.2 is a fan-safety and reliability release.** Read the [v2.6.2 Release Notes](docs/RELEASE_NOTES_v2.6.2.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.7.0 makes the lighting canvas glow.** Read the [v2.7.0 Release Notes](docs/RELEASE_NOTES_v2.7.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Diffused light** — fan rings light up as continuous rings and strips as soft light tubes, with smooth glow and no more stepped halos.
+- **60 FPS colour glide** — the canvas flows between engine frames on the Overview, Lighting page, Theater and mini window.
+- **Clearer sidebar type** and narrow-window fixes for the effect switch and Devices rows.
+- **More fan and config safety** — hub fans are parked at a safe speed when Airglow stops, stalled sensors are detected, broken fan curves are repaired, and a locked `config.json` is never overwritten with defaults.
+
+## Previously in 2.6.2
+
+> [!TIP]
+> **Airglow 2.6.2 is a fan-safety and reliability release.** Read the [v2.6.2 Release Notes](docs/RELEASE_NOTES_v2.6.2.md).
 
 - **Fans hold their speed when sensors drop out** — no more ramping down to the failsafe duty when LibreHardwareMonitor disappears.
 - **90 °C override covers the hub fans** and demo temperatures can no longer drive real fans; the bulk curve switch skips pumps.
@@ -134,7 +144,7 @@
   <tr>
     <td width="50%" valign="top">
       <a href="docs/screenshots/lighting-aurora.png">
-        <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.6.0 Lighting page in Aurora running the Celestial odyssey 5-act Lighting Journey timeline with glowing 12-zone rig, 20 effects, and speed and brightness controls" width="100%" />
+        <img src="docs/screenshots/lighting-aurora.png" alt="Airglow 2.7.0 Lighting page in Aurora running the Aurora effect on the diffused-light 12-zone rig stage, with 20 effects, colour wheel, and speed and brightness controls" width="100%" />
       </a>
       <p><strong>Lighting &amp; 4 Multi-Minute Journeys</strong> — 5-act journey timeline with live act pills and scrubbing, 20 live-animated effects, 10 Colour Harmonies, clickable Zone Filter bar, Quick Profiles &amp; 164px jewel-halo HSV Color Wheel.</p>
     </td>
