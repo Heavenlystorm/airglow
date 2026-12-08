@@ -371,11 +371,9 @@ pub fn view_fans<'a>(
 
     // Segmented Curve Preset Bar (`Silent | Balanced | Performance`)
     let mut curve_tabs = row![].spacing(3);
-    for (id, label) in [
-        ("silent", "Silent"),
-        ("balanced", "Balanced"),
-        ("performance", "Performance"),
-    ] {
+    let curve_list = crate::views::curve_choices(app);
+    let curve_count = curve_list.len();
+    for (id, _, label) in curve_list {
         let active = active_name == id;
         curve_tabs = curve_tabs.push(
             button(
@@ -400,6 +398,14 @@ pub fn view_fans<'a>(
         accent_override: t.accent_override,
         hysteresis_c: hyst,
         anim_t: app.anim_t,
+        // A finished auto-tune proposal, until it is the curve on screen.
+        ghost_points: app
+            .snapshot
+            .fan_tune
+            .result
+            .as_ref()
+            .filter(|_| active_name != airglow_core::engine::TUNED_CURVE)
+            .map(|r| r.curve.as_slice()),
     })
     .width(Length::Fill)
     .height(Length::Fill);
@@ -453,6 +459,22 @@ pub fn view_fans<'a>(
         }
     );
 
+    // Four presets (with Tuned) no longer fit beside the title in a narrow window: they move
+    // to their own line under the hint there instead of running off the card.
+    let tabs_inline = curve_count <= 3 || app.window_size.width >= 1280.0;
+    let tabs_el = container(curve_tabs)
+        .padding(3)
+        .style(theme::segmented_track_style(t));
+    let (inline_tabs, below_tabs) = if tabs_inline {
+        (Some(tabs_el), None)
+    } else {
+        (None, Some(tabs_el))
+    };
+    let indent = |left: f32| iced::Padding {
+        left,
+        ..Default::default()
+    };
+
     let hero_head: Element<'a, Message> = if t.glass {
         // Title, live reading and presets share one line; the hint gets the full width below
         // so it stays at one or two lines even in a narrow window.
@@ -464,10 +486,8 @@ pub fn view_fans<'a>(
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
                 Space::new().width(Length::Fill),
-                container(curve_tabs)
-                    .padding(3)
-                    .style(theme::segmented_track_style(t)),
             ]
+            .push(inline_tabs)
             .spacing(12)
             .align_y(Alignment::Center),
             container(
@@ -485,46 +505,51 @@ pub fn view_fans<'a>(
                 ]
                 .spacing(12),
             )
-            .padding(iced::Padding {
-                left: 32.0,
-                ..Default::default()
-            }),
+            .padding(indent(32.0)),
         ]
+        .push(below_tabs.map(|tabs| container(tabs).padding(iced::Padding {
+            top: 6.0,
+            ..indent(32.0)
+        })))
         .spacing(2)
         .into()
     } else {
-        row![
-            icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 20.0),
-            column![
-                row![
-                    text("Fans")
-                        .size(21)
-                        .font(theme::display_semibold(t.design))
-                        .color(theme::rgb(p.ink)),
-                    container(
-                        text(format!("{now_temp_str} → {}% duty", app.snapshot.fan_duty))
-                            .size(11)
-                            .font(mono)
-                            .color(theme::rgb(t.data_primary)),
-                    )
-                    .padding([3, 10])
-                    .style(theme::chip_style(t, Some(t.data_primary))),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+        // Title, live reading and presets on one line; the hint spans the full width below.
+        column![
+            row![
+                icon_canvas(UiIcon::Fans, theme::rgb(t.data_primary), 20.0),
+                text("Fans")
+                    .size(21)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                container(
+                    text(format!("{now_temp_str} → {}% duty", app.snapshot.fan_duty))
+                        .size(11)
+                        .font(mono)
+                        .color(theme::rgb(t.data_primary))
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .padding([3, 10])
+                .style(theme::chip_style(t, Some(t.data_primary))),
+                Space::new().width(Length::Fill),
+            ]
+            .push(inline_tabs)
+            .spacing(10)
+            .align_y(Alignment::Center),
+            container(
                 text(following)
                     .size(12)
                     .font(font)
-                    .color(theme::rgb(p.ink_3)),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            container(curve_tabs)
-                .padding(3)
-                .style(theme::segmented_track_style(t)),
+                    .color(theme::rgb(p.ink_3))
+                    .width(Length::Fill),
+            )
+            .padding(indent(30.0)),
         ]
-        .spacing(10)
-        .align_y(Alignment::Center)
+        .push(below_tabs.map(|tabs| container(tabs).padding(iced::Padding {
+            top: 6.0,
+            ..indent(30.0)
+        })))
+        .spacing(2)
         .into()
     };
 
@@ -714,7 +739,8 @@ pub fn view_fans<'a>(
         .width(Length::Fill)
         .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
-    let left_col = column![curve_hero_card, recorder_card]
+    let tune_card = fan_tune_card(app, t, font);
+    let left_col = column![curve_hero_card, tune_card, recorder_card]
         .spacing(t.sp(14))
         .width(Length::FillPortion(7))
         .height(Length::Fill);
@@ -1407,6 +1433,267 @@ pub fn view_fans<'a>(
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+/// Fan auto-tune card: start a run, follow it, and review or apply the proposed curve.
+fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> Element<'a, Message> {
+    use airglow_core::autotune::FanTuneStage as Stage;
+    let p = t.p;
+    let mono = theme::mono_font();
+    let unit = app.snapshot.config.settings.temp_unit;
+    let st = &app.snapshot.fan_tune;
+    let small = |s: String, color: u32| text(s).size(12).font(font).color(theme::rgb(color));
+    let data = |s: String| {
+        text(s)
+            .size(11)
+            .font(mono)
+            .color(theme::rgb(p.ink_2))
+    };
+
+    let (chip, chip_col) = match st.stage {
+        Stage::Idle => (None, p.ink_3),
+        Stage::Baseline => (Some("Step 1 of 2 · idle check".to_string()), t.data_primary),
+        Stage::Sweep => (
+            Some(format!("Step 1 of 2 · RPM sweep {}/{}", st.step + 1, st.steps)),
+            t.data_primary,
+        ),
+        Stage::WaitLoad => (Some("Step 2 of 2 · waiting for load".to_string()), p.warm),
+        Stage::Thermal => (
+            Some(format!("Step 2 of 2 · speed {}/{}", st.step + 1, st.steps)),
+            t.data_primary,
+        ),
+        Stage::Paused => (Some("Paused".to_string()), p.warm),
+        Stage::Done => (Some("Finished".to_string()), p.ok),
+        Stage::Stopped => (Some("Stopped".to_string()), p.hot),
+    };
+
+    let mut head = row![
+        icon_canvas(UiIcon::Fans, theme::rgb(head_icon(t, t.data_primary)), 14.5),
+        text("Auto-tune")
+            .size(title_px(t))
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(p.ink)),
+    ]
+    .spacing(if t.glass { 8 } else { 7 })
+    .align_y(Alignment::Center);
+    if let Some(c) = chip {
+        head = head.push(
+            container(text(c).size(10.5).font(mono).color(theme::rgb(chip_col)))
+                .padding([2, 9])
+                .style(theme::chip_style(t, Some(chip_col))),
+        );
+    }
+    head = head.push(Space::new().width(Length::Fill));
+
+    let primary = |label: &'static str, msg: Message| {
+        button(text(label).size(12).font(theme::ui_semibold(t.design)))
+            .padding([7, 14])
+            .style(theme::btn_primary(t))
+            .on_press(msg)
+    };
+    let secondary = |label: &'static str, msg: Message| {
+        button(text(label).size(12).font(font))
+            .padding([7, 13])
+            .style(theme::btn_secondary(t, false))
+            .on_press(msg)
+    };
+
+    let mut body = column![].spacing(7);
+    let mut actions = row![].spacing(8);
+    let mut has_actions = false;
+    let running = st.stage.is_running();
+    if running {
+        if st.stage == Stage::WaitLoad {
+            head = head.push(secondary("Start now", Message::FanTuneStartLoadNow));
+        }
+        head = head.push(
+            button(text("Cancel").size(12).font(theme::ui_semibold(t.design)))
+                .padding([7, 14])
+                .style(theme::btn_danger(t))
+                .on_press(Message::CancelFanTune),
+        );
+        body = body.push(small(st.detail.clone(), p.ink));
+        // Whole-run progress: idle check and sweep are the first quarter, thermal the rest.
+        let frac = match st.stage {
+            Stage::Baseline => 0.02,
+            Stage::Sweep => 0.03 + 0.22 * st.step as f32 / st.steps.max(1) as f32,
+            Stage::WaitLoad => 0.25,
+            Stage::Thermal | Stage::Paused => {
+                let within = (st.step_elapsed_s / 150.0).min(0.95);
+                0.25 + 0.75 * (st.step as f32 + within) / st.steps.max(1) as f32
+            }
+            _ => 1.0,
+        }
+        .clamp(0.0, 1.0);
+        let fill_portion = ((frac * 1000.0).round() as u16).max(1);
+        let rest_portion = (1000u16.saturating_sub(fill_portion)).max(1);
+        let bar_fill = t.data_primary;
+        let bar_track = p.line;
+        body = body.push(
+            row![
+                container(Space::new().height(Length::Fixed(4.0)))
+                    .width(Length::FillPortion(fill_portion))
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(theme::rgb(bar_fill))),
+                        border: iced::Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+                container(Space::new().height(Length::Fixed(4.0)))
+                    .width(Length::FillPortion(rest_portion))
+                    .style(move |_: &Theme| container::Style {
+                        background: Some(Background::Color(theme::rgba(bar_track, 0.6))),
+                        border: iced::Border {
+                            radius: 2.0.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }),
+            ]
+            .spacing(2),
+        );
+        let mut live = Vec::new();
+        if let Some(d) = st.duty {
+            live.push(format!("fans {d}%"));
+        }
+        if let Some(v) = st.temp {
+            live.push(unit.format_temp(v));
+        }
+        if let Some(w) = st.power_w {
+            live.push(format!("{w:.0} W"));
+        }
+        for (name, rpm) in &st.live_rpms {
+            live.push(match rpm {
+                Some(r) => format!("{name} {r} rpm"),
+                None => format!("{name} —"),
+            });
+        }
+        if !live.is_empty() {
+            body = body.push(data(live.join(" · ")));
+        }
+    } else {
+        match st.stage {
+            Stage::Idle => {
+                head = head.push(primary("Start auto-tune", Message::StartFanTune));
+                body = body.push(small(
+                    "Finds where your fans stop and how much extra speed really cools under \
+                     your own load, then proposes a quiet Tuned curve. About 2 minutes at idle, \
+                     then 10–15 minutes with a game or benchmark running. Your curves are not \
+                     changed until you apply the result."
+                        .to_string(),
+                    p.ink_3,
+                ));
+            }
+            _ => {
+                let can_apply = st.result.is_some()
+                    && app.snapshot.config.active_curve != airglow_core::engine::TUNED_CURVE;
+                if can_apply {
+                    actions = actions.push(primary("Apply Tuned curve", Message::ApplyFanTune));
+                }
+                actions = actions.push(secondary("Run again", Message::StartFanTune));
+                actions = actions.push(secondary("Dismiss", Message::DismissFanTune));
+                has_actions = true;
+                if let Some(err) = &st.error {
+                    body = body.push(small(err.clone(), p.warm));
+                }
+            }
+        }
+    }
+
+    // Measurements so far (also shown live while the run is going).
+    for ch in &st.channels {
+        if ch.rpm_by_duty.is_empty() {
+            continue;
+        }
+        let mut line = format!("{}: ", ch.name);
+        line.push_str(
+            &ch.rpm_by_duty
+                .iter()
+                .map(|(d, r)| format!("{d}% {r}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        body = body.push(data(line));
+        let verdict = match (ch.stall_duty, ch.restart_duty) {
+            (Some(s), Some(r)) => format!("stops at {s}%, starts again at {r}%"),
+            (Some(s), None) => format!("stops at {s}%"),
+            (None, _) if !running || st.stage != Stage::Sweep => {
+                format!("keeps spinning down to {MIN_FAN_DUTY}%")
+            }
+            _ => String::new(),
+        };
+        if !verdict.is_empty() {
+            body = body.push(small(format!("{} {verdict}", ch.name), p.ink_3));
+        }
+    }
+    if !st.thermal.is_empty() {
+        let line = st
+            .thermal
+            .iter()
+            .map(|pt| format!("{}% {}", pt.duty, unit.format_temp(pt.temp)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        body = body.push(data(format!("Under load: {line}")));
+    }
+    if let Some(res) = &st.result {
+        let curve = res
+            .curve
+            .iter()
+            .map(|pt| format!("{}→{}%", unit.format_temp(pt.temp as f32), pt.duty))
+            .collect::<Vec<_>>()
+            .join("  ");
+        body = body.push(small(
+            format!(
+                "Lowest safe speed {}%. Above {}%, another 10% cooled less than 1°C under your \
+                 load. Proposed curve: {curve}",
+                res.floor, res.knee
+            ),
+            p.ink,
+        ));
+        if res.untested_channels > 0 {
+            body = body.push(small(
+                format!(
+                    "{} curve channel(s) report no RPM (an empty header or a fan without a speed \
+                     wire), so they could not be stall-tested. They use the same lowest speed.",
+                    res.untested_channels
+                ),
+                p.ink_3,
+            ));
+        }
+        if let Some(why) = &res.partial {
+            body = body.push(small(
+                format!("Based on the speeds measured before the run stopped ({why})"),
+                p.warm,
+            ));
+        }
+        let tuned_active =
+            app.snapshot.config.active_curve == airglow_core::engine::TUNED_CURVE;
+        let saved = match (st.saved_curve, tuned_active) {
+            (true, true) => "The Tuned curve is active.",
+            (true, false) => "Saved as the Tuned curve (dashed on the chart). Apply it to use it.",
+            (false, true) => {
+                "Not saved yet, so the Tuned curve you are using stays as it is. Apply to replace it."
+            }
+            (false, false) => "Not saved yet. Apply to save it as the Tuned curve and use it.",
+        };
+        body = body.push(small(saved.to_string(), p.ink_3));
+    }
+
+    let mut card = column![head.wrap().vertical_spacing(8), body].spacing(if t.glass { 10 } else { 8 });
+    if has_actions {
+        card = card.push(actions.wrap().vertical_spacing(8));
+    }
+    container(card)
+        .padding(gpad(t, 14, 16))
+        .width(Length::Fill)
+        .style(theme::rich_instrument_card_style(
+            t,
+            card_tint(t, t.data_primary),
+            false,
+        ))
+        .into()
 }
 
 // ===========================================================================

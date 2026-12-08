@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::automations::{self, Action, AutomationContext, AutomationRule, AutomationStatus};
+use crate::autotune::{FanTune, FanTuneStage, FanTuneStatus, TuneChannelSpec, TuneDuties, TuneInputs};
 use crate::config::{
     AppConfig, AppSettings, AppearanceConfig, ColorOrder, ConfigStore, CurvePoint, DesignId,
     FanChannelMode, OverviewTileKind, Preset, SavedLook, SceneConfig, TempUnit, UpdateChannel,
@@ -52,6 +53,10 @@ const SENSOR_STALE_AFTER: Duration = Duration::from_secs(8);
 const HW_RESCAN_HEALTHY_INTERVAL: Duration = Duration::from_secs(60);
 const HW_RESCAN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const HW_FAN_RPM_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Auto-tune channel id standing for every NZXT hub fan (they share one duty).
+const TUNE_HUB_ID: &str = "hub";
+/// Name of the fan curve the auto-tune proposes.
+pub const TUNED_CURVE: &str = "tuned";
 const CONFLICT_SCAN_INTERVAL_OPEN: Duration = Duration::from_secs(30);
 const CONFLICT_SCAN_INTERVAL_HIDDEN: Duration = Duration::from_secs(60);
 const IDENTIFY_SECS: f32 = 6.0;
@@ -129,6 +134,8 @@ pub struct EngineSnapshot {
     pub fan_duty: u8,
     pub fan_rpms: Vec<(String, u16)>,
     pub lhm_channels: Arc<Vec<LhmChannelStatus>>,
+    /// Fan auto-tune progress and result (stage `Idle` when no run exists).
+    pub fan_tune: Arc<FanTuneStatus>,
     pub lhm_auth_configured: bool,
     pub conflicts: Arc<Vec<ConflictingApp>>,
     pub idle_secs: u64,
@@ -213,6 +220,15 @@ pub enum EngineCommand {
     StartCoolingRecording,
     StopCoolingRecording,
     ExportCoolingCsv,
+    /// Starts a fan auto-tune run (RPM sweep, then thermal steps under the user's load).
+    StartFanTune,
+    CancelFanTune,
+    /// Skips load detection and starts the thermal stage now.
+    FanTuneStartLoadNow,
+    /// Saves the tune result as the "tuned" curve and makes it active.
+    ApplyFanTune,
+    /// Clears a finished or stopped run from the Fans page.
+    DismissFanTune,
     UpdateSettings(AppSettings),
     UpdateAppearance(AppearanceConfig),
     UpdateWindowState(crate::config::WindowState),
@@ -728,6 +744,7 @@ fn build_initial_snapshot(
         fan_duty: config.settings.fan_failsafe_duty,
         fan_rpms: Vec::new(),
         lhm_channels: Arc::new(Vec::new()),
+        fan_tune: Arc::new(FanTuneStatus::default()),
         lhm_auth_configured,
         conflicts: Arc::new(Vec::new()),
         idle_secs: 0,
@@ -1438,6 +1455,7 @@ fn non_frame_state_changed(
     fan_duty: u8,
     fan_rpms: &[(String, u16)],
     lhm_channels: &Arc<Vec<LhmChannelStatus>>,
+    fan_tune: &Arc<FanTuneStatus>,
     lhm_auth_configured: bool,
     conflicts: &Arc<Vec<ConflictingApp>>,
     workstation_locked: bool,
@@ -1472,6 +1490,7 @@ fn non_frame_state_changed(
         || fan_duty != prev.fan_duty
         || fan_rpms != prev.fan_rpms.as_slice()
         || !Arc::ptr_eq(lhm_channels, &prev.lhm_channels)
+        || !Arc::ptr_eq(fan_tune, &prev.fan_tune)
         || lhm_auth_configured != prev.lhm_auth_configured
         || !Arc::ptr_eq(conflicts, &prev.conflicts)
         || workstation_locked != prev.workstation_locked
@@ -1997,6 +2016,34 @@ fn run_engine(
     let mut prev_light_winner: Option<String> = None;
     let mut prev_fan_winner: Option<String> = None;
     let mut prev_thermal_override = false;
+    let mut fan_tune: Option<FanTune> = None;
+    let mut fan_tune_arc = Arc::new(FanTuneStatus::default());
+    // Hub fans that were spinning when the tune started (stall detection uses the slowest).
+    let mut fan_tune_hub_names: Vec<String> = Vec::new();
+    // Debug builds only, and only without hardware output: preview the Fans page auto-tune card.
+    // `AIRGLOW_DEV_FAN_TUNE=done` loads a finished run from the simulated rig; `start` starts a
+    // real (read-only, since no fan targets are sent) run once LibreHardwareMonitor connects.
+    #[cfg(debug_assertions)]
+    let mut dev_tune_start = false;
+    #[cfg(debug_assertions)]
+    if hardware_output_disabled() {
+        match std::env::var("AIRGLOW_DEV_FAN_TUNE").as_deref() {
+            Ok("done") => {
+                let mut tune = crate::autotune::sim::finished_run(Instant::now());
+                if let Some(result) = tune.result() {
+                    config
+                        .fan_curves
+                        .insert(TUNED_CURVE.to_string(), result.curve.clone());
+                    config_arc = Arc::new(config.clone());
+                    tune.saved_curve = true;
+                }
+                fan_tune_arc = Arc::new(tune.status());
+                fan_tune = Some(tune);
+            }
+            Ok("start") => dev_tune_start = true,
+            _ => {}
+        }
+    }
     let mut last_sensor_report: Option<Instant> = None;
     let mut prev_sensors_stale = false;
     let mut prev_hid_online: HashSet<String> = HashSet::new();
@@ -2521,6 +2568,98 @@ fn run_engine(
                             last_notice =
                                 Some("No cooling recording to export yet.".to_string());
                         }
+                    }
+                }
+                EngineCommand::StartFanTune => {
+                    if fan_tune.as_ref().is_some_and(FanTune::is_running) {
+                        // Already running.
+                    } else if !sensors.lhm_connected {
+                        last_notice = Some(
+                            "Fan auto-tune needs LibreHardwareMonitor running, so Airglow can read \
+                             fan speeds and temperatures."
+                                .to_string(),
+                        );
+                    } else {
+                        let mut tested = Vec::new();
+                        let mut untested = 0usize;
+                        for ch in &sensors.lhm_fan_channels {
+                            let mode = config
+                                .fan_channels
+                                .get(&ch.id)
+                                .copied()
+                                .unwrap_or(FanChannelMode::Auto);
+                            if mode != FanChannelMode::Curve || ch.is_pump {
+                                continue;
+                            }
+                            if ch.rpm.is_some_and(|r| r > 0) {
+                                tested.push(TuneChannelSpec {
+                                    id: ch.id.clone(),
+                                    name: ch.name.clone(),
+                                });
+                            } else {
+                                untested += 1;
+                            }
+                        }
+                        fan_tune_hub_names = hw_fan_rpms
+                            .iter()
+                            .filter(|(_, rpm)| *rpm > 0)
+                            .map(|(name, _)| name.clone())
+                            .collect();
+                        if !fan_tune_hub_names.is_empty() {
+                            tested.push(TuneChannelSpec {
+                                id: TUNE_HUB_ID.to_string(),
+                                name: "Hub fans".to_string(),
+                            });
+                        }
+                        if tested.is_empty() && untested == 0 {
+                            last_notice = Some(
+                                "No fans follow the fan curve. Set fan channels to Curve on the \
+                                 Fans page first."
+                                    .to_string(),
+                            );
+                        } else {
+                            let tune = FanTune::start(tested, untested, cmd_now);
+                            fan_tune_arc = Arc::new(tune.status());
+                            fan_tune = Some(tune);
+                            push_activity(&mut activity_log, "fans", "Fan auto-tune started");
+                        }
+                    }
+                }
+                EngineCommand::CancelFanTune => {
+                    if let Some(tune) = fan_tune.as_mut()
+                        && tune.is_running()
+                    {
+                        tune.cancel("Cancelled. Fans are back on their normal settings.");
+                        fan_tune_arc = Arc::new(tune.status());
+                        push_activity(&mut activity_log, "fans", "Fan auto-tune cancelled");
+                    }
+                }
+                EngineCommand::FanTuneStartLoadNow => {
+                    if let Some(tune) = fan_tune.as_mut() {
+                        tune.start_load_now(cmd_now);
+                        fan_tune_arc = Arc::new(tune.status());
+                    }
+                }
+                EngineCommand::ApplyFanTune => {
+                    if let Some(tune) = fan_tune.as_mut()
+                        && let Some(result) = tune.result()
+                    {
+                        config
+                            .fan_curves
+                            .insert(TUNED_CURVE.to_string(), result.curve.clone());
+                        config.active_curve = TUNED_CURVE.to_string();
+                        config.active_preset = None;
+                        dirty_save = trial.is_none();
+                        tune.saved_curve = true;
+                        fan_tune_arc = Arc::new(tune.status());
+                        last_notice = Some("The Tuned fan curve is now active.".to_string());
+                        push_activity(&mut activity_log, "fans", "Tuned fan curve applied");
+                    }
+                }
+                EngineCommand::DismissFanTune => {
+                    if !fan_tune.as_ref().is_some_and(FanTune::is_running) {
+                        fan_tune = None;
+                        fan_tune_arc = Arc::new(FanTuneStatus::default());
                     }
                 }
                 EngineCommand::UpdateSettings(mut settings) => {
@@ -3747,6 +3886,88 @@ fn run_engine(
         );
         let stepped = fans::step_toward(fan_duty, fan_target, config.settings.fan_max_step);
         fan_duty = Some(stepped);
+        // The duty the curve asks for, before any auto-tune override (pumps always keep it).
+        let curve_stepped = stepped;
+        #[cfg(debug_assertions)]
+        if dev_tune_start && sensors.lhm_connected {
+            dev_tune_start = false;
+            queued_cmd = Some(EngineCommand::StartFanTune);
+        }
+
+        // Fan auto-tune: feed it this tick's readings and let it hold the fans it is testing.
+        // A finished proposal is stored after `curve_pts` (which borrows the curves) is done.
+        let mut save_tuned_curve: Option<Vec<CurvePoint>> = None;
+        let tune_duties = match fan_tune.as_mut() {
+            Some(tune) if tune.is_running() => {
+                let mut rpms: Vec<(String, Option<u16>)> = sensors
+                    .lhm_fan_channels
+                    .iter()
+                    .map(|ch| (ch.id.clone(), ch.rpm))
+                    .collect();
+                if !fan_tune_hub_names.is_empty() {
+                    let hub = hw_fan_rpms
+                        .iter()
+                        .filter(|(name, _)| fan_tune_hub_names.contains(name))
+                        .map(|(_, rpm)| *rpm)
+                        .min();
+                    rpms.push((TUNE_HUB_ID.to_string(), hub));
+                }
+                let power_w = match (sensors.cpu_power_w, sensors.gpu_power_w) {
+                    (Some(c), Some(g)) => Some(c + g),
+                    (c, g) => c.or(g),
+                };
+                let inputs = TuneInputs {
+                    fresh: got_sensor_tick,
+                    sensors_ok: sensors.lhm_connected && !sensors_stale,
+                    fan_temp,
+                    hottest: fans::source_temp(&sensors, crate::config::TempSource::Max),
+                    power_w,
+                    load_pct: Some(sensors.cpu_load.max(sensors.gpu_load)),
+                    rpms,
+                };
+                if tune.tick(&inputs, now) {
+                    if !tune.is_running() {
+                        let done = tune.stage() == FanTuneStage::Done;
+                        let has_result = tune.result().is_some();
+                        // Keep the proposal as the "tuned" curve, unless that curve is the one
+                        // in use: then it waits for Apply, so nothing changes by itself.
+                        if has_result && config.active_curve != TUNED_CURVE {
+                            save_tuned_curve = tune.result().map(|r| r.curve.clone());
+                            tune.saved_curve = true;
+                        }
+                        let msg = if done {
+                            "Fan auto-tune finished — review the Tuned curve on the Fans page"
+                                .to_string()
+                        } else {
+                            format!(
+                                "Fan auto-tune stopped: {}",
+                                tune.status().error.unwrap_or_default()
+                            )
+                        };
+                        push_activity(&mut activity_log, "fans", msg.clone());
+                        last_notice = Some(msg);
+                    }
+                    fan_tune_arc = Arc::new(tune.status());
+                }
+                tune.duties()
+            }
+            _ => TuneDuties::default(),
+        };
+        let tune_duty_for = |id: &str| -> Option<u8> {
+            tune_duties
+                .per_channel
+                .iter()
+                .find(|(cid, _)| cid == id)
+                .map(|(_, d)| *d)
+                .or(tune_duties.all_curve)
+        };
+        let stepped = match tune_duty_for(TUNE_HUB_ID) {
+            Some(d) => {
+                fan_duty = Some(d);
+                d
+            }
+            None => stepped,
+        };
 
         // Compute LHM motherboard/AIO channel targets and publish to sensor worker
         let mut lhm_targets: BTreeMap<String, u8> = BTreeMap::new();
@@ -3788,7 +4009,13 @@ fn run_engine(
                 let target_duty = match mode {
                     FanChannelMode::Auto => None,
                     FanChannelMode::Curve => {
-                        let d = if thermal_override { 100 } else { stepped };
+                        let d = if thermal_override {
+                            100
+                        } else if ch.is_pump {
+                            curve_stepped
+                        } else {
+                            tune_duty_for(&ch.id).unwrap_or(curve_stepped)
+                        };
                         lhm_targets.insert(ch.id.clone(), d);
                         Some(d)
                     }
@@ -3892,6 +4119,12 @@ fn run_engine(
                 channels: ch_samples,
             });
             cooling_dirty = true;
+        }
+
+        if let Some(curve) = save_tuned_curve.take() {
+            config.fan_curves.insert(TUNED_CURVE.to_string(), curve);
+            config_arc = Arc::new(config.clone());
+            dirty_save = true;
         }
 
         let active_identify = match &identify_target {
@@ -4012,6 +4245,7 @@ fn run_engine(
                 stepped,
                 &fan_rpms,
                 &lhm_channels_arc,
+                &fan_tune_arc,
                 lhm_auth.is_some(),
                 &conflicts_arc,
                 workstation_locked,
@@ -4134,6 +4368,7 @@ fn run_engine(
                 fan_duty: stepped,
                 fan_rpms,
                 lhm_channels: Arc::clone(&lhm_channels_arc),
+                fan_tune: Arc::clone(&fan_tune_arc),
                 lhm_auth_configured: lhm_auth.is_some(),
                 conflicts: Arc::clone(&conflicts_arc),
                 idle_secs,
@@ -4636,6 +4871,7 @@ mod tests {
                 snap.fan_duty,
                 &snap.fan_rpms,
                 &snap.lhm_channels,
+                &snap.fan_tune,
                 snap.lhm_auth_configured,
                 &snap.conflicts,
                 snap.workstation_locked,

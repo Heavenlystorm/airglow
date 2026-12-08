@@ -587,6 +587,11 @@ pub enum Message {
 
     // Fans, LHM channels & cooling recorder
     SelectFanCurve(String),
+    StartFanTune,
+    CancelFanTune,
+    FanTuneStartLoadNow,
+    ApplyFanTune,
+    DismissFanTune,
     CurveEdited(Vec<CurvePoint>),
     ResetFanCurve(String),
     SelectTempSource(TempSource),
@@ -3555,6 +3560,26 @@ impl AirglowApp {
             }
 
             // Fans, LHM channels & cooling recorder
+            Message::StartFanTune => {
+                self.send_engine(EngineCommand::StartFanTune);
+                Task::none()
+            }
+            Message::CancelFanTune => {
+                self.send_engine(EngineCommand::CancelFanTune);
+                Task::none()
+            }
+            Message::FanTuneStartLoadNow => {
+                self.send_engine(EngineCommand::FanTuneStartLoadNow);
+                Task::none()
+            }
+            Message::ApplyFanTune => {
+                self.send_engine(EngineCommand::ApplyFanTune);
+                Task::none()
+            }
+            Message::DismissFanTune => {
+                self.send_engine(EngineCommand::DismissFanTune);
+                Task::none()
+            }
             Message::SelectFanCurve(name) => {
                 let label = views::cap_first(&name);
                 if self.send_engine(EngineCommand::SelectFanCurve(name)) {
