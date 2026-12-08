@@ -15,6 +15,7 @@ mod live_accent;
 mod motion;
 mod platform;
 mod shell;
+mod stage_smooth;
 mod theme;
 mod tray;
 mod views;
@@ -791,6 +792,8 @@ pub struct AirglowApp {
     pub sidebar_peek: bool,
     pub live_accent: live_accent::LiveAccent,
     live_accent_last_step: Instant,
+    /// Interpolated copy of the engine's LED frames for the lighting canvas.
+    stage_smooth: stage_smooth::StageSmoother,
     /// Shared animation clock (page/overlay entrances, tweens, reveals, flare, sky).
     pub motion: motion::Motion,
 
@@ -1150,6 +1153,7 @@ impl AirglowApp {
                 la
             },
             live_accent_last_step: Instant::now(),
+            stage_smooth: stage_smooth::StageSmoother::default(),
             motion: motion::Motion::new(snapshot_for_accent.config.appearance.motion),
             window_size: initial_window_size,
             window_pos,
@@ -1767,6 +1771,13 @@ impl AirglowApp {
         }
     }
 
+    /// LED frames for the lighting canvas: interpolated between engine frames while the canvas
+    /// animates, otherwise the engine's own.
+    pub fn stage_frames(&self) -> &[airglow_core::engine::ZoneFrame] {
+        self.stage_smooth
+            .frames(self.snapshot.frames.as_slice(), Instant::now())
+    }
+
     fn apply_engine_snapshot(&mut self) {
         let prev_design = self.snapshot.config.settings.design;
         let prev_accent = self.snapshot.config.appearance.accent_override;
@@ -1779,6 +1790,8 @@ impl AirglowApp {
         let prev_motion_pref = self.snapshot.config.appearance.motion;
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
+        self.stage_smooth
+            .retarget(&self.snapshot.frames, Instant::now());
         let next_scale = self.effective_scale_factor();
         if (prev_scale - next_scale).abs() > 0.001 && !self.compact_window {
             self.applied_scale = next_scale;
@@ -1951,6 +1964,8 @@ impl AirglowApp {
                 } else if !self.engine_dead && !self.engine.is_alive() {
                     self.mark_engine_dead("Background hardware engine stopped unexpectedly");
                 }
+                let smooth = self.motion.level != motion::MotionLevel::Off;
+                self.stage_smooth.step(Instant::now(), smooth);
                 if !self.titlebar_applied && self.main_window.is_some() {
                     self.sync_window_titlebar();
                 }

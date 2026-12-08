@@ -743,6 +743,10 @@ fn hit_test_zone<'a>(
     best.map(|(z, _)| z)
 }
 
+/// Soft radial glow. Iced canvases only have linear gradients, so the glow is built from nested
+/// discs whose alphas are solved so the composited result follows a smooth bell-shaped falloff
+/// (`peak_alpha` at the centre, zero at `max_r`) instead of showing stepped rings. `steps` is a
+/// floor: big glows get more bands so no edge is ever visible.
 fn fill_radial_bloom(
     frame: &mut Frame,
     center: Point,
@@ -754,18 +758,198 @@ fn fill_radial_bloom(
     if max_r <= 0.5 || peak_alpha <= 0.002 {
         return;
     }
-    let n = steps.max(3);
-    for i in (0..n).rev() {
-        let f = (i + 1) as f32 / n as f32;
-        let r = max_r * f;
-        let layer_a = (peak_alpha / n as f32) * (1.25 - f * 0.85).max(0.15) * 1.45;
+    let n = bloom_bands(max_r, steps);
+    let peak = peak_alpha.clamp(0.0, 0.95);
+    // Transmission left after compositing every band from `j` outwards: T_j = 1 - A(mid_j).
+    // Each band's own alpha is then 1 - T_j / T_(j+1), with T_(n+1) = 1.
+    let mut outer_t = 1.0_f32;
+    for j in (0..n).rev() {
+        let mid = (j as f32 + 0.5) / n as f32;
+        let t_here = 1.0 - peak * bloom_profile(mid);
+        let a = (1.0 - t_here / outer_t.max(1e-4)).clamp(0.0, 1.0);
+        outer_t = t_here;
+        if a <= 0.0005 {
+            continue;
+        }
         frame.fill(
-            &Path::circle(center, r),
-            Color {
-                a: layer_a.clamp(0.0, 0.65),
-                ..color
+            &Path::circle(center, max_r * (j as f32 + 1.0) / n as f32),
+            Color { a, ..color },
+        );
+    }
+}
+
+/// Band count for a glow of radius `r` px: about one band per 5 px, within sane limits.
+fn bloom_bands(r: f32, floor: usize) -> usize {
+    ((r / 5.0).ceil() as usize).clamp(floor.max(4), 22)
+}
+
+/// Bell-shaped glow falloff on 0..1 (1 at the centre, 0 at the rim, flat derivative at both ends).
+fn bloom_profile(x: f32) -> f32 {
+    let q = (1.0 - x * x).clamp(0.0, 1.0);
+    q * q * q
+}
+
+/// Perceived "how lit" an LED is: its brightest channel, with a gentle lift for dim colours.
+fn led_glow_level(rgb: [u8; 3]) -> f32 {
+    let m = rgb[0].max(rgb[1]).max(rgb[2]) as f32 / 255.0;
+    m.powf(0.8)
+}
+
+fn led_color(rgb: [u8; 3], alpha: f32) -> Color {
+    Color::from_rgba8(rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 1.0))
+}
+
+/// One glowing tube section between two LEDs: a stroke whose colour (and brightness) blends
+/// from one LED to the next, drawn in three widths for halo, body and hot filament.
+#[allow(clippy::too_many_arguments)]
+fn stroke_light_section(
+    frame: &mut Frame,
+    path: &Path,
+    from: Point,
+    to: Point,
+    c0: [u8; 3],
+    c1: [u8; 3],
+    led_r: f32,
+    bloom: bool,
+) {
+    let (k0, k1) = (led_glow_level(c0), led_glow_level(c1));
+    if k0 < 0.02 && k1 < 0.02 {
+        return;
+    }
+    // Hot filament: a touch of white in bright sections, like a diffused LED strip.
+    let hot = |c: [u8; 3], k: f32| -> [u8; 3] {
+        let w = 0.30 * k * k;
+        [
+            (c[0] as f32 + (255.0 - c[0] as f32) * w) as u8,
+            (c[1] as f32 + (255.0 - c[1] as f32) * w) as u8,
+            (c[2] as f32 + (255.0 - c[2] as f32) * w) as u8,
+        ]
+    };
+    let layers: [(f32, f32, bool); 3] = if bloom {
+        [(4.4, 0.08, false), (2.3, 0.26, false), (1.0, 0.92, true)]
+    } else {
+        [(4.0, 0.08, false), (2.1, 0.26, false), (0.95, 0.90, true)]
+    };
+    for (w_mul, a_mul, filament) in layers {
+        let (a, b) = if filament {
+            (hot(c0, k0), hot(c1, k1))
+        } else {
+            (c0, c1)
+        };
+        let grad = gradient::Linear::new(from, to)
+            .add_stop(0.0, led_color(a, a_mul * k0))
+            .add_stop(1.0, led_color(b, a_mul * k1));
+        frame.stroke(
+            path,
+            Stroke {
+                style: canvas::Style::Gradient(Gradient::Linear(grad)),
+                width: (led_r * w_mul).max(1.0),
+                line_cap: LineCap::Butt,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
             },
         );
+    }
+}
+
+/// Diffused-light rendering for a fan zone: every ring becomes a continuous lit arc that blends
+/// colour from LED to LED, with a faint glow thrown into the fan's diffuser.
+#[allow(clippy::too_many_arguments)]
+fn draw_fan_ring_light(
+    frame: &mut Frame,
+    zone: &ZoneFrame,
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    led_r: f32,
+    bloom: bool,
+) {
+    for &([cx, cy], r_norm) in zone.fan_rings.iter() {
+        let center = Point::new(ox + cx * scale, oy + cy * scale);
+        let r = r_norm * scale;
+        if r < 3.0 {
+            continue;
+        }
+        // LEDs that sit on this ring, ordered by angle.
+        let mut on_ring: Vec<(f32, [u8; 3])> = zone
+            .canvas_pos
+            .iter()
+            .zip(zone.colors.iter())
+            .filter_map(|(pos, &c)| {
+                let (dx, dy) = (pos[0] - cx, pos[1] - cy);
+                let d = (dx * dx + dy * dy).sqrt();
+                ((d - r_norm).abs() <= r_norm * 0.2).then(|| (dy.atan2(dx), c))
+            })
+            .collect();
+        if on_ring.len() < 2 {
+            continue;
+        }
+        on_ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        // Diffuser glow: the average ring colour lights the fan's face from the inside.
+        let n = on_ring.len() as f32;
+        let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for (_, c) in &on_ring {
+            sr += c[0] as f32;
+            sg += c[1] as f32;
+            sb += c[2] as f32;
+        }
+        let avg = [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8];
+        let k = led_glow_level(avg);
+        if k > 0.03 {
+            fill_radial_bloom(
+                frame,
+                center,
+                r * if bloom { 1.6 } else { 1.45 },
+                led_color(avg, 1.0),
+                if bloom { 0.18 } else { 0.22 } * k,
+                6,
+            );
+        }
+
+        for i in 0..on_ring.len() {
+            let (a0, c0) = on_ring[i];
+            let (mut a1, c1) = on_ring[(i + 1) % on_ring.len()];
+            if a1 <= a0 {
+                a1 += 2.0 * PI;
+            }
+            let path = Path::new(|b| {
+                b.arc(Arc {
+                    center,
+                    radius: r,
+                    start_angle: iced::Radians(a0),
+                    end_angle: iced::Radians(a1),
+                });
+            });
+            let from = Point::new(center.x + r * a0.cos(), center.y + r * a0.sin());
+            let to = Point::new(center.x + r * a1.cos(), center.y + r * a1.sin());
+            stroke_light_section(frame, &path, from, to, c0, c1, led_r, bloom);
+        }
+    }
+}
+
+/// Diffused-light rendering for a strip zone: neighbouring LEDs are joined by a glowing tube.
+/// Pairs much further apart than the strip's usual pitch (a wrapped or split strip) stay apart.
+fn draw_strip_light(
+    frame: &mut Frame,
+    pts: &[Point],
+    colors: &[[u8; 3]],
+    led_r: f32,
+    bloom: bool,
+) {
+    if pts.len() < 2 {
+        return;
+    }
+    let mut gaps: Vec<f32> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
+    gaps.sort_by(f32::total_cmp);
+    let pitch = gaps[gaps.len() / 2].max(0.5);
+    for (i, w) in pts.windows(2).enumerate() {
+        let (p0, p1) = (w[0], w[1]);
+        if p0.distance(p1) > pitch * 2.6 {
+            continue;
+        }
+        let path = Path::line(p0, p1);
+        stroke_light_section(frame, &path, p0, p1, colors[i], colors[i + 1], led_r, bloom);
     }
 }
 
@@ -3215,9 +3399,48 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 base_led_r
             };
 
+            let lit = self.lights_on && zone.enabled;
+            // Dense strips and rings read as one continuous light: no separate beads.
+            let dense = !is_matrix && {
+                let mut gaps: Vec<f32> = zone
+                    .canvas_pos
+                    .windows(2)
+                    .map(|w| {
+                        let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
+                        (dx * dx + dy * dy).sqrt() * scale
+                    })
+                    .collect();
+                gaps.sort_by(f32::total_cmp);
+                gaps.get(gaps.len() / 2)
+                    .is_some_and(|&pitch| pitch < led_r * 3.2)
+            };
+            // Diffused light first (tubes along strips, lit arcs around fan rings), then each
+            // LED as a soft glow and a bright bead on top.
+            if lit {
+                match zone.layout {
+                    ZoneLayout::Fans { .. } => draw_fan_ring_light(
+                        frame,
+                        zone,
+                        ox,
+                        oy,
+                        scale,
+                        led_r,
+                        self.ambient_bloom,
+                    ),
+                    ZoneLayout::Strip { .. } => {
+                        let pts: Vec<Point> = zone
+                            .canvas_pos
+                            .iter()
+                            .map(|pos| Point::new(ox + pos[0] * scale, oy + pos[1] * scale))
+                            .collect();
+                        draw_strip_light(frame, &pts, &zone.colors, led_r, self.ambient_bloom);
+                    }
+                    ZoneLayout::Matrix { .. } => {}
+                }
+            }
+
             for (pos, rgb_arr) in zone.canvas_pos.iter().zip(zone.colors.iter()) {
                 let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
-                let lit = self.lights_on && zone.enabled;
                 let c = if lit {
                     Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2])
                 } else if firefly {
@@ -3226,35 +3449,32 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     Color::from_rgb8(27, 30, 35)
                 };
 
+                let k = led_glow_level(*rgb_arr);
                 let lum =
                     (rgb_arr[0] as f32 + rgb_arr[1] as f32 + rgb_arr[2] as f32) / (3.0 * 255.0);
-                if lit && lum > 0.02 {
-                    let k = lum.sqrt();
-                    if self.ambient_bloom {
-                        let spread = if is_matrix { 2.5 } else { 3.8 };
-                        // 2 precision calibrated volumetric bloom layers
-                        frame.fill(
-                            &Path::circle(pt, led_r * spread),
-                            Color {
-                                a: (0.095 * k).clamp(0.018, 0.125),
-                                ..c
-                            },
-                        );
-                        frame.fill(
-                            &Path::circle(pt, led_r * (spread * 0.50)),
-                            Color {
-                                a: (0.26 * k).clamp(0.055, 0.34),
-                                ..c
-                            },
+                if lit && k > 0.02 {
+                    if is_matrix {
+                        let spread = if self.ambient_bloom { 2.6 } else { 1.9 };
+                        fill_radial_bloom(
+                            frame,
+                            pt,
+                            led_r * spread,
+                            c,
+                            if self.ambient_bloom { 0.30 } else { 0.22 } * k,
+                            3,
                         );
                     } else {
-                        // Crisp lightweight single halo when ambient_bloom is off
-                        frame.fill(
-                            &Path::circle(pt, led_r * 1.65),
-                            Color {
-                                a: (0.20 * k).clamp(0.04, 0.24),
-                                ..c
-                            },
+                        // Smooth bell glow; neighbours overlap into one continuous wash, so
+                        // dense zones (where many glows stack) get a lighter touch each.
+                        let spread = if self.ambient_bloom { 5.0 } else { 3.8 };
+                        let peak = if self.ambient_bloom { 0.26 } else { 0.28 };
+                        fill_radial_bloom(
+                            frame,
+                            pt,
+                            led_r * spread,
+                            c,
+                            peak * k * if dense { 0.4 } else { 1.0 },
+                            4,
                         );
                     }
                 }
@@ -3271,12 +3491,27 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         let hot = mix_color(c, Color::WHITE, 0.36 * lum);
                         frame.fill(&Path::circle(pt, led_r * 0.55), hot);
                     }
+                } else if lit {
+                    // Sparse LEDs keep a bright bead; dense ones let the tube carry the colour
+                    // and only add a soft hot spot. Dark LEDs simply stay dark.
+                    if k > 0.06 {
+                        let hot = mix_color(c, Color::WHITE, 0.50 * k);
+                        if dense {
+                            frame.fill(
+                                &Path::circle(pt, led_r * 0.42),
+                                Color { a: 0.55 * k, ..hot },
+                            );
+                        } else {
+                            // Dim LEDs fade their bead in so they never read as dark holes.
+                            let bead_a = (k * 2.4).min(1.0);
+                            frame.fill(&Path::circle(pt, led_r * 0.82), Color { a: bead_a, ..c });
+                            if k > 0.10 {
+                                frame.fill(&Path::circle(pt, led_r * 0.48), Color { a: bead_a, ..hot });
+                            }
+                        }
+                    }
                 } else {
                     frame.fill(&Path::circle(pt, led_r), c);
-                    if lit && lum > 0.10 {
-                        let hot = mix_color(c, Color::WHITE, 0.42 * lum);
-                        frame.fill(&Path::circle(pt, led_r * 0.62), hot);
-                    }
                 }
             }
 

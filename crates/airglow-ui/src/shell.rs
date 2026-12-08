@@ -877,7 +877,7 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
 fn glass_status_module<'a>(app: &'a AirglowApp, t: DesignTokens) -> Element<'a, Message> {
     let p = t.p;
     let med = medium(t);
-    let numeral = theme::numeral_light(t.design);
+    let numeral = theme::numeral_regular(t.design);
     let rs = readouts(app, t);
     let mut grid = column![].spacing(10);
     for pair in rs.chunks(2) {
@@ -979,8 +979,8 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                     .font(semibold)
                     .color(theme::rgb(p.ink)),
                 text(views::truncate_str(&prof_sub, 22))
-                    .size(11.5)
-                    .font(font)
+                    .size(12)
+                    .font(med)
                     .color(theme::rgb(p.ink_3)),
             ]
             .spacing(0)
@@ -1013,7 +1013,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             icon_canvas(UiIcon::Search, theme::rgb(p.ink_3), 14.0),
             text("Search")
                 .size(13)
-                .font(font)
+                .font(med)
                 .color(theme::rgb(p.ink_3)),
             Space::new().width(Length::Fill),
             keycap(t, "Ctrl K"),
@@ -1039,7 +1039,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     let travel = tab_travel(app);
     for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
         nav = nav.push(
-            container(text(*group).size(11).font(med).color(theme::rgb(p.ink_3)))
+            container(text(*group).size(11.5).font(semibold).color(theme::rgb(p.ink_3)))
                 .padding(Padding {
                     top: if gi == 0 { 14.0 } else { 18.0 },
                     right: 10.0,
@@ -1053,12 +1053,14 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             let plate = active && travel.is_none();
             let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
             let icon_col = mix(theme::rgb(p.ink_3), theme::rgb(accent_ink(t)), lit);
-            let label_font = if !active {
-                font
-            } else if glass {
-                med
-            } else {
+            // Geist Regular at 13-14 px renders thin on Windows (no hinting in the text
+            // stack), so destinations rest in Medium and step up to Semibold when active.
+            let label_font = if theme::is_retro(design) {
+                if active { semibold } else { font }
+            } else if active {
                 semibold
+            } else {
+                med
             };
             let mut item = row![
                 container(Space::new())
@@ -1066,7 +1068,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                     .height(Length::Fixed(if glass { 14.0 } else { 16.0 }))
                     .style(nav_bar_style(t, plate)),
                 icon_canvas(tab_icon(tab), icon_col, 16.0),
-                text(tab.label()).size(13.5).font(label_font),
+                text(tab.label()).size(14).font(label_font),
                 Space::new().width(Length::Fill),
             ]
             .spacing(9)
@@ -1101,12 +1103,12 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             .spacing(6)
             .into()
     } else {
-        let numeral = theme::numeral_light(design);
+        let numeral = theme::numeral_regular(design);
         let mut readout_col = column![].spacing(5);
         for r in readouts(app, t) {
             readout_col = readout_col.push(
                 row![
-                    text(r.label).size(12).font(font).color(theme::rgb(p.ink_3)),
+                    text(r.label).size(12).font(med).color(theme::rgb(p.ink_3)),
                     Space::new().width(Length::Fill),
                     text(r.value)
                         .size(15)
@@ -1161,7 +1163,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
 fn settings_sections<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
-    font: Font,
+    _font: Font,
     upd: bool,
 ) -> Element<'a, Message> {
     let p = t.p;
@@ -1177,8 +1179,8 @@ fn settings_sections<'a>(
             let lit_guide = sec_active && travel.is_none();
             let mut label =
                 text(sec.short_label())
-                    .size(12.5)
-                    .font(if sec_active { med } else { font });
+                    .size(13)
+                    .font(if sec_active { theme::ui_semibold(t.design) } else { med });
             if lit > 0.0 {
                 label = label.color(mix(theme::rgb(p.ink_2), theme::rgb(p.ink), lit));
             }
@@ -1217,10 +1219,10 @@ fn settings_sections<'a>(
             );
         } else {
             let mut sec_row = row![
-                text(sec.short_label()).size(12.5).font(if sec_active {
+                text(sec.short_label()).size(13).font(if sec_active {
                     theme::ui_semibold(t.design)
                 } else {
-                    font
+                    med
                 }),
                 Space::new().width(Length::Fill),
             ]
@@ -1370,7 +1372,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
     let cpu_temp = s.cpu_temp.map(|v| glided(app, "cpu_temp", v));
     let cpu = text(sensors::format_temp(cpu_temp, unit))
         .size(if glass { 14.0 } else { 12.5 })
-        .font(theme::numeral_light(t.design))
+        .font(theme::numeral_regular(t.design))
         .color(theme::rgb(views::thermal_temp_color(
             cpu_temp,
             t,

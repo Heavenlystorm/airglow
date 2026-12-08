@@ -1020,7 +1020,7 @@ pub fn view_lighting<'a>(
         sweep: app.motion.level == MotionLevel::Full,
     };
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: app.snapshot.frames.as_slice(),
+        frames: app.stage_frames(),
         zone_overrides: &scene.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
