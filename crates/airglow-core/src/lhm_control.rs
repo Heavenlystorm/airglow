@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -331,9 +331,13 @@ fn post_lhm_sensor_set(
         .context("LibreHardwareMonitor didn't answer (write)")?;
 
     let mut raw = Vec::with_capacity(4096);
-    stream
-        .read_to_end(&mut raw)
-        .context("LibreHardwareMonitor didn't answer (read)")?;
+    crate::sensors::read_to_end_bounded(
+        &mut stream,
+        &mut raw,
+        crate::sensors::LHM_MAX_BODY_BYTES,
+        std::time::Instant::now() + crate::sensors::LHM_READ_DEADLINE,
+    )
+    .context("LibreHardwareMonitor didn't answer (read)")?;
 
     parse_lhm_http_response(&raw)
 }
@@ -599,6 +603,7 @@ impl LhmFanController {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
     use super::*;
 
     #[test]

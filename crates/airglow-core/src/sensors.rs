@@ -116,7 +116,39 @@ pub fn format_throughput(bps: Option<f32>) -> String {
 }
 
 const LHM_MAX_HEADER_BYTES: usize = 16 * 1024;
-const LHM_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const LHM_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Longest a single unframed LHM response may take to arrive in full. Per-read timeouts alone
+/// let a peer that drips bytes hold the reader forever.
+pub(crate) const LHM_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `read_to_end` with a size cap and an overall deadline (both fail the read).
+pub(crate) fn read_to_end_bounded(
+    stream: &mut std::net::TcpStream,
+    buf: &mut Vec<u8>,
+    cap: usize,
+    deadline: std::time::Instant,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(Error::new(ErrorKind::TimedOut, "response took too long"));
+        }
+        let _ = stream.set_read_timeout(Some(left.max(std::time::Duration::from_millis(1))));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                if buf.len().saturating_add(n) > cap {
+                    return Err(Error::new(ErrorKind::InvalidData, "response too large"));
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 /// Persistent HTTP/1.1 keep-alive client for LibreHardwareMonitor (`http://127.0.0.1:8085/data.json`).
 /// Reuses one loopback TCP socket across 2s polls (eliminating ephemeral `TIME_WAIT` churn)
@@ -326,7 +358,14 @@ impl LhmKeepAliveClient {
             keep_socket = false;
             self.body_buf.clear();
             self.body_buf.extend_from_slice(&self.raw_buf[body_start..]);
-            if stream.read_to_end(&mut self.body_buf).is_err() {
+            if read_to_end_bounded(
+                &mut stream,
+                &mut self.body_buf,
+                LHM_MAX_BODY_BYTES,
+                std::time::Instant::now() + LHM_READ_DEADLINE,
+            )
+            .is_err()
+            {
                 return false;
             }
         }
@@ -999,6 +1038,53 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn bounded_read_rejects_oversized_and_dripping_responses() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // First client: more bytes than the cap. Second: drips bytes and never closes.
+            let (mut a, _) = listener.accept().unwrap();
+            let _ = a.write_all(&[b'x'; 4096]);
+            drop(a);
+            let (mut b, _) = listener.accept().unwrap();
+            for _ in 0..40 {
+                if b.write_all(b"y").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut buf = Vec::new();
+        let err = read_to_end_bounded(&mut s, &mut buf, 1024, Instant::now() + Duration::from_secs(2))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        let mut buf = Vec::new();
+        let started = Instant::now();
+        let err = read_to_end_bounded(
+            &mut s,
+            &mut buf,
+            1 << 20,
+            Instant::now() + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(s);
+        server.join().unwrap();
+    }
     use super::*;
 
     #[test]
