@@ -7,7 +7,7 @@
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -108,10 +108,131 @@ pub fn boost_saturation(rgb: [f32; 3], saturation: u8) -> [f32; 3] {
     ]
 }
 
+/// Hand-over between the engine and the screen capture thread.
+#[derive(Debug, Default)]
+struct ScreenWorkerState {
+    active: bool,
+    display: u8,
+    stop: bool,
+    /// Bumped for every finished capture, so the engine takes each grid once.
+    seq: u64,
+    /// Newest grid and the display it came from.
+    latest: Option<(u8, Vec<[f32; 3]>)>,
+    last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ScreenWorkerShared {
+    state: Mutex<ScreenWorkerState>,
+    wake: Condvar,
+}
+
+/// Background thread that runs the GDI desktop capture. A capture scales the whole desktop down
+/// with `HALFTONE` and takes ~25–45 ms, longer than an engine frame, so it must not run on the
+/// engine thread that also drives LEDs and fans. The thread is started on first use, sleeps
+/// while Screen ambience is off, and stops when the sampler is dropped.
+#[derive(Debug)]
+struct ScreenWorker {
+    shared: Arc<ScreenWorkerShared>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl ScreenWorker {
+    fn spawn(display: u8) -> Option<Self> {
+        let shared = Arc::new(ScreenWorkerShared::default());
+        {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.display = display;
+            st.active = true;
+        }
+        let handle = {
+            let shared = Arc::clone(&shared);
+            thread::Builder::new()
+                .name("airglow-screen".to_string())
+                .spawn(move || run_screen_worker(&shared))
+                .ok()?
+        };
+        Some(Self {
+            shared,
+            handle: Some(handle),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ScreenWorkerState> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn configure(&self, active: bool, display: u8) {
+        let mut st = self.lock();
+        if st.active != active || st.display != display {
+            st.active = active;
+            if st.display != display {
+                st.display = display;
+                st.latest = None;
+            }
+            self.shared.wake.notify_all();
+        }
+    }
+}
+
+impl Drop for ScreenWorker {
+    fn drop(&mut self) {
+        self.lock().stop = true;
+        self.shared.wake.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_screen_worker(shared: &ScreenWorkerShared) {
+    let mut next_due = Instant::now();
+    let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+    loop {
+        if st.stop {
+            return;
+        }
+        if !st.active {
+            st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+            continue;
+        }
+        let now = Instant::now();
+        if now < next_due {
+            st = shared
+                .wake
+                .wait_timeout(st, next_due - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+            continue;
+        }
+        let display = st.display;
+        drop(st);
+        let started = Instant::now();
+        let result = capture_screen_grid(display, SCREEN_W, SCREEN_H);
+        // Same pacing as before (at most one capture per 50 ms), measured from the start of a
+        // capture so a slow capture does not add a full extra interval.
+        next_due = started + SCREEN_MIN_INTERVAL;
+        st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match result {
+            Ok(raw) => {
+                st.seq = st.seq.wrapping_add(1);
+                st.latest = Some((display, raw));
+                st.last_error = None;
+            }
+            Err(err) => st.last_error = Some(err),
+        }
+    }
+}
+
 /// Captures a smoothed 48x27 RGB desktop grid on Windows via Win32 GDI (`StretchBlt` + `GetDIBits`),
 /// with a safe empty fallback on non-Windows platforms or when capture is unavailable.
 ///
 /// Only captures while [`ScreenSampler::is_active`] is `true` and at most ~20 times per second.
+/// The capture runs on a background thread; [`ScreenSampler::refresh_if_due`] only picks up the
+/// newest grid, so the caller never waits for GDI.
 #[derive(Debug)]
 pub struct ScreenSampler {
     active: bool,
@@ -120,6 +241,8 @@ pub struct ScreenSampler {
     smooth_buf: Vec<[f32; 3]>,
     last_capture: Option<Instant>,
     last_error: Option<String>,
+    worker: Option<ScreenWorker>,
+    seen_seq: u64,
 }
 
 impl Default for ScreenSampler {
@@ -137,6 +260,8 @@ impl ScreenSampler {
             smooth_buf: Vec::new(),
             last_capture: None,
             last_error: None,
+            worker: None,
+            seen_seq: 0,
         }
     }
 
@@ -150,6 +275,8 @@ impl ScreenSampler {
             smooth_buf,
             last_capture: Some(Instant::now()),
             last_error: None,
+            worker: None,
+            seen_seq: 0,
         }
     }
 
@@ -159,6 +286,9 @@ impl ScreenSampler {
             return;
         }
         self.active = active;
+        if let Some(worker) = &self.worker {
+            worker.configure(active, self.display);
+        }
         if !active {
             self.frame = None;
             self.smooth_buf.clear();
@@ -178,6 +308,9 @@ impl ScreenSampler {
             self.frame = None;
             self.smooth_buf.clear();
             self.last_capture = None;
+            if let Some(worker) = &self.worker {
+                worker.configure(self.active, display);
+            }
         }
     }
 
@@ -206,36 +339,40 @@ impl ScreenSampler {
         }
     }
 
-    /// Capture a new desktop frame if `active` and at least 50 ms (~20 FPS) has elapsed since the
-    /// previous capture. Returns `true` if a new frame was captured.
+    /// Takes the newest desktop grid from the capture thread (started on first use) if one has
+    /// arrived since the last call. Never waits for a capture. Returns `true` if the frame changed.
     pub fn refresh_if_due(&mut self) -> bool {
         if !self.active {
             return false;
         }
-        if let Some(last) = self.last_capture
-            && last.elapsed() < SCREEN_MIN_INTERVAL
-        {
-            return false;
+        if self.worker.is_none() {
+            self.worker = ScreenWorker::spawn(self.display);
+            if self.worker.is_none() {
+                self.last_error = Some("could not start the screen capture thread".to_string());
+                return false;
+            }
         }
-        self.refresh_now()
-    }
-
-    /// Immediately attempt a desktop capture when `active`. Returns `true` on success.
-    pub fn refresh_now(&mut self) -> bool {
-        if !self.active {
+        let Some(worker) = &self.worker else {
             return false;
-        }
-        self.last_capture = Some(Instant::now());
-        match capture_screen_grid(self.display, SCREEN_W, SCREEN_H) {
-            Ok(raw) => {
-                self.last_error = None;
+        };
+        let (grid, error) = {
+            let mut st = worker.lock();
+            let fresh = st.seq != self.seen_seq;
+            self.seen_seq = st.seq;
+            let grid = match st.latest.take() {
+                Some((display, raw)) if fresh && display == self.display => Some(raw),
+                _ => None,
+            };
+            (grid, st.last_error.clone())
+        };
+        self.last_error = error;
+        match grid {
+            Some(raw) => {
+                self.last_capture = Some(Instant::now());
                 self.ingest_raw_grid(SCREEN_W, SCREEN_H, &raw);
                 true
             }
-            Err(err) => {
-                self.last_error = Some(err);
-                false
-            }
+            None => false,
         }
     }
 
@@ -1884,6 +2021,35 @@ mod tests {
         let br_mirrored = sampler.sample([1.0, 1.0], true);
         assert!((br_mirrored[0] - 0.0).abs() < 1e-5);
         assert!((br_mirrored[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn screen_capture_runs_off_the_calling_thread() {
+        let mut sampler = ScreenSampler::new();
+        sampler.set_active(true);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut slowest = Duration::ZERO;
+        // The capture thread delivers a frame, or reports why it cannot (e.g. no desktop on a
+        // headless runner); either way the caller is never blocked by the capture itself.
+        while !sampler.has_frame() && sampler.last_error().is_none() && Instant::now() < deadline {
+            let t0 = Instant::now();
+            sampler.refresh_if_due();
+            slowest = slowest.max(t0.elapsed());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            sampler.has_frame() || sampler.last_error().is_some(),
+            "no frame and no error after 5 s"
+        );
+        assert!(slowest < Duration::from_millis(15), "refresh blocked for {slowest:?}");
+
+        // Turning it off drops the frame and parks the thread; dropping joins it promptly.
+        sampler.set_active(false);
+        assert!(!sampler.has_frame());
+        assert!(!sampler.refresh_if_due());
+        let t0 = Instant::now();
+        drop(sampler);
+        assert!(t0.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
