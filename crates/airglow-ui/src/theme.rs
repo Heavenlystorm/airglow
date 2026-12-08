@@ -626,6 +626,11 @@ pub fn numeral_light(design: DesignId) -> Font {
     }
 }
 
+/// Regular-weight face for small figures (sidebar readouts), where Light reads too thin.
+pub fn numeral_regular(design: DesignId) -> Font {
+    ui_font(design)
+}
+
 pub fn ui_semibold(design: DesignId) -> Font {
     Font {
         weight: font::Weight::Semibold,
@@ -917,7 +922,8 @@ fn nl_nav_item(t: DesignTokens, active: bool, status: button::Status, radius: f3
     } else if hovered {
         (mix_color(rgb(p.panel), rgb(p.raised), 0.70), rgb(p.ink))
     } else {
-        (Color::TRANSPARENT, rgb(p.ink_2))
+        // Resting labels sit a step brighter than ink_2 so small text holds up on the dark plate.
+        (Color::TRANSPARENT, mix_color(rgb(p.ink_2), rgb(p.ink), 0.3))
     };
     button::Style {
         background: Some(Background::Color(bg)),

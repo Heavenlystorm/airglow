@@ -1586,7 +1586,7 @@ fn render_lighting_tile<'a>(
     };
 
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: app.snapshot.frames.as_slice(),
+        frames: app.stage_frames(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -3677,7 +3677,7 @@ pub fn view_theater_rig<'a>(
     .align_y(Alignment::Center);
 
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: app.snapshot.frames.as_slice(),
+        frames: app.stage_frames(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
@@ -3978,7 +3978,7 @@ pub fn view_compact_companion<'a>(
 
     // Compact Live Living Rig preview + Brightness slider
     let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: app.snapshot.frames.as_slice(),
+        frames: app.stage_frames(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
         accent_override: t.accent_override,
