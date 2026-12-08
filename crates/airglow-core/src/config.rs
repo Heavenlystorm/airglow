@@ -2398,6 +2398,13 @@ pub struct ConfigLoadOutcome {
 }
 
 fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
+    backup_config(path, "corrupt", true)
+}
+
+/// Saves a copy of `path` beside it as `<name>.<label>-<unix_secs>`, never overwriting an
+/// earlier backup. `move_original` renames the file away (falling back to a copy when another
+/// program holds it open); otherwise the original stays in place.
+fn backup_config(path: &Path, label: &str, move_original: bool) -> Option<PathBuf> {
     let unix_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -2407,13 +2414,13 @@ fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let base = parent.join(format!("{file_name}.corrupt-{unix_secs}"));
+    let base = parent.join(format!("{file_name}.{label}-{unix_secs}"));
     let candidate = if !base.exists() {
         base
     } else {
         let mut chosen = None;
         for suffix in 1u32..=999 {
-            let alt = parent.join(format!("{file_name}.corrupt-{unix_secs}-{suffix}"));
+            let alt = parent.join(format!("{file_name}.{label}-{unix_secs}-{suffix}"));
             if !alt.exists() {
                 chosen = Some(alt);
                 break;
@@ -2421,16 +2428,253 @@ fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
         }
         chosen.unwrap_or_else(|| {
             parent.join(format!(
-                "{file_name}.corrupt-{unix_secs}-{}",
+                "{file_name}.{label}-{unix_secs}-{}",
                 std::process::id()
             ))
         })
     };
     // A file another program holds open cannot be renamed on Windows, but may still be copied.
-    if fs::rename(path, &candidate).is_ok() || fs::copy(path, &candidate).is_ok() {
+    if (move_original && fs::rename(path, &candidate).is_ok()) || fs::copy(path, &candidate).is_ok()
+    {
         Some(candidate)
     } else {
         None
+    }
+}
+
+/// Most entries a config repair may reset or drop before it gives up and loads defaults.
+const MAX_CONFIG_REPAIRS: usize = 48;
+
+/// One step into a JSON document: an object key or an array index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum JsonStep {
+    Key(String),
+    Index(usize),
+}
+
+fn json_path_label(steps: &[JsonStep]) -> String {
+    let mut out = String::new();
+    for step in steps {
+        match step {
+            JsonStep::Key(k) => {
+                if !out.is_empty() {
+                    out.push('.');
+                }
+                out.push_str(k);
+            }
+            JsonStep::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+    }
+    if out.is_empty() {
+        "(top level)".to_string()
+    } else {
+        out
+    }
+}
+
+fn json_node<'a>(value: &'a serde_json::Value, steps: &[JsonStep]) -> Option<&'a serde_json::Value> {
+    steps.iter().try_fold(value, |cur, step| match step {
+        JsonStep::Key(k) => cur.get(k.as_str()),
+        JsonStep::Index(i) => cur.get(*i),
+    })
+}
+
+fn json_node_mut<'a>(
+    value: &'a mut serde_json::Value,
+    steps: &[JsonStep],
+) -> Option<&'a mut serde_json::Value> {
+    steps.iter().try_fold(value, |cur, step| match step {
+        JsonStep::Key(k) => cur.get_mut(k.as_str()),
+        JsonStep::Index(i) => cur.get_mut(*i),
+    })
+}
+
+/// The default value for the entry at `steps`. Inside lists (zones, presets, rules) the user's
+/// entries do not line up with the default entries, so there only a plain value (an enum id, a
+/// number, a flag) from the first default entry of the same list is used as a stand-in; a
+/// nested object from another entry would graft unrelated settings onto the user's entry.
+/// Missing fields inside list entries are never filled this way (`stand_in == false`): building
+/// an entry up field by field from stand-ins would invent a zone or preset the user never had.
+fn json_default_for(
+    defaults: &serde_json::Value,
+    steps: &[JsonStep],
+    stand_in: bool,
+) -> Option<serde_json::Value> {
+    if !steps.iter().any(|s| matches!(s, JsonStep::Index(_))) {
+        return json_node(defaults, steps).cloned();
+    }
+    if !stand_in {
+        return None;
+    }
+    let template: Vec<JsonStep> = steps
+        .iter()
+        .map(|s| match s {
+            JsonStep::Index(_) => JsonStep::Index(0),
+            key => key.clone(),
+        })
+        .collect();
+    json_node(defaults, &template)
+        .filter(|v| !v.is_object() && !v.is_array())
+        .cloned()
+}
+
+/// Maps serde's error path onto the document, keeping only steps that exist in it. Paths that
+/// end inside buffered content (tagged enums) stop at the outermost node serde could name, so a
+/// repair there resets or drops that whole entry.
+fn resolve_error_path(value: &serde_json::Value, path: &serde_path_to_error::Path) -> Vec<JsonStep> {
+    use serde_path_to_error::Segment;
+    let mut steps = Vec::new();
+    let mut cur = value;
+    for segment in path.iter() {
+        let step = match segment {
+            Segment::Seq { index } => JsonStep::Index(*index),
+            Segment::Map { key } => JsonStep::Key(key.clone()),
+            // Externally tagged variants are `{ "Variant": ... }`; unit variants are plain
+            // strings and add no step.
+            Segment::Enum { variant } => {
+                if cur.get(variant.as_str()).is_some() {
+                    JsonStep::Key(variant.clone())
+                } else {
+                    continue;
+                }
+            }
+            Segment::Unknown => break,
+        };
+        match json_node(cur, std::slice::from_ref(&step)) {
+            Some(next) => {
+                cur = next;
+                steps.push(step);
+            }
+            None => break,
+        }
+    }
+    steps
+}
+
+/// Path, user-facing text and short reason of one repair.
+type RepairNote = (Vec<JsonStep>, String, String);
+
+/// Removes the notes about entries inside `removed` (they are gone with it) and returns the
+/// first one's reason, which explains the removal better than the "missing field" it led to.
+fn absorb_notes(notes: &mut Vec<RepairNote>, removed: &[JsonStep]) -> Option<String> {
+    let first = notes
+        .iter()
+        .find(|(p, _, _)| p.starts_with(removed))
+        .map(|(_, _, reason)| reason.clone());
+    notes.retain(|(p, _, _)| !p.starts_with(removed));
+    first
+}
+
+/// Short reason for a repair note: serde lists every allowed enum variant, which is noise here.
+fn short_serde_reason(err: &serde_json::Error) -> String {
+    let text = err.to_string();
+    let text = text.split(", expected").next().unwrap_or(&text);
+    let mut short: String = text.chars().take(80).collect();
+    if short.len() < text.len() {
+        short.push('…');
+    }
+    short
+}
+
+/// Repairs a config that is valid JSON but does not match the current format, for example an
+/// effect id written by a newer Airglow, a hand edit with a typo, or a value out of range.
+/// Each round finds the exact entry serde rejected and either resets it to the default value
+/// (settings with a default), restores a missing field from the defaults, or drops it (list
+/// entries, or anything without a default). Everything else in the file is kept. Returns the
+/// repaired config with one note per change, or `None` when the file is not JSON at all or the
+/// repair does not converge.
+fn repair_config_json(raw: &str) -> Option<(AppConfig, Vec<String>)> {
+    let mut doc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if !doc.is_object() {
+        return None;
+    }
+    let defaults = serde_json::to_value(AppConfig::default()).ok()?;
+    // (path, note): a note is dropped again when a later round removes the entry around it.
+    let mut notes: Vec<RepairNote> = Vec::new();
+    let mut reset_paths: Vec<Vec<JsonStep>> = Vec::new();
+
+    for _ in 0..MAX_CONFIG_REPAIRS {
+        let err = match serde_path_to_error::deserialize::<_, AppConfig>(&doc) {
+            Ok(cfg) => return Some((cfg, notes.into_iter().map(|(_, n, _)| n).collect())),
+            Err(err) => err,
+        };
+        let steps = resolve_error_path(&doc, err.path());
+        let reason = short_serde_reason(err.inner());
+
+        // A required field is missing: put back the default value if there is one.
+        if let Some(field) = reason
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split('`').next())
+        {
+            let mut field_path = steps.clone();
+            field_path.push(JsonStep::Key(field.to_string()));
+            if !reset_paths.contains(&field_path)
+                && let Some(default) = json_default_for(&defaults, &field_path, false)
+                && let Some(serde_json::Value::Object(map)) = json_node_mut(&mut doc, &steps)
+            {
+                map.insert(field.to_string(), default);
+                notes.push((
+                    field_path.clone(),
+                    format!("restored missing {}", json_path_label(&field_path)),
+                    reason,
+                ));
+                reset_paths.push(field_path);
+                continue;
+            }
+        }
+
+        let (parent_steps, last) = match steps.split_last() {
+            Some((last, parent)) => (parent.to_vec(), last.clone()),
+            None => return None,
+        };
+        let label = json_path_label(&steps);
+        match last {
+            JsonStep::Index(i) => {
+                let Some(serde_json::Value::Array(items)) = json_node_mut(&mut doc, &parent_steps)
+                else {
+                    return None;
+                };
+                items.remove(i);
+                let reason = absorb_notes(&mut notes, &steps).unwrap_or(reason);
+                notes.push((steps, format!("removed {label} ({reason})"), reason));
+            }
+            JsonStep::Key(key) => {
+                if !reset_paths.contains(&steps)
+                    && let Some(default) = json_default_for(&defaults, &steps, true)
+                {
+                    *json_node_mut(&mut doc, &steps)? = default;
+                    notes.push((
+                        steps.clone(),
+                        format!("reset {label} to default ({reason})"),
+                        reason,
+                    ));
+                    reset_paths.push(steps);
+                } else {
+                    let Some(serde_json::Value::Object(map)) =
+                        json_node_mut(&mut doc, &parent_steps)
+                    else {
+                        return None;
+                    };
+                    map.remove(&key);
+                    let reason = absorb_notes(&mut notes, &steps).unwrap_or(reason);
+                    notes.push((steps, format!("removed {label} ({reason})"), reason));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn summarize_repairs(notes: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = notes.iter().take(SHOWN).cloned().collect::<Vec<_>>().join("; ");
+    if notes.len() > SHOWN {
+        text.push_str(&format!("; and {} more", notes.len() - SHOWN));
+    }
+    if text.is_empty() {
+        "re-read it with small fixes".to_string()
+    } else {
+        text
     }
 }
 
@@ -2510,6 +2754,9 @@ impl ConfigStore {
                     }
                 }
                 Err(err) => {
+                    if let Some(outcome) = self.load_repaired(&raw) {
+                        return outcome;
+                    }
                     let backup = backup_corrupt_config(&self.path);
                     let notice = match backup {
                         Some(ref bak) => format!(
@@ -2540,7 +2787,8 @@ impl ConfigStore {
                         self.unsaved_original
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         format!(
-                            "Could not read config file ({err}); loaded defaults. Your file is                              kept untouched until it can be backed up."
+                            "Could not read config file ({err}); loaded defaults. Your file is \
+                             kept untouched until it can be backed up."
                         )
                     }
                 };
@@ -2553,6 +2801,43 @@ impl ConfigStore {
                 }
             }
         }
+    }
+
+    /// Repairs a config that is valid JSON but has entries this version cannot read. On success
+    /// the original is copied beside it as `config.json.pre-repair-<unix_secs>` and the repaired
+    /// config is saved, so the repair (and its notice) happens once.
+    fn load_repaired(&self, raw: &str) -> Option<ConfigLoadOutcome> {
+        let (mut cfg, notes) = repair_config_json(raw)?;
+        cfg.normalize();
+        let summary = summarize_repairs(&notes);
+        let notice = match backup_config(&self.path, "pre-repair", false) {
+            Some(bak) => {
+                let name = bak
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| bak.display().to_string());
+                let saved = self.save(&cfg).is_ok();
+                format!(
+                    "Repaired config.json: {summary}. Everything else was kept{}; the original \
+                     is saved beside it as {name}.",
+                    if saved { "" } else { " (not saved yet)" }
+                )
+            }
+            None => {
+                // Without a backup, the original must survive: the next save backs it up first.
+                self.unsaved_original
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                format!(
+                    "Repaired config.json in memory: {summary}. Everything else was kept; the \
+                     file on disk is untouched until it can be backed up."
+                )
+            }
+        };
+        Some(ConfigLoadOutcome {
+            config: cfg,
+            notice: Some(notice),
+            loaded_from_corrupt: false,
+        })
     }
 
     pub fn load_or_default(&self) -> AppConfig {
@@ -3626,6 +3911,129 @@ mod tests {
         let back: AppConfig = serde_json::from_str(&raw).unwrap();
         assert!(!back.settings.global_hotkeys_enabled);
         assert_eq!(back.window_state, custom.window_state);
+    }
+
+    fn repair_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_repair_cfg_{tag}_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn files_with_prefix(dir: &Path, prefix: &str) -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(prefix))
+            })
+            .collect()
+    }
+
+    fn two_zone_config() -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.settings.design = DesignId::Kiln;
+        cfg.zones = ["front", "top"]
+            .iter()
+            .map(|id| ZoneConfig {
+                id: (*id).to_string(),
+                name: (*id).to_string(),
+                enabled: true,
+                color_order: ColorOrder::Grb,
+                layout: ZoneLayout::Strip {
+                    leds: 8,
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.3,
+                    reverse: false,
+                },
+            })
+            .collect();
+        cfg
+    }
+
+    #[test]
+    fn unknown_enum_value_is_repaired_without_losing_the_rest_of_the_config() {
+        let dir = repair_test_dir("effect");
+        let cfg_path = dir.join("config.json");
+        let mut doc = serde_json::to_value(two_zone_config()).unwrap();
+        doc["scene"]["effect"] = serde_json::json!("effectfromthefuture");
+        doc["scene"]["brightness"] = serde_json::json!(61);
+        let original = serde_json::to_string_pretty(&doc).unwrap();
+        fs::write(&cfg_path, &original).unwrap();
+
+        let outcome = ConfigStore::new(&dir).load_with_report();
+        assert!(!outcome.loaded_from_corrupt);
+        let cfg = outcome.config;
+        assert_eq!(cfg.settings.design, DesignId::Kiln);
+        assert_eq!(cfg.zones.len(), 2);
+        assert_eq!(cfg.scene.brightness, 61);
+        assert_eq!(cfg.scene.effect, SceneConfig::default().effect);
+        let notice = outcome.notice.expect("repair notice");
+        assert!(notice.contains("scene.effect"), "notice: {notice}");
+        assert!(notice.contains("effectfromthefuture"), "notice: {notice}");
+        assert!(!notice.contains("expected one of"), "notice: {notice}");
+
+        // The original is kept verbatim, and the repaired file now loads without a notice.
+        let backups = files_with_prefix(&dir, "config.json.pre-repair-");
+        assert_eq!(backups.len(), 1);
+        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
+        assert!(files_with_prefix(&dir, "config.json.corrupt-").is_empty());
+        let again = ConfigStore::new(&dir).load_with_report();
+        assert!(again.notice.is_none(), "notice: {:?}", again.notice);
+        assert_eq!(again.config.zones.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bad_list_entry_is_dropped_and_missing_required_field_restored() {
+        let dir = repair_test_dir("zone");
+        let mut doc = serde_json::to_value(two_zone_config()).unwrap();
+        doc["zones"][0]["layout"] = serde_json::json!({ "shape": "hologram", "leds": 4 });
+        doc["zones"][1]["color_order"] = serde_json::json!("XYZ");
+        doc.as_object_mut().unwrap().remove("presets");
+        fs::write(dir.join("config.json"), doc.to_string()).unwrap();
+
+        let outcome = ConfigStore::new(&dir).load_with_report();
+        assert!(!outcome.loaded_from_corrupt);
+        let ids: Vec<_> = outcome.config.zones.iter().map(|z| z.id.as_str()).collect();
+        assert_eq!(ids, ["top"]);
+        // A plain value inside a kept entry is reset (to the first default zone's value) when
+        // the defaults have one, and the entry is dropped only when there is no stand-in.
+        let default_order = AppConfig::default().zones.first().map(|z| z.color_order);
+        match default_order {
+            Some(order) => assert_eq!(outcome.config.zones[0].color_order, order),
+            None => panic!("expected a default zone to provide a colour-order stand-in"),
+        }
+        assert_eq!(outcome.config.presets, AppConfig::default().presets);
+        assert_eq!(outcome.config.settings.design, DesignId::Kiln);
+        let notice = outcome.notice.expect("repair notice");
+        assert!(
+            notice.contains("removed zones[0] (unknown variant `hologram`)"),
+            "notice: {notice}"
+        );
+        assert!(notice.contains("presets"), "notice: {notice}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_gives_up_on_non_json_and_unrepairable_documents() {
+        assert!(repair_config_json("{ broken json ::: not valid").is_none());
+        assert!(repair_config_json("[1, 2, 3]").is_none());
+        // Valid JSON whose top-level required value has the wrong type and no usable default
+        // path still converges (reset from defaults) instead of looping.
+        let mut doc = serde_json::to_value(AppConfig::default()).unwrap();
+        doc["zones"] = serde_json::json!("not a list");
+        let (cfg, notes) = repair_config_json(&doc.to_string()).expect("repairs");
+        assert!(cfg.zones.is_empty() || cfg.zones == AppConfig::default().zones);
+        assert_eq!(notes.len(), 1, "notes: {notes:?}");
     }
 
     #[test]

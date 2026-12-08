@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_SAMPLES: usize = 1800;
 pub const MAX_SESSIONS: usize = 12;
@@ -102,16 +104,182 @@ pub struct CoolingSessionSummary {
     pub rpm_max: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct PersistedCoolingFile {
     version: u32,
     sessions: Vec<CoolingSession>,
     active: Option<CoolingSession>,
 }
 
+/// Borrowing twin of [`PersistedCoolingFile`] for writing, so saving never copies the history.
+#[derive(Serialize)]
+struct PersistedCoolingRef<'a> {
+    version: u32,
+    sessions: &'a [CoolingSession],
+    active: Option<&'a CoolingSession>,
+}
+
+/// What one save writes: completed sessions are shared, only the running recording is copied.
+struct PersistSnapshot {
+    sessions: Arc<Vec<CoolingSession>>,
+    active: Option<CoolingSession>,
+}
+
+fn write_cooling_file(path: &Path, snap: &PersistSnapshot) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).context("create cooling data directory")?;
+    }
+    let doc = PersistedCoolingRef {
+        version: 1,
+        sessions: &snap.sessions,
+        active: snap.active.as_ref(),
+    };
+    // Compact JSON: a dozen 1,800-sample sessions pretty-printed is roughly three times larger.
+    let text = serde_json::to_string(&doc)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut file = fs::File::create(&tmp).context("create temporary cooling sessions file")?;
+    file.write_all(text.as_bytes())
+        .context("write temporary cooling sessions file")?;
+    file.sync_all()
+        .context("sync temporary cooling sessions file")?;
+    drop(file);
+    fs::rename(&tmp, path).context("replace cooling-sessions.json")?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct WriterState {
+    /// Newest snapshot not yet written. A newer submit replaces it: it contains everything the
+    /// older one did, so only the latest save ever reaches the disk.
+    pending: Option<(u64, PersistSnapshot)>,
+    queued_gen: u64,
+    written_gen: u64,
+    /// Outcome of the save that produced `written_gen`.
+    last_error: Option<String>,
+    shutdown: bool,
+}
+
+struct WriterShared {
+    state: Mutex<WriterState>,
+    wake: Condvar,
+}
+
+/// Writes `cooling-sessions.json` on its own thread. Serializing and fsyncing the history takes
+/// long enough to stall the engine's frame loop, so recording checkpoints only hand over a
+/// snapshot here. Starting, stopping and deleting still wait for their save, and dropping the
+/// writer finishes whatever is pending before it returns.
+struct CoolingWriter {
+    path: PathBuf,
+    shared: Arc<WriterShared>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl CoolingWriter {
+    fn spawn(path: PathBuf) -> Self {
+        let shared = Arc::new(WriterShared {
+            state: Mutex::new(WriterState::default()),
+            wake: Condvar::new(),
+        });
+        let thread = {
+            let shared = Arc::clone(&shared);
+            let path = path.clone();
+            thread::Builder::new()
+                .name("airglow-cooling-writer".to_string())
+                .spawn(move || Self::run(&path, &shared))
+                .ok()
+        };
+        Self {
+            path,
+            shared,
+            thread,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WriterState> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(path: &Path, shared: &WriterShared) {
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some((gen_id, snap)) = st.pending.take() {
+                drop(st);
+                let result = write_cooling_file(path, &snap).map_err(|e| format!("{e:#}"));
+                drop(snap);
+                st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.written_gen = gen_id;
+                st.last_error = result.err();
+                shared.wake.notify_all();
+                continue;
+            }
+            if st.shutdown {
+                return;
+            }
+            st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Queues `snap` and returns its generation. Without a writer thread (it failed to start)
+    /// the save happens right here instead.
+    fn submit(&self, snap: PersistSnapshot) -> u64 {
+        let mut st = self.lock();
+        st.queued_gen += 1;
+        let gen_id = st.queued_gen;
+        if self.thread.is_none() {
+            st.last_error = write_cooling_file(&self.path, &snap)
+                .err()
+                .map(|e| format!("{e:#}"));
+            st.written_gen = gen_id;
+            return gen_id;
+        }
+        st.pending = Some((gen_id, snap));
+        self.shared.wake.notify_all();
+        gen_id
+    }
+
+    /// Blocks until save `gen_id` (or a newer one) is on disk and returns how it went.
+    fn wait(&self, gen_id: u64) -> std::result::Result<(), String> {
+        let mut st = self.lock();
+        while st.written_gen < gen_id {
+            if self.thread.as_ref().is_none_or(|t| t.is_finished()) {
+                return Err("the cooling history writer stopped".to_string());
+            }
+            st = self
+                .shared
+                .wake
+                .wait_timeout(st, Duration::from_millis(200))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        match &st.last_error {
+            Some(e) => Err(e.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// Newest finished save and its error, if any.
+    fn poll(&self) -> (u64, Option<String>) {
+        let st = self.lock();
+        (st.written_gen, st.last_error.clone())
+    }
+}
+
+impl Drop for CoolingWriter {
+    fn drop(&mut self) {
+        self.lock().shutdown = true;
+        self.shared.wake.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 pub struct CoolingRecorder {
     path: PathBuf,
-    sessions: Vec<CoolingSession>,
+    sessions: Arc<Vec<CoolingSession>>,
     active: Option<CoolingSession>,
     started_mono: Option<Instant>,
     last_sample_mono: Option<Instant>,
@@ -120,6 +288,9 @@ pub struct CoolingRecorder {
     load_error: Option<String>,
     save_error: Option<String>,
     seq: u64,
+    writer: CoolingWriter,
+    /// Last writer generation whose outcome was folded into `save_error`.
+    seen_gen: u64,
 }
 
 impl CoolingRecorder {
@@ -133,9 +304,10 @@ impl CoolingRecorder {
 
     pub fn new(dir: impl AsRef<Path>) -> Self {
         let path = dir.as_ref().join("cooling-sessions.json");
+        let writer = CoolingWriter::spawn(path.clone());
         let mut rec = Self {
             path,
-            sessions: Vec::new(),
+            sessions: Arc::new(Vec::new()),
             active: None,
             started_mono: None,
             last_sample_mono: None,
@@ -144,6 +316,8 @@ impl CoolingRecorder {
             load_error: None,
             save_error: None,
             seq: 0,
+            writer,
+            seen_gen: 0,
         };
         rec.load();
         rec
@@ -318,6 +492,10 @@ impl CoolingRecorder {
         elapsed_s: f64,
         epoch_s: f64,
     ) -> bool {
+        if self.active.is_none() {
+            return false;
+        }
+        self.poll_writer();
         let Some(active) = self.active.as_mut() else {
             return false;
         };
@@ -338,7 +516,8 @@ impl CoolingRecorder {
         let sample_count = active.samples.len();
 
         if sample_count >= MAX_SAMPLES {
-            let _ = self.finish_active("sample_limit");
+            // Runs on the engine thread mid-recording: save in the background like a checkpoint.
+            let _ = self.finish_active("sample_limit", false);
             return true;
         }
 
@@ -348,24 +527,18 @@ impl CoolingRecorder {
             .last_persist_elapsed_s
             .is_some_and(|prev| elapsed_clamped - prev >= PERSIST_INTERVAL_SECS);
         if self.samples_since_persist >= PERSIST_EVERY_SAMPLES || elapsed_due {
-            match self.persist() {
-                Ok(()) => {
-                    self.samples_since_persist = 0;
-                    self.last_persist_elapsed_s = Some(elapsed_clamped);
-                }
-                Err(e) => {
-                    self.save_error = Some(format!(
-                        "Recording is kept in memory; checkpoint save failed: {e}"
-                    ));
-                }
-            }
+            // Hand the snapshot to the writer thread; a failure shows up in `save_error` on a
+            // later sample, and the next checkpoint retries with everything recorded so far.
+            self.checkpoint();
+            self.samples_since_persist = 0;
+            self.last_persist_elapsed_s = Some(elapsed_clamped);
         }
         true
     }
 
     /// Stops the active recording, moves it to completed sessions, and persists to disk.
     pub fn stop(&mut self) -> Result<CoolingSession> {
-        self.finish_active("stopped")
+        self.finish_active("stopped", true)
     }
 
     /// Deletes a completed session by ID and persists the updated history.
@@ -374,7 +547,7 @@ impl CoolingRecorder {
             bail!("Stop recording before deleting it");
         }
         let before = self.sessions.len();
-        self.sessions.retain(|s| s.id != session_id);
+        Arc::make_mut(&mut self.sessions).retain(|s| s.id != session_id);
         if self.sessions.len() == before {
             bail!("Recording not found");
         }
@@ -459,7 +632,9 @@ impl CoolingRecorder {
         Ok(file)
     }
 
-    fn finish_active(&mut self, reason: &str) -> Result<CoolingSession> {
+    /// Moves the running recording into the history. `wait == false` saves in the background
+    /// (automatic stops on the engine thread); its outcome then arrives through `poll_writer`.
+    fn finish_active(&mut self, reason: &str, wait: bool) -> Result<CoolingSession> {
         let mut session = self
             .active
             .take()
@@ -471,8 +646,10 @@ impl CoolingRecorder {
         session.ended_at = Some(round3(now_epoch_secs()));
         session.ended_reason = Some(reason.to_string());
         let cloned = session.clone();
-        self.sessions.push(session);
-        if let Err(e) = self.persist() {
+        Arc::make_mut(&mut self.sessions).push(session);
+        if !wait {
+            self.checkpoint();
+        } else if let Err(e) = self.persist() {
             self.save_error = Some(format!("Recording is kept in memory; save failed: {e}"));
         } else {
             self.save_error = None;
@@ -516,7 +693,7 @@ impl CoolingRecorder {
                 });
                 file.sessions.push(interrupted);
             }
-            self.sessions = file.sessions;
+            self.sessions = Arc::new(file.sessions);
             Ok(())
         })();
 
@@ -527,31 +704,54 @@ impl CoolingRecorder {
         }
     }
 
+    fn snapshot(&self) -> PersistSnapshot {
+        PersistSnapshot {
+            sessions: Arc::clone(&self.sessions),
+            active: self.active.clone(),
+        }
+    }
+
+    /// Saves now and waits for the result (start, stop, delete).
     fn persist(&mut self) -> Result<()> {
         if let Some(err) = &self.load_error {
             bail!("{err}");
         }
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).context("create cooling data directory")?;
+        let gen_id = self.writer.submit(self.snapshot());
+        let result = self.writer.wait(gen_id);
+        self.seen_gen = self.seen_gen.max(gen_id);
+        match result {
+            Ok(()) => {
+                self.save_error = None;
+                Ok(())
+            }
+            Err(e) => bail!("{e}"),
         }
-        let doc = PersistedCoolingFile {
-            version: 1,
-            sessions: self.sessions.clone(),
-            active: self.active.clone(),
-        };
-        // Compact JSON: checkpoints run on the engine thread every ~20 s while recording, and
-        // pretty-printing a dozen 1,800-sample sessions roughly triples the bytes to write.
-        let text = serde_json::to_string(&doc)?;
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = fs::File::create(&tmp).context("create temporary cooling sessions file")?;
-        file.write_all(text.as_bytes())
-            .context("write temporary cooling sessions file")?;
-        file.sync_all()
-            .context("sync temporary cooling sessions file")?;
-        drop(file);
-        fs::rename(&tmp, &self.path).context("replace cooling-sessions.json")?;
-        self.save_error = None;
-        Ok(())
+    }
+
+    /// Queues a save without waiting (recording checkpoints on the engine thread).
+    fn checkpoint(&mut self) {
+        if self.load_error.is_none() {
+            self.writer.submit(self.snapshot());
+        }
+    }
+
+    /// Waits for every queued save, then folds in its outcome (tests).
+    #[cfg(test)]
+    fn flush_writer(&mut self) {
+        let queued = self.writer.lock().queued_gen;
+        let _ = self.writer.wait(queued);
+        self.poll_writer();
+    }
+
+    /// Folds the outcome of finished background saves into `save_error`.
+    fn poll_writer(&mut self) {
+        let (gen_id, err) = self.writer.poll();
+        if gen_id > self.seen_gen {
+            self.seen_gen = gen_id;
+            self.save_error = err.map(|e| {
+                format!("Recording is kept in memory; checkpoint save failed: {e}")
+            });
+        }
     }
 
     fn next_session_id(&mut self) -> String {
@@ -804,5 +1004,62 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_time);
+    }
+
+    fn sample(cpu: f32) -> CoolingSampleInput {
+        CoolingSampleInput {
+            cpu: Some(cpu),
+            ..CoolingSampleInput::default()
+        }
+    }
+
+    #[test]
+    fn background_checkpoint_failures_are_reported_and_cleared_on_recovery() {
+        let dir = temp_dir("writer_errors");
+        let mut rec = CoolingRecorder::new(&dir);
+        rec.start("checkpoint errors").unwrap();
+        // A directory where the temporary file goes makes every write fail.
+        let blocker = dir.join("cooling-sessions.json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        for i in 0..PERSIST_EVERY_SAMPLES {
+            assert!(rec.record_sample_at(sample(50.0), i as f64, 1_700_000_000.0 + i as f64));
+        }
+        rec.flush_writer();
+        let err = rec.save_error().expect("checkpoint failure is reported");
+        assert!(err.contains("checkpoint save failed"), "error: {err}");
+        assert!(rec.is_recording(), "a failed checkpoint keeps recording");
+
+        fs::remove_dir_all(&blocker).unwrap();
+        for i in 0..PERSIST_EVERY_SAMPLES {
+            let t = (PERSIST_EVERY_SAMPLES + i) as f64;
+            rec.record_sample_at(sample(55.0), t, 1_700_000_000.0 + t);
+        }
+        rec.flush_writer();
+        assert!(rec.save_error().is_none(), "error: {:?}", rec.save_error());
+
+        let finished = rec.stop().unwrap();
+        assert_eq!(finished.samples.len(), PERSIST_EVERY_SAMPLES * 2);
+        drop(rec);
+        let reloaded = CoolingRecorder::new(&dir);
+        assert_eq!(reloaded.sessions()[0].samples.len(), PERSIST_EVERY_SAMPLES * 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_checkpoints_coalesce_to_the_latest_snapshot() {
+        let dir = temp_dir("writer_coalesce");
+        let mut rec = CoolingRecorder::new(&dir);
+        rec.start("many checkpoints").unwrap();
+        let total = PERSIST_EVERY_SAMPLES * 25;
+        for i in 0..total {
+            rec.record_sample_at(sample(40.0 + (i % 30) as f32), i as f64, 1_700_000_000.0 + i as f64);
+        }
+        rec.flush_writer();
+        assert!(rec.save_error().is_none());
+        // What is on disk is the newest checkpoint, whatever older ones were skipped.
+        let raw = fs::read_to_string(dir.join("cooling-sessions.json")).unwrap();
+        let file: PersistedCoolingFile = serde_json::from_str(&raw).unwrap();
+        assert_eq!(file.active.expect("active recording").samples.len(), total);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

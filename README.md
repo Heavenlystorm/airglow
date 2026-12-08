@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.7.0</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.7.1</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.7.0.md">v2.7.0 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.7.1.md">v2.7.1 Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -57,10 +57,18 @@
 
 ---
 
-## What's New in 2.7.0
+## What's New in 2.7.1
 
 > [!TIP]
-> **Airglow 2.7.0 makes the lighting canvas glow.** Read the [v2.7.0 Release Notes](docs/RELEASE_NOTES_v2.7.0.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+> **Airglow 2.7.1 is a small reliability update.** Read the [v2.7.1 Release Notes](docs/RELEASE_NOTES_v2.7.1.md), or grab `Airglow.exe` from [Latest Releases](https://github.com/Heavenlystorm/airglow/releases/latest).
+
+- **Config repair instead of reset.** One setting Airglow can't read (for example an effect from a newer version) is reset or removed on its own; the rest of your config stays, and the original is kept as `config.json.pre-repair-*`.
+- **No more recording stutters.** Cooling-recorder checkpoints are written on a background thread, so long recordings no longer interrupt the lighting and fan loop.
+
+## Previously in 2.7.0
+
+> [!TIP]
+> **Airglow 2.7.0 makes the lighting canvas glow.** Read the [v2.7.0 Release Notes](docs/RELEASE_NOTES_v2.7.0.md).
 
 - **Diffused light** — fan rings light up as continuous rings and strips as soft light tubes, with smooth glow and no more stepped halos.
 - **60 FPS colour glide** — the canvas flows between engine frames on the Overview, Lighting page, Theater and mini window.
