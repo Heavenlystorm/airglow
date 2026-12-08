@@ -2538,8 +2538,10 @@ pub fn view_devices<'a>(
                         } else {
                             theme::ui_semibold(t.design)
                         })
-                        .color(theme::rgb(p.ink_2)),
-                    Space::new().width(Length::Fill),
+                        .color(theme::rgb(p.ink_2))
+                        // The label yields to the state tag in narrow cards (it wraps; the
+                        // tag keeps one line and stays inside the card).
+                        .width(Length::Fill),
                     head_tag,
                 ]
                 .spacing(if t.glass { 8 } else { 7 })
@@ -2800,18 +2802,23 @@ pub fn view_devices<'a>(
             .width(Length::Fill)
             .into()
         } else {
-            row![
+            // The tag sits under the name too, so in a narrow window the row's actions keep
+            // their full size instead of being squeezed to empty boxes.
+            column![
                 zone_check,
-                tag(t, zone_meta, 10.5, mono, p.brass_hi, [2, 8], Some(p.brass)),
+                container(tag(t, zone_meta, 10.5, mono, p.brass_hi, [2, 8], Some(p.brass)))
+                    .padding(iced::Padding {
+                        left: 26.0,
+                        ..Default::default()
+                    }),
             ]
-            .spacing(6)
-            .align_y(Alignment::Center)
+            .spacing(4)
+            .width(Length::Fill)
             .into()
         };
 
         let header_row = row![
             zone_name,
-            Space::new().width(if t.glass { Length::Fixed(0.0) } else { Length::Fill }),
             button(
                 row![
                     color_order_dots(z.color_order),

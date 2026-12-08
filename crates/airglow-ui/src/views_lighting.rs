@@ -2033,11 +2033,13 @@ pub fn view_lighting<'a>(
         column![
         row![
             icon_canvas(UiIcon::Sliders, theme::rgb(t.data_primary), 16.0),
+            // The title takes what is left after the scope chip and the switch, so a long
+            // effect name wraps instead of pushing the switch out of a narrow panel.
             text(active_effect.label())
                 .size(20)
                 .font(theme::display_semibold(t.design))
-                .color(theme::rgb(p.ink)),
-            Space::new().width(Length::Fill),
+                .color(theme::rgb(p.ink))
+                .width(Length::Fill),
             container(
                 text(target_badge)
                     .size(11)
