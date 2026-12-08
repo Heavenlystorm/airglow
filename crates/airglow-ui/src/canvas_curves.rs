@@ -59,6 +59,8 @@ pub struct FanCurveCanvas<'a> {
     pub accent_override: Option<[u8; 3]>,
     pub hysteresis_c: f32,
     pub anim_t: f32,
+    /// A proposed curve (fan auto-tune) drawn dashed behind the editable one.
+    pub ghost_points: Option<&'a [CurvePoint]>,
 }
 
 #[derive(Default)]
@@ -720,6 +722,53 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         let mut frame = Frame::new(renderer, bounds.size());
         let plot_b = plot.y + plot.height;
         let plot_r = plot.x + plot.width;
+
+        // 4b. Proposed curve from the fan auto-tune: dashed, with a small caption at its knee.
+        if let Some(ghost) = self.ghost_points.filter(|g| !g.is_empty()) {
+            let ghost_col = if glass {
+                Color::from_rgba(1.0, 1.0, 1.0, 0.62)
+            } else {
+                rgba(p.ok, 0.85)
+            };
+            let first = ghost[0];
+            let last = ghost[ghost.len() - 1];
+            let mut pts = vec![to_screen(plot, TEMP_MIN, first.duty as f32)];
+            pts.extend(ghost.iter().map(|g| to_screen(plot, g.temp as f32, g.duty as f32)));
+            if (last.temp as f32) < SAFETY_TEMP {
+                pts.push(to_screen(plot, SAFETY_TEMP, 100.0));
+            }
+            pts.push(to_screen(plot, TEMP_MAX, 100.0));
+            let path = Path::new(|b| {
+                b.move_to(pts[0]);
+                for &pt in &pts[1..] {
+                    b.line_to(pt);
+                }
+            });
+            frame.stroke(
+                &path,
+                Stroke {
+                    style: canvas::Style::Solid(ghost_col),
+                    width: 1.6,
+                    line_dash: LineDash {
+                        segments: &[6.0, 5.0],
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            let label_at = ghost
+                .get(ghost.len().saturating_sub(2))
+                .map(|g| to_screen(plot, g.temp as f32, g.duty as f32))
+                .unwrap_or(pts[0]);
+            frame.fill_text(canvas::Text {
+                content: "Tuned (proposed)".to_string(),
+                position: Point::new(label_at.x + 6.0, label_at.y + 6.0),
+                color: ghost_col,
+                size: iced::Pixels(10.5),
+                font: caption_font,
+                ..canvas::Text::default()
+            });
+        }
 
         // 5. Richer glowing fan curve area wash + acoustic hysteresis band + multi-pass neon stroke
         if !self.points.is_empty() {

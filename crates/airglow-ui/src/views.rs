@@ -2054,14 +2054,9 @@ fn render_fans_tile<'a>(
     let mono = theme::mono_font();
     let full_perf_label = span >= 2 || app.window_size.width >= 1220.0;
     let mut curve_seg = row![].spacing(2);
-    for name in ["silent", "balanced", "performance"] {
+    for (name, short, full) in curve_choices(app) {
         let active = app.snapshot.effective_curve == name;
-        let label = match name {
-            "silent" => "Silent",
-            "balanced" => "Balanced",
-            _ if full_perf_label => "Performance",
-            _ => "Perf",
-        };
+        let label = if full_perf_label { full } else { short };
         curve_seg = curve_seg.push(
             button(container(text(label).size(11).font(font)).center_x(Length::Fill))
                 .padding([4, 4])
@@ -3736,11 +3731,7 @@ pub fn view_theater_rig<'a>(
     }
 
     let mut curve_seg = row![].spacing(2);
-    for (id, lbl) in [
-        ("silent", "Silent"),
-        ("balanced", "Balanced"),
-        ("performance", "Perf"),
-    ] {
+    for (id, lbl, _) in curve_choices(app) {
         let active = app.snapshot.effective_curve == id;
         curve_seg = curve_seg.push(
             button(text(lbl).size(11).font(font))
@@ -4095,11 +4086,7 @@ pub fn view_compact_companion<'a>(
 
     // Quick Fan Curve rail + Sleep timer pill
     let mut curve_seg = row![].spacing(2);
-    for (id, label) in [
-        ("silent", "Silent"),
-        ("balanced", "Balanced"),
-        ("performance", "Perf"),
-    ] {
+    for (id, label, _) in curve_choices(app) {
         let active = app.snapshot.effective_curve == id;
         curve_seg = curve_seg.push(
             button(container(text(label).size(10.5).font(font)).center_x(Length::Fill))
@@ -5663,6 +5650,25 @@ pub fn temp_range_label(samples: &[f32], unit: TempUnit) -> String {
         unit.convert(max),
         unit.suffix()
     )
+}
+
+/// Fan curves for quick pickers as `(id, short label, full label)`: the three built-ins, plus
+/// "Tuned" once the fan auto-tune has saved one.
+pub fn curve_choices(app: &AirglowApp) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut v = vec![
+        ("silent", "Silent", "Silent"),
+        ("balanced", "Balanced", "Balanced"),
+        ("performance", "Perf", "Performance"),
+    ];
+    if app
+        .snapshot
+        .config
+        .fan_curves
+        .contains_key(airglow_core::engine::TUNED_CURVE)
+    {
+        v.push(("tuned", "Tuned", "Tuned"));
+    }
+    v
 }
 
 pub fn cap_first(s: &str) -> String {

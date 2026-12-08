@@ -1,0 +1,1202 @@
+//! Fan auto-tune: measures how the fans and the rig actually behave and proposes a quiet curve.
+//!
+//! A run has two stages, driven by [`FanTune::tick`] from the engine loop:
+//!
+//! 1. **RPM sweep** (idle, ~2 min). Every fan channel that reports RPM steps from 100 % down to
+//!    the app-wide floor ([`MIN_FAN_DUTY`]). A fan that stops is stepped back up until it spins
+//!    again. The result is a per-channel RPM table, stall and restart points, and a safe floor
+//!    for the whole curve.
+//! 2. **Thermal steps** (under the user's own load, ~10–15 min). Airglow waits until CPU + GPU
+//!    power shows a load, then holds every curve-controlled fan at a series of speeds until the
+//!    curve's temperature settles. The "knee" is the lowest speed above which another +10 %
+//!    buys less than [`KNEE_GAIN_C`].
+//!
+//! The proposed curve runs at the floor when idle, reaches the knee at the temperature measured
+//! there under load, and ramps to 100 % before the 90 °C safety override. Nothing here touches
+//! the config: the engine only overrides fan targets while a run is active, so stopping a run
+//! (finished, cancelled or aborted) returns every fan to its normal settings.
+//!
+//! The run stops by itself at [`ABORT_TEMP_C`], when sensor readings stop, or when a tested fan
+//! stops spinning during the thermal stage. If the load goes away mid-run it pauses and gives up
+//! after [`PAUSE_MAX`].
+
+use std::time::{Duration, Instant};
+
+use crate::config::{CurvePoint, MIN_FAN_DUTY};
+
+/// Duties of the RPM sweep, high to low.
+pub const SWEEP_STEPS: [u8; 9] = [100, 80, 60, 50, 40, 35, 30, 25, 20];
+/// Duties of the thermal stage, high to low (the measured floor is appended when lower).
+pub const THERMAL_STEPS: [u8; 5] = [100, 80, 65, 50, 40];
+/// Temperature (CPU, GPU or GPU hotspot) at which a run stops: 5 °C before the 90 °C override.
+pub const ABORT_TEMP_C: f32 = 85.0;
+/// A step of +10 % fan speed must lower the load temperature by at least this much to count.
+pub const KNEE_GAIN_C: f32 = 1.0;
+/// Speed a fan is parked at once its stall and restart points are known.
+const PARK_DUTY: u8 = 60;
+/// Idle measurement before anything changes.
+const BASELINE: Duration = Duration::from_secs(10);
+const SWEEP_MIN_SETTLE: Duration = Duration::from_secs(5);
+const SWEEP_MAX_SETTLE: Duration = Duration::from_secs(14);
+/// RPM counts as settled when the last readings are within this fraction of their mean.
+const RPM_STABLE_FRAC: f32 = 0.04;
+const RPM_SETTLE_READINGS: usize = 3;
+const THERMAL_MIN_SETTLE: Duration = Duration::from_secs(90);
+const THERMAL_MAX_SETTLE: Duration = Duration::from_secs(240);
+/// The temperature is steady when it moved less than this over [`THERMAL_WINDOW`].
+const THERMAL_STEADY_C_PER_MIN: f32 = 0.5;
+const THERMAL_WINDOW: Duration = Duration::from_secs(60);
+/// The recorded temperature of a step is the mean over this final stretch.
+const THERMAL_RECORD: Duration = Duration::from_secs(30);
+/// Load must hold (or be gone) this long before Airglow acts on it.
+const LOAD_CONFIRM: Duration = Duration::from_secs(10);
+/// Extra CPU + GPU power over idle that counts as "under load".
+const LOAD_DELTA_W: f32 = 40.0;
+/// Extra CPU/GPU utilisation (%) over idle that counts as load when power is not reported.
+const LOAD_DELTA_PCT: f32 = 30.0;
+const LOAD_WAIT_MAX: Duration = Duration::from_secs(10 * 60);
+pub const PAUSE_MAX: Duration = Duration::from_secs(5 * 60);
+
+/// A fan channel the sweep can test: it reports RPM, so a stall is visible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TuneChannelSpec {
+    pub id: String,
+    pub name: String,
+}
+
+/// What the engine measured this tick.
+#[derive(Debug, Clone, Default)]
+pub struct TuneInputs {
+    /// New sensor data arrived this tick (only then are readings sampled).
+    pub fresh: bool,
+    /// Sensors are connected and current.
+    pub sensors_ok: bool,
+    /// The temperature the fan curve follows.
+    pub fan_temp: Option<f32>,
+    /// Hottest of CPU, GPU and GPU hotspot.
+    pub hottest: Option<f32>,
+    /// CPU + GPU package power.
+    pub power_w: Option<f32>,
+    /// Higher of CPU and GPU utilisation (%).
+    pub load_pct: Option<f32>,
+    /// RPM per tested channel id (`None` = no reading this tick).
+    pub rpms: Vec<(String, Option<u16>)>,
+}
+
+/// Fan targets a running tune imposes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TuneDuties {
+    /// Stage 1: a duty per tested channel id.
+    pub per_channel: Vec<(String, u8)>,
+    /// Stage 2: one duty for every curve-controlled fan.
+    pub all_curve: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FanTuneStage {
+    #[default]
+    Idle,
+    Baseline,
+    Sweep,
+    WaitLoad,
+    Thermal,
+    Paused,
+    Done,
+    Stopped,
+}
+
+impl FanTuneStage {
+    pub fn is_running(self) -> bool {
+        !matches!(self, Self::Idle | Self::Done | Self::Stopped)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChannelTuneResult {
+    pub id: String,
+    pub name: String,
+    /// Settled RPM at each tested duty, in test order (high to low).
+    pub rpm_by_duty: Vec<(u8, u16)>,
+    /// Highest duty at which the fan stopped.
+    pub stall_duty: Option<u8>,
+    /// Lowest duty at which it started again after stopping.
+    pub restart_duty: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThermalPoint {
+    pub duty: u8,
+    pub temp: f32,
+    pub power_w: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanTuneResult {
+    pub channels: Vec<ChannelTuneResult>,
+    /// Lowest speed the curve may use.
+    pub floor: u8,
+    pub thermal: Vec<ThermalPoint>,
+    /// Speed above which more airflow barely lowers the temperature under load.
+    pub knee: u8,
+    pub idle_temp: Option<f32>,
+    pub curve: Vec<CurvePoint>,
+    /// Why the run ended before every step was measured, if it did.
+    pub partial: Option<String>,
+    /// Curve-controlled channels without RPM readings (not stall-tested).
+    pub untested_channels: usize,
+}
+
+/// Everything the UI shows about a run.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct FanTuneStatus {
+    pub stage: FanTuneStage,
+    /// 0-based step within the stage, and the number of steps.
+    pub step: usize,
+    pub steps: usize,
+    /// Speed the tested fans are held at right now.
+    pub duty: Option<u8>,
+    /// One line describing what is happening.
+    pub detail: String,
+    pub elapsed_s: f32,
+    pub step_elapsed_s: f32,
+    pub temp: Option<f32>,
+    pub power_w: Option<f32>,
+    pub live_rpms: Vec<(String, Option<u16>)>,
+    pub channels: Vec<ChannelTuneResult>,
+    pub thermal: Vec<ThermalPoint>,
+    pub result: Option<FanTuneResult>,
+    /// Why the run stopped early (Stopped stage).
+    pub error: Option<String>,
+    /// The result was saved as the "tuned" curve.
+    pub saved_curve: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChanState {
+    Sweeping,
+    /// Stalled; trying this duty to see whether it starts again.
+    Restarting(u8),
+    Parked,
+}
+
+#[derive(Debug, Clone)]
+struct Chan {
+    res: ChannelTuneResult,
+    state: ChanState,
+    duty: u8,
+    readings: Vec<u16>,
+    last_rpm: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Phase {
+    Baseline,
+    Sweep { idx: usize },
+    WaitLoad { since: Instant },
+    Thermal { idx: usize },
+    Paused { idx: usize, since: Instant },
+    Done,
+    Stopped,
+}
+
+/// One auto-tune run. Create with [`FanTune::start`], then call [`FanTune::tick`] every engine
+/// tick and apply [`FanTune::duties`] while [`FanTune::is_running`].
+#[derive(Debug, Clone)]
+pub struct FanTune {
+    phase: Phase,
+    started: Instant,
+    phase_started: Instant,
+    step_started: Instant,
+    chans: Vec<Chan>,
+    untested: usize,
+    idle_temps: Vec<f32>,
+    idle_load: Vec<f32>,
+    idle_temp: Option<f32>,
+    /// Idle and reference (under load) values of the load meter (power, else utilisation).
+    idle_level: Option<f32>,
+    ref_level: Option<f32>,
+    uses_power: bool,
+    forced_start: bool,
+    /// Since when the load condition (present in WaitLoad, gone in Thermal) has held.
+    load_edge: Option<Instant>,
+    floor: u8,
+    thermal_steps: Vec<u8>,
+    window: Vec<(Instant, f32, Option<f32>)>,
+    thermal: Vec<ThermalPoint>,
+    result: Option<FanTuneResult>,
+    error: Option<String>,
+    last_temp: Option<f32>,
+    last_power: Option<f32>,
+    now: Instant,
+    pub saved_curve: bool,
+}
+
+fn mean(v: &[f32]) -> Option<f32> {
+    (!v.is_empty()).then(|| v.iter().sum::<f32>() / v.len() as f32)
+}
+
+fn median(v: &[f32]) -> Option<f32> {
+    if v.is_empty() {
+        return None;
+    }
+    let mut s = v.to_vec();
+    s.sort_by(f32::total_cmp);
+    Some(s[s.len() / 2])
+}
+
+fn round_up_5(v: u8) -> u8 {
+    (v.div_ceil(5) * 5).min(100)
+}
+
+impl FanTune {
+    /// Starts a run. `tested` are the curve-controlled channels that report RPM; `untested`
+    /// counts the curve-controlled ones that do not (they join the thermal stage only).
+    pub fn start(tested: Vec<TuneChannelSpec>, untested: usize, now: Instant) -> Self {
+        let chans = tested
+            .into_iter()
+            .map(|c| Chan {
+                res: ChannelTuneResult {
+                    id: c.id,
+                    name: c.name,
+                    ..ChannelTuneResult::default()
+                },
+                state: ChanState::Sweeping,
+                duty: SWEEP_STEPS[0],
+                readings: Vec::new(),
+                last_rpm: None,
+            })
+            .collect();
+        Self {
+            phase: Phase::Baseline,
+            started: now,
+            phase_started: now,
+            step_started: now,
+            chans,
+            untested,
+            idle_temps: Vec::new(),
+            idle_load: Vec::new(),
+            idle_temp: None,
+            idle_level: None,
+            ref_level: None,
+            uses_power: true,
+            forced_start: false,
+            load_edge: None,
+            floor: MIN_FAN_DUTY,
+            thermal_steps: Vec::new(),
+            window: Vec::new(),
+            thermal: Vec::new(),
+            result: None,
+            error: None,
+            last_temp: None,
+            last_power: None,
+            now,
+            saved_curve: false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.stage().is_running()
+    }
+
+    pub fn result(&self) -> Option<&FanTuneResult> {
+        self.result.as_ref()
+    }
+
+    pub fn stage(&self) -> FanTuneStage {
+        match self.phase {
+            Phase::Baseline => FanTuneStage::Baseline,
+            Phase::Sweep { .. } => FanTuneStage::Sweep,
+            Phase::WaitLoad { .. } => FanTuneStage::WaitLoad,
+            Phase::Thermal { .. } => FanTuneStage::Thermal,
+            Phase::Paused { .. } => FanTuneStage::Paused,
+            Phase::Done => FanTuneStage::Done,
+            Phase::Stopped => FanTuneStage::Stopped,
+        }
+    }
+
+    /// Fan targets to apply this tick (empty when the tune does not override anything).
+    pub fn duties(&self) -> TuneDuties {
+        match self.phase {
+            Phase::Sweep { .. } => TuneDuties {
+                per_channel: self
+                    .chans
+                    .iter()
+                    .map(|c| (c.res.id.clone(), c.duty))
+                    .collect(),
+                all_curve: None,
+            },
+            Phase::Thermal { idx } | Phase::Paused { idx, .. } => TuneDuties {
+                per_channel: Vec::new(),
+                all_curve: self.thermal_steps.get(idx).copied(),
+            },
+            _ => TuneDuties::default(),
+        }
+    }
+
+    pub fn cancel(&mut self, reason: &str) {
+        if self.is_running() {
+            self.stop(reason.to_string());
+        }
+    }
+
+    /// Starts the thermal stage now instead of waiting for the load to be detected.
+    pub fn start_load_now(&mut self, now: Instant) {
+        if let Phase::WaitLoad { .. } = self.phase {
+            self.forced_start = true;
+            self.ref_level = self.current_level().or(self.idle_level);
+            self.enter_thermal(now);
+        }
+    }
+
+    fn stop(&mut self, reason: String) {
+        self.phase = Phase::Stopped;
+        self.error = Some(reason);
+    }
+
+    fn current_level(&self) -> Option<f32> {
+        if self.uses_power {
+            self.last_power
+        } else {
+            self.idle_load.last().copied()
+        }
+    }
+
+    /// Advances the run. Returns `true` when the status changed (new readings or a new step).
+    pub fn tick(&mut self, inp: &TuneInputs, now: Instant) -> bool {
+        self.now = now;
+        if !self.is_running() {
+            return false;
+        }
+        if !inp.sensors_ok {
+            self.stop("Sensor readings stopped. Fans are back on their normal settings.".into());
+            return true;
+        }
+        if let Some(t) = inp.hottest
+            && t >= ABORT_TEMP_C
+        {
+            self.stop(format!(
+                "Stopped at {t:.0} °C (limit {ABORT_TEMP_C:.0} °C). Fans are back on their normal settings."
+            ));
+            self.finish_partial_if_possible();
+            return true;
+        }
+        if !inp.fresh {
+            return false;
+        }
+        self.last_temp = inp.fan_temp;
+        self.last_power = inp.power_w;
+        for (id, rpm) in &inp.rpms {
+            if let Some(c) = self.chans.iter_mut().find(|c| &c.res.id == id) {
+                c.last_rpm = *rpm;
+                if let Some(r) = rpm {
+                    c.readings.push(*r);
+                }
+            }
+        }
+        match self.phase {
+            Phase::Baseline => self.tick_baseline(inp, now),
+            Phase::Sweep { idx } => self.tick_sweep(idx, inp, now),
+            Phase::WaitLoad { since } => self.tick_wait_load(since, inp, now),
+            Phase::Thermal { idx } => self.tick_thermal(idx, inp, now),
+            Phase::Paused { idx, since } => self.tick_paused(idx, since, inp, now),
+            Phase::Done | Phase::Stopped => {}
+        }
+        true
+    }
+
+    fn load_value(&self, inp: &TuneInputs) -> Option<f32> {
+        if self.uses_power {
+            inp.power_w
+        } else {
+            inp.load_pct
+        }
+    }
+
+    fn tick_baseline(&mut self, inp: &TuneInputs, now: Instant) {
+        if let Some(t) = inp.fan_temp {
+            self.idle_temps.push(t);
+        }
+        if let Some(p) = inp.power_w {
+            self.idle_load.push(p);
+        }
+        if now.duration_since(self.phase_started) < BASELINE {
+            return;
+        }
+        self.idle_temp = mean(&self.idle_temps);
+        if self.idle_load.len() >= 3 {
+            self.uses_power = true;
+            self.idle_level = median(&self.idle_load);
+        } else {
+            self.uses_power = false;
+            self.idle_level = inp.load_pct;
+        }
+        self.idle_load.clear();
+        if self.chans.is_empty() {
+            // Nothing reports RPM: no stall test is possible, so keep a conservative floor.
+            self.floor = 30;
+            self.enter_wait_load(now);
+        } else {
+            for c in &mut self.chans {
+                c.readings.clear();
+            }
+            self.phase = Phase::Sweep { idx: 0 };
+            self.phase_started = now;
+            self.step_started = now;
+        }
+    }
+
+    fn tick_sweep(&mut self, idx: usize, _inp: &TuneInputs, now: Instant) {
+        let elapsed = now.duration_since(self.step_started);
+        if elapsed < SWEEP_MIN_SETTLE {
+            return;
+        }
+        let settled = self.chans.iter().all(|c| {
+            if c.state == ChanState::Parked {
+                return true;
+            }
+            let n = c.readings.len();
+            if n < RPM_SETTLE_READINGS {
+                return false;
+            }
+            let last = &c.readings[n - RPM_SETTLE_READINGS..];
+            let m = last.iter().map(|&r| r as f32).sum::<f32>() / last.len() as f32;
+            m < 1.0 || last.iter().all(|&r| (r as f32 - m).abs() <= m * RPM_STABLE_FRAC)
+        });
+        if !settled && elapsed < SWEEP_MAX_SETTLE {
+            return;
+        }
+        let next_sweep = SWEEP_STEPS.get(idx + 1).copied();
+        for c in &mut self.chans {
+            let n = c.readings.len();
+            let last = &c.readings[n.saturating_sub(RPM_SETTLE_READINGS)..];
+            let rpm = if last.is_empty() {
+                None
+            } else {
+                Some((last.iter().map(|&r| r as f32).sum::<f32>() / last.len() as f32).round() as u16)
+            };
+            c.readings.clear();
+            match c.state {
+                ChanState::Sweeping => {
+                    let Some(rpm) = rpm else {
+                        self.error = Some(format!("No RPM reading from {}.", c.res.name));
+                        continue;
+                    };
+                    c.res.rpm_by_duty.push((c.duty, rpm));
+                    if rpm == 0 {
+                        c.res.stall_duty = Some(c.duty);
+                        let d = (c.duty + 5).min(100);
+                        c.state = ChanState::Restarting(d);
+                        c.duty = d;
+                    } else if let Some(d) = next_sweep {
+                        c.duty = d;
+                    } else {
+                        c.state = ChanState::Parked;
+                        c.duty = PARK_DUTY;
+                    }
+                }
+                ChanState::Restarting(d) => {
+                    if rpm.is_some_and(|r| r > 0) {
+                        c.res.restart_duty = Some(d);
+                        c.state = ChanState::Parked;
+                        c.duty = PARK_DUTY;
+                    } else if d >= 100 {
+                        self.error = Some(format!(
+                            "{} did not start again even at 100 %. Check the fan.",
+                            c.res.name
+                        ));
+                    } else {
+                        let nd = (d + 5).min(100);
+                        c.state = ChanState::Restarting(nd);
+                        c.duty = nd;
+                    }
+                }
+                ChanState::Parked => {}
+            }
+        }
+        if let Some(err) = self.error.take() {
+            self.stop(format!("{err} Fans are back on their normal settings."));
+            return;
+        }
+        self.step_started = now;
+        let next_idx = idx + 1;
+        if self.chans.iter().all(|c| c.state == ChanState::Parked) {
+            self.floor = self.compute_floor();
+            self.enter_wait_load(now);
+        } else {
+            self.phase = Phase::Sweep {
+                idx: next_idx.min(SWEEP_STEPS.len()),
+            };
+        }
+    }
+
+    fn compute_floor(&self) -> u8 {
+        let mut floor = MIN_FAN_DUTY;
+        for c in &self.chans {
+            if let Some(s) = c.res.stall_duty {
+                floor = floor.max(s.saturating_add(10));
+            }
+            if let Some(r) = c.res.restart_duty {
+                floor = floor.max(r.saturating_add(5));
+            }
+        }
+        round_up_5(floor).max(MIN_FAN_DUTY)
+    }
+
+    fn enter_wait_load(&mut self, now: Instant) {
+        let mut steps: Vec<u8> = THERMAL_STEPS
+            .iter()
+            .copied()
+            .filter(|&d| d > self.floor)
+            .collect();
+        steps.push(self.floor);
+        self.thermal_steps = steps;
+        self.phase = Phase::WaitLoad { since: now };
+        self.phase_started = now;
+        self.load_edge = None;
+        self.idle_load.clear();
+    }
+
+    fn load_threshold_start(&self) -> Option<f32> {
+        let idle = self.idle_level?;
+        Some(idle + if self.uses_power { LOAD_DELTA_W } else { LOAD_DELTA_PCT })
+    }
+
+    fn tick_wait_load(&mut self, since: Instant, inp: &TuneInputs, now: Instant) {
+        let level = self.load_value(inp);
+        if !self.uses_power
+            && let Some(l) = inp.load_pct
+        {
+            self.idle_load.push(l);
+        }
+        let loaded = match (level, self.load_threshold_start()) {
+            (Some(l), Some(th)) => l >= th,
+            _ => false,
+        };
+        if loaded {
+            let edge = *self.load_edge.get_or_insert(now);
+            if let Some(l) = level {
+                self.window.push((now, l, None));
+            }
+            if now.duration_since(edge) >= LOAD_CONFIRM {
+                let levels: Vec<f32> = self.window.iter().map(|w| w.1).collect();
+                self.ref_level = mean(&levels);
+                self.enter_thermal(now);
+            }
+        } else {
+            self.load_edge = None;
+            self.window.clear();
+            if now.duration_since(since) >= LOAD_WAIT_MAX {
+                self.stop("No load was detected for 10 minutes. Fans are back on their normal settings.".into());
+            }
+        }
+    }
+
+    fn enter_thermal(&mut self, now: Instant) {
+        self.window.clear();
+        self.load_edge = None;
+        self.phase = Phase::Thermal { idx: 0 };
+        self.phase_started = now;
+        self.step_started = now;
+        for c in &mut self.chans {
+            c.readings.clear();
+        }
+    }
+
+    /// Load counts as gone below the midpoint between idle and the load measured at the start.
+    fn load_gone(&self, inp: &TuneInputs) -> bool {
+        if self.forced_start {
+            return false;
+        }
+        match (self.load_value(inp), self.idle_level, self.ref_level) {
+            (Some(l), Some(idle), Some(r)) if r > idle => l < idle + (r - idle) * 0.5,
+            _ => false,
+        }
+    }
+
+    fn tick_thermal(&mut self, idx: usize, inp: &TuneInputs, now: Instant) {
+        if self.load_gone(inp) {
+            let edge = *self.load_edge.get_or_insert(now);
+            if now.duration_since(edge) >= LOAD_CONFIRM {
+                self.phase = Phase::Paused { idx, since: now };
+                self.load_edge = None;
+                self.window.clear();
+                return;
+            }
+        } else {
+            self.load_edge = None;
+        }
+        // A tested fan must keep spinning at every thermal step (all are at or above the floor).
+        for c in &mut self.chans {
+            let n = c.readings.len();
+            if n >= RPM_SETTLE_READINGS
+                && c.readings[n - RPM_SETTLE_READINGS..].iter().all(|&r| r == 0)
+                && now.duration_since(self.step_started) >= SWEEP_MAX_SETTLE
+            {
+                let msg = format!(
+                    "{} stopped spinning at {} %. Fans are back on their normal settings.",
+                    c.res.name,
+                    self.thermal_steps.get(idx).copied().unwrap_or(0)
+                );
+                self.stop(msg);
+                return;
+            }
+            if n > 16 {
+                c.readings.drain(..n - 16);
+            }
+        }
+        if let Some(t) = inp.fan_temp {
+            self.window.push((now, t, inp.power_w));
+        }
+        let keep_from = now.checked_sub(THERMAL_WINDOW + Duration::from_secs(5));
+        if let Some(from) = keep_from {
+            self.window.retain(|w| w.0 >= from);
+        }
+        let elapsed = now.duration_since(self.step_started);
+        if elapsed < THERMAL_MIN_SETTLE {
+            return;
+        }
+        let steady = self.window_slope_c_per_min().is_some_and(|s| s.abs() < THERMAL_STEADY_C_PER_MIN);
+        if !steady && elapsed < THERMAL_MAX_SETTLE {
+            return;
+        }
+        let record_from = now.checked_sub(THERMAL_RECORD);
+        let recent: Vec<&(Instant, f32, Option<f32>)> = self
+            .window
+            .iter()
+            .filter(|w| record_from.is_none_or(|f| w.0 >= f))
+            .collect();
+        let temps: Vec<f32> = recent.iter().map(|w| w.1).collect();
+        let powers: Vec<f32> = recent.iter().filter_map(|w| w.2).collect();
+        if let (Some(temp), Some(&duty)) = (mean(&temps), self.thermal_steps.get(idx)) {
+            self.thermal.push(ThermalPoint {
+                duty,
+                temp,
+                power_w: mean(&powers),
+            });
+        }
+        self.window.clear();
+        self.step_started = now;
+        if idx + 1 < self.thermal_steps.len() {
+            self.phase = Phase::Thermal { idx: idx + 1 };
+        } else {
+            self.finish(None);
+        }
+    }
+
+    fn tick_paused(&mut self, idx: usize, since: Instant, inp: &TuneInputs, now: Instant) {
+        if self.load_gone(inp) {
+            self.load_edge = None;
+            if now.duration_since(since) >= PAUSE_MAX {
+                self.stop("The load stopped for 5 minutes. Fans are back on their normal settings.".into());
+                self.finish_partial_if_possible();
+            }
+            return;
+        }
+        let edge = *self.load_edge.get_or_insert(now);
+        if now.duration_since(edge) >= LOAD_CONFIRM {
+            // Load is back: measure this step again from the start.
+            self.load_edge = None;
+            self.window.clear();
+            self.phase = Phase::Thermal { idx };
+            self.step_started = now;
+        }
+    }
+
+    /// Linear-regression slope of the steady-state window, in °C per minute.
+    fn window_slope_c_per_min(&self) -> Option<f32> {
+        let first = self.window.first()?.0;
+        let last = self.window.last()?.0;
+        if last.duration_since(first) < THERMAL_WINDOW - Duration::from_secs(5) {
+            return None;
+        }
+        let pts: Vec<(f32, f32)> = self
+            .window
+            .iter()
+            .filter(|w| last.duration_since(w.0) <= THERMAL_WINDOW)
+            .map(|w| (w.0.duration_since(first).as_secs_f32(), w.1))
+            .collect();
+        let n = pts.len() as f32;
+        if n < 3.0 {
+            return None;
+        }
+        let mx = pts.iter().map(|p| p.0).sum::<f32>() / n;
+        let my = pts.iter().map(|p| p.1).sum::<f32>() / n;
+        let sxx: f32 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        if sxx <= f32::EPSILON {
+            return None;
+        }
+        let sxy: f32 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+        Some(sxy / sxx * 60.0)
+    }
+
+    /// After a stop under load, keep a result if at least two thermal steps were measured.
+    fn finish_partial_if_possible(&mut self) {
+        if self.thermal.len() >= 2 {
+            let reason = self.error.clone();
+            self.result = Some(self.build_result(reason, true));
+        }
+    }
+
+    fn finish(&mut self, partial: Option<String>) {
+        self.result = Some(self.build_result(partial, false));
+        self.phase = Phase::Done;
+    }
+
+    fn build_result(&self, partial: Option<String>, stopped_hot: bool) -> FanTuneResult {
+        let (knee, knee_temp) = find_knee(&self.thermal, stopped_hot);
+        let knee = knee.max(self.floor);
+        let curve = build_curve(self.floor, knee, knee_temp, self.idle_temp);
+        FanTuneResult {
+            channels: self.chans.iter().map(|c| c.res.clone()).collect(),
+            floor: self.floor,
+            thermal: self.thermal.clone(),
+            knee,
+            idle_temp: self.idle_temp,
+            curve,
+            partial,
+            untested_channels: self.untested,
+        }
+    }
+
+    pub fn status(&self) -> FanTuneStatus {
+        let now = self.now;
+        let (step, steps, detail) = match self.phase {
+            Phase::Baseline => (0, 1, "Measuring idle temperature and power".to_string()),
+            Phase::Sweep { idx } => {
+                let restarting = self
+                    .chans
+                    .iter()
+                    .filter(|c| matches!(c.state, ChanState::Restarting(_)))
+                    .count();
+                let d = SWEEP_STEPS.get(idx).copied().unwrap_or(MIN_FAN_DUTY);
+                let text = if restarting > 0 {
+                    format!("Sweeping fan speed ({d} %) — checking where a stopped fan starts again")
+                } else {
+                    format!("Sweeping fan speed: {d} %, waiting for RPM to settle")
+                };
+                (idx.min(SWEEP_STEPS.len() - 1), SWEEP_STEPS.len(), text)
+            }
+            Phase::WaitLoad { .. } => (
+                0,
+                1,
+                "Start your game or benchmark now. The test continues when the load is detected."
+                    .to_string(),
+            ),
+            Phase::Thermal { idx } => (
+                idx,
+                self.thermal_steps.len(),
+                format!(
+                    "Holding fans at {} % until the temperature settles",
+                    self.thermal_steps.get(idx).copied().unwrap_or(0)
+                ),
+            ),
+            Phase::Paused { idx, .. } => (
+                idx,
+                self.thermal_steps.len(),
+                "Paused: the load stopped. Start it again to continue (gives up after 5 minutes)."
+                    .to_string(),
+            ),
+            Phase::Done => (0, 0, "Finished".to_string()),
+            Phase::Stopped => (0, 0, "Stopped".to_string()),
+        };
+        let duty = match self.phase {
+            Phase::Sweep { idx } => SWEEP_STEPS.get(idx).copied(),
+            Phase::Thermal { idx } | Phase::Paused { idx, .. } => self.thermal_steps.get(idx).copied(),
+            _ => None,
+        };
+        FanTuneStatus {
+            stage: self.stage(),
+            step,
+            steps,
+            duty,
+            detail,
+            elapsed_s: now.duration_since(self.started).as_secs_f32(),
+            step_elapsed_s: now.duration_since(self.step_started).as_secs_f32(),
+            temp: self.last_temp,
+            power_w: self.last_power,
+            live_rpms: self
+                .chans
+                .iter()
+                .map(|c| (c.res.name.clone(), c.last_rpm))
+                .collect(),
+            channels: self.chans.iter().map(|c| c.res.clone()).collect(),
+            thermal: self.thermal.clone(),
+            result: self.result.clone(),
+            error: self.error.clone(),
+            saved_curve: self.saved_curve,
+        }
+    }
+}
+
+/// Walks the thermal steps from the fastest speed down and returns the lowest speed reached
+/// while each further step down cost less than [`KNEE_GAIN_C`] per 10 % of speed, with the
+/// temperature measured there. After a run stopped for heat, one step of margin is kept.
+fn find_knee(points: &[ThermalPoint], stopped_hot: bool) -> (u8, Option<f32>) {
+    let mut pts: Vec<ThermalPoint> = points.to_vec();
+    pts.sort_by(|a, b| b.duty.cmp(&a.duty));
+    let Some(first) = pts.first() else {
+        return (100, None);
+    };
+    let mut knee_idx = 0;
+    for i in 1..pts.len() {
+        let hi = pts[i - 1];
+        let lo = pts[i];
+        let span = (hi.duty.saturating_sub(lo.duty)).max(1) as f32 / 10.0;
+        let gain = (lo.temp - hi.temp) / span;
+        if gain < KNEE_GAIN_C {
+            knee_idx = i;
+        } else {
+            break;
+        }
+    }
+    if stopped_hot && knee_idx + 1 == pts.len() && knee_idx > 0 {
+        knee_idx -= 1;
+    }
+    let k = pts.get(knee_idx).copied().unwrap_or(*first);
+    (k.duty, Some(k.temp))
+}
+
+/// Floor at idle, the knee at the load temperature measured there, 100 % before the override.
+fn build_curve(floor: u8, knee: u8, knee_temp: Option<f32>, idle_temp: Option<f32>) -> Vec<CurvePoint> {
+    let knee_t = knee_temp.map_or(70, |t| t.round().clamp(40.0, 84.0) as u8);
+    let idle_t = idle_temp
+        .map_or(40, |t| (t.round() + 3.0).clamp(30.0, 60.0) as u8)
+        .min(knee_t.saturating_sub(5))
+        .max(25);
+    let knee_t = knee_t.max(idle_t + 5);
+    let top_t = (knee_t + 5).clamp(80, 89).max(knee_t + 1);
+    let floor = floor.max(MIN_FAN_DUTY);
+    vec![
+        CurvePoint {
+            temp: idle_t,
+            duty: floor,
+        },
+        CurvePoint {
+            temp: knee_t,
+            duty: knee.max(floor),
+        },
+        CurvePoint {
+            temp: top_t,
+            duty: 100,
+        },
+    ]
+}
+
+
+/// A simulated fan and rig, used by the tests and by debug builds to preview the Fans page.
+#[cfg(any(test, debug_assertions))]
+pub mod sim {
+    use super::*;
+
+    /// A fan that stalls below `stall`, restarts from standstill only at `restart` or above,
+    /// and a rig whose load temperature drops with airflow until `knee` duty.
+    pub struct Rig {
+        pub stall: u8,
+        pub restart: u8,
+        pub spinning: bool,
+        pub temp: f32,
+        pub idle: bool,
+        pub power: f32,
+        pub knee: u8,
+        pub base_load_temp: f32,
+    }
+
+    impl Rig {
+        pub fn rpm(&mut self, duty: u8) -> u16 {
+            if self.spinning && duty < self.stall {
+                self.spinning = false;
+            }
+            if !self.spinning && duty >= self.restart {
+                self.spinning = true;
+            }
+            if self.spinning {
+                (duty as u16) * 15
+            } else {
+                0
+            }
+        }
+
+        pub fn target_temp(&self, duty: u8) -> f32 {
+            if self.idle {
+                return 38.0;
+            }
+            // 3 °C per 10 % below the knee, 0.3 °C per 10 % above it.
+            let d = duty as f32;
+            let k = self.knee as f32;
+            if d >= k {
+                self.base_load_temp + (100.0 - d) / 10.0 * 0.3
+            } else {
+                self.base_load_temp + (100.0 - k) / 10.0 * 0.3 + (k - d) / 10.0 * 3.0
+            }
+        }
+    }
+
+    impl Default for Rig {
+        fn default() -> Self {
+            Self {
+                stall: 30,
+                restart: 40,
+                spinning: true,
+                temp: 38.0,
+                idle: true,
+                power: 250.0,
+                knee: 50,
+                base_load_temp: 66.0,
+            }
+        }
+    }
+
+    /// Runs a whole tune against [`Rig::default`], second by second, with the load starting
+    /// after three minutes. Returns the finished run (for UI previews).
+    pub fn finished_run(start: Instant) -> FanTune {
+        let mut rig = Rig::default();
+        let mut tune = FanTune::start(
+            vec![TuneChannelSpec {
+                id: "fan".into(),
+                name: "Fan #2".into(),
+            }],
+            6,
+            start,
+        );
+        let mut now = start;
+        for s in 0..60 * 40 {
+            if s == 180 {
+                rig.idle = false;
+            }
+            let d = tune.duties();
+            let duty = d
+                .all_curve
+                .or_else(|| d.per_channel.first().map(|x| x.1))
+                .unwrap_or(50);
+            let rpm = rig.rpm(duty);
+            let target = rig.target_temp(duty);
+            rig.temp += (target - rig.temp) * 0.05;
+            let inp = TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: Some(rig.temp),
+                hottest: Some(rig.temp),
+                power_w: Some(if rig.idle { 60.0 } else { rig.power }),
+                load_pct: None,
+                rpms: vec![("fan".into(), Some(rpm))],
+            };
+            tune.tick(&inp, now);
+            if !tune.is_running() {
+                break;
+            }
+            now += Duration::from_secs(1);
+        }
+        tune
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::sim::Rig;
+
+    fn run(rig: &mut Rig, tune: &mut FanTune, t0: Instant, secs: u64, mut each: impl FnMut(u64, &mut Rig)) -> Instant {
+        let mut now = t0;
+        for s in 0..secs {
+            each(s, rig);
+            let duties = tune.duties();
+            let duty = duties
+                .all_curve
+                .or_else(|| duties.per_channel.first().map(|d| d.1))
+                .unwrap_or(50);
+            let rpm = rig.rpm(duty);
+            let target = rig.target_temp(duty);
+            rig.temp += (target - rig.temp) * 0.05;
+            let inp = TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: Some(rig.temp),
+                hottest: Some(rig.temp),
+                power_w: Some(if rig.idle { 60.0 } else { rig.power }),
+                load_pct: Some(if rig.idle { 5.0 } else { 90.0 }),
+                rpms: vec![("fan".into(), Some(rpm))],
+            };
+            tune.tick(&inp, now);
+            if !tune.is_running() {
+                break;
+            }
+            now += Duration::from_secs(1);
+        }
+        now
+    }
+
+    fn rig() -> Rig {
+        Rig::default()
+    }
+
+    fn chan() -> Vec<TuneChannelSpec> {
+        vec![TuneChannelSpec {
+            id: "fan".into(),
+            name: "Fan #2".into(),
+        }]
+    }
+
+    #[test]
+    fn full_run_finds_stall_restart_floor_knee_and_builds_a_valid_curve() {
+        let mut r = rig();
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(chan(), 2, t0);
+        // Idle for the sweep, then the user starts a game after 3 minutes.
+        let end = run(&mut r, &mut tune, t0, 60 * 40, |s, rig| {
+            if s == 180 {
+                rig.idle = false;
+            }
+        });
+        assert_eq!(tune.stage(), FanTuneStage::Done, "status: {:?}", tune.status());
+        let res = tune.result().expect("result");
+        let ch = &res.channels[0];
+        assert_eq!(ch.stall_duty, Some(25));
+        assert_eq!(ch.restart_duty, Some(40));
+        assert_eq!(res.floor, 45);
+        assert_eq!(res.knee, 50);
+        assert_eq!(res.untested_channels, 2);
+        let c = &res.curve;
+        assert!(c.windows(2).all(|w| w[0].temp < w[1].temp && w[0].duty <= w[1].duty), "{c:?}");
+        assert_eq!(c[0].duty, 45);
+        assert_eq!(c.last().unwrap().duty, 100);
+        assert!(c.last().unwrap().temp < 90);
+        assert!(end.duration_since(t0) < Duration::from_secs(40 * 60));
+        assert!(tune.duties() == TuneDuties::default(), "finished tune releases the fans");
+    }
+
+    #[test]
+    fn stops_at_the_temperature_limit_and_keeps_a_partial_result() {
+        let mut r = rig();
+        r.base_load_temp = 76.0;
+        r.knee = 100; // every step down costs 3 °C: the run will reach 85 °C
+        r.stall = 20;
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(chan(), 0, t0);
+        run(&mut r, &mut tune, t0, 60 * 40, |s, rig| {
+            if s == 150 {
+                rig.idle = false;
+            }
+        });
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        let st = tune.status();
+        assert!(st.error.as_deref().is_some_and(|e| e.contains("85")), "{:?}", st.error);
+        let res = tune.result().expect("partial result after two or more steps");
+        assert!(res.partial.is_some());
+        assert_eq!(res.knee, 100, "no step down was worth it, and one step of margin is kept");
+    }
+
+    #[test]
+    fn pauses_when_the_load_stops_and_gives_up_after_five_minutes() {
+        let mut r = rig();
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(chan(), 0, t0);
+        let mut paused_seen = false;
+        run(&mut r, &mut tune, t0, 60 * 30, |s, rig| {
+            if s == 150 {
+                rig.idle = false;
+            }
+            if s == 400 {
+                rig.idle = true;
+            }
+        });
+        // Re-run to observe the pause explicitly.
+        let mut r2 = rig();
+        let mut tune2 = FanTune::start(chan(), 0, t0);
+        let mut now = t0;
+        for s in 0..(60 * 30) {
+            if s == 150 {
+                r2.idle = false;
+            }
+            if s == 400 {
+                r2.idle = true;
+            }
+            let d = tune2.duties();
+            let duty = d.all_curve.or_else(|| d.per_channel.first().map(|x| x.1)).unwrap_or(50);
+            let rpm = r2.rpm(duty);
+            let inp = TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: Some(50.0),
+                hottest: Some(50.0),
+                power_w: Some(if r2.idle { 60.0 } else { 250.0 }),
+                load_pct: None,
+                rpms: vec![("fan".into(), Some(rpm))],
+            };
+            tune2.tick(&inp, now);
+            paused_seen |= tune2.stage() == FanTuneStage::Paused;
+            if !tune2.is_running() {
+                break;
+            }
+            now += Duration::from_secs(1);
+        }
+        assert!(paused_seen);
+        assert_eq!(tune2.stage(), FanTuneStage::Stopped);
+        assert!(tune2.status().error.unwrap().contains("5 minutes"));
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+    }
+
+    #[test]
+    fn sensor_loss_and_cancel_stop_the_run_and_release_the_fans() {
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(chan(), 0, t0);
+        let lost = TuneInputs {
+            fresh: true,
+            sensors_ok: false,
+            ..TuneInputs::default()
+        };
+        tune.tick(&lost, t0);
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert_eq!(tune.duties(), TuneDuties::default());
+
+        let mut tune = FanTune::start(chan(), 0, t0);
+        tune.cancel("Cancelled.");
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert_eq!(tune.duties(), TuneDuties::default());
+    }
+
+    #[test]
+    fn knee_and_curve_edge_cases() {
+        let p = |duty, temp| ThermalPoint {
+            duty,
+            temp,
+            power_w: None,
+        };
+        // Airflow barely matters: the knee is the lowest step.
+        let flat = [p(100, 60.0), p(80, 60.3), p(65, 60.6), p(50, 61.0), p(40, 61.4)];
+        assert_eq!(find_knee(&flat, false).0, 40);
+        // Every step matters: stay at full speed.
+        let steep = [p(100, 60.0), p(80, 64.0), p(65, 68.0)];
+        assert_eq!(find_knee(&steep, false).0, 100);
+        let curve = build_curve(20, 100, Some(84.0), Some(70.0));
+        assert!(curve.windows(2).all(|w| w[0].temp < w[1].temp), "{curve:?}");
+        assert!(curve.iter().all(|pt| pt.duty >= MIN_FAN_DUTY && pt.temp < 90));
+        let no_data = build_curve(30, 30, None, None);
+        assert!(no_data.windows(2).all(|w| w[0].temp < w[1].temp));
+    }
+
+    #[test]
+    fn no_rpm_channels_skip_the_sweep_with_a_conservative_floor() {
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(Vec::new(), 3, t0);
+        let mut now = t0;
+        for _ in 0..15 {
+            tune.tick(
+                &TuneInputs {
+                    fresh: true,
+                    sensors_ok: true,
+                    fan_temp: Some(40.0),
+                    hottest: Some(40.0),
+                    power_w: Some(50.0),
+                    ..TuneInputs::default()
+                },
+                now,
+            );
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(tune.stage(), FanTuneStage::WaitLoad);
+        tune.start_load_now(now);
+        assert_eq!(tune.stage(), FanTuneStage::Thermal);
+        assert_eq!(tune.duties().all_curve, Some(100));
+        assert_eq!(tune.thermal_steps.last(), Some(&30));
+    }
+}

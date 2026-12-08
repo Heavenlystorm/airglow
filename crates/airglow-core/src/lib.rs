@@ -3,6 +3,7 @@
 //! Python Airglow migration, Windows system integration, automation rules, and sensor telemetry.
 
 pub mod automations;
+pub mod autotune;
 pub mod config;
 pub mod cooling;
 pub mod devices;
