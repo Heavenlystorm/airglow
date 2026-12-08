@@ -1,6 +1,6 @@
 //! Settings, 13 interface design palettes, presets, fan curves, and JSON persistence.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -1908,6 +1908,19 @@ impl AppConfig {
                 pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
             }
         }
+        // An empty curve has no duty to give (the fans would sit on a fixed fallback whatever
+        // the temperature), and a missing active curve has the same effect: repair both.
+        self.fan_curves.retain(|_, points| !points.is_empty());
+        if self.fan_curves.is_empty() {
+            self.fan_curves = default_curves();
+        }
+        if !self.fan_curves.contains_key(&self.active_curve) {
+            self.active_curve = if self.fan_curves.contains_key("balanced") {
+                "balanced".to_string()
+            } else {
+                self.fan_curves.keys().next().cloned().unwrap_or_default()
+            };
+        }
         for mode in self.fan_channels.values_mut() {
             if let FanChannelMode::Steady { duty } = mode {
                 *duty = (*duty).clamp(MIN_FAN_DUTY, 100);
@@ -2413,19 +2426,55 @@ fn backup_corrupt_config(path: &Path) -> Option<PathBuf> {
             ))
         })
     };
-    fs::rename(path, &candidate).ok().map(|()| candidate)
+    // A file another program holds open cannot be renamed on Windows, but may still be copied.
+    if fs::rename(path, &candidate).is_ok() || fs::copy(path, &candidate).is_ok() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+/// Reads the config, retrying briefly: at autostart a backup, sync or antivirus tool may hold
+/// the file for a moment, and that must not count as "unreadable".
+fn read_config_with_retry(path: &Path) -> std::io::Result<String> {
+    let mut last_err = None;
+    for attempt in 0..6 {
+        match fs::read_to_string(path) {
+            Ok(raw) => return Ok(raw),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Err(e);
+            }
+            Err(e) => last_err = Some(e),
+        }
+        if attempt < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("config read failed")))
 }
 
 pub struct ConfigStore {
     dir: PathBuf,
     path: PathBuf,
+    /// Set when `config.json` existed but could be neither read nor backed up. Saving must then
+    /// back it up first (or refuse), so defaults never silently replace the user's real file.
+    unsaved_original: std::sync::atomic::AtomicBool,
 }
 
 impl ConfigStore {
     pub fn new(dir: impl AsRef<Path>) -> Self {
         let dir = dir.as_ref().to_path_buf();
         let path = dir.join("config.json");
-        Self { dir, path }
+        Self {
+            dir,
+            path,
+            unsaved_original: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -2450,7 +2499,7 @@ impl ConfigStore {
             };
         }
 
-        match fs::read_to_string(&self.path) {
+        match read_config_with_retry(&self.path) {
             Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
@@ -2487,9 +2536,13 @@ impl ConfigStore {
                         "Could not read config file ({err}); backed up to {} and loaded defaults.",
                         bak.display()
                     ),
-                    None => format!(
-                        "Could not read config file ({err}); loaded defaults."
-                    ),
+                    None => {
+                        self.unsaved_original
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        format!(
+                            "Could not read config file ({err}); loaded defaults. Your file is                              kept untouched until it can be backed up."
+                        )
+                    }
                 };
                 let mut cfg = AppConfig::default();
                 cfg.normalize();
@@ -2560,6 +2613,14 @@ impl ConfigStore {
     pub fn save(&self, cfg: &AppConfig) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent).context("create config directory")?;
+        }
+        if self.unsaved_original.load(std::sync::atomic::Ordering::SeqCst) && self.path.exists() {
+            // The real config could not be read at startup: preserve it before replacing it.
+            if backup_corrupt_config(&self.path).is_none() {
+                bail!("config.json is still unreadable; not overwriting it with defaults");
+            }
+            self.unsaved_original
+                .store(false, std::sync::atomic::Ordering::SeqCst);
         }
         let tmp = self.path.with_extension("json.tmp");
         let payload = serde_json::to_string_pretty(cfg)?;
@@ -2996,6 +3057,23 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn normalize_repairs_missing_or_empty_fan_curves() {
+        let mut cfg = AppConfig::default();
+        cfg.fan_curves.clear();
+        cfg.active_curve = "custom".to_string();
+        cfg.normalize();
+        assert!(cfg.fan_curves.contains_key("balanced"));
+        assert_eq!(cfg.active_curve, "balanced");
+
+        let mut cfg = AppConfig::default();
+        cfg.fan_curves.insert("custom".to_string(), Vec::new());
+        cfg.active_curve = "custom".to_string();
+        cfg.normalize();
+        assert!(!cfg.fan_curves.contains_key("custom"));
+        assert_eq!(cfg.active_curve, "balanced");
+    }
     #[test]
     fn hex_parsing_rejects_non_ascii_instead_of_panicking() {
         assert_eq!(super::parse_hex_rgb("#ö1"), None);

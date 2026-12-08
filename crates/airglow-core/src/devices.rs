@@ -478,6 +478,11 @@ impl HidOutputManager {
         self.write_zone_colors(&zone_colors, &zone_orders, &zone_ids);
     }
 
+    /// Last fan duty every hub controller acknowledged, if any.
+    pub fn last_fan_duty(&self) -> Option<u8> {
+        self.last_duty
+    }
+
     pub fn write_fan_duty(&mut self, duty: u8) {
         let duty = duty.clamp(MIN_FAN_DUTY, 100);
         if self.last_duty == Some(duty) {

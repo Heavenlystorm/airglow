@@ -32,7 +32,7 @@ use crate::inputs::{AUDIO_BANDS, AudioAnalyzer, AudioFrame, InputContext, Screen
 use crate::ipc::{
     self, IpcCommandReply, IpcLightingMode, IpcPaletteOverride, IpcServerHandle,
 };
-use crate::lhm_control::LhmFanController;
+use crate::lhm_control::{DEFAULT_DROP_FAILSAFE_DUTY, LhmFanController};
 use crate::migrate;
 use crate::openrgb::{OpenRgbClient, OpenRgbStatus};
 use crate::sensors::{SensorPoller, SensorSnapshot};
@@ -46,6 +46,9 @@ const ACTIVITY_LOG_LEN: usize = 30;
 const CROSSFADE_DURATION: Duration = Duration::from_millis(350);
 const SLEEP_FADE_SECS: f32 = 120.0;
 const HW_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// The sensor worker reports every 0.8-2 s. Past this with no report it is dead or stuck, and its
+/// last temperatures must not keep driving the fans.
+const SENSOR_STALE_AFTER: Duration = Duration::from_secs(8);
 const HW_RESCAN_HEALTHY_INTERVAL: Duration = Duration::from_secs(60);
 const HW_RESCAN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const HW_FAN_RPM_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -560,6 +563,22 @@ struct HwDesiredState {
     openrgb_port: u16,
     rescan_gen: u64,
     shutdown: bool,
+}
+
+/// Tells the hardware worker to shut down (blackout + fan handover) when the engine thread
+/// exits for any reason, including a panic, so hub fans are never left on a frozen duty.
+struct HwShutdownGuard(Arc<(Mutex<HwDesiredState>, Condvar)>);
+
+impl Drop for HwShutdownGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.shutdown = true;
+        cvar.notify_all();
+    }
 }
 
 struct HwStatusReport {
@@ -1655,6 +1674,7 @@ fn run_engine(
         }),
         Condvar::new(),
     ));
+    let _hw_shutdown_guard = HwShutdownGuard(Arc::clone(&hw_desired));
     let hw_status = Arc::new(Mutex::new(HwStatusReport {
         hid_devices: Vec::new(),
         openrgb: OpenRgbStatus {
@@ -1697,8 +1717,11 @@ fn run_engine(
                 let mut last_push_time = Instant::now() - HW_KEEPALIVE_INTERVAL;
                 let mut scan_gen = 0u64;
                 let mut rpm_gen = 0u64;
+                let mut last_requested_duty: Option<u8> = None;
 
-                loop {
+                // A panic in here must not leave the hub fans on whatever duty was last sent
+                // with nobody watching temperatures: catch it and fall through to the handover.
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
                     let (has_frame, frame_gen, fan_duty, orgb_en, orgb_host, orgb_port, rescan_gen, shutdown) = {
                         let (lock, cvar) = &*desired;
                         let mut guard = match lock.lock() {
@@ -1738,8 +1761,6 @@ fn run_engine(
                     };
 
                     if shutdown {
-                        hid_mgr.blackout();
-                        openrgb_client.disconnect();
                         break;
                     }
 
@@ -1787,6 +1808,7 @@ fn run_engine(
 
                     if let Some(duty) = fan_duty {
                         hid_mgr.write_fan_duty(duty);
+                        last_requested_duty = Some(duty);
                     }
 
                     if now >= next_fan_rpm_poll {
@@ -1855,7 +1877,20 @@ fn run_engine(
                             st.rpm_gen = rpm_gen;
                         }
                     }
+                }));
+                if run.is_err() {
+                    eprintln!("airglow-hw worker panicked; handing fans over and going dark");
                 }
+                // Handover: nothing will follow the fan curve once this thread ends, so park
+                // the hub fans at a safe floor (never below what they were already doing).
+                if let Some(requested) = last_requested_duty {
+                    let floor = requested
+                        .max(hid_mgr.last_fan_duty().unwrap_or(0))
+                        .max(DEFAULT_DROP_FAILSAFE_DUTY);
+                    hid_mgr.write_fan_duty(floor);
+                }
+                hid_mgr.blackout();
+                openrgb_client.disconnect();
             })
             .ok()
     };
@@ -1962,6 +1997,8 @@ fn run_engine(
     let mut prev_light_winner: Option<String> = None;
     let mut prev_fan_winner: Option<String> = None;
     let mut prev_thermal_override = false;
+    let mut last_sensor_report: Option<Instant> = None;
+    let mut prev_sensors_stale = false;
     let mut prev_hid_online: HashSet<String> = HashSet::new();
     let mut prev_openrgb_connected = false;
     let mut prev_scene_sig: Option<(bool, EffectId, Option<String>, usize)> = None;
@@ -3344,6 +3381,7 @@ fn run_engine(
         let mut load_dirty = false;
         let mut cost_dirty = false;
         while let Ok(report) = sensor_rx.try_recv() {
+            last_sensor_report = Some(now);
             sensors = report.sensors;
             if let Some(exes) = report.exes {
                 running_exes = exes;
@@ -3656,18 +3694,48 @@ fn run_engine(
 
         // Only real LibreHardwareMonitor readings may drive fans. Simulated demo temperatures
         // (shown before LHM first connects) are for the UI and must never set real fan speeds.
-        let fan_temp = if sensors.lhm_connected {
+        // A dead or stuck sensor worker looks like "no new report": treat its frozen readings
+        // as blind so the fans hold (never drop) instead of following stale temperatures.
+        if raw_dt > 2.0 && last_sensor_report.is_some() {
+            // The whole engine was paused (sleep/hibernate): give the worker a fresh window.
+            last_sensor_report = Some(now);
+        }
+        let sensors_stale =
+            last_sensor_report.is_some_and(|at| now.duration_since(at) > SENSOR_STALE_AFTER);
+        if sensors_stale != prev_sensors_stale {
+            push_activity(
+                &mut activity_log,
+                "safety",
+                if sensors_stale {
+                    "Sensor readings stopped updating — fans holding until they return"
+                } else {
+                    "Sensor readings are updating again"
+                },
+            );
+            prev_sensors_stale = sensors_stale;
+        }
+        let fan_temp = if sensors.lhm_connected && !sensors_stale {
             fans::source_temp(&sensors, config.settings.temp_source)
         } else {
             None
         };
         let effective_fan_temp =
             fan_hysteresis.update(fan_temp, config.settings.fan_hysteresis_c);
-        let curve_pts = config
-            .fan_curves
-            .get(&effective_curve)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+        // A preset or automation may name a curve that no longer exists: fall back to the active
+        // curve, then the built-in Balanced one, never to an empty curve (a fixed 50%).
+        let fallback_curve;
+        let curve_pts = match [effective_curve.as_str(), config.active_curve.as_str()]
+            .into_iter()
+            .find_map(|name| config.fan_curves.get(name).filter(|pts| !pts.is_empty()))
+        {
+            Some(pts) => pts.as_slice(),
+            None => {
+                fallback_curve = crate::config::default_curves()
+                    .remove("balanced")
+                    .unwrap_or_default();
+                fallback_curve.as_slice()
+            }
+        };
         let fan_target = fans::hold_when_blind(
             fans::target_duty(
                 curve_pts,

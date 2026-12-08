@@ -539,7 +539,9 @@ impl CoolingRecorder {
             sessions: self.sessions.clone(),
             active: self.active.clone(),
         };
-        let text = serde_json::to_string_pretty(&doc)?;
+        // Compact JSON: checkpoints run on the engine thread every ~20 s while recording, and
+        // pretty-printing a dozen 1,800-sample sessions roughly triples the bytes to write.
+        let text = serde_json::to_string(&doc)?;
         let tmp = self.path.with_extension("json.tmp");
         let mut file = fs::File::create(&tmp).context("create temporary cooling sessions file")?;
         file.write_all(text.as_bytes())
