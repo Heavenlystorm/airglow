@@ -4,8 +4,10 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// Default location of Python Airglow's per-user data directory (`%APPDATA%\Airglow`).
@@ -45,17 +47,26 @@ pub fn load_lhm_auth_header() -> Option<String> {
     load_lhm_auth_header_from(&dir)
 }
 
+#[derive(Deserialize)]
+struct LhmAuthFile<'a> {
+    #[serde(borrow)]
+    user: Cow<'a, str>,
+    #[serde(borrow)]
+    password: Cow<'a, str>,
+}
+
 /// Reads `<src_dir>/lhm-auth.json` if present and builds a `Basic <base64>` header value.
 pub fn load_lhm_auth_header_from(src_dir: &Path) -> Option<String> {
     let path = src_dir.join("lhm-auth.json");
     let raw = fs::read_to_string(path).ok()?;
-    let val: Value = serde_json::from_str(&raw).ok()?;
-    let user = val.get("user")?.as_str()?;
-    let password = val.get("password")?.as_str()?;
-    if user.is_empty() || password.is_empty() {
+    let auth: LhmAuthFile<'_> = serde_json::from_str(&raw).ok()?;
+    if auth.user.is_empty() || auth.password.is_empty() {
         return None;
     }
-    let creds = format!("{user}:{password}");
+    let mut creds = String::with_capacity(auth.user.len() + 1 + auth.password.len());
+    creds.push_str(&auth.user);
+    creds.push(':');
+    creds.push_str(&auth.password);
     Some(format!("Basic {}", encode_base64(creds.as_bytes())))
 }
 
@@ -334,12 +345,16 @@ pub fn import_python_airglow(src_dir: &Path) -> Result<MigratedData> {
 
 fn read_optional_json(src_dir: &Path, filename: &str, warnings: &mut Vec<String>) -> Option<Value> {
     let path = src_dir.join(filename);
-    if !path.is_file() {
-        return None;
-    }
-    match fs::read_to_string(&path)
-        .with_context(|| format!("read {}", path.display()))
-        .and_then(|s| serde_json::from_str::<Value>(&s).with_context(|| format!("parse {filename}")))
+    let file = match fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            warnings.push(format!("Skipped {filename}: read {}: {e}", path.display()));
+            return None;
+        }
+    };
+    match serde_json::from_reader::<_, Value>(BufReader::new(file))
+        .with_context(|| format!("parse {filename}"))
     {
         Ok(v) => Some(v),
         Err(e) => {
@@ -1137,17 +1152,19 @@ fn collect_studio_effects(
         }
         match fs::read_to_string(&path) {
             Ok(html) => {
+                // `to_ascii_lowercase` preserves byte offsets 1:1 across UTF-8, so compute once per file.
+                let lower = html.to_ascii_lowercase();
                 let id = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("effect")
                     .to_string();
-                let name = extract_html_tag(&html, "<title>", "</title>")
+                let name = extract_html_tag(&html, &lower, "<title>", "</title>")
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| id.clone());
-                let description = extract_meta_content(&html, "description");
-                let layers = extract_layers_json(&html)
+                let description = extract_meta_content(&html, &lower, "description");
+                let layers = extract_layers_json(&html, &lower)
                     .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
                     .map(|v| parse_studio_layers(&v))
                     .unwrap_or_default();
@@ -1166,21 +1183,18 @@ fn collect_studio_effects(
     }
 }
 
-fn extract_html_tag<'a>(html: &'a str, open: &str, close: &str) -> Option<&'a str> {
-    let lower = html.to_ascii_lowercase();
-    let start = lower.find(&open.to_ascii_lowercase())? + open.len();
-    let end = lower[start..].find(&close.to_ascii_lowercase())? + start;
+fn extract_html_tag<'a>(html: &'a str, lower: &str, open_lower: &str, close_lower: &str) -> Option<&'a str> {
+    let start = lower.find(open_lower)? + open_lower.len();
+    let end = lower[start..].find(close_lower)? + start;
     Some(&html[start..end])
 }
 
-fn extract_meta_content(html: &str, name: &str) -> Option<String> {
-    let needle = format!("name=\"{name}\"");
-    let lower = html.to_ascii_lowercase();
-    let idx = lower.find(&needle.to_ascii_lowercase())?;
+fn extract_meta_content(html: &str, lower: &str, name_lower: &str) -> Option<String> {
+    let needle = format!("name=\"{name_lower}\"");
+    let idx = lower.find(&needle)?;
     let line_end = html[idx..].find('>').map(|i| idx + i).unwrap_or(html.len());
-    let slice = &html[idx..line_end];
-    let c_idx = slice.to_ascii_lowercase().find("content=\"")? + "content=\"".len();
-    let rest = &slice[c_idx..];
+    let c_idx = lower[idx..line_end].find("content=\"")? + "content=\"".len();
+    let rest = &html[idx + c_idx..line_end];
     let end_q = rest.find('"')?;
     let text = rest[..end_q].trim();
     if text.is_empty() {
@@ -1190,8 +1204,7 @@ fn extract_meta_content(html: &str, name: &str) -> Option<String> {
     }
 }
 
-fn extract_layers_json(html: &str) -> Option<&str> {
-    let lower = html.to_ascii_lowercase();
+fn extract_layers_json<'a>(html: &'a str, lower: &str) -> Option<&'a str> {
     let marker = lower.find("id=\"layers\"")?;
     let open_end = html[marker..].find('>')? + marker + 1;
     let close_start = lower[open_end..].find("</script>")? + open_end;

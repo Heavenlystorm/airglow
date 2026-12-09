@@ -13,7 +13,8 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1.0"
 hidapi = "2.6"
-iced = { version = "0.14", features = ["canvas", "tokio", "image", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "web-colors", "canvas", "tokio", "image-without-codecs", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
 muda = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -28,6 +29,6 @@ opt-level = 2
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = true

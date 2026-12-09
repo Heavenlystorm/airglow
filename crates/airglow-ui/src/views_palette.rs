@@ -13,6 +13,7 @@
 use std::borrow::Cow;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use airglow_core::config::{ACCENT_SWATCHES, DesignId, RigStyle, UI_SCALE_PRESETS};
@@ -793,6 +794,7 @@ fn tab_ui_icon(tab: Tab) -> UiIcon {
     }
 }
 
+#[inline]
 fn ascii_starts_with_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack
         .as_bytes()
@@ -800,59 +802,221 @@ fn ascii_starts_with_ignore_case(haystack: &str, needle: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-fn ascii_find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
+#[inline]
+pub(crate) fn ascii_find_ignore_case(haystack: &str, needle: &str) -> Option<usize> {
     let nb = needle.as_bytes();
-    if nb.is_empty() {
+    let n = nb.len();
+    if n == 0 {
         return Some(0);
     }
     let hb = haystack.as_bytes();
-    if nb.len() > hb.len() {
+    if n > hb.len() {
         return None;
     }
-    hb.windows(nb.len())
-        .position(|w| w.eq_ignore_ascii_case(nb))
+    let first = nb[0];
+    let first_lo = first.to_ascii_lowercase();
+    let is_alpha = first_lo.is_ascii_alphabetic();
+    let end = hb.len() - n;
+    let rest = &nb[1..];
+    let mut i = 0;
+    while i <= end {
+        let b = hb[i];
+        let hit = if is_alpha {
+            (b | 0x20) == first_lo
+        } else {
+            b == first
+        };
+        if hit && (rest.is_empty() || hb[i + 1..i + n].eq_ignore_ascii_case(rest)) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    ascii_find_ignore_case(haystack, needle).is_some()
+}
+
+#[inline]
+fn has_word_start_match_from(haystack: &str, needle: &str, first_idx: usize) -> bool {
+    let mut pos = first_idx;
+    loop {
+        if pos == 0 {
+            return true;
+        }
+        if let Some(prev_ch) = haystack[..pos].chars().next_back()
+            && !prev_ch.is_alphanumeric()
+        {
+            return true;
+        }
+        let next_start = pos + 1;
+        if next_start >= haystack.len() {
+            return false;
+        }
+        match ascii_find_ignore_case(&haystack[next_start..], needle) {
+            Some(rel) => pos = next_start + rel,
+            None => return false,
+        }
+    }
 }
 
 fn token_score(token: &str, title: &str, category: &str, subtitle: &str) -> Option<i32> {
-    if title.eq_ignore_ascii_case(token) {
-        return Some(1000);
-    }
-    if ascii_starts_with_ignore_case(title, token) {
-        return Some(860 - title.len() as i32);
-    }
-    if title
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| ascii_starts_with_ignore_case(w, token))
-    {
-        return Some(760 - title.len() as i32);
-    }
     if let Some(idx) = ascii_find_ignore_case(title, token) {
+        if idx == 0 {
+            if title.len() == token.len() {
+                return Some(1000);
+            }
+            return Some(860 - title.len() as i32);
+        }
+        if has_word_start_match_from(title, token, idx) {
+            return Some(760 - title.len() as i32);
+        }
         return Some(640 - idx as i32 * 3);
     }
-    if category.eq_ignore_ascii_case(token) || ascii_starts_with_ignore_case(category, token) {
+    if ascii_starts_with_ignore_case(category, token) {
         return Some(520);
     }
-    if subtitle
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|w| ascii_starts_with_ignore_case(w, token))
-    {
-        return Some(440);
-    }
     if let Some(idx) = ascii_find_ignore_case(subtitle, token) {
+        if has_word_start_match_from(subtitle, token, idx) {
+            return Some(440);
+        }
         return Some(340 - (idx as i32).min(80));
     }
     None
 }
 
-fn palette_match_score(query: &str, title: &str, category: &str, subtitle: &str) -> Option<i32> {
-    let q = query.trim();
+#[inline]
+fn ascii_char_mask(s: &str) -> u64 {
+    let mut mask = 0u64;
+    for &b in s.as_bytes() {
+        let lo = b | 0x20;
+        if lo.is_ascii_lowercase() {
+            mask |= 1u64 << (lo - b'a');
+        } else if b.is_ascii_digit() {
+            mask |= 1u64 << (26 + (b - b'0'));
+        }
+    }
+    mask
+}
+
+/// Fixed-capacity stack string buffer for dynamic palette formatting without heap allocation.
+struct StackStr<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackStr<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        // SAFETY: only valid UTF-8 strings are pushed via `fmt::Write::write_str`.
+        unsafe { std::str::from_utf8_unchecked(&self.buf[..self.len]) }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackStr<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let rem = N - self.len;
+        let bytes = s.as_bytes();
+        if bytes.len() <= rem {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            // Truncate cleanly at a UTF-8 char boundary.
+            let mut take = rem;
+            while take > 0 && !s.is_char_boundary(take) {
+                take -= 1;
+            }
+            self.buf[self.len..self.len + take].copy_from_slice(&bytes[..take]);
+            self.len += take;
+        }
+        Ok(())
+    }
+}
+
+struct PreparedQuery<'a> {
+    q: &'a str,
+    mask: u64,
+    single_token: bool,
+}
+
+impl<'a> PreparedQuery<'a> {
+    #[inline]
+    fn new(raw: &'a str) -> Self {
+        let q = raw.trim();
+        let single_token = !q.as_bytes().iter().any(u8::is_ascii_whitespace);
+        let mask = ascii_char_mask(q);
+        Self {
+            q,
+            mask,
+            single_token,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.q.is_empty()
+    }
+}
+
+#[inline]
+fn palette_match_score_prepared(
+    pq: &PreparedQuery<'_>,
+    title: &str,
+    category: &str,
+    subtitle: &str,
+) -> Option<i32> {
+    let q = pq.q;
     if q.is_empty() {
         return Some(100);
     }
 
-    let phrase_bonus = if ascii_find_ignore_case(title, q).is_some() {
+    if pq.single_token {
+        if let Some(idx) = ascii_find_ignore_case(title, q) {
+            let base = if idx == 0 {
+                if title.len() == q.len() {
+                    1000
+                } else {
+                    860 - title.len() as i32
+                }
+            } else if has_word_start_match_from(title, q, idx) {
+                760 - title.len() as i32
+            } else {
+                640 - idx as i32 * 3
+            };
+            return Some(260 + base);
+        }
+        if ascii_starts_with_ignore_case(category, q) {
+            let bonus = if ascii_contains_ignore_case(subtitle, q) {
+                100
+            } else {
+                0
+            };
+            return Some(520 + bonus);
+        }
+        if let Some(idx) = ascii_find_ignore_case(subtitle, q) {
+            let base = if has_word_start_match_from(subtitle, q, idx) {
+                440
+            } else {
+                340 - (idx as i32).min(80)
+            };
+            return Some(100 + base);
+        }
+        return None;
+    }
+
+    let phrase_bonus = if ascii_contains_ignore_case(title, q) {
         260
-    } else if ascii_find_ignore_case(subtitle, q).is_some() {
+    } else if ascii_contains_ignore_case(subtitle, q) {
         100
     } else {
         0
@@ -868,10 +1032,269 @@ fn palette_match_score(query: &str, title: &str, category: &str, subtitle: &str)
     if matched_any { Some(total) } else { Some(100) }
 }
 
+#[cfg(test)]
+fn palette_match_score(query: &str, title: &str, category: &str, subtitle: &str) -> Option<i32> {
+    let pq = PreparedQuery::new(query);
+    palette_match_score_prepared(&pq, title, category, subtitle)
+}
+
+#[derive(Clone, Copy)]
+enum StaticPaletteAction {
+    UiScale(u16),
+    SleepTimer(u16),
+    RescanHardware,
+    SelectTab(Tab),
+    JumpSettings(crate::SettingsSection),
+    SelectEffect(EffectId),
+    ApplyHarmony(usize),
+    SelectFanCurve(&'static str),
+    SetDesign(DesignId),
+    SetAccent(Option<[u8; 3]>),
+}
+
+struct StaticCatalogEntry {
+    title: Box<str>,
+    subtitle: Box<str>,
+    category: &'static str,
+    icon: UiIcon,
+    swatch: Option<[u8; 3]>,
+    action: StaticPaletteAction,
+    all_mask: u64,
+}
+
+struct StaticPaletteCatalog {
+    updates_subtitle: Box<str>,
+    ui_scales: Box<[StaticCatalogEntry]>,
+    sleep_and_nav: Box<[StaticCatalogEntry]>,
+    effects_to_accents: Box<[StaticCatalogEntry]>,
+}
+
+fn static_palette_catalog() -> &'static StaticPaletteCatalog {
+    static CATALOG: OnceLock<StaticPaletteCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mk = |title: String,
+                  subtitle: String,
+                  category: &'static str,
+                  icon: UiIcon,
+                  swatch: Option<[u8; 3]>,
+                  action: StaticPaletteAction| {
+            let all_mask =
+                ascii_char_mask(&title) | ascii_char_mask(category) | ascii_char_mask(&subtitle);
+            StaticCatalogEntry {
+                title: title.into_boxed_str(),
+                subtitle: subtitle.into_boxed_str(),
+                category,
+                icon,
+                swatch,
+                action,
+                all_mask,
+            }
+        };
+
+        let updates_subtitle = format!(
+            "Check GitHub releases for newer Airglow builds (v{})",
+            airglow_core::updates::current_version()
+        )
+        .into_boxed_str();
+
+        let mut ui_scales = Vec::with_capacity(UI_SCALE_PRESETS.len());
+        for &(pct, raw_lbl) in UI_SCALE_PRESETS {
+            let (title, sub) = if pct == 0 {
+                (
+                    "UI scale: auto (HiDPI), Ctrl+0".to_string(),
+                    "Automatic 1.25× on 1440p and 1.50× on 4K displays".to_string(),
+                )
+            } else {
+                (
+                    format!("UI scale: {raw_lbl} zoom"),
+                    "Set manual crisp vector UI scale factor (Ctrl + / Ctrl -)".to_string(),
+                )
+            };
+            ui_scales.push(mk(
+                title,
+                sub,
+                "Scale",
+                UiIcon::Expand,
+                None,
+                StaticPaletteAction::UiScale(pct),
+            ));
+        }
+
+        let mut sleep_and_nav = Vec::with_capacity(3 + 1 + Tab::ALL.len() + crate::SettingsSection::ALL.len());
+        for mins in [15u16, 30, 60] {
+            sleep_and_nav.push(mk(
+                format!("Sleep timer: {mins} min"),
+                "Smoothly dim over the final 2 minutes, then turn lights off".to_string(),
+                "Sleep",
+                UiIcon::Power,
+                Some([209, 185, 240]),
+                StaticPaletteAction::SleepTimer(mins),
+            ));
+        }
+        sleep_and_nav.push(mk(
+            "Rescan hardware".to_string(),
+            "Refresh USB HID controllers, OpenRGB SDK and LHM fans".to_string(),
+            "Devices",
+            UiIcon::Refresh,
+            Some([165, 222, 206]),
+            StaticPaletteAction::RescanHardware,
+        ));
+        for (idx, &tab) in Tab::ALL.iter().enumerate() {
+            sleep_and_nav.push(mk(
+                format!("Go to {}", tab.label()),
+                format!("Switch workspace view (shortcut {})", idx + 1),
+                "Tab",
+                tab_ui_icon(tab),
+                None,
+                StaticPaletteAction::SelectTab(tab),
+            ));
+        }
+        for sec in crate::SettingsSection::ALL {
+            sleep_and_nav.push(mk(
+                format!("Settings: {}", sec.label()),
+                sec.subtitle().to_string(),
+                "Settings",
+                UiIcon::Settings,
+                None,
+                StaticPaletteAction::JumpSettings(sec),
+            ));
+        }
+
+        let mut effects_to_accents = Vec::with_capacity(
+            EffectId::ALL.len() + HARMONIES.len() + 3 + DesignId::ALL.len() + ACCENT_SWATCHES.len() + 1,
+        );
+        for eff in EffectId::ALL {
+            effects_to_accents.push(mk(
+                format!("Effect: {}", eff.label()),
+                eff.description().to_string(),
+                "Effect",
+                UiIcon::Lighting,
+                None,
+                StaticPaletteAction::SelectEffect(eff),
+            ));
+        }
+        for (idx, h) in HARMONIES.iter().enumerate() {
+            effects_to_accents.push(mk(
+                format!("Palette: {}", h.name),
+                "Apply 3-colour lighting harmony".to_string(),
+                "Harmony",
+                UiIcon::Sparkle,
+                Some(h.colors[0]),
+                StaticPaletteAction::ApplyHarmony(idx),
+            ));
+        }
+        for (id, label, desc) in [
+            ("silent", "Silent", "Whisper-quiet acoustic curve"),
+            ("balanced", "Balanced", "Everyday quiet-to-cool ramp"),
+            ("performance", "Performance", "Aggressive thermal headroom"),
+        ] {
+            effects_to_accents.push(mk(
+                format!("Fan curve: {label}"),
+                desc.to_string(),
+                "Fans",
+                UiIcon::Fans,
+                Some([165, 222, 206]),
+                StaticPaletteAction::SelectFanCurve(id),
+            ));
+        }
+        for d in DesignId::ALL {
+            effects_to_accents.push(mk(
+                format!("Design: {}", d.label()),
+                d.tagline().to_string(),
+                "Design",
+                UiIcon::Customize,
+                Some(theme::hex_to_rgb_arr(d.palette().brass)),
+                StaticPaletteAction::SetDesign(d),
+            ));
+        }
+        for &(name, rgb) in ACCENT_SWATCHES {
+            effects_to_accents.push(mk(
+                format!("Accent: {name}"),
+                "Live accent colour override across all themes".to_string(),
+                "Accent",
+                UiIcon::Sparkle,
+                Some(rgb),
+                StaticPaletteAction::SetAccent(Some(rgb)),
+            ));
+        }
+        effects_to_accents.push(mk(
+            "Accent: design default".to_string(),
+            "Reset accent colour override".to_string(),
+            "Accent",
+            UiIcon::Reset,
+            None,
+            StaticPaletteAction::SetAccent(None),
+        ));
+
+        StaticPaletteCatalog {
+            updates_subtitle,
+            ui_scales: ui_scales.into_boxed_slice(),
+            sleep_and_nav: sleep_and_nav.into_boxed_slice(),
+            effects_to_accents: effects_to_accents.into_boxed_slice(),
+        }
+    })
+}
+
+/// Top-K insertion container preserving exact descending score & stable tie-breaking order
+/// inside a single `Vec<PaletteItem>` allocation (zero intermediate `(i32, PaletteItem)` Vec).
+struct TopKPalette {
+    items: Vec<PaletteItem>,
+    scores: [i32; MAX_PALETTE_RESULTS],
+}
+
+impl TopKPalette {
+    #[inline]
+    fn new(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+            scores: [i32::MIN; MAX_PALETTE_RESULTS],
+        }
+    }
+
+    #[inline]
+    fn is_full(&self) -> bool {
+        self.items.len() >= MAX_PALETTE_RESULTS
+    }
+
+    #[inline]
+    fn insert(&mut self, score: i32, make_item: impl FnOnce() -> PaletteItem) {
+        let len = self.items.len();
+        if len >= MAX_PALETTE_RESULTS && score <= self.scores[MAX_PALETTE_RESULTS - 1] {
+            return;
+        }
+        let mut pos = len;
+        while pos > 0 && score > self.scores[pos - 1] {
+            pos -= 1;
+        }
+        if len < MAX_PALETTE_RESULTS {
+            if pos < len {
+                self.scores.copy_within(pos..len, pos + 1);
+            }
+            self.scores[pos] = score;
+            self.items.insert(pos, make_item());
+        } else {
+            self.scores.copy_within(pos..MAX_PALETTE_RESULTS - 1, pos + 1);
+            self.scores[pos] = score;
+            self.items.pop();
+            self.items.insert(pos, make_item());
+        }
+    }
+
+    #[inline]
+    fn push_empty_query(&mut self, make_item: impl FnOnce() -> PaletteItem) {
+        if self.items.len() < MAX_PALETTE_RESULTS {
+            let idx = self.items.len();
+            self.scores[idx] = 100;
+            self.items.push(make_item());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
+#[inline]
 fn try_push_palette(
-    scored: &mut Vec<(i32, PaletteItem)>,
-    query: &str,
+    out: &mut TopKPalette,
+    pq: &PreparedQuery<'_>,
     title: &str,
     title_static: Option<&'static str>,
     subtitle: &str,
@@ -881,20 +1304,8 @@ fn try_push_palette(
     swatch: Option<[u8; 3]>,
     make_msg: impl FnOnce() -> Message,
 ) {
-    let sc = if query.is_empty() {
-        if scored.len() >= MAX_PALETTE_RESULTS {
-            return;
-        }
-        100
-    } else {
-        let Some(sc) = palette_match_score(query, title, category, subtitle) else {
-            return;
-        };
-        sc
-    };
-    scored.push((
-        sc,
-        PaletteItem {
+    if pq.is_empty() {
+        out.push_empty_query(|| PaletteItem {
             title: match title_static {
                 Some(s) => Cow::Borrowed(s),
                 None => Cow::Owned(title.to_string()),
@@ -907,16 +1318,106 @@ fn try_push_palette(
             icon,
             swatch,
             message: make_msg(),
+        });
+        return;
+    }
+    let Some(sc) = palette_match_score_prepared(pq, title, category, subtitle) else {
+        return;
+    };
+    out.insert(sc, || PaletteItem {
+        title: match title_static {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(title.to_string()),
         },
-    ));
+        subtitle: match subtitle_static {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(subtitle.to_string()),
+        },
+        category,
+        icon,
+        swatch,
+        message: make_msg(),
+    });
+}
+
+#[inline]
+fn scan_static_slice(
+    out: &mut TopKPalette,
+    pq: &PreparedQuery<'_>,
+    entries: &'static [StaticCatalogEntry],
+    scene_color: [u8; 3],
+) {
+    let q_mask = pq.mask;
+    if pq.is_empty() {
+        for e in entries {
+            if out.is_full() {
+                return;
+            }
+            let swatch = match e.action {
+                StaticPaletteAction::SelectEffect(eff) => Some(preset_dot_color(eff, scene_color)),
+                _ => e.swatch,
+            };
+            let msg = static_entry_message(e.action);
+            out.push_empty_query(|| PaletteItem {
+                title: Cow::Borrowed(e.title.as_ref()),
+                subtitle: Cow::Borrowed(e.subtitle.as_ref()),
+                category: e.category,
+                icon: e.icon,
+                swatch,
+                message: msg,
+            });
+        }
+        return;
+    }
+
+    for e in entries {
+        if (e.all_mask & q_mask) != q_mask {
+            continue;
+        }
+        let Some(sc) =
+            palette_match_score_prepared(pq, e.title.as_ref(), e.category, e.subtitle.as_ref())
+        else {
+            continue;
+        };
+        out.insert(sc, || {
+            let swatch = match e.action {
+                StaticPaletteAction::SelectEffect(eff) => Some(preset_dot_color(eff, scene_color)),
+                _ => e.swatch,
+            };
+            PaletteItem {
+                title: Cow::Borrowed(e.title.as_ref()),
+                subtitle: Cow::Borrowed(e.subtitle.as_ref()),
+                category: e.category,
+                icon: e.icon,
+                swatch,
+                message: static_entry_message(e.action),
+            }
+        });
+    }
+}
+
+#[inline]
+fn static_entry_message(action: StaticPaletteAction) -> Message {
+    match action {
+        StaticPaletteAction::UiScale(pct) => Message::SetUiScalePct(pct),
+        StaticPaletteAction::SleepTimer(mins) => Message::StartSleepTimer(mins),
+        StaticPaletteAction::RescanHardware => Message::RescanHardware,
+        StaticPaletteAction::SelectTab(tab) => Message::SelectTab(tab),
+        StaticPaletteAction::JumpSettings(sec) => Message::JumpSettingsSection(sec),
+        StaticPaletteAction::SelectEffect(eff) => Message::SelectEffect(eff),
+        StaticPaletteAction::ApplyHarmony(idx) => Message::ApplyHarmony(idx),
+        StaticPaletteAction::SelectFanCurve(id) => Message::SelectFanCurveStatic(id),
+        StaticPaletteAction::SetDesign(d) => Message::SetDesign(d),
+        StaticPaletteAction::SetAccent(rgb) => Message::SetAccentOverride(rgb),
+    }
 }
 
 pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
-    let query = app.palette_query.trim();
-    let empty_query = query.is_empty();
-    let mut scored: Vec<(i32, PaletteItem)> = Vec::with_capacity(MAX_PALETTE_RESULTS);
-    let mut title_buf = String::with_capacity(64);
-    let mut sub_buf = String::with_capacity(96);
+    let pq = PreparedQuery::new(&app.palette_query);
+    let empty_query = pq.is_empty();
+    let cat = static_palette_catalog();
+    let scene_color = app.snapshot.config.scene.params.color;
+    let mut out = TopKPalette::new(if empty_query { MAX_PALETTE_RESULTS } else { 8 });
 
     // Quick actions
     let lights_on = app.snapshot.effective_scene.on;
@@ -926,8 +1427,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Turn lights on"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         lights_title,
         Some(lights_title),
         "Toggle all RGB zones smoothly",
@@ -948,8 +1449,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Toggle fullscreen (F11)"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         fs_title,
         Some(fs_title),
         "Switch between crisp windowed mode and true fullscreen",
@@ -966,8 +1467,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Theater rig mode (Shift+F11)"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         theater_title,
         Some(theater_title),
         "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD",
@@ -984,8 +1485,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Customize dashboard tiles"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         edit_tiles_title,
         Some(edit_tiles_title),
         "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles",
@@ -1002,8 +1503,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Lighting canvas animation: turn on"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         stage_anim_title,
         Some(stage_anim_title),
         "Pause Overview lighting canvas animation while keeping the rig board and temps visible",
@@ -1015,8 +1516,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     );
 
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         "Add Overview tile",
         Some("Add Overview tile"),
         "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
@@ -1027,19 +1528,13 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         || Message::OpenAddTileFromPalette,
     );
 
-    sub_buf.clear();
-    let _ = write!(
-        sub_buf,
-        "Check GitHub releases for newer Airglow builds (v{})",
-        airglow_core::updates::current_version()
-    );
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         "Check for updates",
         Some("Check for updates"),
-        &sub_buf,
-        None,
+        cat.updates_subtitle.as_ref(),
+        Some(cat.updates_subtitle.as_ref()),
         "Updates",
         UiIcon::Refresh,
         Some([107, 203, 247]),
@@ -1047,8 +1542,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     );
 
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         "Keyboard shortcuts",
         Some("Keyboard shortcuts"),
         "View all quick keys and UI zoom shortcuts (? or Ctrl+/)",
@@ -1065,8 +1560,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Switch to compact mini-mode"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         compact_title,
         Some(compact_title),
         "430×404 desktop companion widget (Ctrl+M)",
@@ -1083,8 +1578,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         "Open control center drawer"
     };
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         customize_title,
         Some(customize_title),
         "Accent colour, UI scale, rig style, FPS power mode and header pins",
@@ -1096,8 +1591,8 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     );
 
     try_push_palette(
-        &mut scored,
-        query,
+        &mut out,
+        &pq,
         "Surprise me (Studio)",
         Some("Surprise me (Studio)"),
         "Generate a fresh multi-layer Studio lighting scene",
@@ -1109,56 +1604,20 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     );
 
     // UI Scale / HiDPI Zoom commands (`Ctrl + / Ctrl - / Ctrl 0`)
-    for &(pct, raw_lbl) in UI_SCALE_PRESETS {
-        let sub = if pct == 0 {
-            "Automatic 1.25× on 1440p and 1.50× on 4K displays"
-        } else {
-            "Set manual crisp vector UI scale factor (Ctrl + / Ctrl -)"
-        };
-        if pct == 0 {
-            try_push_palette(
-                &mut scored,
-                query,
-                "UI scale: auto (HiDPI), Ctrl+0",
-                Some("UI scale: auto (HiDPI), Ctrl+0"),
-                sub,
-                Some(sub),
-                "Scale",
-                UiIcon::Expand,
-                None,
-                || Message::SetUiScalePct(pct),
-            );
-        } else {
-            title_buf.clear();
-            let _ = write!(title_buf, "UI scale: {raw_lbl} zoom");
-            try_push_palette(
-                &mut scored,
-                query,
-                &title_buf,
-                None,
-                sub,
-                Some(sub),
-                "Scale",
-                UiIcon::Expand,
-                None,
-                || Message::SetUiScalePct(pct),
-            );
-        }
-    }
-
-    if empty_query && scored.len() >= MAX_PALETTE_RESULTS {
-        return scored.into_iter().map(|(_, it)| it).collect();
+    scan_static_slice(&mut out, &pq, &cat.ui_scales, scene_color);
+    if empty_query && out.is_full() {
+        return out.items;
     }
 
     if let Some(rem) = app.snapshot.sleep_timer_remaining_s {
-        sub_buf.clear();
+        let mut sub_buf = StackStr::<64>::new();
         let _ = write!(sub_buf, "Counting down ({}m {:02}s left)", rem / 60, rem % 60);
         try_push_palette(
-            &mut scored,
-            query,
+            &mut out,
+            &pq,
             "Cancel sleep timer",
             Some("Cancel sleep timer"),
-            &sub_buf,
+            sub_buf.as_str(),
             None,
             "Sleep",
             UiIcon::Reset,
@@ -1166,103 +1625,58 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             || Message::CancelSleepTimer,
         );
     }
-    for mins in [15u16, 30, 60] {
-        title_buf.clear();
-        let _ = write!(title_buf, "Sleep timer: {mins} min");
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            "Smoothly dim over the final 2 minutes, then turn lights off",
-            Some("Smoothly dim over the final 2 minutes, then turn lights off"),
-            "Sleep",
-            UiIcon::Power,
-            Some([209, 185, 240]),
-            || Message::StartSleepTimer(mins),
-        );
-    }
 
-    try_push_palette(
-        &mut scored,
-        query,
-        "Rescan hardware",
-        Some("Rescan hardware"),
-        "Refresh USB HID controllers, OpenRGB SDK and LHM fans",
-        Some("Refresh USB HID controllers, OpenRGB SDK and LHM fans"),
-        "Devices",
-        UiIcon::Refresh,
-        Some([165, 222, 206]),
-        || Message::RescanHardware,
-    );
+    // Sleep timers, hardware rescan, all 7 Tabs, all 6 Settings sections
+    scan_static_slice(&mut out, &pq, &cat.sleep_and_nav, scene_color);
 
-    // Tabs (all 7)
-    for (idx, tab) in Tab::ALL.iter().enumerate() {
-        title_buf.clear();
-        let _ = write!(title_buf, "Go to {}", tab.label());
-        sub_buf.clear();
-        let _ = write!(sub_buf, "Switch workspace view (shortcut {})", idx + 1);
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            &sub_buf,
-            None,
-            "Tab",
-            tab_ui_icon(*tab),
-            None,
-            || Message::SelectTab(*tab),
-        );
-    }
-
-    // Settings Sections
-    for sec in crate::SettingsSection::ALL {
-        title_buf.clear();
-        let _ = write!(title_buf, "Settings: {}", sec.label());
-        let sub = sec.subtitle();
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            sub,
-            Some(sub),
-            "Settings",
-            UiIcon::Settings,
-            None,
-            || Message::JumpSettingsSection(sec),
-        );
-    }
-
-    // Saved Looks
-    for look in &app.snapshot.config.saved_looks {
+    // Saved Looks (dynamic; bitmask pre-filter skips formatting non-matches!)
+    let look_base_mask = ascii_char_mask("Look: rig");
+    let q_mask = pq.mask;
+    for (idx, look) in app.snapshot.config.saved_looks.iter().enumerate() {
+        if !empty_query {
+            let mask = look_base_mask
+                | ascii_char_mask(&look.name)
+                | ascii_char_mask(look.design.label())
+                | ascii_char_mask(look.rig_style.label());
+            if (mask & q_mask) != q_mask {
+                continue;
+            }
+        }
+        let mut title_buf = StackStr::<96>::new();
+        let _ = write!(title_buf, "Look: {}", look.name);
+        let mut sub_buf = StackStr::<96>::new();
+        let _ = write!(sub_buf, "{} · {} rig", look.design.label(), look.rig_style.label());
         let swatch = look
             .accent_override
             .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass));
-        title_buf.clear();
-        let _ = write!(title_buf, "Look: {}", look.name);
-        sub_buf.clear();
-        let _ = write!(sub_buf, "{} · {} rig", look.design.label(), look.rig_style.label());
         try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
+            &mut out,
+            &pq,
+            title_buf.as_str(),
             None,
-            &sub_buf,
+            sub_buf.as_str(),
             None,
             "Look",
             UiIcon::Customize,
             Some(swatch),
-            || Message::ApplyLook(look.id.clone()),
+            || Message::ApplyLookIdx(idx),
         );
     }
 
-    // Profiles
-    for preset in &app.snapshot.config.presets {
-        title_buf.clear();
+    // Profiles (dynamic; bitmask pre-filter skips formatting non-matches!)
+    let profile_base_mask = ascii_char_mask("Profile: brightness 0123456789");
+    for (idx, preset) in app.snapshot.config.presets.iter().enumerate() {
+        if !empty_query {
+            let mask = profile_base_mask
+                | ascii_char_mask(&preset.name)
+                | ascii_char_mask(preset.effect.label());
+            if (mask & q_mask) != q_mask {
+                continue;
+            }
+        }
+        let mut title_buf = StackStr::<96>::new();
         let _ = write!(title_buf, "Profile: {}", preset.name);
-        sub_buf.clear();
+        let mut sub_buf = StackStr::<96>::new();
         let _ = write!(
             sub_buf,
             "{} · {}% brightness",
@@ -1270,141 +1684,23 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             preset.brightness
         );
         try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
+            &mut out,
+            &pq,
+            title_buf.as_str(),
             None,
-            &sub_buf,
+            sub_buf.as_str(),
             None,
             "Profile",
             UiIcon::Sparkle,
             Some(crate::views::scene_dot_color(preset.effect, &preset.params)),
-            || Message::ApplyPreset(preset.id.clone()),
+            || Message::ApplyPresetIdx(idx),
         );
     }
 
-    // All 20 Effects
-    for eff in EffectId::ALL {
-        title_buf.clear();
-        let _ = write!(title_buf, "Effect: {}", eff.label());
-        let sub = eff.description();
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            sub,
-            Some(sub),
-            "Effect",
-            UiIcon::Lighting,
-            Some(preset_dot_color(
-                eff,
-                app.snapshot.config.scene.params.color,
-            )),
-            || Message::SelectEffect(eff),
-        );
-    }
+    // Effects, Harmonies, Fan curves, Designs, Accents
+    scan_static_slice(&mut out, &pq, &cat.effects_to_accents, scene_color);
 
-    // 10 Color Harmonies
-    for (idx, h) in HARMONIES.iter().enumerate() {
-        title_buf.clear();
-        let _ = write!(title_buf, "Palette: {}", h.name);
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            "Apply 3-colour lighting harmony",
-            Some("Apply 3-colour lighting harmony"),
-            "Harmony",
-            UiIcon::Sparkle,
-            Some(h.colors[0]),
-            || Message::ApplyHarmony(idx),
-        );
-    }
-
-    // Fan curves
-    for (id, label, desc) in [
-        ("silent", "Silent", "Whisper-quiet acoustic curve"),
-        ("balanced", "Balanced", "Everyday quiet-to-cool ramp"),
-        ("performance", "Performance", "Aggressive thermal headroom"),
-    ] {
-        title_buf.clear();
-        let _ = write!(title_buf, "Fan curve: {label}");
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            desc,
-            Some(desc),
-            "Fans",
-            UiIcon::Fans,
-            Some([165, 222, 206]),
-            || Message::SelectFanCurve(id.to_string()),
-        );
-    }
-
-    // All Designs
-    for d in DesignId::ALL {
-        title_buf.clear();
-        let _ = write!(title_buf, "Design: {}", d.label());
-        let sub = d.tagline();
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            sub,
-            Some(sub),
-            "Design",
-            UiIcon::Customize,
-            Some(theme::hex_to_rgb_arr(d.palette().brass)),
-            || Message::SetDesign(d),
-        );
-    }
-
-    // Accent swatches
-    for (name, rgb) in ACCENT_SWATCHES {
-        title_buf.clear();
-        let _ = write!(title_buf, "Accent: {name}");
-        try_push_palette(
-            &mut scored,
-            query,
-            &title_buf,
-            None,
-            "Live accent colour override across all themes",
-            Some("Live accent colour override across all themes"),
-            "Accent",
-            UiIcon::Sparkle,
-            Some(*rgb),
-            || Message::SetAccentOverride(Some(*rgb)),
-        );
-    }
-    try_push_palette(
-        &mut scored,
-        query,
-        "Accent: design default",
-        Some("Accent: design default"),
-        "Reset accent colour override",
-        Some("Reset accent colour override"),
-        "Accent",
-        UiIcon::Reset,
-        None,
-        || Message::SetAccentOverride(None),
-    );
-
-    if empty_query {
-        scored.truncate(MAX_PALETTE_RESULTS);
-        return scored.into_iter().map(|(_, it)| it).collect();
-    }
-
-    scored.sort_by_key(|a| std::cmp::Reverse(a.0));
-    scored
-        .into_iter()
-        .take(MAX_PALETTE_RESULTS)
-        .map(|(_, it)| it)
-        .collect()
+    out.items
 }
 
 // ---------------------------------------------------------------------------
@@ -1610,13 +1906,7 @@ fn sheet_rule<'a>(t: DesignTokens) -> Element<'a, Message> {
     } else {
         theme::rgba(t.line_soft, 0.75)
     };
-    container(Space::new().width(Length::Fill).height(1))
-        .width(Length::Fill)
-        .style(move |_| container::Style {
-            background: Some(Background::Color(c)),
-            ..Default::default()
-        })
-        .into()
+    crate::views::rule_line(c, true)
 }
 
 /// Borderless input for the palette's search line; the sheet itself is the field.
@@ -1739,8 +2029,14 @@ pub fn view_command_palette<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let med = medium(t);
-    let items = filtered_palette_items(app);
-    let count = items.len();
+    let mut owned_items = Vec::new();
+    let cached_items = app.cached_palette_items();
+    let count = if let Some(cached) = cached_items {
+        cached.len()
+    } else {
+        owned_items = filtered_palette_items(app);
+        owned_items.len()
+    };
     let sel_idx = if count == 0 {
         0
     } else {
@@ -1791,9 +2087,8 @@ pub fn view_command_palette<'a>(
     .align_y(Alignment::Center);
 
     let sub_max = if compact { 34 } else { 74 };
-    let mut list_col = column![].spacing(ROW_GAP);
-    if count == 0 {
-        list_col = list_col.push(
+    let list_col = if count == 0 {
+        column![
             container(
                 text(format!("No commands match \"{}\"", app.palette_query))
                     .size(13)
@@ -1802,15 +2097,22 @@ pub fn view_command_palette<'a>(
             )
             .padding([22, 12])
             .center_x(Length::Fill),
-        );
+        ]
+        .spacing(ROW_GAP)
     } else {
-        for (idx, item) in items.into_iter().enumerate() {
+        let build_row = |idx: usize,
+                         title: Cow<'a, str>,
+                         subtitle: Cow<'a, str>,
+                         category: &'static str,
+                         icon: UiIcon,
+                         swatch: Option<[u8; 3]>|
+         -> Element<'a, Message> {
             let selected = idx == sel_idx;
             let leading: Element<'a, Message> =
-                match item.swatch.filter(|_| swatch_is_subject(item.category)) {
+                match swatch.filter(|_| swatch_is_subject(category)) {
                     Some(rgb) => color_dot(rgb, 10.0),
                     None => icon_canvas(
-                        item.icon,
+                        icon,
                         theme::rgb(if selected { accent_ink(t) } else { p.ink_2 }),
                         15.0,
                     ),
@@ -1820,13 +2122,20 @@ pub fn view_command_palette<'a>(
                 .center_y(Length::Fixed(30.0))
                 .style(icon_tile_style(t, selected));
 
+            let sub_display: Cow<'a, str> = match subtitle {
+                Cow::Borrowed(s) => truncate_str(s, sub_max),
+                Cow::Owned(s) => match truncate_str(&s, sub_max) {
+                    Cow::Borrowed(_) => Cow::Owned(s),
+                    Cow::Owned(tr) => Cow::Owned(tr),
+                },
+            };
             let mut r = row![
                 tile,
                 column![
-                    text(item.title)
+                    text(title)
                         .size(13.5)
                         .font(if selected { med } else { font }),
-                    text(truncate_str(&item.subtitle, sub_max))
+                    text(sub_display)
                         .size(11.5)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
@@ -1838,7 +2147,7 @@ pub fn view_command_palette<'a>(
             .align_y(Alignment::Center);
             if !compact {
                 r = r.push(
-                    text(item.category)
+                    text(category)
                         .size(11.5)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
@@ -1848,7 +2157,7 @@ pub fn view_command_palette<'a>(
                 r = r.push(keycap(t, "↵"));
             }
 
-            let row_btn = button(container(r).center_y(Length::Fill))
+            let row_btn = button(r.height(Length::Fill))
                 .padding([0, 10])
                 .width(Length::Fill)
                 .height(Length::Fixed(ROW_H));
@@ -1856,14 +2165,42 @@ pub fn view_command_palette<'a>(
                 row_btn.style(result_row_style_bare(t, selected))
             } else {
                 row_btn.style(result_row_style(t, selected))
-            };
-            list_col = list_col.push(shift(
-                row_btn.on_press(Message::PaletteExecuteIndex(idx)),
-                Vector::new(0.0, cascade(app, idx, visible_rows, 10.0)),
-                1.0,
-            ));
+            }
+            .on_press(Message::PaletteExecuteIndex(idx));
+            let dy = cascade(app, idx, visible_rows, 10.0);
+            if dy == 0.0 {
+                row_btn.into()
+            } else {
+                shift(row_btn, Vector::new(0.0, dy), 1.0)
+            }
+        };
+
+        let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(count);
+        if let Some(cached) = cached_items {
+            for (idx, item) in cached.iter().enumerate() {
+                rows.push(build_row(
+                    idx,
+                    Cow::Borrowed(item.title.as_ref()),
+                    Cow::Borrowed(item.subtitle.as_ref()),
+                    item.category,
+                    item.icon,
+                    item.swatch,
+                ));
+            }
+        } else {
+            for (idx, item) in owned_items.into_iter().enumerate() {
+                rows.push(build_row(
+                    idx,
+                    item.title,
+                    item.subtitle,
+                    item.category,
+                    item.icon,
+                    item.swatch,
+                ));
+            }
         }
-    }
+        iced::widget::Column::with_children(rows).spacing(ROW_GAP)
+    };
     let list: Element<'a, Message> = if plate_glides {
         let plate = container(Space::new())
             .width(Length::Fill)
@@ -1875,12 +2212,14 @@ pub fn view_command_palette<'a>(
             glide_secs,
             app.motion.level == MotionLevel::Full,
         );
-        // The plate rides its row through the entrance cascade too.
-        let plate = shift(
-            plate,
-            Vector::new(0.0, cascade(app, sel_idx, visible_rows, 10.0)),
-            1.0,
-        );
+        let plate = {
+            let dy = cascade(app, sel_idx, visible_rows, 10.0);
+            if dy == 0.0 {
+                plate
+            } else {
+                shift(plate, Vector::new(0.0, dy), 1.0)
+            }
+        };
         underlay(list_col, plate)
     } else {
         list_col.into()
@@ -1912,11 +2251,32 @@ pub fn view_command_palette<'a>(
                 .align_y(Alignment::Center),
         );
     }
+    const RESULT_LABELS: [&str; 17] = [
+        "0 results",
+        "1 result",
+        "2 results",
+        "3 results",
+        "4 results",
+        "5 results",
+        "6 results",
+        "7 results",
+        "8 results",
+        "9 results",
+        "10 results",
+        "11 results",
+        "12 results",
+        "13 results",
+        "14 results",
+        "15 results",
+        "16 results",
+    ];
+    let result_label: Cow<'static, str> = if let Some(&s) = RESULT_LABELS.get(count) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(format!("{count} results"))
+    };
     footer = footer.push(Space::new().width(Length::Fill)).push(
-        text(format!(
-            "{count} {}",
-            if count == 1 { "result" } else { "results" }
-        ))
+        text(result_label)
         .size(11.5)
         .font(font)
         .color(theme::rgb(p.ink_3)),

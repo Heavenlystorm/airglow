@@ -227,6 +227,7 @@ pub struct FanTune {
     error: Option<String>,
     last_temp: Option<f32>,
     last_power: Option<f32>,
+    last_load_pct: Option<f32>,
     now: Instant,
     pub saved_curve: bool,
 }
@@ -289,6 +290,7 @@ impl FanTune {
             error: None,
             last_temp: None,
             last_power: None,
+            last_load_pct: None,
             now,
             saved_curve: false,
         }
@@ -333,6 +335,21 @@ impl FanTune {
         }
     }
 
+    /// Zero-allocation duty lookup for a single channel id (or hub), matching [`Self::duties`].
+    pub fn duty_for(&self, id: &str) -> Option<u8> {
+        match self.phase {
+            Phase::Sweep { .. } => self
+                .chans
+                .iter()
+                .find(|c| c.res.id == id)
+                .map(|c| c.duty),
+            Phase::Thermal { idx } | Phase::Paused { idx, .. } => {
+                self.thermal_steps.get(idx).copied()
+            }
+            _ => None,
+        }
+    }
+
     pub fn cancel(&mut self, reason: &str) {
         if self.is_running() {
             self.stop(reason.to_string());
@@ -357,7 +374,7 @@ impl FanTune {
         if self.uses_power {
             self.last_power
         } else {
-            self.idle_load.last().copied()
+            self.last_load_pct
         }
     }
 
@@ -385,6 +402,7 @@ impl FanTune {
         }
         self.last_temp = inp.fan_temp;
         self.last_power = inp.power_w;
+        self.last_load_pct = inp.load_pct;
         for (id, rpm) in &inp.rpms {
             if let Some(c) = self.chans.iter_mut().find(|c| &c.res.id == id) {
                 c.last_rpm = *rpm;
@@ -563,11 +581,6 @@ impl FanTune {
 
     fn tick_wait_load(&mut self, since: Instant, inp: &TuneInputs, now: Instant) {
         let level = self.load_value(inp);
-        if !self.uses_power
-            && let Some(l) = inp.load_pct
-        {
-            self.idle_load.push(l);
-        }
         let loaded = match (level, self.load_threshold_start()) {
             (Some(l), Some(th)) => l >= th,
             _ => false,
@@ -578,8 +591,8 @@ impl FanTune {
                 self.window.push((now, l, None));
             }
             if now.duration_since(edge) >= LOAD_CONFIRM {
-                let levels: Vec<f32> = self.window.iter().map(|w| w.1).collect();
-                self.ref_level = mean(&levels);
+                self.ref_level = (!self.window.is_empty())
+                    .then(|| self.window.iter().map(|w| w.1).sum::<f32>() / self.window.len() as f32);
                 self.enter_thermal(now);
             }
         } else {
@@ -660,18 +673,24 @@ impl FanTune {
             return;
         }
         let record_from = now.checked_sub(THERMAL_RECORD);
-        let recent: Vec<&(Instant, f32, Option<f32>)> = self
-            .window
-            .iter()
-            .filter(|w| record_from.is_none_or(|f| w.0 >= f))
-            .collect();
-        let temps: Vec<f32> = recent.iter().map(|w| w.1).collect();
-        let powers: Vec<f32> = recent.iter().filter_map(|w| w.2).collect();
-        if let (Some(temp), Some(&duty)) = (mean(&temps), self.thermal_steps.get(idx)) {
+        let (mut t_sum, mut t_cnt, mut p_sum, mut p_cnt) = (0.0f32, 0usize, 0.0f32, 0usize);
+        for w in &self.window {
+            if record_from.is_none_or(|f| w.0 >= f) {
+                t_sum += w.1;
+                t_cnt += 1;
+                if let Some(p) = w.2 {
+                    p_sum += p;
+                    p_cnt += 1;
+                }
+            }
+        }
+        let temp_mean = (t_cnt > 0).then(|| t_sum / t_cnt as f32);
+        let power_mean = (p_cnt > 0).then(|| p_sum / p_cnt as f32);
+        if let (Some(temp), Some(&duty)) = (temp_mean, self.thermal_steps.get(idx)) {
             self.thermal.push(ThermalPoint {
                 duty,
                 temp,
-                power_w: mean(&powers),
+                power_w: power_mean,
             });
         }
         self.window.clear();
@@ -709,23 +728,35 @@ impl FanTune {
         if last.duration_since(first) < THERMAL_WINDOW - Duration::from_secs(5) {
             return None;
         }
-        let pts: Vec<(f32, f32)> = self
-            .window
-            .iter()
-            .filter(|w| last.duration_since(w.0) <= THERMAL_WINDOW)
-            .map(|w| (w.0.duration_since(first).as_secs_f32(), w.1))
-            .collect();
-        let n = pts.len() as f32;
-        if n < 3.0 {
+        let mut count = 0usize;
+        let mut sum_x = 0.0f32;
+        let mut sum_y = 0.0f32;
+        for w in &self.window {
+            if last.duration_since(w.0) <= THERMAL_WINDOW {
+                sum_x += w.0.duration_since(first).as_secs_f32();
+                sum_y += w.1;
+                count += 1;
+            }
+        }
+        if count < 3 {
             return None;
         }
-        let mx = pts.iter().map(|p| p.0).sum::<f32>() / n;
-        let my = pts.iter().map(|p| p.1).sum::<f32>() / n;
-        let sxx: f32 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+        let n = count as f32;
+        let mx = sum_x / n;
+        let my = sum_y / n;
+        let mut sxx = 0.0f32;
+        let mut sxy = 0.0f32;
+        for w in &self.window {
+            if last.duration_since(w.0) <= THERMAL_WINDOW {
+                let dx = w.0.duration_since(first).as_secs_f32() - mx;
+                let dy = w.1 - my;
+                sxx += dx * dx;
+                sxy += dx * dy;
+            }
+        }
         if sxx <= f32::EPSILON {
             return None;
         }
-        let sxy: f32 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
         Some(sxy / sxx * 60.0)
     }
 

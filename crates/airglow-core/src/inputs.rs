@@ -7,9 +7,12 @@
 
 use std::f32::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+#[cfg(target_arch = "x86_64")]
+use crate::journeys::has_avx2_fma;
 
 /// Horizontal resolution of the downsampled screen ambience grid.
 pub const SCREEN_W: usize = 48;
@@ -60,6 +63,14 @@ impl ScreenFrame {
         }
     }
 
+    fn from_clamped_arc(width: usize, height: usize, pixels: Arc<Vec<[f32; 3]>>) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -75,6 +86,7 @@ impl ScreenFrame {
     /// Sample the screen colour at normalized coordinates `norm_pos = [x, y]` (`0.0..=1.0`).
     /// When `mirror` is true, `x` is flipped horizontally (`1.0 - x`).
     /// Out-of-range or non-finite coordinates are safely clamped.
+    #[inline]
     pub fn sample(&self, norm_pos: [f32; 2], mirror: bool) -> [f32; 3] {
         if self.width == 0 || self.height == 0 || self.pixels.is_empty() {
             return [0.0, 0.0, 0.0];
@@ -84,12 +96,15 @@ impl ScreenFrame {
         if mirror {
             x = 1.0 - x;
         }
-        let xi = ((x * (self.width - 1) as f32).round() as usize).min(self.width - 1);
-        let yi = ((y * (self.height - 1) as f32).round() as usize).min(self.height - 1);
+        let max_x = self.width - 1;
+        let max_y = self.height - 1;
+        let xi = ((x * max_x as f32 + 0.5) as usize).min(max_x);
+        let yi = ((y * max_y as f32 + 0.5) as usize).min(max_y);
         self.pixels[yi * self.width + xi]
     }
 
     /// Sample the screen colour and apply Airglow's saturation colour boost (`saturation: 0..=100`).
+    #[inline]
     pub fn sample_boosted(&self, norm_pos: [f32; 2], mirror: bool, saturation: u8) -> [f32; 3] {
         let rgb = self.sample(norm_pos, mirror);
         boost_saturation(rgb, saturation)
@@ -99,8 +114,9 @@ impl ScreenFrame {
 /// Applies Airglow's saturation boost (`boost = 1.0 + saturation / 50.0`) clamped to `0.0..=1.0`.
 #[inline]
 pub fn boost_saturation(rgb: [f32; 3], saturation: u8) -> [f32; 3] {
-    let boost = 1.0 + (saturation.min(100) as f32) / 50.0;
-    let grey = (rgb[0] + rgb[1] + rgb[2]) / 3.0;
+    const INV_3: f32 = 1.0 / 3.0;
+    let boost = 1.0 + (saturation.min(100) as f32) * 0.02;
+    let grey = (rgb[0] + rgb[1] + rgb[2]) * INV_3;
     [
         (grey + (rgb[0] - grey) * boost).clamp(0.0, 1.0),
         (grey + (rgb[1] - grey) * boost).clamp(0.0, 1.0),
@@ -118,6 +134,9 @@ struct ScreenWorkerState {
     seq: u64,
     /// Newest grid and the display it came from.
     latest: Option<(u8, Vec<[f32; 3]>)>,
+    /// Recycled grid buffer returned by the engine so the capture thread avoids per-frame allocs.
+    recycled: Option<Vec<[f32; 3]>>,
+    error_seq: u64,
     last_error: Option<String>,
 }
 
@@ -189,6 +208,7 @@ impl Drop for ScreenWorker {
 }
 
 fn run_screen_worker(shared: &ScreenWorkerShared) {
+    let mut session = ScreenCaptureSession::new();
     let mut next_due = Instant::now();
     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
@@ -209,26 +229,45 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
             continue;
         }
         let display = st.display;
+        let mut buf = st
+            .recycled
+            .take()
+            .unwrap_or_else(|| Vec::with_capacity(SCREEN_W * SCREEN_H));
         drop(st);
         let started = Instant::now();
-        let result = capture_screen_grid(display, SCREEN_W, SCREEN_H);
+        let result = session.capture_into(display, SCREEN_W, SCREEN_H, &mut buf);
         // Same pacing as before (at most one capture per 50 ms), measured from the start of a
         // capture so a slow capture does not add a full extra interval.
         next_due = started + SCREEN_MIN_INTERVAL;
         st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
-            Ok(raw) => {
+            Ok(()) => {
                 st.seq = st.seq.wrapping_add(1);
-                st.latest = Some((display, raw));
-                st.last_error = None;
+                if let Some((_, old)) = st.latest.replace((display, buf))
+                    && st.recycled.is_none()
+                {
+                    st.recycled = Some(old);
+                }
+                if st.last_error.is_some() {
+                    st.last_error = None;
+                    st.error_seq = st.error_seq.wrapping_add(1);
+                }
             }
-            Err(err) => st.last_error = Some(err),
+            Err(err) => {
+                if st.recycled.is_none() {
+                    st.recycled = Some(buf);
+                }
+                if st.last_error.as_deref() != Some(err.as_str()) {
+                    st.last_error = Some(err);
+                    st.error_seq = st.error_seq.wrapping_add(1);
+                }
+            }
         }
     }
 }
 
-/// Captures a smoothed 48x27 RGB desktop grid on Windows via Win32 GDI (`StretchBlt` + `GetDIBits`),
-/// with a safe empty fallback on non-Windows platforms or when capture is unavailable.
+/// Captures a smoothed 48x27 RGB desktop grid on Windows via Win32 GDI (`StretchBlt` into a
+/// persistent `CreateDIBSection`), with a safe empty fallback on non-Windows platforms.
 ///
 /// Only captures while [`ScreenSampler::is_active`] is `true` and at most ~20 times per second.
 /// The capture runs on a background thread; [`ScreenSampler::refresh_if_due`] only picks up the
@@ -238,11 +277,13 @@ pub struct ScreenSampler {
     active: bool,
     display: u8,
     frame: Option<ScreenFrame>,
+    frame_pool: [Option<Arc<Vec<[f32; 3]>>>; 2],
     smooth_buf: Vec<[f32; 3]>,
     last_capture: Option<Instant>,
     last_error: Option<String>,
     worker: Option<ScreenWorker>,
     seen_seq: u64,
+    seen_error_seq: u64,
 }
 
 impl Default for ScreenSampler {
@@ -257,11 +298,13 @@ impl ScreenSampler {
             active: false,
             display: 1,
             frame: None,
+            frame_pool: [None, None],
             smooth_buf: Vec::new(),
             last_capture: None,
             last_error: None,
             worker: None,
             seen_seq: 0,
+            seen_error_seq: 0,
         }
     }
 
@@ -272,11 +315,13 @@ impl ScreenSampler {
             active: true,
             display: 1,
             frame: Some(frame),
+            frame_pool: [None, None],
             smooth_buf,
             last_capture: Some(Instant::now()),
             last_error: None,
             worker: None,
             seen_seq: 0,
+            seen_error_seq: 0,
         }
     }
 
@@ -355,21 +400,41 @@ impl ScreenSampler {
         let Some(worker) = &self.worker else {
             return false;
         };
-        let (grid, error) = {
+        let (grid, error_update) = {
             let mut st = worker.lock();
             let fresh = st.seq != self.seen_seq;
             self.seen_seq = st.seq;
             let grid = match st.latest.take() {
                 Some((display, raw)) if fresh && display == self.display => Some(raw),
-                _ => None,
+                Some((_, stale)) => {
+                    if st.recycled.is_none() {
+                        st.recycled = Some(stale);
+                    }
+                    None
+                }
+                None => None,
             };
-            (grid, st.last_error.clone())
+            let error_update = if st.error_seq != self.seen_error_seq {
+                self.seen_error_seq = st.error_seq;
+                Some(st.last_error.clone())
+            } else {
+                None
+            };
+            (grid, error_update)
         };
-        self.last_error = error;
+        if let Some(err) = error_update {
+            self.last_error = err;
+        }
         match grid {
             Some(raw) => {
                 self.last_capture = Some(Instant::now());
                 self.ingest_raw_grid(SCREEN_W, SCREEN_H, &raw);
+                if let Some(worker) = &self.worker {
+                    let mut st = worker.lock();
+                    if st.recycled.is_none() {
+                        st.recycled = Some(raw);
+                    }
+                }
                 true
             }
             None => false,
@@ -382,15 +447,38 @@ impl ScreenSampler {
             return;
         }
         if self.smooth_buf.len() != len {
-            self.smooth_buf = raw.to_vec();
+            self.smooth_buf.clear();
+            self.smooth_buf.extend_from_slice(raw);
         } else {
-            for (dst, src) in self.smooth_buf.iter_mut().zip(raw.iter()) {
-                dst[0] += (src[0] - dst[0]) * SCREEN_SMOOTH;
-                dst[1] += (src[1] - dst[1]) * SCREEN_SMOOTH;
-                dst[2] += (src[2] - dst[2]) * SCREEN_SMOOTH;
-            }
+            smooth_screen_grid(
+                self.smooth_buf.as_flattened_mut(),
+                raw.as_flattened(),
+                SCREEN_SMOOTH,
+            );
         }
-        self.frame = Some(ScreenFrame::from_grid(width, height, self.smooth_buf.clone()));
+        // Reuse an unshared Arc slot from the 2-slot pool so 20 Hz screen captures do zero allocs.
+        let slot_idx = if self.frame_pool[0]
+            .as_ref()
+            .is_none_or(|a| Arc::strong_count(a) == 1)
+        {
+            0
+        } else {
+            1
+        };
+        let arc = match &mut self.frame_pool[slot_idx] {
+            Some(existing) if Arc::strong_count(existing) == 1 => {
+                let buf = Arc::get_mut(existing).expect("strong_count == 1");
+                buf.clear();
+                buf.extend_from_slice(&self.smooth_buf);
+                Arc::clone(existing)
+            }
+            slot => {
+                let fresh = Arc::new(self.smooth_buf.clone());
+                *slot = Some(Arc::clone(&fresh));
+                fresh
+            }
+        };
+        self.frame = Some(ScreenFrame::from_clamped_arc(width, height, arc));
     }
 }
 
@@ -484,13 +572,81 @@ impl BeatDetector {
     }
 }
 
-/// Pure-Rust Hann-windowed radix-2 FFT and 24-band log-spaced spectrum analyzer with slow
-/// auto-gain and fast-attack / soft-release smoothing.
+const REAL_FFT_HALF: usize = FFT_SIZE / 2;
+
+/// Static precomputed planar tables for the 1024-point real-valued FFT (via 512-point complex FFT).
+struct RealFftPlan {
+    window: [f32; FFT_SIZE],
+    bitrev: [u16; REAL_FFT_HALF],
+    /// Stage twiddle real parts packed contiguously across stages `half = 1, 2, 4, ..., 256` (511 entries).
+    stage_tw_re: [f32; REAL_FFT_HALF - 1],
+    /// Stage twiddle imag parts packed contiguously across stages `half = 1, 2, 4, ..., 256` (511 entries).
+    stage_tw_im: [f32; REAL_FFT_HALF - 1],
+    /// Unpack twiddles `W_1024^k = cos(-2πk/1024) + i*sin(-2πk/1024)` for `k = 0..256`.
+    unpack_tw_re: [f32; REAL_FFT_HALF / 2],
+    unpack_tw_im: [f32; REAL_FFT_HALF / 2],
+}
+
+fn real_fft_plan() -> &'static RealFftPlan {
+    static PLAN: OnceLock<RealFftPlan> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        let mut window = [0.0f32; FFT_SIZE];
+        let denom = (FFT_SIZE - 1) as f32;
+        for (i, slot) in window.iter_mut().enumerate() {
+            *slot = 0.5 * (1.0 - (2.0 * PI * i as f32 / denom).cos());
+        }
+
+        let mut bitrev = [0u16; REAL_FFT_HALF];
+        let bits = REAL_FFT_HALF.trailing_zeros();
+        for (i, slot) in bitrev.iter_mut().enumerate() {
+            *slot = (i.reverse_bits() >> (usize::BITS - bits)) as u16;
+        }
+
+        let mut stage_tw_re = [0.0f32; REAL_FFT_HALF - 1];
+        let mut stage_tw_im = [0.0f32; REAL_FFT_HALF - 1];
+        let mut offset = 0usize;
+        let mut len = 2usize;
+        while len <= REAL_FFT_HALF {
+            let half = len >> 1;
+            let step = -2.0 * PI / len as f32;
+            for k in 0..half {
+                let (s, c) = (step * k as f32).sin_cos();
+                stage_tw_re[offset + k] = c;
+                stage_tw_im[offset + k] = s;
+            }
+            offset += half;
+            len <<= 1;
+        }
+
+        let mut unpack_tw_re = [0.0f32; REAL_FFT_HALF / 2];
+        let mut unpack_tw_im = [0.0f32; REAL_FFT_HALF / 2];
+        let step_n = -2.0 * PI / FFT_SIZE as f32;
+        for k in 0..(REAL_FFT_HALF / 2) {
+            let (s, c) = (step_n * k as f32).sin_cos();
+            unpack_tw_re[k] = c;
+            unpack_tw_im[k] = s;
+        }
+
+        RealFftPlan {
+            window,
+            bitrev,
+            stage_tw_re,
+            stage_tw_im,
+            unpack_tw_re,
+            unpack_tw_im,
+        }
+    })
+}
+
+/// Pure-Rust Hann-windowed real-valued radix-2 FFT and 24-band log-spaced spectrum analyzer with
+/// slow auto-gain and fast-attack / soft-release smoothing.
 #[derive(Debug, Clone)]
 pub struct SpectrumProcessor {
     sample_rate: u32,
-    window: Vec<f32>,
-    band_bins: Vec<(usize, usize)>,
+    band_bins: [(usize, usize); AUDIO_BANDS],
+    band_scales: [f32; AUDIO_BANDS],
+    min_bin: usize,
+    max_bin: usize,
     peak: [f32; AUDIO_BANDS],
     smooth: [f32; AUDIO_BANDS],
     bass: f32,
@@ -500,14 +656,26 @@ pub struct SpectrumProcessor {
 impl SpectrumProcessor {
     pub fn new(sample_rate: u32) -> Self {
         let rate = sample_rate.max(8_000);
-        let window: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (FFT_SIZE - 1) as f32).cos()))
-            .collect();
-        let band_bins = build_log_band_bins(rate, FFT_SIZE, AUDIO_BANDS, 40.0, 16_000.0);
+        let _ = real_fft_plan();
+        let bins_vec = build_log_band_bins(rate, FFT_SIZE, AUDIO_BANDS, 40.0, 16_000.0);
+        let mut band_bins = [(1usize, 1usize); AUDIO_BANDS];
+        let mut band_scales = [0.0f32; AUDIO_BANDS];
+        let mut min_bin = FFT_SIZE / 2;
+        let mut max_bin = 0usize;
+        let inv_fft_scale = 2.0 / FFT_SIZE as f32;
+        for (b, &(lo, hi)) in bins_vec.iter().take(AUDIO_BANDS).enumerate() {
+            band_bins[b] = (lo, hi);
+            let count = (hi - lo + 1).max(1) as f32;
+            band_scales[b] = inv_fft_scale / count;
+            min_bin = min_bin.min(lo);
+            max_bin = max_bin.max(hi);
+        }
         Self {
             sample_rate: rate,
-            window,
             band_bins,
+            band_scales,
+            min_bin,
+            max_bin,
             peak: [1e-3; AUDIO_BANDS],
             smooth: [0.0; AUDIO_BANDS],
             bass: 0.0,
@@ -529,38 +697,51 @@ impl SpectrumProcessor {
     /// Analyze a block of mono PCM samples (`-1.0..=1.0`, zero-padded if shorter than [`FFT_SIZE`])
     /// and return the updated [`AudioFrame`].
     pub fn process_mono(&mut self, samples: &[f32], now_secs: f32) -> AudioFrame {
-        let mut re = [0.0f32; FFT_SIZE];
-        let mut im = [0.0f32; FFT_SIZE];
-        let take = samples.len().min(FFT_SIZE);
-        for i in 0..take {
-            let s = if samples[i].is_finite() {
-                samples[i]
-            } else {
-                0.0
-            };
-            re[i] = s * self.window[i];
-        }
-
-        fft_radix2(&mut re, &mut im);
-
-        let half = FFT_SIZE / 2 + 1;
-        let inv_scale = 2.0 / FFT_SIZE as f32;
         let mut mags = [0.0f32; FFT_SIZE / 2 + 1];
-        for k in 0..half {
-            mags[k] = (re[k] * re[k] + im[k] * im[k]).sqrt() * inv_scale;
-        }
-
-        let mut norm = [0.0f32; AUDIO_BANDS];
-        for (b, &(lo_bin, hi_bin)) in self.band_bins.iter().enumerate() {
-            let count = (hi_bin - lo_bin + 1).max(1) as f32;
-            let mut sum = 0.0f32;
-            for mag in &mags[lo_bin..=hi_bin] {
-                sum += *mag;
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2_fma() {
+            unsafe {
+                avx2_dsp::compute_real_fft_mags_avx2(
+                    samples,
+                    real_fft_plan(),
+                    self.min_bin,
+                    self.max_bin,
+                    &mut mags,
+                );
             }
-            let raw = sum / count;
+        } else {
+            compute_real_fft_mags_scalar(
+                samples,
+                real_fft_plan(),
+                self.min_bin,
+                self.max_bin,
+                &mut mags,
+            );
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        compute_real_fft_mags_scalar(
+            samples,
+            real_fft_plan(),
+            self.min_bin,
+            self.max_bin,
+            &mut mags,
+        );
+
+        self.accumulate_bands(&mags, now_secs)
+    }
+
+    fn accumulate_bands(&mut self, mags: &[f32; FFT_SIZE / 2 + 1], now_secs: f32) -> AudioFrame {
+        let mut norm = [0.0f32; AUDIO_BANDS];
+        for (b, slot) in norm.iter_mut().enumerate() {
+            let (lo_bin, hi_bin) = self.band_bins[b];
+            let mut sum = 0.0f32;
+            for &mag in &mags[lo_bin..=hi_bin] {
+                sum += mag;
+            }
+            let raw = sum * self.band_scales[b];
             self.peak[b] = raw.max(self.peak[b] * 0.995);
             let n = (raw / self.peak[b].max(1e-4)).clamp(0.0, 1.0);
-            norm[b] = n;
+            *slot = n;
             self.smooth[b] = if n > self.smooth[b] {
                 n
             } else {
@@ -575,7 +756,7 @@ impl SpectrumProcessor {
             self.bass * 0.80
         };
         let beat = self.beats.update(raw_bass, now_secs);
-        let level = self.smooth.iter().sum::<f32>() / AUDIO_BANDS as f32;
+        let level = self.smooth.iter().sum::<f32>() * (1.0 / AUDIO_BANDS as f32);
 
         AudioFrame {
             bands: self.smooth,
@@ -587,6 +768,9 @@ impl SpectrumProcessor {
 
     /// Smoothly decay bands and bass toward silence when no audio packets arrive.
     pub fn decay(&mut self) -> AudioFrame {
+        if self.bass == 0.0 && self.smooth.iter().all(|&v| v == 0.0) {
+            return AudioFrame::default();
+        }
         for s in &mut self.smooth {
             *s *= 0.82;
             if *s < 1e-4 {
@@ -597,7 +781,7 @@ impl SpectrumProcessor {
         if self.bass < 1e-4 {
             self.bass = 0.0;
         }
-        let level = self.smooth.iter().sum::<f32>() / AUDIO_BANDS as f32;
+        let level = self.smooth.iter().sum::<f32>() * (1.0 / AUDIO_BANDS as f32);
         AudioFrame {
             bands: self.smooth,
             bass: clamp01(self.bass),
@@ -751,6 +935,7 @@ impl AudioAnalyzer {
         }
         if let Ok(mut state) = self.shared.lock() {
             if let Some(last) = state.last_packet
+                && (state.frame.level > 0.0 || state.frame.bass > 0.0 || state.frame.beat)
                 && last.elapsed() > AUDIO_SILENCE_DECAY_AFTER
             {
                 // Decay gracefully when WASAPI loopback delivers no packets (silence/paused).
@@ -764,8 +949,9 @@ impl AudioAnalyzer {
                 if state.frame.bass < 1e-4 {
                     state.frame.bass = 0.0;
                 }
-                state.frame.level =
-                    (state.frame.bands.iter().sum::<f32>() / AUDIO_BANDS as f32).clamp(0.0, 1.0);
+                state.frame.level = (state.frame.bands.iter().sum::<f32>()
+                    * (1.0 / AUDIO_BANDS as f32))
+                    .clamp(0.0, 1.0);
                 state.frame.beat = false;
             }
             return state.frame;
@@ -959,56 +1145,424 @@ fn build_log_band_bins(
     out
 }
 
-/// In-place iterative radix-2 Cooley-Tukey FFT (`re.len() == im.len()`, power of 2).
-fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
+#[inline]
+fn smooth_screen_grid(dst: &mut [f32], src: &[f32], alpha: f32) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if dst.len() >= 8 && has_avx2_fma() {
+        unsafe { avx2_dsp::smooth_screen_grid_avx2(dst, src, alpha) };
+        return;
+    }
+    smooth_screen_grid_scalar(dst, src, alpha);
+}
+
+#[inline]
+fn smooth_screen_grid_scalar(dst: &mut [f32], src: &[f32], alpha: f32) {
+    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+        *d += (s - *d) * alpha;
+    }
+}
+
+fn compute_real_fft_mags_scalar(
+    samples: &[f32],
+    plan: &RealFftPlan,
+    min_b: usize,
+    max_b: usize,
+    mags: &mut [f32; FFT_SIZE / 2 + 1],
+) {
+    let mut re = [0.0f32; REAL_FFT_HALF];
+    let mut im = [0.0f32; REAL_FFT_HALF];
+    let take = samples.len().min(FFT_SIZE);
+
+    // Pack Hann-windowed even/odd real samples directly in bit-reversed order for the
+    // N/2 = 512-point complex FFT (eliminating a separate bit-reversal swap pass).
+    let pairs = take / 2;
+    for k in 0..pairs {
+        let s0 = samples[2 * k];
+        let s1 = samples[2 * k + 1];
+        let w0 = if s0.is_finite() { s0 * plan.window[2 * k] } else { 0.0 };
+        let w1 = if s1.is_finite() { s1 * plan.window[2 * k + 1] } else { 0.0 };
+        let rev = plan.bitrev[k] as usize;
+        re[rev] = w0;
+        im[rev] = w1;
+    }
+    if take % 2 == 1 {
+        let s0 = samples[take - 1];
+        let w0 = if s0.is_finite() { s0 * plan.window[take - 1] } else { 0.0 };
+        let rev = plan.bitrev[pairs] as usize;
+        re[rev] = w0;
+    }
+
+    fft_radix2_precomputed(&mut re, &mut im, &plan.stage_tw_re, &plan.stage_tw_im);
+
+    if min_b == 0 {
+        mags[0] = (re[0] + im[0]).abs();
+    }
+    if max_b >= REAL_FFT_HALF {
+        mags[REAL_FFT_HALF] = (re[0] - im[0]).abs();
+    }
+    let quarter = REAL_FFT_HALF / 2;
+    if quarter >= min_b && quarter <= max_b {
+        mags[quarter] = (re[quarter] * re[quarter] + im[quarter] * im[quarter]).sqrt();
+    }
+    for k in 1..quarter {
+        let mirror = REAL_FFT_HALF - k;
+        let need_lo = k >= min_b && k <= max_b;
+        let need_hi = mirror >= min_b && mirror <= max_b;
+        if !need_lo && !need_hi {
+            continue;
+        }
+        let z_re = re[k];
+        let z_im = im[k];
+        let m_re = re[mirror];
+        let m_im = im[mirror];
+        let e_re = 0.5 * (z_re + m_re);
+        let e_im = 0.5 * (z_im - m_im);
+        let o_re = 0.5 * (z_im + m_im);
+        let o_im = 0.5 * (m_re - z_re);
+        let wr = plan.unpack_tw_re[k];
+        let wi = plan.unpack_tw_im[k];
+        let t_re = o_re * wr - o_im * wi;
+        let t_im = o_re * wi + o_im * wr;
+        if need_lo {
+            let x_re = e_re + t_re;
+            let x_im = e_im + t_im;
+            mags[k] = (x_re * x_re + x_im * x_im).sqrt();
+        }
+        if need_hi {
+            let x_re = e_re - t_re;
+            let x_im = t_im - e_im;
+            mags[mirror] = (x_re * x_re + x_im * x_im).sqrt();
+        }
+    }
+}
+
+/// In-place iterative radix-2 Cooley-Tukey FFT on pre-bit-reversed buffers using precomputed
+/// planar stage twiddles (zero trig calls and zero loop-carried twiddle recurrence).
+#[inline]
+fn fft_radix2_precomputed(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw_im: &[f32]) {
     let n = re.len();
     debug_assert_eq!(n, im.len());
     debug_assert!(n.is_power_of_two());
 
-    // Bit-reversal permutation.
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    // Butterfly stages.
+    let mut offset = 0usize;
     let mut len = 2usize;
     while len <= n {
         let half = len >> 1;
-        let angle = -2.0 * PI / len as f32;
-        let wlen_re = angle.cos();
-        let wlen_im = angle.sin();
+        let stage_re = &tw_re[offset..offset + half];
+        let stage_im = &tw_im[offset..offset + half];
         for start in (0..n).step_by(len) {
-            let mut w_re = 1.0f32;
-            let mut w_im = 0.0f32;
             for k in 0..half {
+                let w_re = stage_re[k];
+                let w_im = stage_im[k];
                 let u_idx = start + k;
                 let v_idx = u_idx + half;
-                let t_re = re[v_idx] * w_re - im[v_idx] * w_im;
-                let t_im = re[v_idx] * w_im + im[v_idx] * w_re;
+                let rv = re[v_idx];
+                let iv = im[v_idx];
+                let t_re = rv * w_re - iv * w_im;
+                let t_im = rv * w_im + iv * w_re;
                 let u_re = re[u_idx];
                 let u_im = im[u_idx];
                 re[u_idx] = u_re + t_re;
                 im[u_idx] = u_im + t_im;
                 re[v_idx] = u_re - t_re;
                 im[v_idx] = u_im - t_im;
-
-                let next_re = w_re * wlen_re - w_im * wlen_im;
-                let next_im = w_re * wlen_im + w_im * wlen_re;
-                w_re = next_re;
-                w_im = next_im;
             }
         }
+        offset += half;
         len <<= 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2_dsp {
+    use super::*;
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn smooth_screen_grid_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
+        let n = dst.len().min(src.len());
+        let chunks = n & !7;
+        let av = _mm256_set1_ps(alpha);
+        let d_ptr = dst.as_mut_ptr();
+        let s_ptr = src.as_ptr();
+        for i in (0..chunks).step_by(8) {
+            unsafe {
+                let d = _mm256_loadu_ps(d_ptr.add(i));
+                let s = _mm256_loadu_ps(s_ptr.add(i));
+                _mm256_storeu_ps(d_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(s, d), av, d));
+            }
+        }
+        for i in chunks..n {
+            dst[i] += (src[i] - dst[i]) * alpha;
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) fn compute_real_fft_mags_avx2(
+        samples: &[f32],
+        plan: &RealFftPlan,
+        min_b: usize,
+        max_b: usize,
+        mags: &mut [f32; FFT_SIZE / 2 + 1],
+    ) {
+        let mut re = [0.0f32; REAL_FFT_HALF];
+        let mut im = [0.0f32; REAL_FFT_HALF];
+        let take = samples.len().min(FFT_SIZE);
+
+        // 8-wide branchless finite-sanitize + Hann window + even/odd deinterleave into bit-reversed slots.
+        let exp_mask = _mm256_set1_epi32(0x7F80_0000_u32 as i32);
+        let chunks16 = take & !15;
+        let s_ptr = samples.as_ptr();
+        let w_ptr = plan.window.as_ptr();
+        let mut even_tmp = [0.0f32; 8];
+        let mut odd_tmp = [0.0f32; 8];
+        for base in (0..chunks16).step_by(16) {
+            let (a, b) = unsafe {
+                let s0 = _mm256_loadu_ps(s_ptr.add(base));
+                let s1 = _mm256_loadu_ps(s_ptr.add(base + 8));
+                let w0 = _mm256_loadu_ps(w_ptr.add(base));
+                let w1 = _mm256_loadu_ps(w_ptr.add(base + 8));
+                let nf0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(s0), exp_mask), exp_mask);
+                let nf1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(s1), exp_mask), exp_mask);
+                let a = _mm256_mul_ps(_mm256_andnot_ps(_mm256_castsi256_ps(nf0), s0), w0);
+                let b = _mm256_mul_ps(_mm256_andnot_ps(_mm256_castsi256_ps(nf1), s1), w1);
+                (a, b)
+            };
+            let ev_shuf = _mm256_shuffle_ps::<0x88>(a, b);
+            let od_shuf = _mm256_shuffle_ps::<0xDD>(a, b);
+            let ev = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(ev_shuf)));
+            let od = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(od_shuf)));
+            unsafe {
+                _mm256_storeu_ps(even_tmp.as_mut_ptr(), ev);
+                _mm256_storeu_ps(odd_tmp.as_mut_ptr(), od);
+            }
+            let k_base = base >> 1;
+            for j in 0..8 {
+                let rev = plan.bitrev[k_base + j] as usize;
+                re[rev] = even_tmp[j];
+                im[rev] = odd_tmp[j];
+            }
+        }
+        let pairs = take / 2;
+        for k in (chunks16 >> 1)..pairs {
+            let s0 = samples[2 * k];
+            let s1 = samples[2 * k + 1];
+            let w0 = if s0.is_finite() { s0 * plan.window[2 * k] } else { 0.0 };
+            let w1 = if s1.is_finite() { s1 * plan.window[2 * k + 1] } else { 0.0 };
+            let rev = plan.bitrev[k] as usize;
+            re[rev] = w0;
+            im[rev] = w1;
+        }
+        if take % 2 == 1 {
+            let s0 = samples[take - 1];
+            let w0 = if s0.is_finite() { s0 * plan.window[take - 1] } else { 0.0 };
+            let rev = plan.bitrev[pairs] as usize;
+            re[rev] = w0;
+        }
+
+        fft_radix2_512_avx2(&mut re, &mut im, &plan.stage_tw_re, &plan.stage_tw_im);
+
+        if min_b == 0 {
+            mags[0] = (re[0] + im[0]).abs();
+        }
+        if max_b >= REAL_FFT_HALF {
+            mags[REAL_FFT_HALF] = (re[0] - im[0]).abs();
+        }
+        let quarter = REAL_FFT_HALF / 2;
+        if quarter >= min_b && quarter <= max_b {
+            mags[quarter] = (re[quarter] * re[quarter] + im[quarter] * im[quarter]).sqrt();
+        }
+
+        // 8-wide AVX2+FMA real-FFT unpack & magnitude for k = 1..249 (31 exact 8-bin chunks).
+        let half_v = _mm256_set1_ps(0.5);
+        let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+        let re_ptr = re.as_ptr();
+        let im_ptr = im.as_ptr();
+        let tw_re_ptr = plan.unpack_tw_re.as_ptr();
+        let tw_im_ptr = plan.unpack_tw_im.as_ptr();
+        let mags_ptr = mags.as_mut_ptr();
+
+        let vec_end = 1 + ((quarter - 1) & !7); // 249
+        for k in (1..vec_end).step_by(8) {
+            let m_base = REAL_FFT_HALF - k - 7; // mirror(k+7)..=mirror(k)
+            let need_lo = (k + 7) >= min_b && k <= max_b;
+            let need_hi = (m_base + 7) >= min_b && m_base <= max_b;
+            if !need_lo && !need_hi {
+                continue;
+            }
+            let (z_re, z_im, m_re_raw, m_im_raw, wr, wi) = unsafe {
+                (
+                    _mm256_loadu_ps(re_ptr.add(k)),
+                    _mm256_loadu_ps(im_ptr.add(k)),
+                    _mm256_loadu_ps(re_ptr.add(m_base)),
+                    _mm256_loadu_ps(im_ptr.add(m_base)),
+                    _mm256_loadu_ps(tw_re_ptr.add(k)),
+                    _mm256_loadu_ps(tw_im_ptr.add(k)),
+                )
+            };
+            let m_re = _mm256_permutevar8x32_ps(m_re_raw, rev_idx);
+            let m_im = _mm256_permutevar8x32_ps(m_im_raw, rev_idx);
+            let e_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_re, m_re));
+            let e_im = _mm256_mul_ps(half_v, _mm256_sub_ps(z_im, m_im));
+            let o_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_im, m_im));
+            let o_im = _mm256_mul_ps(half_v, _mm256_sub_ps(m_re, z_re));
+            let t_re = _mm256_fmsub_ps(o_re, wr, _mm256_mul_ps(o_im, wi));
+            let t_im = _mm256_fmadd_ps(o_re, wi, _mm256_mul_ps(o_im, wr));
+
+            if need_lo {
+                let x_re = _mm256_add_ps(e_re, t_re);
+                let x_im = _mm256_add_ps(e_im, t_im);
+                let mag_lo = _mm256_sqrt_ps(_mm256_fmadd_ps(x_re, x_re, _mm256_mul_ps(x_im, x_im)));
+                unsafe { _mm256_storeu_ps(mags_ptr.add(k), mag_lo) };
+            }
+            if need_hi {
+                let h_re = _mm256_sub_ps(e_re, t_re);
+                let h_im = _mm256_sub_ps(t_im, e_im);
+                let mag_hi = _mm256_sqrt_ps(_mm256_fmadd_ps(h_re, h_re, _mm256_mul_ps(h_im, h_im)));
+                let mag_hi_rev = _mm256_permutevar8x32_ps(mag_hi, rev_idx);
+                unsafe { _mm256_storeu_ps(mags_ptr.add(m_base), mag_hi_rev) };
+            }
+        }
+
+        for k in vec_end..quarter {
+            let mirror = REAL_FFT_HALF - k;
+            let need_lo = k >= min_b && k <= max_b;
+            let need_hi = mirror >= min_b && mirror <= max_b;
+            if !need_lo && !need_hi {
+                continue;
+            }
+            let z_re = re[k];
+            let z_im = im[k];
+            let m_re = re[mirror];
+            let m_im = im[mirror];
+            let e_re = 0.5 * (z_re + m_re);
+            let e_im = 0.5 * (z_im - m_im);
+            let o_re = 0.5 * (z_im + m_im);
+            let o_im = 0.5 * (m_re - z_re);
+            let wr = plan.unpack_tw_re[k];
+            let wi = plan.unpack_tw_im[k];
+            let t_re = o_re * wr - o_im * wi;
+            let t_im = o_re * wi + o_im * wr;
+            if need_lo {
+                let x_re = e_re + t_re;
+                let x_im = e_im + t_im;
+                mags[k] = (x_re * x_re + x_im * x_im).sqrt();
+            }
+            if need_hi {
+                let x_re = e_re - t_re;
+                let x_im = t_im - e_im;
+                mags[mirror] = (x_re * x_re + x_im * x_im).sqrt();
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    fn fft_radix2_512_avx2(
+        re: &mut [f32; REAL_FFT_HALF],
+        im: &mut [f32; REAL_FFT_HALF],
+        tw_re: &[f32; REAL_FFT_HALF - 1],
+        tw_im: &[f32; REAL_FFT_HALF - 1],
+    ) {
+        let re_ptr = re.as_mut_ptr();
+        let im_ptr = im.as_mut_ptr();
+
+        // Stage 1: len = 2, half = 1 (twiddle = (1, 0), zero multiplies).
+        for i in (0..REAL_FFT_HALF).step_by(8) {
+            unsafe {
+                let r = _mm256_loadu_ps(re_ptr.add(i));
+                let m = _mm256_loadu_ps(im_ptr.add(i));
+                let r_as = _mm256_addsub_ps(_mm256_moveldup_ps(r), _mm256_movehdup_ps(r));
+                let m_as = _mm256_addsub_ps(_mm256_moveldup_ps(m), _mm256_movehdup_ps(m));
+                _mm256_storeu_ps(re_ptr.add(i), _mm256_shuffle_ps::<0xB1>(r_as, r_as));
+                _mm256_storeu_ps(im_ptr.add(i), _mm256_shuffle_ps::<0xB1>(m_as, m_as));
+            }
+        }
+
+        // Stage 2: len = 4, half = 2 (twiddles = (1, 0) and (0, -1), zero multiplies).
+        let neg_zero = _mm256_set1_ps(-0.0);
+        let pm = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
+        for i in (0..REAL_FFT_HALF).step_by(8) {
+            unsafe {
+                let r = _mm256_loadu_ps(re_ptr.add(i));
+                let m = _mm256_loadu_ps(im_ptr.add(i));
+                let u_r = _mm256_shuffle_ps::<0x44>(r, r);
+                let u_i = _mm256_shuffle_ps::<0x44>(m, m);
+                let v_r = _mm256_shuffle_ps::<0xEE>(r, r);
+                let v_i = _mm256_shuffle_ps::<0xEE>(m, m);
+                let t_r = _mm256_blend_ps::<0xAA>(v_r, v_i);
+                let t_i = _mm256_blend_ps::<0xAA>(v_i, _mm256_xor_ps(v_r, neg_zero));
+                _mm256_storeu_ps(re_ptr.add(i), _mm256_add_ps(u_r, _mm256_xor_ps(t_r, pm)));
+                _mm256_storeu_ps(im_ptr.add(i), _mm256_add_ps(u_i, _mm256_xor_ps(t_i, pm)));
+            }
+        }
+
+        // Stage 3: len = 8, half = 4 (4-wide SSE+FMA with hoisted twiddles at offset 3).
+        let wr4 = unsafe { _mm_loadu_ps(tw_re.as_ptr().add(3)) };
+        let wi4 = unsafe { _mm_loadu_ps(tw_im.as_ptr().add(3)) };
+        for start in (0..REAL_FFT_HALF).step_by(8) {
+            unsafe {
+                let u_r = _mm_loadu_ps(re_ptr.add(start));
+                let u_i = _mm_loadu_ps(im_ptr.add(start));
+                let v_r = _mm_loadu_ps(re_ptr.add(start + 4));
+                let v_i = _mm_loadu_ps(im_ptr.add(start + 4));
+                let t_r = _mm_fmsub_ps(v_r, wr4, _mm_mul_ps(v_i, wi4));
+                let t_i = _mm_fmadd_ps(v_r, wi4, _mm_mul_ps(v_i, wr4));
+                _mm_storeu_ps(re_ptr.add(start), _mm_add_ps(u_r, t_r));
+                _mm_storeu_ps(im_ptr.add(start), _mm_add_ps(u_i, t_i));
+                _mm_storeu_ps(re_ptr.add(start + 4), _mm_sub_ps(u_r, t_r));
+                _mm_storeu_ps(im_ptr.add(start + 4), _mm_sub_ps(u_i, t_i));
+            }
+        }
+
+        // Stage 4: len = 16, half = 8 (8-wide AVX2+FMA with hoisted twiddles at offset 7).
+        let wr8 = unsafe { _mm256_loadu_ps(tw_re.as_ptr().add(7)) };
+        let wi8 = unsafe { _mm256_loadu_ps(tw_im.as_ptr().add(7)) };
+        for start in (0..REAL_FFT_HALF).step_by(16) {
+            unsafe {
+                let u_r = _mm256_loadu_ps(re_ptr.add(start));
+                let u_i = _mm256_loadu_ps(im_ptr.add(start));
+                let v_r = _mm256_loadu_ps(re_ptr.add(start + 8));
+                let v_i = _mm256_loadu_ps(im_ptr.add(start + 8));
+                let t_r = _mm256_fmsub_ps(v_r, wr8, _mm256_mul_ps(v_i, wi8));
+                let t_i = _mm256_fmadd_ps(v_r, wi8, _mm256_mul_ps(v_i, wr8));
+                _mm256_storeu_ps(re_ptr.add(start), _mm256_add_ps(u_r, t_r));
+                _mm256_storeu_ps(im_ptr.add(start), _mm256_add_ps(u_i, t_i));
+                _mm256_storeu_ps(re_ptr.add(start + 8), _mm256_sub_ps(u_r, t_r));
+                _mm256_storeu_ps(im_ptr.add(start + 8), _mm256_sub_ps(u_i, t_i));
+            }
+        }
+
+        // Stages 5..9: len = 32, 64, 128, 256, 512 (half = 16..=256), 8-wide AVX2+FMA.
+        let mut offset = 15usize;
+        let mut len = 32usize;
+        while len <= REAL_FFT_HALF {
+            let half = len >> 1;
+            let stage_re_ptr = unsafe { tw_re.as_ptr().add(offset) };
+            let stage_im_ptr = unsafe { tw_im.as_ptr().add(offset) };
+            for start in (0..REAL_FFT_HALF).step_by(len) {
+                for k in (0..half).step_by(8) {
+                    let u_idx = start + k;
+                    let v_idx = u_idx + half;
+                    unsafe {
+                        let w_r = _mm256_loadu_ps(stage_re_ptr.add(k));
+                        let w_i = _mm256_loadu_ps(stage_im_ptr.add(k));
+                        let v_r = _mm256_loadu_ps(re_ptr.add(v_idx));
+                        let v_i = _mm256_loadu_ps(im_ptr.add(v_idx));
+                        let t_r = _mm256_fmsub_ps(v_r, w_r, _mm256_mul_ps(v_i, w_i));
+                        let t_i = _mm256_fmadd_ps(v_r, w_i, _mm256_mul_ps(v_i, w_r));
+                        let u_r = _mm256_loadu_ps(re_ptr.add(u_idx));
+                        let u_i = _mm256_loadu_ps(im_ptr.add(u_idx));
+                        _mm256_storeu_ps(re_ptr.add(u_idx), _mm256_add_ps(u_r, t_r));
+                        _mm256_storeu_ps(im_ptr.add(u_idx), _mm256_add_ps(u_i, t_i));
+                        _mm256_storeu_ps(re_ptr.add(v_idx), _mm256_sub_ps(u_r, t_r));
+                        _mm256_storeu_ps(im_ptr.add(v_idx), _mm256_sub_ps(u_i, t_i));
+                    }
+                }
+            }
+            offset += half;
+            len <<= 1;
+        }
     }
 }
 
@@ -1017,13 +1571,26 @@ fn fft_radix2(re: &mut [f32], im: &mut [f32]) {
 // -----------------------------------------------------------------------------
 
 #[cfg(windows)]
-fn capture_screen_grid(display: u8, width: usize, height: usize) -> Result<Vec<[f32; 3]>, String> {
-    win_screen::capture_grid(display, width, height)
-}
+type ScreenCaptureSession = win_screen::GdiCaptureSession;
 
 #[cfg(not(windows))]
-fn capture_screen_grid(_display: u8, _width: usize, _height: usize) -> Result<Vec<[f32; 3]>, String> {
-    Err("screen capture is only supported on Windows".to_string())
+struct ScreenCaptureSession;
+
+#[cfg(not(windows))]
+impl ScreenCaptureSession {
+    fn new() -> Self {
+        Self
+    }
+
+    fn capture_into(
+        &mut self,
+        _display: u8,
+        _width: usize,
+        _height: usize,
+        _out: &mut Vec<[f32; 3]>,
+    ) -> Result<(), String> {
+        Err("screen capture is only supported on Windows".to_string())
+    }
 }
 
 #[cfg(windows)]
@@ -1044,6 +1611,7 @@ mod win_screen {
     use std::ffi::c_void;
     use std::mem::size_of;
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
 
     type Hwnd = *mut c_void;
     type Hdc = *mut c_void;
@@ -1064,6 +1632,7 @@ mod win_screen {
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
     const MONITORINFOF_PRIMARY: u32 = 1;
+    const RECT_CACHE_TTL: Duration = Duration::from_secs(2);
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1124,7 +1693,14 @@ mod win_screen {
     unsafe extern "system" {
         fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
         fn DeleteDC(hdc: Hdc) -> Bool;
-        fn CreateCompatibleBitmap(hdc: Hdc, cx: i32, cy: i32) -> Hbitmap;
+        fn CreateDIBSection(
+            hdc: Hdc,
+            pbmi: *const BitmapInfo,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> Hbitmap;
         fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
         fn DeleteObject(ho: Hgdiobj) -> Bool;
         fn SetStretchBltMode(hdc: Hdc, mode: i32) -> i32;
@@ -1142,15 +1718,7 @@ mod win_screen {
             h_src: i32,
             rop: u32,
         ) -> Bool;
-        fn GetDIBits(
-            hdc: Hdc,
-            hbm: Hbitmap,
-            start: u32,
-            c_lines: u32,
-            lpv_bits: *mut c_void,
-            lpbmi: *mut BitmapInfo,
-            usage: u32,
-        ) -> i32;
+        fn GdiFlush() -> Bool;
     }
 
     unsafe extern "system" fn enum_monitor_cb(
@@ -1214,110 +1782,200 @@ mod win_screen {
         }
     }
 
-    pub fn capture_grid(display: u8, width: usize, height: usize) -> Result<Vec<[f32; 3]>, String> {
-        let rect = resolve_display_rect(display);
-        let src_w = rect.right - rect.left;
-        let src_h = rect.bottom - rect.top;
-        if src_w <= 0 || src_h <= 0 {
-            return Err("invalid display dimensions".to_string());
+    /// Persistent GDI memory DC + top-down 32-bit DIB section reused across 20 FPS captures
+    /// so we never create/destroy GDI objects or allocate staging `bgra` buffers per frame.
+    pub struct GdiCaptureSession {
+        mem_dc: Hdc,
+        dib: Hbitmap,
+        old_obj: Hgdiobj,
+        bits: *const u8,
+        width: usize,
+        height: usize,
+        cached_rect: Option<(u8, Rect, Instant)>,
+    }
+
+    impl GdiCaptureSession {
+        pub fn new() -> Self {
+            Self {
+                mem_dc: null_mut(),
+                dib: null_mut(),
+                old_obj: null_mut(),
+                bits: null(),
+                width: 0,
+                height: 0,
+                cached_rect: None,
+            }
         }
 
-        unsafe {
-            let screen_dc = GetDC(null_mut());
-            if screen_dc.is_null() {
-                return Err("GetDC(NULL) failed".to_string());
+        fn release_gdi(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_null() {
+                    if !self.old_obj.is_null() {
+                        SelectObject(self.mem_dc, self.old_obj);
+                        self.old_obj = null_mut();
+                    }
+                    DeleteDC(self.mem_dc);
+                    self.mem_dc = null_mut();
+                }
+                if !self.dib.is_null() {
+                    DeleteObject(self.dib);
+                    self.dib = null_mut();
+                }
             }
+            self.bits = null();
+            self.width = 0;
+            self.height = 0;
+        }
 
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("CreateCompatibleDC failed".to_string());
+        fn ensure_dib(&mut self, screen_dc: Hdc, width: usize, height: usize) -> Result<(), String> {
+            if !self.mem_dc.is_null()
+                && !self.dib.is_null()
+                && !self.bits.is_null()
+                && self.width == width
+                && self.height == height
+            {
+                return Ok(());
             }
-
-            let bmp = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
-            if bmp.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(null_mut(), screen_dc);
-                return Err("CreateCompatibleBitmap failed".to_string());
-            }
-
-            let old_obj = SelectObject(mem_dc, bmp);
-            SetStretchBltMode(mem_dc, HALFTONE);
-            SetBrushOrgEx(mem_dc, 0, 0, null_mut());
-
-            let blt_ok = StretchBlt(
-                mem_dc,
-                0,
-                0,
-                width as i32,
-                height as i32,
-                screen_dc,
-                rect.left,
-                rect.top,
-                src_w,
-                src_h,
-                SRCCOPY,
-            );
-
-            let mut bgra = vec![0u8; width * height * 4];
-            let mut bmi = BitmapInfo {
-                bmi_header: BitmapInfoHeader {
-                    bi_size: size_of::<BitmapInfoHeader>() as u32,
-                    bi_width: width as i32,
-                    // Negative height requests a top-down DIB so row 0 is the top of the screen.
-                    bi_height: -(height as i32),
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: BI_RGB,
-                    bi_size_image: 0,
-                    bi_x_pels_per_meter: 0,
-                    bi_y_pels_per_meter: 0,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                },
-                bmi_colors: [0],
-            };
-
-            let lines = if blt_ok != 0 {
-                GetDIBits(
+            self.release_gdi();
+            unsafe {
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    return Err("CreateCompatibleDC failed".to_string());
+                }
+                let bmi = BitmapInfo {
+                    bmi_header: BitmapInfoHeader {
+                        bi_size: size_of::<BitmapInfoHeader>() as u32,
+                        bi_width: width as i32,
+                        // Negative height requests a top-down DIB so row 0 is the top of the screen.
+                        bi_height: -(height as i32),
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: BI_RGB,
+                        bi_size_image: 0,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
+                let mut bits_ptr: *mut c_void = null_mut();
+                let dib = CreateDIBSection(
                     mem_dc,
-                    bmp,
-                    0,
-                    height as u32,
-                    bgra.as_mut_ptr() as *mut c_void,
-                    &mut bmi,
+                    &bmi,
                     DIB_RGB_COLORS,
-                )
-            } else {
-                0
-            };
+                    &mut bits_ptr,
+                    null_mut(),
+                    0,
+                );
+                if dib.is_null() || bits_ptr.is_null() {
+                    if !dib.is_null() {
+                        DeleteObject(dib);
+                    }
+                    DeleteDC(mem_dc);
+                    return Err("CreateDIBSection failed".to_string());
+                }
+                let old_obj = SelectObject(mem_dc, dib);
+                SetStretchBltMode(mem_dc, HALFTONE);
+                SetBrushOrgEx(mem_dc, 0, 0, null_mut());
+                self.mem_dc = mem_dc;
+                self.dib = dib;
+                self.old_obj = old_obj;
+                self.bits = bits_ptr as *const u8;
+                self.width = width;
+                self.height = height;
+            }
+            Ok(())
+        }
 
-            SelectObject(mem_dc, old_obj);
-            DeleteObject(bmp);
-            DeleteDC(mem_dc);
-            ReleaseDC(null_mut(), screen_dc);
+        fn display_rect(&mut self, display: u8) -> Rect {
+            if let Some((cached_disp, rc, at)) = self.cached_rect
+                && cached_disp == display
+                && at.elapsed() < RECT_CACHE_TTL
+            {
+                return rc;
+            }
+            let rc = resolve_display_rect(display);
+            self.cached_rect = Some((display, rc, Instant::now()));
+            rc
+        }
 
-            if blt_ok == 0 || lines == 0 {
-                return Err("StretchBlt/GetDIBits failed (desktop may be locked)".to_string());
+        pub fn capture_into(
+            &mut self,
+            display: u8,
+            width: usize,
+            height: usize,
+            out: &mut Vec<[f32; 3]>,
+        ) -> Result<(), String> {
+            let rect = self.display_rect(display);
+            let src_w = rect.right - rect.left;
+            let src_h = rect.bottom - rect.top;
+            if src_w <= 0 || src_h <= 0 {
+                return Err("invalid display dimensions".to_string());
             }
 
-            let mut rgb = Vec::with_capacity(width * height);
-            for px in bgra.as_chunks::<4>().0 {
-                rgb.push([
-                    px[2] as f32 / 255.0,
-                    px[1] as f32 / 255.0,
-                    px[0] as f32 / 255.0,
-                ]);
+            unsafe {
+                let screen_dc = GetDC(null_mut());
+                if screen_dc.is_null() {
+                    return Err("GetDC(NULL) failed".to_string());
+                }
+
+                if let Err(err) = self.ensure_dib(screen_dc, width, height) {
+                    ReleaseDC(null_mut(), screen_dc);
+                    return Err(err);
+                }
+
+                let blt_ok = StretchBlt(
+                    self.mem_dc,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    screen_dc,
+                    rect.left,
+                    rect.top,
+                    src_w,
+                    src_h,
+                    SRCCOPY,
+                );
+                if blt_ok != 0 {
+                    GdiFlush();
+                }
+                ReleaseDC(null_mut(), screen_dc);
+
+                if blt_ok == 0 {
+                    self.release_gdi();
+                    self.cached_rect = None;
+                    return Err("StretchBlt failed (desktop may be locked)".to_string());
+                }
+
+                const INV_255: f32 = 1.0 / 255.0;
+                let pixel_count = width * height;
+                let bgra = std::slice::from_raw_parts(self.bits, pixel_count * 4);
+                out.clear();
+                out.reserve(pixel_count);
+                for px in bgra.as_chunks::<4>().0 {
+                    out.push([
+                        px[2] as f32 * INV_255,
+                        px[1] as f32 * INV_255,
+                        px[0] as f32 * INV_255,
+                    ]);
+                }
+                Ok(())
             }
-            Ok(rgb)
+        }
+    }
+
+    impl Drop for GdiCaptureSession {
+        fn drop(&mut self) {
+            self.release_gdi();
         }
     }
 }
 
 #[cfg(windows)]
 mod win_audio {
-    use super::{AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, SpectrumProcessor};
-    use std::collections::VecDeque;
+    use super::{AudioFrame, AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, SpectrumProcessor};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1338,6 +1996,7 @@ mod win_audio {
     const E_CONSOLE: u32 = 0;
     const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
     const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+    const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
 
     const WAVE_FORMAT_PCM: u16 = 1;
@@ -1485,7 +2144,7 @@ mod win_audio {
         start: unsafe extern "system" fn(*mut IAudioClient) -> Hresult,
         stop: unsafe extern "system" fn(*mut IAudioClient) -> Hresult,
         _reset: usize,
-        _set_event_handle: usize,
+        set_event_handle: unsafe extern "system" fn(*mut IAudioClient, *mut c_void) -> Hresult,
         get_service:
             unsafe extern "system" fn(*mut IAudioClient, *const Guid, *mut *mut c_void) -> Hresult,
     }
@@ -1523,6 +2182,29 @@ mod win_audio {
             ppv: *mut *mut c_void,
         ) -> Hresult;
         fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateEventW(
+            lp_event_attributes: *mut c_void,
+            b_manual_reset: i32,
+            b_initial_state: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct WinHandleGuard(*mut c_void);
+    impl Drop for WinHandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
     }
 
     struct CoInitGuard(bool);
@@ -1634,76 +2316,134 @@ mod win_audio {
         }
     }
 
-    fn decode_mono_frames(
+    /// Decodes PCM/float WASAPI frames into `block[block_len..]` with format dispatch hoisted
+    /// outside the per-frame loop and fast stereo `F32` specialization, firing `on_block`
+    /// whenever a full `FFT_SIZE` block is ready. Silent packets fast-path to `on_silent_block`
+    /// without running any FFT.
+    fn consume_wasapi_packet(
         data: *const u8,
         frames: usize,
         silent: bool,
         fmt: &MixFormat,
-        ring: &mut VecDeque<f32>,
+        block: &mut [f32; FFT_SIZE],
+        block_len: &mut usize,
+        mut on_event: impl FnMut(Option<&[f32; FFT_SIZE]>),
     ) {
+        if frames == 0 {
+            return;
+        }
         if silent || data.is_null() {
-            for _ in 0..frames {
-                ring.push_back(0.0);
+            // Fast-path silence: decay spectrum directly without running FFTs on all-zero blocks.
+            let mut rem = frames;
+            while *block_len + rem >= FFT_SIZE {
+                rem -= FFT_SIZE - *block_len;
+                *block_len = 0;
+                on_event(None);
+            }
+            if rem > 0 {
+                block[*block_len..*block_len + rem].fill(0.0);
+                *block_len += rem;
             }
             return;
         }
 
-        let total_bytes = frames.saturating_mul(fmt.block_align);
-        let bytes = unsafe { std::slice::from_raw_parts(data, total_bytes) };
+        // If a burst exceeds 4 FFT blocks, skip oldest frames so latency stays bounded.
+        let max_keep = FFT_SIZE * 4;
+        let skip_frames = frames.saturating_sub(max_keep);
+        let kept_frames = frames - skip_frames;
+        let start_byte = skip_frames.saturating_mul(fmt.block_align);
+        let kept_bytes = kept_frames.saturating_mul(fmt.block_align);
+        let bytes = unsafe { std::slice::from_raw_parts(data.add(start_byte), kept_bytes) };
         let inv_ch = 1.0 / fmt.channels as f32;
 
-        for frame_bytes in bytes.chunks_exact(fmt.block_align) {
-            let mut sum = 0.0f32;
-            match fmt.sample_format {
-                SampleFormat::F32 => {
-                    for ch in 0..fmt.channels {
-                        let off = ch * 4;
-                        if off + 4 <= frame_bytes.len() {
-                            sum += f32::from_le_bytes([
-                                frame_bytes[off],
-                                frame_bytes[off + 1],
-                                frame_bytes[off + 2],
-                                frame_bytes[off + 3],
-                            ]);
-                        }
-                    }
-                }
-                SampleFormat::I16 => {
-                    for ch in 0..fmt.channels {
-                        let off = ch * 2;
-                        if off + 2 <= frame_bytes.len() {
-                            let v = i16::from_le_bytes([frame_bytes[off], frame_bytes[off + 1]]);
-                            sum += v as f32 / 32768.0;
-                        }
-                    }
-                }
-                SampleFormat::I24 => {
-                    for ch in 0..fmt.channels {
-                        let off = ch * 3;
-                        if off + 3 <= frame_bytes.len() {
-                            let raw = ((frame_bytes[off] as i32) << 8)
-                                | ((frame_bytes[off + 1] as i32) << 16)
-                                | ((frame_bytes[off + 2] as i32) << 24);
-                            sum += (raw >> 8) as f32 / 8_388_608.0;
-                        }
-                    }
-                }
-                SampleFormat::I32 => {
-                    for ch in 0..fmt.channels {
-                        let off = ch * 4;
-                        if off + 4 <= frame_bytes.len() {
-                            let v = i32::from_le_bytes([
-                                frame_bytes[off],
-                                frame_bytes[off + 1],
-                                frame_bytes[off + 2],
-                                frame_bytes[off + 3],
-                            ]);
-                            sum += v as f32 / 2_147_483_648.0;
-                        }
-                    }
+        #[inline(always)]
+        fn push_sample(
+            sample: f32,
+            block: &mut [f32; FFT_SIZE],
+            block_len: &mut usize,
+            on_event: &mut impl FnMut(Option<&[f32; FFT_SIZE]>),
+        ) {
+            block[*block_len] = sample;
+            *block_len += 1;
+            if *block_len == FFT_SIZE {
+                on_event(Some(block));
+                *block_len = 0;
+            }
+        }
+
+        match fmt.sample_format {
+            SampleFormat::F32 if fmt.channels == 2 && fmt.block_align == 8 => {
+                for f in bytes.as_chunks::<8>().0 {
+                    let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
+                    let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                    push_sample((l + r) * 0.5, block, block_len, &mut on_event);
                 }
             }
-            ring.push_back(sum * inv_ch);
+            SampleFormat::F32 => {
+                let ch_count = fmt.channels.min(fmt.block_align / 4);
+                for frame_bytes in bytes.chunks_exact(fmt.block_align) {
+                    let mut sum = 0.0f32;
+                    for ch in 0..ch_count {
+                        let off = ch * 4;
+                        sum += f32::from_le_bytes([
+                            frame_bytes[off],
+                            frame_bytes[off + 1],
+                            frame_bytes[off + 2],
+                            frame_bytes[off + 3],
+                        ]);
+                    }
+                    push_sample(sum * inv_ch, block, block_len, &mut on_event);
+                }
+            }
+            SampleFormat::I16 => {
+                const INV_I16: f32 = 1.0 / 32768.0;
+                let scale = INV_I16 * inv_ch;
+                let ch_count = fmt.channels.min(fmt.block_align / 2);
+                for frame_bytes in bytes.chunks_exact(fmt.block_align) {
+                    let mut sum = 0.0f32;
+                    for ch in 0..ch_count {
+                        let off = ch * 2;
+                        let v = i16::from_le_bytes([frame_bytes[off], frame_bytes[off + 1]]);
+                        sum += v as f32;
+                    }
+                    push_sample(sum * scale, block, block_len, &mut on_event);
+                }
+            }
+            SampleFormat::I24 => {
+                const INV_I24: f32 = 1.0 / 8_388_608.0;
+                let scale = INV_I24 * inv_ch;
+                let ch_count = fmt.channels.min(fmt.block_align / 3);
+                for frame_bytes in bytes.chunks_exact(fmt.block_align) {
+                    let mut sum = 0.0f32;
+                    for ch in 0..ch_count {
+                        let off = ch * 3;
+                        let raw = ((frame_bytes[off] as i32) << 8)
+                            | ((frame_bytes[off + 1] as i32) << 16)
+                            | ((frame_bytes[off + 2] as i32) << 24);
+                        sum += (raw >> 8) as f32;
+                    }
+                    push_sample(sum * scale, block, block_len, &mut on_event);
+                }
+            }
+            SampleFormat::I32 => {
+                const INV_I32: f32 = 1.0 / 2_147_483_648.0;
+                let scale = INV_I32 * inv_ch;
+                let ch_count = fmt.channels.min(fmt.block_align / 4);
+                for frame_bytes in bytes.chunks_exact(fmt.block_align) {
+                    let mut sum = 0.0f32;
+                    for ch in 0..ch_count {
+                        let off = ch * 4;
+                        let v = i32::from_le_bytes([
+                            frame_bytes[off],
+                            frame_bytes[off + 1],
+                            frame_bytes[off + 2],
+                            frame_bytes[off + 3],
+                        ]);
+                        sum += v as f32;
+                    }
+                    push_sample(sum * scale, block, block_len, &mut on_event);
+                }
+            }
         }
     }
 
@@ -1812,17 +2552,62 @@ mod win_audio {
         };
         let mix_fmt = parse_mix_format(mix_ptr.0)?;
 
-        // 100 ms buffer in 100-ns reference time units.
-        let hr = unsafe {
-            ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
-                audio_client.as_ptr(),
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                1_000_000,
-                0,
-                mix_ptr.0,
-                null(),
-            )
+        // Prefer event-driven WASAPI loopback to avoid 100 Hz polling during silence;
+        // fall back cleanly to standard loopback polling if the driver rejects EVENTCALLBACK.
+        let mut event_guard: Option<WinHandleGuard> = None;
+        let raw_ev = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        let hr = if !raw_ev.is_null() {
+            let hr_ev = unsafe {
+                ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
+                    audio_client.as_ptr(),
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    1_000_000,
+                    0,
+                    mix_ptr.0,
+                    null(),
+                )
+            };
+            if hr_ev >= 0 {
+                let hr_set = unsafe {
+                    ((*(*audio_client.as_ptr()).lp_vtbl).set_event_handle)(
+                        audio_client.as_ptr(),
+                        raw_ev,
+                    )
+                };
+                if hr_set >= 0 {
+                    event_guard = Some(WinHandleGuard(raw_ev));
+                    hr_ev
+                } else {
+                    unsafe { CloseHandle(raw_ev) };
+                    hr_set
+                }
+            } else {
+                unsafe { CloseHandle(raw_ev) };
+                unsafe {
+                    ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
+                        audio_client.as_ptr(),
+                        AUDCLNT_SHAREMODE_SHARED,
+                        AUDCLNT_STREAMFLAGS_LOOPBACK,
+                        1_000_000,
+                        0,
+                        mix_ptr.0,
+                        null(),
+                    )
+                }
+            }
+        } else {
+            unsafe {
+                ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
+                    audio_client.as_ptr(),
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    1_000_000,
+                    0,
+                    mix_ptr.0,
+                    null(),
+                )
+            }
         };
         if hr < 0 {
             return Err(format!(
@@ -1858,8 +2643,8 @@ mod win_audio {
         }
 
         let mut processor = SpectrumProcessor::new(mix_fmt.sample_rate.max(DEFAULT_SAMPLE_RATE / 6));
-        let mut ring: VecDeque<f32> = VecDeque::with_capacity(FFT_SIZE * 4);
         let mut block = [0.0f32; FFT_SIZE];
+        let mut block_len = 0usize;
         let mut last_device_check = Instant::now();
 
         let result = loop {
@@ -1903,10 +2688,17 @@ mod win_audio {
             }
 
             if packet_frames == 0 {
-                thread::sleep(Duration::from_millis(10));
+                if let Some(ref ev) = event_guard {
+                    unsafe {
+                        WaitForSingleObject(ev.0, 50);
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(16));
+                }
                 continue;
             }
 
+            let mut latest_frame: Option<AudioFrame> = None;
             while packet_frames > 0 && !stop.load(Ordering::Relaxed) {
                 let mut data_ptr: *const u8 = null();
                 let mut num_frames: u32 = 0;
@@ -1934,7 +2726,21 @@ mod win_audio {
                 }
 
                 let silent = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
-                decode_mono_frames(data_ptr, num_frames as usize, silent, &mix_fmt, &mut ring);
+                let now_secs = started.elapsed().as_secs_f32();
+                consume_wasapi_packet(
+                    data_ptr,
+                    num_frames as usize,
+                    silent,
+                    &mix_fmt,
+                    &mut block,
+                    &mut block_len,
+                    |ev| {
+                        latest_frame = Some(match ev {
+                            Some(blk) => processor.process_mono(blk, now_secs),
+                            None => processor.decay(),
+                        });
+                    },
+                );
 
                 let _ = unsafe {
                     ((*(*capture_client.as_ptr()).lp_vtbl).release_buffer)(
@@ -1942,23 +2748,6 @@ mod win_audio {
                         num_frames,
                     )
                 };
-
-                // Bound queue growth if packets arrive faster than consumed.
-                while ring.len() > FFT_SIZE * 4 {
-                    ring.pop_front();
-                }
-
-                while ring.len() >= FFT_SIZE {
-                    for slot in &mut block {
-                        *slot = ring.pop_front().unwrap_or(0.0);
-                    }
-                    let now_secs = started.elapsed().as_secs_f32();
-                    let frame = processor.process_mono(&block, now_secs);
-                    if let Ok(mut state) = shared.lock() {
-                        state.frame = frame;
-                        state.last_packet = Some(Instant::now());
-                    }
-                }
 
                 packet_frames = 0;
                 let hr = unsafe {
@@ -1970,6 +2759,14 @@ mod win_audio {
                 if hr < 0 {
                     break;
                 }
+            }
+
+            // Publish once per packet burst instead of locking on every FFT block.
+            if let Some(frame) = latest_frame
+                && let Ok(mut state) = shared.lock()
+            {
+                state.frame = frame;
+                state.last_packet = Some(Instant::now());
             }
         };
 
@@ -2164,5 +2961,82 @@ mod tests {
         assert!((ctx.audio_bass() - on_beat_0.bass).abs() < 1e-6);
         assert!((ctx.audio_band(0.0) - on_beat_0.bands[0]).abs() < 1e-6);
         assert!((ctx.audio_band(1.0) - on_beat_0.bands[AUDIO_BANDS - 1]).abs() < 1e-6);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_fft_and_screen_smooth_match_scalar() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let plan = real_fft_plan();
+
+        // 1) Multi-tone + short-block + non-finite sample parity across full FFT spectrum.
+        let full_signal: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| {
+                if i == 17 {
+                    f32::NAN
+                } else if i == 311 {
+                    f32::INFINITY
+                } else if i == 777 {
+                    f32::NEG_INFINITY
+                } else {
+                    let t = i as f32 / 48_000.0;
+                    0.55 * (2.0 * PI * 95.0 * t).sin()
+                        + 0.30 * (2.0 * PI * 1_120.0 * t).cos()
+                        + 0.25 * (2.0 * PI * 6_400.0 * t).sin()
+                }
+            })
+            .collect();
+        let short_odd_signal: Vec<f32> = full_signal[..517].to_vec();
+
+        for sig in [&full_signal[..], &short_odd_signal[..]] {
+            let mut s_mags = [0.0f32; FFT_SIZE / 2 + 1];
+            let mut v_mags = [0.0f32; FFT_SIZE / 2 + 1];
+            compute_real_fft_mags_scalar(sig, plan, 0, FFT_SIZE / 2, &mut s_mags);
+            unsafe {
+                avx2_dsp::compute_real_fft_mags_avx2(sig, plan, 0, FFT_SIZE / 2, &mut v_mags);
+            }
+            for (bin, (&s, &v)) in s_mags.iter().zip(v_mags.iter()).enumerate() {
+                assert!(
+                    (s - v).abs() < 1e-3,
+                    "len={} bin={bin}: scalar={s} avx2={v}",
+                    sig.len()
+                );
+            }
+
+            // Full SpectrumProcessor band/bass/level/beat parity
+            let mut p_s = SpectrumProcessor::new(48_000);
+            let mut p_v = SpectrumProcessor::new(48_000);
+            let mut sm = [0.0f32; FFT_SIZE / 2 + 1];
+            let mut vm = [0.0f32; FFT_SIZE / 2 + 1];
+            compute_real_fft_mags_scalar(sig, plan, p_s.min_bin, p_s.max_bin, &mut sm);
+            unsafe {
+                avx2_dsp::compute_real_fft_mags_avx2(sig, plan, p_v.min_bin, p_v.max_bin, &mut vm);
+            }
+            let fs = p_s.accumulate_bands(&sm, 1.0);
+            let fv = p_v.accumulate_bands(&vm, 1.0);
+            for (b, (&sb, &vb)) in fs.bands.iter().zip(fv.bands.iter()).enumerate() {
+                assert!(
+                    (sb - vb).abs() < 1e-4,
+                    "band {b}: scalar={sb} avx2={vb}"
+                );
+            }
+            assert!((fs.bass - fv.bass).abs() < 1e-4);
+            assert!((fs.level - fv.level).abs() < 1e-4);
+            assert_eq!(fs.beat, fv.beat);
+        }
+
+        // 2) Screen smoothing AVX2 vs scalar parity (exact 48x27x3 = 3888 floats + odd tail).
+        for len in [SCREEN_W * SCREEN_H * 3, 131] {
+            let src: Vec<f32> = (0..len).map(|i| ((i * 37) % 256) as f32 / 255.0).collect();
+            let mut dst_s: Vec<f32> = (0..len).map(|i| ((i * 19) % 256) as f32 / 255.0).collect();
+            let mut dst_v = dst_s.clone();
+            smooth_screen_grid_scalar(&mut dst_s, &src, SCREEN_SMOOTH);
+            unsafe { avx2_dsp::smooth_screen_grid_avx2(&mut dst_v, &src, SCREEN_SMOOTH) };
+            for (i, (&s, &v)) in dst_s.iter().zip(dst_v.iter()).enumerate() {
+                assert!((s - v).abs() < 1e-6, "screen smooth idx={i}: scalar={s} avx2={v}");
+            }
+        }
     }
 }

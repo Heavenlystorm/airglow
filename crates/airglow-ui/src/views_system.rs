@@ -5,6 +5,8 @@
 //! - `Devices` (Hardware Topology & Sensor Deck: 4 36px telemetry cards + Connected Controllers | Searchable Live Sensor Explorer)
 //! - `Settings` (Full-Width Balanced 2-Pane Atelier: 230px `UiIcon` sidebar + 1480px 2-column Bento settings cards + `UI Scale` selector)
 
+use std::borrow::Cow;
+
 use airglow_core::automations::ALL_DAYS_MASK;
 use airglow_core::config::{
     ACCENT_SWATCHES, ColorOrder, DesignId, FanChannelMode, MIN_FAN_DUTY, OverviewTileKind,
@@ -14,7 +16,7 @@ use airglow_core::geometry::ZoneLayout;
 use airglow_core::sensors;
 use airglow_core::updates::{GITHUB_RELEASES_WEB, UpdateStatus, current_version};
 use iced::widget::{
-    Column, Space, button, checkbox, column, container, image, row, slider, stack, text,
+    Column, Row, Space, button, checkbox, column, container, image, row, slider, stack, text,
     text_input,
 };
 use iced::{Alignment, Background, ContentFit, Element, Length, Theme};
@@ -26,10 +28,11 @@ use crate::canvas_widgets::{
 };
 use crate::theme::{self, DesignTokens};
 use crate::views::{
-    cap_first, color_dot, labeled_slider, pill_toggle, short_hw_name, status_dot,
-    thermal_temp_color, truncate_str, view_conflict_banner,
+    cap_first, color_dot, int_cow, labeled_slider, pct_cow, pill_toggle, short_hw_name,
+    short_hw_str, status_dot, thermal_temp_color, truncate_cow, truncate_str,
+    view_conflict_banner,
 };
-use crate::views_palette::watch_text_input;
+use crate::views_palette::{ascii_contains_ignore_case, watch_text_input};
 use crate::{
     AirglowApp, AutoActionDraft, AutoTriggerDraft, Message, PulseSpan, SettingsSection, StarterIdea,
 };
@@ -127,15 +130,125 @@ fn quiet_btn(
     }
 }
 
+/// Zero-sized 1px glass hairline widget (0 heap allocations per divider!).
+struct GlassHairline;
+
+impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassHairline {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fixed(1.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced::advanced::widget::Tree,
+        _renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.resolve(
+            Length::Fill,
+            Length::Fixed(1.0),
+            iced::Size::ZERO,
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        renderer.fill_quad(
+            iced::advanced::renderer::Quad {
+                bounds: layout.bounds(),
+                border: iced::Border::default(),
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            Background::Color(theme::glass_fill(0.075)),
+        );
+    }
+}
+
+/// Compact custom rounded progress bar for glass lists (1 tiny alloc vs ~10 nested containers/rows/closures).
+struct GlassBar {
+    frac: f32,
+    hex: u32,
+    width: Length,
+}
+
+impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassBar {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(self.width, Length::Fixed(4.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced::advanced::widget::Tree,
+        _renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.resolve(
+            self.width,
+            Length::Fixed(4.0),
+            iced::Size::ZERO,
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        let bounds = layout.bounds();
+        let pill_border = iced::Border {
+            radius: 999.0.into(),
+            ..Default::default()
+        };
+        renderer.fill_quad(
+            iced::advanced::renderer::Quad {
+                bounds,
+                border: pill_border,
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            Background::Color(theme::glass_fill(0.09)),
+        );
+        let fill_w = (bounds.width * self.frac).max(bounds.width * 0.001).min(bounds.width);
+        let fill_bounds = iced::Rectangle {
+            width: fill_w,
+            ..bounds
+        };
+        let grad = Background::Gradient(iced::Gradient::Linear(
+            iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                .add_stop(0.0, theme::rgba(self.hex, 0.45))
+                .add_stop(1.0, theme::rgb(self.hex)),
+        ));
+        renderer.fill_quad(
+            iced::advanced::renderer::Quad {
+                bounds: fill_bounds,
+                border: pill_border,
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            grad,
+        );
+    }
+}
+
 /// Hairline between rows in a glass list.
 fn hairline<'a>() -> Element<'a, Message> {
-    container(Space::new().width(Length::Fill).height(1))
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(theme::glass_fill(0.075))),
-            ..Default::default()
-        })
-        .into()
+    Element::new(GlassHairline)
 }
 
 /// Pushes a list row, with a hairline above it on glass (except for the first row).
@@ -155,38 +268,11 @@ fn list_push<'a>(
 
 /// Slim rounded progress bar for glass lists (in place of the LED segment meter).
 fn glass_bar<'a>(frac: f32, hex: u32, width: Length) -> Element<'a, Message> {
-    let f = frac.clamp(0.0, 1.0);
-    let on = ((f * 1000.0).round() as u16).max(1);
-    let off = 1000u16.saturating_sub(on);
-    let fill = container(Space::new().width(Length::Fill).height(4))
-        .width(Length::FillPortion(on))
-        .style(move |_| container::Style {
-            background: Some(Background::Gradient(iced::Gradient::Linear(
-                iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-                    .add_stop(0.0, theme::rgba(hex, 0.45))
-                    .add_stop(1.0, theme::rgb(hex)),
-            ))),
-            border: iced::Border {
-                radius: 999.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        });
-    let mut bar = row![fill];
-    if off > 0 {
-        bar = bar.push(Space::new().width(Length::FillPortion(off)));
-    }
-    container(bar)
-        .width(width)
-        .style(|_| container::Style {
-            background: Some(Background::Color(theme::glass_fill(0.09))),
-            border: iced::Border {
-                radius: 999.0.into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
+    Element::new(GlassBar {
+        frac: frac.clamp(0.0, 1.0),
+        hex,
+        width,
+    })
 }
 
 /// A small status label: quiet text on glass, the design's chip elsewhere.
@@ -373,7 +459,7 @@ pub fn view_fans<'a>(
     let mut curve_tabs = row![].spacing(3);
     let curve_list = crate::views::curve_choices(app);
     let curve_count = curve_list.len();
-    for (id, _, label) in curve_list {
+    for &(id, _, label) in curve_list {
         let active = active_name == id;
         curve_tabs = curve_tabs.push(
             button(
@@ -385,7 +471,7 @@ pub fn view_fans<'a>(
             )
             .padding([6, 15])
             .style(theme::segmented_pill_style(t, active))
-            .on_press(Message::SelectFanCurve(id.to_string())),
+            .on_press(Message::SelectFanCurveStatic(id)),
         );
     }
 
@@ -704,8 +790,8 @@ pub fn view_fans<'a>(
                 .gpu_max
                 .map(|v| format!("GPU {}", unit.format_temp(v as f32)))
                 .unwrap_or_else(|| "GPU —".to_string());
-            let name = if sess.annotation.is_empty() {
-                format!("Run {}", sess.id.chars().take(6).collect::<String>())
+            let name: Cow<'_, str> = if sess.annotation.is_empty() {
+                Cow::Owned(format!("Run {}", sess.id.chars().take(6).collect::<String>()))
             } else {
                 truncate_str(&sess.annotation, 16)
             };
@@ -748,9 +834,9 @@ pub fn view_fans<'a>(
     // -----------------------------------------------------------------------
     // RIGHT COLUMN (`FillPortion(5)`): Telemetry Strip + Tactile Channel Cards + Hysteresis
     // -----------------------------------------------------------------------
-    let mini_thermal_pill = |label: String,
-                             val: String,
-                             sub: String,
+    let mini_thermal_pill = |label: Cow<'a, str>,
+                             val: Cow<'a, str>,
+                             sub: Cow<'a, str>,
                              samples: &'a [f32],
                              min_v: f32,
                              max_v: f32,
@@ -772,7 +858,7 @@ pub fn view_fans<'a>(
         container(
             column![
                 row![
-                    text(truncate_str(&label, 15))
+                    text(truncate_cow(label, 15))
                         .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font)
                         .color(theme::rgb(p.ink_2)),
@@ -811,20 +897,20 @@ pub fn view_fans<'a>(
         .style(theme::rich_instrument_card_style(t, card_tint(t, accent), false))
     };
 
-    let cpu_str = sensors::format_temp(s.cpu_temp, unit);
-    let gpu_str = sensors::format_temp(s.gpu_temp, unit);
-    let pwr_str = s
+    let cpu_str: Cow<'static, str> = Cow::Owned(sensors::format_temp(s.cpu_temp, unit));
+    let gpu_str: Cow<'static, str> = Cow::Owned(sensors::format_temp(s.gpu_temp, unit));
+    let pwr_str: Cow<'static, str> = s
         .total_power_w
-        .map(|w| format!("{w:.0} W"))
-        .unwrap_or_else(|| "— W".to_string());
+        .map(|w| Cow::Owned(format!("{w:.0} W")))
+        .unwrap_or(Cow::Borrowed("— W"));
 
     let telemetry_strip = row![
         mini_thermal_pill(
-            short_hw_name(&s.cpu_name),
+            Cow::Borrowed(short_hw_str(&s.cpu_name)),
             cpu_str,
             s.cpu_power_w
-                .map(|w| format!("{w:.0}W"))
-                .unwrap_or_else(|| "CPU".to_string()),
+                .map(|w| Cow::Owned(format!("{w:.0}W")))
+                .unwrap_or(Cow::Borrowed("CPU")),
             &app.snapshot.cpu_temp_history,
             25.0,
             95.0,
@@ -832,11 +918,11 @@ pub fn view_fans<'a>(
             thermal_temp_color(s.cpu_temp, t, p.ink),
         ),
         mini_thermal_pill(
-            short_hw_name(&s.gpu_name),
+            Cow::Borrowed(short_hw_str(&s.gpu_name)),
             gpu_str,
             s.gpu_power_w
-                .map(|w| format!("{w:.0}W"))
-                .unwrap_or_else(|| "GPU".to_string()),
+                .map(|w| Cow::Owned(format!("{w:.0}W")))
+                .unwrap_or(Cow::Borrowed("GPU")),
             &app.snapshot.gpu_temp_history,
             25.0,
             95.0,
@@ -844,12 +930,12 @@ pub fn view_fans<'a>(
             thermal_temp_color(s.gpu_temp, t, p.ink),
         ),
         mini_thermal_pill(
-            "System Power".to_string(),
+            Cow::Borrowed("System Power"),
             pwr_str,
             if app.snapshot.power_peak_w > 0.0 {
-                format!("Pk {:.0}W", app.snapshot.power_peak_w)
+                Cow::Owned(format!("Pk {:.0}W", app.snapshot.power_peak_w))
             } else {
-                "CPU+GPU".to_string()
+                Cow::Borrowed("CPU+GPU")
             },
             &app.snapshot.cpu_power_history,
             0.0,
@@ -864,11 +950,6 @@ pub fn view_fans<'a>(
     let mut channels_list = column![].spacing(list_gap(t, 9));
     if !app.snapshot.lhm_channels.is_empty() {
         for (ch_idx, ch) in app.snapshot.lhm_channels.iter().enumerate() {
-            let cid_auto = ch.id.clone();
-            let cid_curve = ch.id.clone();
-            let cid_steady = ch.id.clone();
-            let cid_slider = ch.id.clone();
-
             let is_auto = matches!(ch.mode, FanChannelMode::Auto);
             let is_curve = matches!(ch.mode, FanChannelMode::Curve);
             let steady_duty = match ch.mode {
@@ -880,10 +961,10 @@ pub fn view_fans<'a>(
                 .duty
                 .unwrap_or(app.snapshot.fan_duty as f32)
                 .clamp(0.0, 100.0);
-            let rpm_str = ch
+            let rpm_str: Cow<'static, str> = ch
                 .rpm
-                .map(|r| format!("{r} RPM"))
-                .unwrap_or_else(|| "— RPM".to_string());
+                .map(|r| Cow::Owned(format!("{r} RPM")))
+                .unwrap_or(Cow::Borrowed("— RPM"));
             let badge_accent = if ch.is_pump {
                 t.pink_rose
             } else {
@@ -896,12 +977,12 @@ pub fn view_fans<'a>(
                     button(text("Curve").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, is_curve))
-                        .on_press(Message::SetFanChannelMode(cid_curve, FanChannelMode::Curve)),
+                        .on_press(Message::SetFanChannelModeIdx(ch_idx, FanChannelMode::Curve)),
                     button(text("Steady").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, steady_duty.is_some()))
-                        .on_press(Message::SetFanChannelMode(
-                            cid_steady,
+                        .on_press(Message::SetFanChannelModeIdx(
+                            ch_idx,
                             FanChannelMode::Steady {
                                 duty: steady_duty.unwrap_or(default_steady),
                             },
@@ -909,18 +990,19 @@ pub fn view_fans<'a>(
                     button(text("Auto").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, is_auto))
-                        .on_press(Message::SetFanChannelMode(cid_auto, FanChannelMode::Auto)),
+                        .on_press(Message::SetFanChannelModeIdx(ch_idx, FanChannelMode::Auto)),
                 ]
                 .spacing(2),
             )
             .padding(2)
             .style(theme::segmented_track_style(t));
 
-            let ch_title = if ch.is_pump {
-                format!("{} · Pump", ch.name)
+            let ch_title: Cow<'a, str> = if ch.is_pump {
+                Cow::Owned(format!("{} · Pump", ch.name))
             } else {
-                ch.name.clone()
+                Cow::Borrowed(ch.name.as_str())
             };
+            let duty_pct_lbl = pct_cow(duty_val.round().clamp(0.0, 100.0) as u8);
 
             let mut ch_col = if t.glass {
                 column![
@@ -950,7 +1032,7 @@ pub fn view_fans<'a>(
                             .color(theme::rgb(p.ink_2))
                             .width(Length::Fixed(78.0)),
                         glass_bar(duty_val / 100.0, badge_accent, Length::Fill),
-                        text(format!("{duty_val:.0}%"))
+                        text(duty_pct_lbl)
                             .size(12)
                             .font(mono)
                             .color(theme::rgb(p.ink))
@@ -980,14 +1062,10 @@ pub fn view_fans<'a>(
                         .style(theme::chip_style(t, Some(badge_accent))),
                     column![
                         row![
-                            text(if ch.is_pump {
-                                format!("{} · Pump", ch.name)
-                            } else {
-                                ch.name.clone()
-                            })
-                            .size(13.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
+                            text(ch_title)
+                                .size(13.5)
+                                .font(theme::ui_semibold(t.design))
+                                .color(theme::rgb(p.ink)),
                         ]
                         .align_y(Alignment::Center),
                         text(truncate_str(&ch.hardware, 28))
@@ -1009,7 +1087,7 @@ pub fn view_fans<'a>(
                         .width(Length::Fixed(86.0)),
                     meter,
                     container(
-                        text(format!("{duty_val:.0}%"))
+                        text(duty_pct_lbl)
                             .size(11)
                             .font(mono)
                             .color(theme::rgb(badge_accent)),
@@ -1039,8 +1117,8 @@ pub fn view_fans<'a>(
                         )
                         .push(
                             slider(20.0..=100.0, duty as f32, move |v| {
-                                Message::SetFanChannelMode(
-                                    cid_slider.clone(),
+                                Message::SetFanChannelModeIdx(
+                                    ch_idx,
                                     FanChannelMode::Steady {
                                         duty: v.round().clamp(20.0, 100.0) as u8,
                                     },
@@ -1050,7 +1128,7 @@ pub fn view_fans<'a>(
                             .width(Length::Fill),
                         )
                         .push(
-                            text(format!("{duty}%"))
+                            text(pct_cow(duty))
                                 .size(11)
                                 .font(mono)
                                 .color(theme::rgb(if t.glass { p.ink } else { p.brass_hi })),
@@ -1066,20 +1144,29 @@ pub fn view_fans<'a>(
                 );
             }
 
-            channels_list = list_push(
-                t,
-                channels_list,
-                ch_idx,
-                container(ch_col)
-                    .padding(if t.glass { [12, 2] } else { [11, 11] })
-                    .width(Length::Fill)
-                    .style(list_row_style(t)),
-            );
+            if t.glass {
+                channels_list = list_push(
+                    t,
+                    channels_list,
+                    ch_idx,
+                    ch_col.padding([12, 2]).width(Length::Fill),
+                );
+            } else {
+                channels_list = list_push(
+                    t,
+                    channels_list,
+                    ch_idx,
+                    container(ch_col)
+                        .padding([11, 11])
+                        .width(Length::Fill)
+                        .style(list_row_style(t)),
+                );
+            }
         }
     } else {
         for (idx, (label, rpm)) in app.snapshot.fan_rpms.iter().enumerate() {
-            let is_pump = label.to_ascii_lowercase().contains("pump")
-                || label.to_ascii_lowercase().contains("aio");
+            let is_pump =
+                ascii_contains_ignore_case(label, "pump") || ascii_contains_ignore_case(label, "aio");
             let badge_accent = if is_pump {
                 t.pink_rose
             } else if idx % 2 == 0 {
@@ -2110,13 +2197,13 @@ pub fn view_automations<'a>(
         .light_winner
         .as_deref()
         .and_then(|id| app.snapshot.config.automations.iter().find(|r| r.id == id))
-        .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24))
+        .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24).into_owned())
         .unwrap_or_else(|| "Manual scene".to_string());
     let fan_ctrl_lbl = status
         .fan_winner
         .as_deref()
         .and_then(|id| app.snapshot.config.automations.iter().find(|r| r.id == id))
-        .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24))
+        .map(|r| truncate_str(&r.action.describe(&app.snapshot.config.presets), 24).into_owned())
         .unwrap_or_else(|| format!("{} curve", cap_first(&app.snapshot.effective_curve)));
     let hot_temp = app
         .snapshot
@@ -2722,26 +2809,441 @@ pub fn view_automations<'a>(
 // 3. DEVICES — HARDWARE TOPOLOGY & LIVE SENSOR DECK
 // ===========================================================================
 
+struct ColorOrderDots(ColorOrder);
+
+impl iced::advanced::Widget<Message, Theme, iced::Renderer> for ColorOrderDots {
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fixed(24.0), Length::Fixed(6.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced::advanced::widget::Tree,
+        _renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.resolve(
+            Length::Fixed(24.0),
+            Length::Fixed(6.0),
+            iced::Size::ZERO,
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        _cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        const R: [u8; 3] = [245, 98, 98];
+        const G: [u8; 3] = [108, 224, 148];
+        const B: [u8; 3] = [96, 168, 252];
+        let triplet = match self.0 {
+            ColorOrder::Rgb => [R, G, B],
+            ColorOrder::Grb => [G, R, B],
+            ColorOrder::Bgr => [B, G, R],
+            ColorOrder::Brg => [B, R, G],
+            ColorOrder::Rbg => [R, B, G],
+            ColorOrder::Gbr => [G, B, R],
+        };
+        let b = layout.bounds();
+        for (i, rgb_arr) in triplet.into_iter().enumerate() {
+            let c = iced::Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
+            renderer.fill_quad(
+                iced::advanced::renderer::Quad {
+                    bounds: iced::Rectangle {
+                        x: b.x + i as f32 * 9.0,
+                        y: b.y,
+                        width: 6.0,
+                        height: 6.0,
+                    },
+                    border: iced::Border {
+                        radius: iced::border::Radius::from(999.0),
+                        ..Default::default()
+                    },
+                    shadow: iced::Shadow {
+                        color: iced::Color { a: 0.45, ..c },
+                        offset: iced::Vector::ZERO,
+                        blur_radius: 7.0,
+                    },
+                    snap: true,
+                },
+                c,
+            );
+        }
+    }
+}
+
 fn color_order_dots<'a>(order: ColorOrder) -> Element<'a, Message> {
-    const R: [u8; 3] = [245, 98, 98];
-    const G: [u8; 3] = [108, 224, 148];
-    const B: [u8; 3] = [96, 168, 252];
-    let triplet = match order {
-        ColorOrder::Rgb => [R, G, B],
-        ColorOrder::Grb => [G, R, B],
-        ColorOrder::Bgr => [B, G, R],
-        ColorOrder::Brg => [B, R, G],
-        ColorOrder::Rbg => [R, B, G],
-        ColorOrder::Gbr => [G, B, R],
-    };
-    row![
-        color_dot(triplet[0], 6.0),
-        color_dot(triplet[1], 6.0),
-        color_dot(triplet[2], 6.0),
-    ]
-    .spacing(3)
-    .align_y(Alignment::Center)
-    .into()
+    Element::new(ColorOrderDots(order))
+}
+
+fn color_order_label(order: ColorOrder) -> &'static str {
+    match order {
+        ColorOrder::Rgb => "RGB",
+        ColorOrder::Grb => "GRB",
+        ColorOrder::Bgr => "BGR",
+        ColorOrder::Brg => "BRG",
+        ColorOrder::Rbg => "RBG",
+        ColorOrder::Gbr => "GBR",
+    }
+}
+
+/// Flat row payload for [`GlassSensorList`] — borrows sensor strings directly with zero per-row
+/// heap `String` or widget allocations during `view()`, and formats + culls visible rows in `draw()`.
+struct GlassSensorRowData<'a> {
+    name: &'a str,
+    sub_a: &'a str,
+    sub_b: &'a str,
+    val_override: Option<Cow<'a, str>>,
+    value: f32,
+    unit: &'a str,
+    frac: f32,
+    accent: u32,
+    on_pin: Message,
+}
+
+struct GlassSensorList<'a> {
+    rows: Vec<GlassSensorRowData<'a>>,
+    t: DesignTokens,
+    font: iced::Font,
+    row_name_f: iced::Font,
+    mono: iced::Font,
+}
+
+#[derive(Default)]
+struct GlassSensorListState {
+    pressed_row: Option<usize>,
+}
+
+const SENSOR_ROW_H: f32 = 54.0;
+const SENSOR_ROW_STRIDE: f32 = SENSOR_ROW_H + 1.0;
+
+impl GlassSensorList<'_> {
+    #[inline]
+    fn pin_btn_rect(bounds: iced::Rectangle, idx: usize) -> iced::Rectangle {
+        let row_y = bounds.y + idx as f32 * SENSOR_ROW_STRIDE;
+        let btn_w = 38.0;
+        let btn_h = 26.0;
+        iced::Rectangle {
+            x: bounds.x + bounds.width - 2.0 - btn_w,
+            y: row_y + (SENSOR_ROW_H - btn_h) * 0.5,
+            width: btn_w,
+            height: btn_h,
+        }
+    }
+
+    fn hovered_pin_row(&self, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Option<usize> {
+        let pt = cursor.position()?;
+        if !bounds.contains(pt) || self.rows.is_empty() {
+            return None;
+        }
+        let idx = ((pt.y - bounds.y) / SENSOR_ROW_STRIDE).floor() as isize;
+        if idx < 0 || (idx as usize) >= self.rows.len() {
+            return None;
+        }
+        let idx = idx as usize;
+        if Self::pin_btn_rect(bounds, idx).contains(pt) {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+}
+
+impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<'_> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<GlassSensorListState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(GlassSensorListState::default())
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        let h = if self.rows.is_empty() {
+            0.0
+        } else {
+            self.rows.len() as f32 * SENSOR_ROW_H + (self.rows.len() - 1) as f32
+        };
+        iced::Size::new(Length::Fill, Length::Fixed(h))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced::advanced::widget::Tree,
+        _renderer: &iced::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let s = self.size();
+        iced::advanced::layout::Node::new(limits.resolve(s.width, s.height, iced::Size::ZERO))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _viewport: &iced::Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<GlassSensorListState>();
+        let bounds = layout.bounds();
+        match event {
+            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+                if let Some(idx) = self.hovered_pin_row(bounds, cursor) {
+                    state.pressed_row = Some(idx);
+                    shell.capture_event();
+                }
+            }
+            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left)) => {
+                if let Some(pressed) = state.pressed_row.take() {
+                    if self.hovered_pin_row(bounds, cursor) == Some(pressed)
+                        && let Some(row) = self.rows.get(pressed)
+                    {
+                        shell.publish(row.on_pin.clone());
+                    }
+                    shell.capture_event();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        _viewport: &iced::Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> iced::mouse::Interaction {
+        if self.hovered_pin_row(layout.bounds(), cursor).is_some() {
+            iced::mouse::Interaction::Pointer
+        } else {
+            iced::mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        _style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::text::Renderer as _;
+
+        let b = layout.bounds();
+        if self.rows.is_empty() || b.width <= 0.0 {
+            return;
+        }
+        let state = tree.state.downcast_ref::<GlassSensorListState>();
+        let hovered_row = self.hovered_pin_row(b, cursor);
+        let p = self.t.p;
+        let ink = theme::rgb(p.ink);
+        let ink_3 = theme::rgb(p.ink_3);
+        let hairline_bg = Background::Color(theme::glass_fill(0.075));
+        let trough_bg = Background::Color(theme::glass_fill(0.08));
+        let pill_border = iced::Border {
+            radius: iced::border::Radius::from(999.0),
+            ..Default::default()
+        };
+
+        // Cull rows outside the visible scroll viewport.
+        let first = (((viewport.y - b.y) / SENSOR_ROW_STRIDE).floor().max(0.0) as usize)
+            .min(self.rows.len());
+        let last = (((viewport.y + viewport.height - b.y) / SENSOR_ROW_STRIDE)
+            .ceil()
+            .max(0.0) as usize)
+            .min(self.rows.len());
+
+        let ghost_fn = theme::btn_ghost(self.t, false);
+
+        for (idx, row) in self.rows[first..last].iter().enumerate() {
+            let idx = first + idx;
+            let row_y = b.y + idx as f32 * SENSOR_ROW_STRIDE;
+
+            if idx > 0 {
+                renderer.fill_quad(
+                    iced::advanced::renderer::Quad {
+                        bounds: iced::Rectangle {
+                            x: b.x,
+                            y: row_y - 1.0,
+                            width: b.width,
+                            height: 1.0,
+                        },
+                        border: iced::Border::default(),
+                        shadow: iced::Shadow::default(),
+                        snap: true,
+                    },
+                    hairline_bg,
+                );
+            }
+
+            let btn_rect = Self::pin_btn_rect(b, idx);
+            let val_w = 78.0;
+            let val_x = btn_rect.x - 12.0 - val_w;
+            let bar_w = 64.0;
+            let bar_x = val_x - 12.0 - bar_w;
+            let bar_y = row_y + (SENSOR_ROW_H - 4.0) * 0.5;
+            let text_x = b.x + 2.0;
+            let text_w = (bar_x - 12.0 - text_x).max(40.0);
+
+            // Name (top) & sub (bottom)
+            let name_txt = truncate_str(row.name, 28).into_owned();
+            renderer.fill_text(
+                iced::advanced::Text {
+                    content: name_txt,
+                    bounds: iced::Size::new(text_w, 18.0),
+                    size: iced::Pixels(13.0),
+                    line_height: iced::widget::text::LineHeight::default(),
+                    font: self.row_name_f,
+                    align_x: iced::widget::text::Alignment::Left,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: iced::widget::text::Shaping::Auto,
+                    wrapping: iced::widget::text::Wrapping::None,
+                },
+                iced::Point::new(text_x, row_y + 10.0),
+                ink,
+                *viewport,
+            );
+
+            let sub_txt = if row.sub_b.is_empty() {
+                row.sub_a.to_string()
+            } else {
+                format_pair_truncated(row.sub_a, row.sub_b, 38)
+            };
+            renderer.fill_text(
+                iced::advanced::Text {
+                    content: sub_txt,
+                    bounds: iced::Size::new(text_w, 16.0),
+                    size: iced::Pixels(11.0),
+                    line_height: iced::widget::text::LineHeight::default(),
+                    font: self.font,
+                    align_x: iced::widget::text::Alignment::Left,
+                    align_y: iced::alignment::Vertical::Top,
+                    shaping: iced::widget::text::Shaping::Auto,
+                    wrapping: iced::widget::text::Wrapping::None,
+                },
+                iced::Point::new(text_x, row_y + 29.0),
+                ink_3,
+                *viewport,
+            );
+
+            // Slim GlassBar (64x4)
+            let bar_bounds = iced::Rectangle {
+                x: bar_x,
+                y: bar_y,
+                width: bar_w,
+                height: 4.0,
+            };
+            renderer.fill_quad(
+                iced::advanced::renderer::Quad {
+                    bounds: bar_bounds,
+                    border: pill_border,
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                },
+                trough_bg,
+            );
+            let f = row.frac.clamp(0.0, 1.0);
+            if f > 0.005 {
+                let c = theme::rgb(row.accent);
+                let fill_w = (bar_w * f).max(4.0).min(bar_w);
+                renderer.fill_quad(
+                    iced::advanced::renderer::Quad {
+                        bounds: iced::Rectangle {
+                            width: fill_w,
+                            ..bar_bounds
+                        },
+                        border: pill_border,
+                        shadow: iced::Shadow::default(),
+                        snap: true,
+                    },
+                    Background::Gradient(iced::Gradient::Linear(
+                        iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                            .add_stop(0.0, iced::Color { a: 0.72, ..c })
+                            .add_stop(1.0, theme::mix_color(c, iced::Color::WHITE, 0.25)),
+                    )),
+                );
+            }
+
+            // Right-aligned mono value
+            let val_txt = match &row.val_override {
+                Some(s) => s.to_string(),
+                None => format_sensor_explorer_val(row.value, row.unit),
+            };
+            renderer.fill_text(
+                iced::advanced::Text {
+                    content: val_txt,
+                    bounds: iced::Size::new(val_w, 18.0),
+                    size: iced::Pixels(12.5),
+                    line_height: iced::widget::text::LineHeight::default(),
+                    font: self.mono,
+                    align_x: iced::widget::text::Alignment::Right,
+                    align_y: iced::alignment::Vertical::Center,
+                    shaping: iced::widget::text::Shaping::Auto,
+                    wrapping: iced::widget::text::Wrapping::None,
+                },
+                iced::Point::new(val_x + val_w, row_y + SENSOR_ROW_H * 0.5),
+                ink,
+                *viewport,
+            );
+
+            // Quiet "Pin" ghost button
+            let status = if state.pressed_row == Some(idx) && hovered_row == Some(idx) {
+                button::Status::Pressed
+            } else if hovered_row == Some(idx) {
+                button::Status::Hovered
+            } else {
+                button::Status::Active
+            };
+            let btn_style = ghost_fn(theme, status);
+            if let Some(bg) = btn_style.background {
+                renderer.fill_quad(
+                    iced::advanced::renderer::Quad {
+                        bounds: btn_rect,
+                        border: btn_style.border,
+                        shadow: btn_style.shadow,
+                        snap: btn_style.snap,
+                    },
+                    bg,
+                );
+            }
+            renderer.fill_text(
+                iced::advanced::Text {
+                    content: "Pin".to_string(),
+                    bounds: btn_rect.size(),
+                    size: iced::Pixels(11.5),
+                    line_height: iced::widget::text::LineHeight::default(),
+                    font: self.font,
+                    align_x: iced::widget::text::Alignment::Center,
+                    align_y: iced::alignment::Vertical::Center,
+                    shaping: iced::widget::text::Shaping::Auto,
+                    wrapping: iced::widget::text::Wrapping::None,
+                },
+                iced::Point::new(
+                    btn_rect.x + btn_rect.width * 0.5,
+                    btn_rect.y + btn_rect.height * 0.5,
+                ),
+                btn_style.text_color,
+                *viewport,
+            );
+        }
+    }
 }
 
 fn format_sensor_explorer_val(val: f32, unit_str: &str) -> String {
@@ -2755,22 +3257,52 @@ fn format_sensor_explorer_val(val: f32, unit_str: &str) -> String {
 }
 
 fn normalize_sensor_fraction(val: f32, sensor_type: &str, unit_str: &str) -> f32 {
-    let st = sensor_type.to_ascii_lowercase();
-    if st.contains("load") || st.contains("control") || unit_str == "%" {
+    if unit_str == "%"
+        || ascii_contains_ignore_case(sensor_type, "load")
+        || ascii_contains_ignore_case(sensor_type, "control")
+    {
         (val / 100.0).clamp(0.02, 1.0)
-    } else if st.contains("temp") || unit_str.contains('°') {
+    } else if unit_str.contains('°') || ascii_contains_ignore_case(sensor_type, "temp") {
         ((val - 20.0) / 75.0).clamp(0.04, 1.0)
-    } else if st.contains("power") || unit_str == "W" {
+    } else if unit_str == "W" || ascii_contains_ignore_case(sensor_type, "power") {
         (val / 250.0).clamp(0.03, 1.0)
-    } else if st.contains("fan") || unit_str == "RPM" {
+    } else if unit_str == "RPM" || ascii_contains_ignore_case(sensor_type, "fan") {
         (val / 2400.0).clamp(0.03, 1.0)
-    } else if st.contains("clock") || unit_str == "MHz" {
+    } else if unit_str == "MHz" || ascii_contains_ignore_case(sensor_type, "clock") {
         (val / 5500.0).clamp(0.05, 1.0)
-    } else if st.contains("voltage") || unit_str == "V" {
+    } else if unit_str == "V" || ascii_contains_ignore_case(sensor_type, "voltage") {
         (val / 1.6).clamp(0.05, 1.0)
     } else {
         (val / 100.0).clamp(0.06, 1.0)
     }
+}
+
+/// Formats `"{a} · {b}"` truncated to `max_chars` in a single allocation.
+fn format_pair_truncated(a: &str, b: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity((a.len() + 5 + b.len()).min(max_chars * 2 + 4));
+    let mut chars = a.chars().chain(" · ".chars()).chain(b.chars());
+    let limit = max_chars.saturating_sub(1);
+    for ch in chars.by_ref().take(limit) {
+        out.push(ch);
+    }
+    if let Some(last) = chars.next() {
+        if chars.next().is_some() {
+            out.push('…');
+        } else {
+            out.push(last);
+        }
+    }
+    out
+}
+
+fn sensor_matches_query(r: &sensors::SensorReading, q: &str) -> bool {
+    q.split_whitespace().all(|tok| {
+        ascii_contains_ignore_case(&r.name, tok)
+            || ascii_contains_ignore_case(&r.hardware, tok)
+            || ascii_contains_ignore_case(&r.sensor_type, tok)
+            || ascii_contains_ignore_case(&r.hw_kind, tok)
+            || ascii_contains_ignore_case(&r.id, tok)
+    })
 }
 
 pub fn view_devices<'a>(
@@ -2804,13 +3336,16 @@ pub fn view_devices<'a>(
     // Top Row: 4 Luminous Telemetry Summary Cards with 36px tabular numerals
     let summary_card = |icon: UiIcon,
                         label: &'static str,
-                        big_val: String,
-                        pill_txt: String,
-                        sub: String,
+                        big_val: Cow<'a, str>,
+                        pill_txt: Cow<'a, str>,
+                        sub: Cow<'a, str>,
                         accent: u32| {
         // Glass: label, big number, then one caption line that carries the state.
-        let (head_tag, caption): (Element<'a, Message>, String) = if t.glass {
-            (Space::new().width(0).into(), format!("{pill_txt} · {sub}"))
+        let (head_tag, caption): (Element<'a, Message>, Cow<'a, str>) = if t.glass {
+            (
+                Space::new().width(0).into(),
+                Cow::Owned(format!("{pill_txt} · {sub}")),
+            )
         } else {
             (tag(t, pill_txt, 10.0, mono, accent, [2, 8], Some(accent)), sub)
         };
@@ -2859,57 +3394,53 @@ pub fn view_devices<'a>(
         summary_card(
             UiIcon::Devices,
             "USB controllers",
-            format!("{}", app.snapshot.hid_devices.len()),
-            if app.snapshot.hid_devices.is_empty() {
-                "Simulated".to_string()
+            int_cow(app.snapshot.hid_devices.len() as i32),
+            Cow::Borrowed(if app.snapshot.hid_devices.is_empty() {
+                "Simulated"
             } else {
-                "Connected".to_string()
-            },
-            if app.snapshot.hid_devices.is_empty() {
-                "No USB lighting found, showing the virtual rig".to_string()
+                "Connected"
+            }),
+            Cow::Borrowed(if app.snapshot.hid_devices.is_empty() {
+                "No USB lighting found, showing the virtual rig"
             } else {
-                "Driven directly over USB".to_string()
-            },
+                "Driven directly over USB"
+            }),
             p.ok,
         ),
         summary_card(
             UiIcon::Lighting,
             "OpenRGB",
-            format!("{}", app.snapshot.openrgb.controller_count),
-            if app.snapshot.openrgb.connected {
-                "Online".to_string()
+            int_cow(app.snapshot.openrgb.controller_count as i32),
+            Cow::Borrowed(if app.snapshot.openrgb.connected {
+                "Online"
             } else {
-                "Standby".to_string()
-            },
+                "Standby"
+            }),
             truncate_str(&app.snapshot.openrgb.message, 34),
             t.data_secondary,
         ),
         summary_card(
             UiIcon::Sparkle,
             "Zones and LEDs",
-            format!("{total_leds}"),
-            format!("{enabled_zones} of {total_zones} zones"),
-            format!("Streaming at {:.0} FPS", app.snapshot.fps.max(1.0)),
+            int_cow(total_leds as i32),
+            Cow::Owned(format!("{enabled_zones} of {total_zones} zones")),
+            Cow::Owned(format!("Streaming at {:.0} FPS", app.snapshot.fps.max(1.0))),
             p.brass_hi,
         ),
         summary_card(
             UiIcon::Sliders,
             "Sensors",
             if lhm_sensor_count > 0 {
-                format!("{lhm_sensor_count}")
+                int_cow(lhm_sensor_count as i32)
             } else {
-                "12".to_string()
+                Cow::Borrowed("12")
             },
-            if s.lhm_connected {
-                "Live".to_string()
+            Cow::Borrowed(if s.lhm_connected { "Live" } else { "Windows" }),
+            Cow::Borrowed(if s.lhm_connected {
+                "From LibreHardwareMonitor"
             } else {
-                "Windows".to_string()
-            },
-            if s.lhm_connected {
-                "From LibreHardwareMonitor".to_string()
-            } else {
-                "From Windows".to_string()
-            },
+                "From Windows"
+            }),
             t.data_primary,
         ),
     ]
@@ -3058,10 +3589,6 @@ pub fn view_devices<'a>(
     }
 
     for (z_idx, z) in app.snapshot.config.zones.iter().enumerate() {
-        let zid = z.id.clone();
-        let zid_id = z.id.clone();
-        let zid_ord = z.id.clone();
-        let zid_exp = z.id.clone();
         let flashing = app.snapshot.identify_zone.as_deref() == Some(&z.id);
         let expanded = app.expanded_zone.as_deref() == Some(&z.id);
         let led_count = z.layout.total_leds();
@@ -3069,7 +3596,7 @@ pub fn view_devices<'a>(
         let mut zone_check = checkbox(z.enabled)
             .label(truncate_str(&z.name, 26))
             .style(theme::checkbox_style(t))
-            .on_toggle(move |_| Message::ToggleZone(zid.clone()));
+            .on_toggle(move |_| Message::ToggleZoneIdx(z_idx));
         if t.glass {
             zone_check = zone_check.text_size(13.5).spacing(10);
         }
@@ -3109,7 +3636,7 @@ pub fn view_devices<'a>(
             button(
                 row![
                     color_order_dots(z.color_order),
-                    text(format!("{:?}", z.color_order).to_uppercase())
+                    text(color_order_label(z.color_order))
                         .size(10.5)
                         .font(mono),
                 ]
@@ -3118,7 +3645,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 9])
             .style(quiet_btn(t, false))
-            .on_press(Message::CycleZoneColorOrder(zid_ord)),
+            .on_press(Message::CycleZoneColorOrderIdx(z_idx)),
             button(
                 text(if flashing { "Blinking…" } else { "Identify" })
                     .size(11)
@@ -3126,7 +3653,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 10])
             .style(quiet_btn(t, flashing))
-            .on_press(Message::IdentifyZone(zid_id)),
+            .on_press(Message::IdentifyZoneIdx(z_idx)),
             button(
                 text(if expanded { "Close" } else { "Setup" })
                     .size(11)
@@ -3134,7 +3661,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 10])
             .style(quiet_btn(t, expanded))
-            .on_press(Message::ToggleExpandZone(zid_exp)),
+            .on_press(Message::ToggleExpandZoneIdx(z_idx)),
         ]
         .spacing(if t.glass { 8 } else { 6 })
         .align_y(Alignment::Center);
@@ -3144,425 +3671,502 @@ pub fn view_devices<'a>(
             zone_col = zone_col.push(zone_setup_editor(z, t, font));
         }
 
-        hw_scroll_col = list_push(
-            t,
-            hw_scroll_col,
-            z_idx,
-            container(zone_col)
-                .padding(if t.glass { [10, 2] } else { [9, 11] })
-                .width(Length::Fill)
-                .style(list_row_style(t)),
-        );
+        if t.glass {
+            hw_scroll_col = list_push(
+                t,
+                hw_scroll_col,
+                z_idx,
+                zone_col.padding([10, 2]).width(Length::Fill),
+            );
+        } else {
+            hw_scroll_col = list_push(
+                t,
+                hw_scroll_col,
+                z_idx,
+                container(zone_col)
+                    .padding([9, 11])
+                    .width(Length::Fill)
+                    .style(list_row_style(t)),
+            );
+        }
     }
 
-    let left_controllers_card = theme::shadow_wrap(
-        container(
-            column![
-                row![
-                    icon_canvas(UiIcon::Devices, theme::rgb(head_icon(t, p.brass_hi)), 16.0),
-                    text("Connected controllers")
-                        .size(title_px(t))
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(t.p.ink)),
-                    Space::new().width(Length::Fill),
-                    button(
-                        row![
-                            icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.0),
-                            text("Rescan")
-                                .size(12)
-                                .font(theme::ui_semibold(t.design)),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 14])
-                    .style(theme::btn_primary(t))
-                    .on_press(Message::RescanHardware),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                theme::styled_scrollable(
-                    container(hw_scroll_col)
-                        .padding(iced::Padding {
-                            top: 0.0,
-                            right: 12.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        })
-                        .width(Length::Fill),
-                    t,
-                )
-                .height(Length::Fill),
-            ]
-            .spacing(if t.glass { 12 } else { 11 })
-            .height(Length::Fill),
-        )
-        .padding(gpad(t, 15, 16))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false)),
-        t,
-        theme::panel_radius_for(t),
-        theme::card_shadow(t, false),
-    )
-    .width(Length::FillPortion(6))
-    .height(Length::Fill);
-
-    // Right Main Split (`FillPortion(5)`): Searchable Live Sensor Explorer + RGB Conflict Guard
-    let q = app.sensor_search_query.trim().to_ascii_lowercase();
-    let mut sensor_rows = column![].spacing(list_gap(t, 7));
-    let mut match_count = 0usize;
-    // Glass sensor row: name and source, a slim bar, the reading, and a quiet pin action.
-    let glass_sensor_row = |name: String,
-                            sub: String,
-                            frac: f32,
-                            accent: u32,
-                            val: String,
-                            pin: OverviewTileKind|
-     -> Element<'a, Message> {
-        container(
+    let left_controllers_inner = container(
+        column![
             row![
-                column![
-                    text(name)
-                        .size(13)
-                        .font(row_name_font(t))
-                        .color(theme::rgb(p.ink)),
-                    text(sub).size(11).font(font).color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                glass_bar(frac, accent, Length::Fixed(64.0)),
-                text(val)
-                    .size(12.5)
-                    .font(mono)
-                    .color(theme::rgb(p.ink))
-                    .align_x(Alignment::End)
-                    .wrapping(iced::widget::text::Wrapping::None)
-                    .width(Length::Fixed(78.0)),
-                button(text("Pin").size(11.5).font(font))
-                    .padding([5, 9])
-                    .style(theme::btn_ghost(t, false))
-                    .on_press(Message::AddOverviewTile(pin)),
+                icon_canvas(UiIcon::Devices, theme::rgb(head_icon(t, p.brass_hi)), 16.0),
+                text("Connected controllers")
+                    .size(title_px(t))
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(t.p.ink)),
+                Space::new().width(Length::Fill),
+                button(
+                    row![
+                        icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.0),
+                        text("Rescan")
+                            .size(12)
+                            .font(theme::ui_semibold(t.design)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 14])
+                .style(theme::btn_primary(t))
+                .on_press(Message::RescanHardware),
             ]
-            .spacing(12)
+            .spacing(8)
             .align_y(Alignment::Center),
+            theme::styled_scrollable(
+                container(hw_scroll_col)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
+            .height(Length::Fill),
+        ]
+        .spacing(if t.glass { 12 } else { 11 })
+        .height(Length::Fill),
+    )
+    .padding(gpad(t, 15, 16))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+
+    let left_controllers_card: Element<'a, Message> = if t.glass {
+        left_controllers_inner
+            .width(Length::FillPortion(6))
+            .height(Length::Fill)
+            .into()
+    } else {
+        theme::shadow_wrap(
+            left_controllers_inner,
+            t,
+            theme::panel_radius_for(t),
+            theme::card_shadow(t, false),
         )
-        .padding([10, 2])
-        .width(Length::Fill)
-        .style(list_row_style(t))
+        .width(Length::FillPortion(6))
+        .height(Length::Fill)
         .into()
     };
 
-    if !s.readings.is_empty() {
-        let filtered: Vec<&sensors::SensorReading> = s
-            .readings
-            .iter()
-            .filter(|r| {
-                if q.is_empty() {
-                    true
-                } else {
-                    let hay = format!(
-                        "{} {} {} {} {}",
-                        r.name, r.hardware, r.sensor_type, r.hw_kind, r.id
-                    )
-                    .to_ascii_lowercase();
-                    q.split_whitespace().all(|tok| hay.contains(tok))
-                }
-            })
-            .collect();
-        match_count = filtered.len();
+    // Right Main Split (`FillPortion(5)`): Searchable Live Sensor Explorer + RGB Conflict Guard
+    let q = app.sensor_search_query.trim();
+    let mut match_count = 0usize;
+    let row_name_f = row_name_font(t);
 
-        for (r_idx, reading) in filtered.into_iter().take(60).enumerate() {
-            let frac = normalize_sensor_fraction(reading.value, &reading.sensor_type, &reading.unit);
-            let bar_accent = if reading.sensor_type.eq_ignore_ascii_case("Temperature") {
-                t.pink_rose
-            } else if reading.sensor_type.eq_ignore_ascii_case("Load") {
-                t.data_primary
-            } else if reading.sensor_type.eq_ignore_ascii_case("Power") {
-                p.brass_hi
-            } else {
-                t.data_secondary
-            };
-            if t.glass {
-                sensor_rows = list_push(
-                    t,
-                    sensor_rows,
-                    r_idx,
-                    glass_sensor_row(
-                        truncate_str(&reading.name, 28),
-                        truncate_str(
-                            &format!("{} · {}", reading.hardware, reading.sensor_type),
-                            38,
-                        ),
-                        frac,
-                        bar_accent,
-                        format_sensor_explorer_val(reading.value, &reading.unit),
-                        OverviewTileKind::CustomSensor {
-                            sensor_id: reading.id.clone(),
-                            label: reading.name.clone(),
-                            unit: reading.unit.clone(),
-                        },
-                    ),
-                );
-                continue;
-            }
-            let sparkbar = iced::widget::canvas(BarMeterCanvas {
-                fraction: frac,
-                accent: bar_accent,
-                palette: p,
-                accent_override: t.accent_override,
-                anim_t: app.anim_t,
-                show_halo: true,
-            })
-            .width(Length::Fixed(86.0))
-            .height(Length::Fixed(16.0));
-
-            let pin_kind = OverviewTileKind::CustomSensor {
-                sensor_id: reading.id.clone(),
-                label: reading.name.clone(),
-                unit: reading.unit.clone(),
-            };
-
-            sensor_rows = sensor_rows.push(
-                container(
-                    row![
-                        column![
-                            text(truncate_str(&reading.name, 26))
-                                .size(12.5)
-                                .font(theme::ui_semibold(t.design))
-                                .color(theme::rgb(p.ink)),
-                            text(truncate_str(
-                                &format!("{} · {}", reading.hardware, reading.sensor_type),
-                                36
-                            ))
-                            .size(10.5)
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
-                        ]
-                        .spacing(1)
-                        .width(Length::Fill),
-                        sparkbar,
-                        text(format_sensor_explorer_val(reading.value, &reading.unit))
-                            .size(12)
-                            .font(mono)
-                            .color(theme::rgb(bar_accent))
-                            .width(Length::Fixed(84.0)),
-                        button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
-                            .padding([4, 9])
-                            .style(theme::btn_secondary(t, false))
-                            .on_press(Message::AddOverviewTile(pin_kind)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 10])
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-            );
-        }
-    } else {
-        // Built-in live telemetry explorer rows when LHM web server is offline
-        let builtin_rows: Vec<(&str, String, String, f32, u32, OverviewTileKind)> = vec![
-            (
-                "Processor temperature",
-                short_hw_name(&s.cpu_name),
-                sensors::format_temp(s.cpu_temp, unit),
-                ((s.cpu_temp.unwrap_or(45.0) - 20.0) / 75.0).clamp(0.05, 1.0),
-                t.data_primary,
-                OverviewTileKind::CpuTemp,
-            ),
-            (
-                "Processor load",
-                short_hw_name(&s.cpu_name),
-                format!("{:.0}%", s.cpu_load),
-                (s.cpu_load / 100.0).clamp(0.03, 1.0),
-                t.data_primary,
-                OverviewTileKind::CpuLoad,
-            ),
-            (
-                "Graphics temperature",
-                short_hw_name(&s.gpu_name),
-                sensors::format_temp(s.gpu_temp, unit),
-                ((s.gpu_temp.unwrap_or(40.0) - 20.0) / 75.0).clamp(0.05, 1.0),
-                t.data_secondary,
-                OverviewTileKind::GpuTemp,
-            ),
-            (
-                "Graphics load",
-                short_hw_name(&s.gpu_name),
-                format!("{:.0}%", s.gpu_load),
-                (s.gpu_load / 100.0).clamp(0.03, 1.0),
-                t.data_secondary,
-                OverviewTileKind::GpuLoad,
-            ),
-            (
-                "System memory usage",
-                s.ram_total_gb
-                    .map(|tot| format!("{:.1} / {tot:.0} GB", s.ram_used_gb.unwrap_or(0.0)))
-                    .unwrap_or_else(|| "System RAM".to_string()),
-                format!("{:.0}%", s.ram_load),
-                (s.ram_load / 100.0).clamp(0.05, 1.0),
-                t.pink_rose,
-                OverviewTileKind::RamUsage,
-            ),
-            (
-                "Total CPU + GPU power",
-                "Package + board power".to_string(),
-                s.total_power_w
-                    .map(|w| format!("{w:.0} W"))
-                    .unwrap_or_else(|| "— W".to_string()),
-                (s.total_power_w.unwrap_or(65.0) / 280.0).clamp(0.05, 1.0),
-                p.brass_hi,
-                OverviewTileKind::PowerDraw,
-            ),
-            (
-                "NVMe drive temperature",
-                "Primary storage".to_string(),
-                sensors::format_temp(s.ssd_temp, unit),
-                ((s.ssd_temp.unwrap_or(38.0) - 20.0) / 65.0).clamp(0.05, 1.0),
-                p.ok,
-                OverviewTileKind::DriveTemp,
-            ),
-            (
-                "Network download",
-                "Active adapter".to_string(),
-                sensors::format_throughput(s.net_down_bps),
-                (s.net_down_bps.unwrap_or(0.0) / (5.0 * 1024.0 * 1024.0)).clamp(0.04, 1.0),
-                t.data_primary,
-                OverviewTileKind::NetDown,
-            ),
-        ];
-
-        for (title, hw_sub, val_txt, frac, bar_col, kind) in builtin_rows {
-            if !q.is_empty() {
-                let hay = format!("{title} {hw_sub}").to_ascii_lowercase();
-                if !q.split_whitespace().all(|tok| hay.contains(tok)) {
+    let sensor_rows: Element<'a, Message> = if t.glass {
+        let mut glass_rows: Vec<GlassSensorRowData<'a>> =
+            Vec::with_capacity(if s.readings.is_empty() { 8 } else { 60 });
+        if !s.readings.is_empty() {
+            for (orig_idx, reading) in s.readings.iter().enumerate() {
+                if !q.is_empty() && !sensor_matches_query(reading, q) {
                     continue;
                 }
+                match_count += 1;
+                if glass_rows.len() >= 60 {
+                    continue;
+                }
+                let frac = normalize_sensor_fraction(reading.value, &reading.sensor_type, &reading.unit);
+                let bar_accent = if reading.sensor_type.eq_ignore_ascii_case("Temperature") {
+                    t.pink_rose
+                } else if reading.sensor_type.eq_ignore_ascii_case("Load") {
+                    t.data_primary
+                } else if reading.sensor_type.eq_ignore_ascii_case("Power") {
+                    p.brass_hi
+                } else {
+                    t.data_secondary
+                };
+                glass_rows.push(GlassSensorRowData {
+                    name: reading.name.as_str(),
+                    sub_a: reading.hardware.as_ref(),
+                    sub_b: reading.sensor_type.as_ref(),
+                    val_override: None,
+                    value: reading.value,
+                    unit: reading.unit.as_ref(),
+                    frac,
+                    accent: bar_accent,
+                    on_pin: Message::PinLhmSensor(orig_idx),
+                });
             }
-            match_count += 1;
-            if t.glass {
-                sensor_rows = list_push(
-                    t,
-                    sensor_rows,
-                    match_count - 1,
-                    glass_sensor_row(title.to_string(), hw_sub, frac, bar_col, val_txt, kind),
-                );
-                continue;
+        } else {
+            let builtin_rows = [
+                (
+                    "Processor temperature",
+                    short_hw_str(&s.cpu_name),
+                    Cow::Owned(sensors::format_temp(s.cpu_temp, unit)),
+                    ((s.cpu_temp.unwrap_or(45.0) - 20.0) / 75.0).clamp(0.05, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::CpuTemp,
+                ),
+                (
+                    "Processor load",
+                    short_hw_str(&s.cpu_name),
+                    pct_cow(s.cpu_load.round().clamp(0.0, 100.0) as u8),
+                    (s.cpu_load / 100.0).clamp(0.03, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::CpuLoad,
+                ),
+                (
+                    "Graphics temperature",
+                    short_hw_str(&s.gpu_name),
+                    Cow::Owned(sensors::format_temp(s.gpu_temp, unit)),
+                    ((s.gpu_temp.unwrap_or(40.0) - 20.0) / 75.0).clamp(0.05, 1.0),
+                    t.data_secondary,
+                    OverviewTileKind::GpuTemp,
+                ),
+                (
+                    "Graphics load",
+                    short_hw_str(&s.gpu_name),
+                    pct_cow(s.gpu_load.round().clamp(0.0, 100.0) as u8),
+                    (s.gpu_load / 100.0).clamp(0.03, 1.0),
+                    t.data_secondary,
+                    OverviewTileKind::GpuLoad,
+                ),
+                (
+                    "System memory usage",
+                    "System RAM",
+                    pct_cow(s.ram_load.round().clamp(0.0, 100.0) as u8),
+                    (s.ram_load / 100.0).clamp(0.05, 1.0),
+                    t.pink_rose,
+                    OverviewTileKind::RamUsage,
+                ),
+                (
+                    "Total CPU + GPU power",
+                    "Package + board power",
+                    s.total_power_w
+                        .map(|w| Cow::Owned(format!("{w:.0} W")))
+                        .unwrap_or(Cow::Borrowed("— W")),
+                    (s.total_power_w.unwrap_or(65.0) / 280.0).clamp(0.05, 1.0),
+                    p.brass_hi,
+                    OverviewTileKind::PowerDraw,
+                ),
+                (
+                    "NVMe drive temperature",
+                    "Primary storage",
+                    Cow::Owned(sensors::format_temp(s.ssd_temp, unit)),
+                    ((s.ssd_temp.unwrap_or(38.0) - 20.0) / 65.0).clamp(0.05, 1.0),
+                    p.ok,
+                    OverviewTileKind::DriveTemp,
+                ),
+                (
+                    "Network download",
+                    "Active adapter",
+                    Cow::Owned(sensors::format_throughput(s.net_down_bps)),
+                    (s.net_down_bps.unwrap_or(0.0) / (5.0 * 1024.0 * 1024.0)).clamp(0.04, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::NetDown,
+                ),
+            ];
+            for (title, hw_sub, val_txt, frac, bar_col, kind) in builtin_rows {
+                if !q.is_empty()
+                    && !q.split_whitespace().all(|tok| {
+                        ascii_contains_ignore_case(title, tok)
+                            || ascii_contains_ignore_case(hw_sub, tok)
+                    })
+                {
+                    continue;
+                }
+                match_count += 1;
+                glass_rows.push(GlassSensorRowData {
+                    name: title,
+                    sub_a: hw_sub,
+                    sub_b: "",
+                    val_override: Some(val_txt),
+                    value: 0.0,
+                    unit: "",
+                    frac,
+                    accent: bar_col,
+                    on_pin: Message::AddOverviewTile(kind),
+                });
             }
-            let sparkbar = iced::widget::canvas(BarMeterCanvas {
-                fraction: frac,
-                accent: bar_col,
-                palette: p,
-                accent_override: t.accent_override,
-                anim_t: app.anim_t,
-                show_halo: true,
-            })
-            .width(Length::Fixed(86.0))
-            .height(Length::Fixed(16.0));
+        }
+        Element::new(GlassSensorList {
+            rows: glass_rows,
+            t,
+            font,
+            row_name_f,
+            mono,
+        })
+    } else {
+        let mut row_items: Vec<Element<'a, Message>> =
+            Vec::with_capacity(if s.readings.is_empty() { 8 } else { 60 });
 
-            sensor_rows = sensor_rows.push(
-                container(
-                    row![
-                        column![
-                            text(title)
-                                .size(12.5)
-                                .font(theme::ui_semibold(t.design))
-                                .color(theme::rgb(p.ink)),
-                            text(hw_sub)
+        if !s.readings.is_empty() {
+            for (orig_idx, reading) in s.readings.iter().enumerate() {
+                if !q.is_empty() && !sensor_matches_query(reading, q) {
+                    continue;
+                }
+                match_count += 1;
+                if row_items.len() >= 60 {
+                    continue;
+                }
+                let frac = normalize_sensor_fraction(reading.value, &reading.sensor_type, &reading.unit);
+                let bar_accent = if reading.sensor_type.eq_ignore_ascii_case("Temperature") {
+                    t.pink_rose
+                } else if reading.sensor_type.eq_ignore_ascii_case("Load") {
+                    t.data_primary
+                } else if reading.sensor_type.eq_ignore_ascii_case("Power") {
+                    p.brass_hi
+                } else {
+                    t.data_secondary
+                };
+                let sparkbar = iced::widget::canvas(BarMeterCanvas {
+                    fraction: frac,
+                    accent: bar_accent,
+                    palette: p,
+                    accent_override: t.accent_override,
+                    anim_t: app.anim_t,
+                    show_halo: true,
+                })
+                .width(Length::Fixed(86.0))
+                .height(Length::Fixed(16.0));
+
+                row_items.push(
+                    container(
+                        row![
+                            column![
+                                text(truncate_str(&reading.name, 26))
+                                    .size(12.5)
+                                    .font(theme::ui_semibold(t.design))
+                                    .color(theme::rgb(p.ink)),
+                                text(format_pair_truncated(
+                                    &reading.hardware,
+                                    &reading.sensor_type,
+                                    36
+                                ))
                                 .size(10.5)
                                 .font(font)
                                 .color(theme::rgb(p.ink_3)),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill),
+                            sparkbar,
+                            text(format_sensor_explorer_val(reading.value, &reading.unit))
+                                .size(12)
+                                .font(mono)
+                                .color(theme::rgb(bar_accent))
+                                .width(Length::Fixed(84.0)),
+                            button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
+                                .padding([4, 9])
+                                .style(theme::btn_secondary(t, false))
+                                .on_press(Message::PinLhmSensor(orig_idx)),
                         ]
-                        .spacing(1)
-                        .width(Length::Fill),
-                        sparkbar,
-                        text(val_txt)
-                            .size(12)
-                            .font(mono)
-                            .color(theme::rgb(bar_col))
-                            .width(Length::Fixed(80.0)),
-                        button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
-                            .padding([4, 9])
-                            .style(theme::btn_secondary(t, false))
-                            .on_press(Message::AddOverviewTile(kind)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 10])
-                .width(Length::Fill)
-                .style(theme::well_style(t)),
-            );
-        }
-    }
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(theme::well_style(t))
+                    .into(),
+                );
+            }
+        } else {
+            let builtin_rows: [(&'static str, String, String, f32, u32, OverviewTileKind); 8] = [
+                (
+                    "Processor temperature",
+                    short_hw_name(&s.cpu_name),
+                    sensors::format_temp(s.cpu_temp, unit),
+                    ((s.cpu_temp.unwrap_or(45.0) - 20.0) / 75.0).clamp(0.05, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::CpuTemp,
+                ),
+                (
+                    "Processor load",
+                    short_hw_name(&s.cpu_name),
+                    format!("{:.0}%", s.cpu_load),
+                    (s.cpu_load / 100.0).clamp(0.03, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::CpuLoad,
+                ),
+                (
+                    "Graphics temperature",
+                    short_hw_name(&s.gpu_name),
+                    sensors::format_temp(s.gpu_temp, unit),
+                    ((s.gpu_temp.unwrap_or(40.0) - 20.0) / 75.0).clamp(0.05, 1.0),
+                    t.data_secondary,
+                    OverviewTileKind::GpuTemp,
+                ),
+                (
+                    "Graphics load",
+                    short_hw_name(&s.gpu_name),
+                    format!("{:.0}%", s.gpu_load),
+                    (s.gpu_load / 100.0).clamp(0.03, 1.0),
+                    t.data_secondary,
+                    OverviewTileKind::GpuLoad,
+                ),
+                (
+                    "System memory usage",
+                    s.ram_total_gb
+                        .map(|tot| format!("{:.1} / {tot:.0} GB", s.ram_used_gb.unwrap_or(0.0)))
+                        .unwrap_or_else(|| "System RAM".to_string()),
+                    format!("{:.0}%", s.ram_load),
+                    (s.ram_load / 100.0).clamp(0.05, 1.0),
+                    t.pink_rose,
+                    OverviewTileKind::RamUsage,
+                ),
+                (
+                    "Total CPU + GPU power",
+                    "Package + board power".to_string(),
+                    s.total_power_w
+                        .map(|w| format!("{w:.0} W"))
+                        .unwrap_or_else(|| "— W".to_string()),
+                    (s.total_power_w.unwrap_or(65.0) / 280.0).clamp(0.05, 1.0),
+                    p.brass_hi,
+                    OverviewTileKind::PowerDraw,
+                ),
+                (
+                    "NVMe drive temperature",
+                    "Primary storage".to_string(),
+                    sensors::format_temp(s.ssd_temp, unit),
+                    ((s.ssd_temp.unwrap_or(38.0) - 20.0) / 65.0).clamp(0.05, 1.0),
+                    p.ok,
+                    OverviewTileKind::DriveTemp,
+                ),
+                (
+                    "Network download",
+                    "Active adapter".to_string(),
+                    sensors::format_throughput(s.net_down_bps),
+                    (s.net_down_bps.unwrap_or(0.0) / (5.0 * 1024.0 * 1024.0)).clamp(0.04, 1.0),
+                    t.data_primary,
+                    OverviewTileKind::NetDown,
+                ),
+            ];
 
-    let sensor_explorer_card = theme::shadow_wrap(
-        container(
-            column![
-                row![
-                    icon_canvas(UiIcon::Search, theme::rgb(head_icon(t, t.data_primary)), 15.0),
-                    text("Sensors")
-                        .size(title_px(t))
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(t.p.ink)),
-                    Space::new().width(Length::Fill),
-                    tag(
-                        t,
-                        format!("{match_count} live"),
-                        10.5,
-                        mono,
-                        t.data_primary,
-                        [2, 9],
-                        Some(t.data_primary),
-                    ),
-                ]
-                .spacing(if t.glass { 8 } else { 7 })
-                .align_y(Alignment::Center),
-                row![
-                    watch_text_input(
-                        text_input(
-                            "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
-                            &app.sensor_search_query
-                        )
-                        .size(if t.glass { 13.0 } else { 12.5 })
-                        .padding(if t.glass { [8, 12] } else { [5, 5] })
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::SensorSearchChanged)
-                        .width(Length::Fill),
-                    ),
-                ]
-                .align_y(Alignment::Center),
-                theme::styled_scrollable(
-                    container(sensor_rows)
-                        .padding(iced::Padding {
-                            top: 0.0,
-                            right: 12.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        })
-                        .width(Length::Fill),
+            for (title, hw_sub, val_txt, frac, bar_col, kind) in builtin_rows {
+                if !q.is_empty()
+                    && !q.split_whitespace().all(|tok| {
+                        ascii_contains_ignore_case(title, tok)
+                            || ascii_contains_ignore_case(&hw_sub, tok)
+                    })
+                {
+                    continue;
+                }
+                match_count += 1;
+                let sparkbar = iced::widget::canvas(BarMeterCanvas {
+                    fraction: frac,
+                    accent: bar_col,
+                    palette: p,
+                    accent_override: t.accent_override,
+                    anim_t: app.anim_t,
+                    show_halo: true,
+                })
+                .width(Length::Fixed(86.0))
+                .height(Length::Fixed(16.0));
+
+                row_items.push(
+                    container(
+                        row![
+                            column![
+                                text(title)
+                                    .size(12.5)
+                                    .font(theme::ui_semibold(t.design))
+                                    .color(theme::rgb(p.ink)),
+                                text(hw_sub)
+                                    .size(10.5)
+                                    .font(font)
+                                    .color(theme::rgb(p.ink_3)),
+                            ]
+                            .spacing(1)
+                            .width(Length::Fill),
+                            sparkbar,
+                            text(val_txt)
+                                .size(12)
+                                .font(mono)
+                                .color(theme::rgb(bar_col))
+                                .width(Length::Fixed(80.0)),
+                            button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
+                                .padding([4, 9])
+                                .style(theme::btn_secondary(t, false))
+                                .on_press(Message::AddOverviewTile(kind)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(theme::well_style(t))
+                    .into(),
+                );
+            }
+        }
+        Column::with_children(row_items).spacing(list_gap(t, 7)).into()
+    };
+
+    let sensor_explorer_inner = container(
+        column![
+            row![
+                icon_canvas(UiIcon::Search, theme::rgb(head_icon(t, t.data_primary)), 15.0),
+                text("Sensors")
+                    .size(title_px(t))
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(t.p.ink)),
+                Space::new().width(Length::Fill),
+                tag(
                     t,
-                )
-                .height(Length::Fill),
+                    format!("{match_count} live"),
+                    10.5,
+                    mono,
+                    t.data_primary,
+                    [2, 9],
+                    Some(t.data_primary),
+                ),
             ]
-            .spacing(if t.glass { 12 } else { 10 })
+            .spacing(if t.glass { 8 } else { 7 })
+            .align_y(Alignment::Center),
+            watch_text_input(
+                text_input(
+                    "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
+                    &app.sensor_search_query
+                )
+                .size(if t.glass { 13.0 } else { 12.5 })
+                .padding(if t.glass { [8, 12] } else { [5, 5] })
+                .style(theme::text_input_style(t))
+                .on_input(Message::SensorSearchChanged)
+                .width(Length::Fill),
+            ),
+            theme::styled_scrollable(
+                container(sensor_rows)
+                    .padding(iced::Padding {
+                        top: 0.0,
+                        right: 12.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
             .height(Length::Fill),
+        ]
+        .spacing(if t.glass { 12 } else { 10 })
+        .height(Length::Fill),
+    )
+    .padding(gpad(t, 15, 16))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .style(theme::rich_instrument_card_style(
+        t,
+        card_tint(t, t.data_primary),
+        false,
+    ));
+
+    let sensor_explorer_card: Element<'a, Message> = if t.glass {
+        sensor_explorer_inner.into()
+    } else {
+        theme::shadow_wrap(
+            sensor_explorer_inner,
+            t,
+            theme::panel_radius_for(t),
+            theme::card_shadow(t, false),
         )
-        .padding(gpad(t, 15, 16))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            card_tint(t, t.data_primary),
-            false,
-        )),
-        t,
-        theme::panel_radius_for(t),
-        theme::card_shadow(t, false),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
+        .into()
+    };
 
     // RGB Conflict Guard Card anchored at bottom of Right column
     let conflict_guard_card: Element<'a, Message> =
@@ -4089,46 +4693,6 @@ fn view_settings_appearance<'a>(
     let settings = &app.snapshot.config.settings;
     let appr = &app.snapshot.config.appearance;
 
-    let dusk_bg: Element<'a, Message> = if let Some(dusk) = &app.dusk_art {
-        row![
-            Space::new().width(Length::Fill),
-            container(
-                image(dusk)
-                    .content_fit(ContentFit::Contain)
-                    .width(Length::Fixed(310.0))
-                    .height(Length::Fixed(96.0)),
-            )
-            .padding(iced::Padding {
-                top: 2.0,
-                right: 4.0,
-                bottom: 2.0,
-                left: 0.0,
-            }),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        Space::new()
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
-    };
-    let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(theme::hero_scrim_style(t));
-    let particles = iced::widget::canvas(FireflyParticlesCanvas {
-        palette: p,
-        accent_override: t.accent_override,
-        anim_t: app.anim_t,
-        enabled: appr.firefly_particles,
-        show_lantern_aura: true,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-
     let active_accent_name = match appr.accent_override {
         Some(rgb) => ACCENT_SWATCHES
             .iter()
@@ -4190,7 +4754,9 @@ fn view_settings_appearance<'a>(
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    if let Some(moth) = &app.moth_art {
+    if t.is_firefly()
+        && let Some(moth) = &app.moth_art
+    {
         banner_row = banner_row.push(
             image(moth)
                 .content_fit(ContentFit::Contain)
@@ -4202,6 +4768,46 @@ fn view_settings_appearance<'a>(
     let hero_banner: Element<'a, Message> = if !t.is_firefly() {
         container(banner_row).padding([2, 4]).width(Length::Fill).into()
     } else {
+        let dusk_bg: Element<'a, Message> = if let Some(dusk) = &app.dusk_art {
+            row![
+                Space::new().width(Length::Fill),
+                container(
+                    image(dusk)
+                        .content_fit(ContentFit::Contain)
+                        .width(Length::Fixed(310.0))
+                        .height(Length::Fixed(96.0)),
+                )
+                .padding(iced::Padding {
+                    top: 2.0,
+                    right: 4.0,
+                    bottom: 2.0,
+                    left: 0.0,
+                }),
+            ]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
+        };
+        let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::hero_scrim_style(t));
+        let particles = iced::widget::canvas(FireflyParticlesCanvas {
+            palette: p,
+            accent_override: t.accent_override,
+            anim_t: app.anim_t,
+            enabled: appr.firefly_particles,
+            show_lantern_aura: true,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
         theme::shadow_wrap(
         container(
             stack![
@@ -4355,10 +4961,12 @@ fn view_settings_appearance<'a>(
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
 
-    let mut looks_grid = column![].spacing(7);
-    for chunk in app.snapshot.config.saved_looks.chunks(2) {
-        let mut r = row![].spacing(7);
-        for look in chunk {
+    let mut looks_rows: Vec<Element<'a, Message>> =
+        Vec::with_capacity(app.snapshot.config.saved_looks.len().div_ceil(2));
+    for (chunk_idx, chunk) in app.snapshot.config.saved_looks.chunks(2).enumerate() {
+        let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+        for (in_chunk, look) in chunk.iter().enumerate() {
+            let look_idx = chunk_idx * 2 + in_chunk;
             let is_active = settings.design == look.design
                 && appr.accent_override == look.accent_override
                 && appr.rig_style == look.rig_style;
@@ -4401,29 +5009,31 @@ fn view_settings_appearance<'a>(
             .padding([7, 10])
             .width(Length::Fill)
             .style(theme::card_button(t, is_active))
-            .on_press(Message::ApplyLook(look.id.clone()));
+            .on_press(Message::ApplyLookIdx(look_idx));
 
             if is_builtin {
-                r = r.push(card_btn);
+                r_items.push(card_btn.into());
             } else {
-                r = r.push(
+                r_items.push(
                     row![
                         card_btn,
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 11.0))
                             .padding([7, 7])
                             .style(theme::btn_secondary(t, false))
-                            .on_press(Message::DeleteLook(look.id.clone())),
+                            .on_press(Message::DeleteLookIdx(look_idx)),
                     ]
                     .spacing(4)
-                    .width(Length::Fill),
+                    .width(Length::Fill)
+                    .into(),
                 );
             }
         }
         if chunk.len() == 1 {
-            r = r.push(Space::new().width(Length::Fill));
+            r_items.push(Space::new().width(Length::Fill).into());
         }
-        looks_grid = looks_grid.push(r);
+        looks_rows.push(Row::with_children(r_items).spacing(7).into());
     }
+    let looks_grid = Column::with_children(looks_rows).spacing(7);
 
     let looks_card = container(
         column![
@@ -4465,11 +5075,11 @@ fn view_settings_appearance<'a>(
     let top_bento_row = row![accent_card, looks_card].spacing(t.sp(if t.glass { 16 } else { 14 }));
 
     // Rig Visuals, GPU Power Mode, Viewport & UI Scale (`Auto (HiDPI) | 100% | 115% | 125% | 140%`)
-    let mut scale_seg = row![].spacing(3);
+    let mut scale_btns: Vec<Element<'a, Message>> = Vec::with_capacity(UI_SCALE_PRESETS.len());
     for &(pct, raw_lbl) in UI_SCALE_PRESETS {
         let lbl = if pct == 0 { "Auto (HiDPI)" } else { raw_lbl };
         let active = appr.ui_scale_pct == pct;
-        scale_seg = scale_seg.push(
+        scale_btns.push(
             button(
                 text(lbl).size(11.5).font(if active {
                     theme::ui_semibold(t.design)
@@ -4479,65 +5089,72 @@ fn view_settings_appearance<'a>(
             )
             .padding([5, 11])
             .style(theme::segmented_pill_style(t, active))
-            .on_press(Message::SetUiScalePct(pct)),
+            .on_press(Message::SetUiScalePct(pct))
+            .into(),
         );
     }
+    let scale_seg = Row::with_children(scale_btns).spacing(3);
 
-    let mut fps_seg = row![].spacing(3);
+    let mut fps_btns: Vec<Element<'a, Message>> = Vec::with_capacity(3);
     for (fps, label) in [
         (15u8, "Eco (15 FPS)"),
         (30, "Balanced (30 FPS)"),
         (60, "Smooth (60 FPS)"),
     ] {
         let active = appr.ui_fps_cap == fps;
-        fps_seg = fps_seg.push(
+        fps_btns.push(
             button(text(label).size(11.5).font(font))
                 .padding([5, 11])
                 .style(theme::segmented_pill_style(t, active))
-                .on_press(Message::SetUiFpsCap(fps)),
+                .on_press(Message::SetUiFpsCap(fps))
+                .into(),
         );
     }
+    let fps_seg = Row::with_children(fps_btns).spacing(3);
 
-    let mut rig_seg = row![].spacing(3);
+    let mut rig_btns: Vec<Element<'a, Message>> = Vec::with_capacity(RigStyle::ALL.len());
     for style in RigStyle::ALL {
         let active = appr.rig_style == style;
-        rig_seg = rig_seg.push(
+        rig_btns.push(
             button(text(style.label()).size(11.5).font(font))
                 .padding([5, 11])
                 .style(theme::segmented_pill_style(t, active))
-                .on_press(Message::SetRigStyle(style)),
+                .on_press(Message::SetRigStyle(style))
+                .into(),
         );
     }
+    let rig_seg = Row::with_children(rig_btns).spacing(3);
 
-    let mut motion_seg = row![].spacing(3);
+    let mut motion_btns: Vec<Element<'a, Message>> =
+        Vec::with_capacity(airglow_core::config::MotionPref::ALL.len());
     for pref in airglow_core::config::MotionPref::ALL {
         let active = appr.motion == pref;
-        motion_seg = motion_seg.push(
+        motion_btns.push(
             button(text(pref.label()).size(11.5).font(font))
                 .padding([5, 11])
                 .style(theme::segmented_pill_style(t, active))
-                .on_press(Message::SetMotion(pref)),
+                .on_press(Message::SetMotion(pref))
+                .into(),
         );
     }
+    let motion_seg = Row::with_children(motion_btns).spacing(3);
 
     let perf_body: Element<'a, Message> = if t.glass {
         // Glass: a settings list. Label and hint on the left, the control on the right.
         let setting = |title: &'static str, hint: &'static str, control: Element<'a, Message>| {
-            container(
-                row![
-                    column![
-                        text(title).size(13).font(font).color(theme::rgb(p.ink)),
-                        text(hint).size(11.5).font(font).color(theme::rgb(p.ink_3)),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fill),
-                    control,
+            row![
+                column![
+                    text(title).size(13).font(font).color(theme::rgb(p.ink)),
+                    text(hint).size(11.5).font(font).color(theme::rgb(p.ink_3)),
                 ]
-                .spacing(16)
-                .align_y(Alignment::Center),
-            )
+                .spacing(2)
+                .width(Length::Fill),
+                control,
+            ]
+            .spacing(16)
             .padding([12, 2])
             .width(Length::Fill)
+            .align_y(Alignment::Center)
         };
         let switch = |on: bool, msg: Message, label: &'static str| {
             row![
@@ -4553,9 +5170,11 @@ fn view_settings_appearance<'a>(
             .width(Length::Fill)
         };
         let pair = |a: Element<'a, Message>, b: Element<'a, Message>| {
-            container(row![a, b].spacing(40).align_y(Alignment::Center))
+            row![a, b]
+                .spacing(40)
                 .padding([11, 2])
                 .width(Length::Fill)
+                .align_y(Alignment::Center)
         };
         column![
             row![
@@ -4788,9 +5407,10 @@ fn view_settings_appearance<'a>(
     ));
 
     // 13-Design Visual Gallery
-    let mut grid = column![].spacing(12);
+    let mut grid_rows: Vec<Element<'a, Message>> =
+        Vec::with_capacity(DesignId::ALL.len().div_ceil(3));
     for chunk in DesignId::ALL.chunks(3) {
-        let mut r = row![].spacing(12);
+        let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(3);
         for &d in chunk {
             let selected = settings.design == d;
             // Previews show each design's own palette; only a manual accent carries over
@@ -4804,16 +5424,15 @@ fn view_settings_appearance<'a>(
             .width(Length::Fill)
             .height(Length::Fixed(94.0));
 
-            let mut title_row = row![
-                text(d.label())
-                    .size(14)
-                    .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(if selected && !t.glass { p.brass_hi } else { p.ink })),
-                Space::new().width(Length::Fill),
-            ]
-            .align_y(Alignment::Center);
-
-            if selected {
+            let title_el: Element<'a, Message> = if selected {
+                let mut title_row = row![
+                    text(d.label())
+                        .size(14)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(if !t.glass { p.brass_hi } else { p.ink })),
+                    Space::new().width(Length::Fill),
+                ]
+                .align_y(Alignment::Center);
                 if t.glass {
                     title_row = title_row.push(
                         row![
@@ -4834,27 +5453,20 @@ fn view_settings_appearance<'a>(
                         .style(theme::chip_style(t, Some(p.brass))),
                     );
                 }
-            }
+                title_row.into()
+            } else {
+                text(d.label())
+                    .size(14)
+                    .font(theme::display_semibold(t.design))
+                    .color(theme::rgb(p.ink))
+                    .into()
+            };
 
-            r = r.push(
+            r_items.push(
                 button(
                     column![
-                        container(preview).clip(true).style(move |_| {
-                            iced::widget::container::Style {
-                                border: iced::Border {
-                                    radius: iced::border::Radius::from(
-                                        if d.palette().square_corners {
-                                            0.0
-                                        } else {
-                                            10.0
-                                        },
-                                    ),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            }
-                        }),
-                        title_row,
+                        container(preview).clip(true),
+                        title_el,
                         text(d.tagline())
                             .size(if t.glass { 12.0 } else { 11.0 })
                             .font(font)
@@ -4865,14 +5477,16 @@ fn view_settings_appearance<'a>(
                 .padding(if t.glass { 12 } else { 10 })
                 .width(Length::Fill)
                 .style(theme::card_button(t, selected))
-                .on_press(Message::SetDesign(d)),
+                .on_press(Message::SetDesign(d))
+                .into(),
             );
         }
         for _ in chunk.len()..3 {
-            r = r.push(Space::new().width(Length::Fill));
+            r_items.push(Space::new().width(Length::Fill).into());
         }
-        grid = grid.push(r);
+        grid_rows.push(Row::with_children(r_items).spacing(12).into());
     }
+    let grid = Column::with_children(grid_rows).spacing(12);
 
     column![
         hero_banner,
@@ -5518,8 +6132,8 @@ fn view_settings_updates<'a>(
         column![
             card_head(UiIcon::Devices, t.data_primary, "System"),
             kv_list(vec![
-                kv_row("Processor", truncate_str(&short_hw_name(&s.cpu_name), 32), p.ink),
-                kv_row("Graphics", truncate_str(&short_hw_name(&s.gpu_name), 32), p.ink),
+                kv_row("Processor", truncate_str(&short_hw_name(&s.cpu_name), 32).into_owned(), p.ink),
+                kv_row("Graphics", truncate_str(&short_hw_name(&s.gpu_name), 32).into_owned(), p.ink),
                 memory_rows,
                 kv_row(
                     "RGB engine stream",

@@ -1,12 +1,14 @@
-//! Native Rust GitHub auto-updater: release checking, chunked HTTPS download with progress,
-//! SHA-256 verification via Windows PowerShell `Get-FileHash`, and detached self-swap restart.
+//! Native Rust GitHub auto-updater: release checking with ETag caching, chunked HTTPS download
+//! with progress, streaming hardware-accelerated SHA-256 verification, and detached self-swap restart.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::automations::local_time_hm_wday;
@@ -210,6 +212,29 @@ fn now_checked_label() -> String {
     format!("{h:02}:{m:02}")
 }
 
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if h.len() < needle_lower.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn ends_with_ascii_icase(s: &str, suffix_lower: &[u8]) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < suffix_lower.len() {
+        return false;
+    }
+    bytes[bytes.len() - suffix_lower.len()..]
+        .iter()
+        .zip(suffix_lower)
+        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+}
+
 fn select_release_for_channel(
     releases: &[GitHubRelease],
     current: &str,
@@ -257,8 +282,8 @@ fn select_release_for_channel(
         .find(|a| a.name.eq_ignore_ascii_case("airglow.exe"))
         .or_else(|| {
             rel.assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                lower.ends_with(".exe") && lower.contains("airglow")
+                ends_with_ascii_icase(&a.name, b".exe")
+                    && contains_ascii_icase(&a.name, b"airglow")
             })
         })
         .map(|a| a.browser_download_url.clone());
@@ -269,8 +294,8 @@ fn select_release_for_channel(
         .find(|a| a.name.eq_ignore_ascii_case("sha256sums.txt"))
         .or_else(|| {
             rel.assets.iter().find(|a| {
-                let lower = a.name.to_ascii_lowercase();
-                lower.contains("sha256") && lower.ends_with(".txt")
+                contains_ascii_icase(&a.name, b"sha256")
+                    && ends_with_ascii_icase(&a.name, b".txt")
             })
         })
         .map(|a| a.browser_download_url.clone());
@@ -301,38 +326,80 @@ fn select_release_for_channel(
     }
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .user_agent(format!("Airglow/{}", current_version()))
-        .build()
-        .context("build HTTPS update client")
+fn shared_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(format!("Airglow/{}", current_version()))
+                .pool_idle_timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(|msg| anyhow::anyhow!("build HTTPS update client: {msg}"))
+}
+
+struct CachedReleaseCheck {
+    etag: String,
+    status: UpdateStatus,
+}
+
+fn etag_cache() -> &'static Mutex<HashMap<UpdateChannel, CachedReleaseCheck>> {
+    static CACHE: OnceLock<Mutex<HashMap<UpdateChannel, CachedReleaseCheck>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Checks GitHub Releases for a newer Airglow build on the chosen `channel`.
 pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus {
-    let client = match build_http_client(12) {
+    let client = match shared_http_client() {
         Ok(c) => c,
         Err(e) => return UpdateStatus::Error(format!("Update client error: {e}")),
     };
-    let url = format!("{GITHUB_RELEASES_API}?per_page=15");
-    let resp = match client
+    let url = match channel {
+        UpdateChannel::Stable => format!("{GITHUB_RELEASES_API}/latest"),
+        UpdateChannel::Beta => format!("{GITHUB_RELEASES_API}?per_page=5"),
+    };
+    let cached_etag = etag_cache()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&channel).map(|c| c.etag.clone()));
+
+    let mut req = client
         .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .await
-    {
+        .timeout(Duration::from_secs(12))
+        .header("Accept", "application/vnd.github+json");
+    if let Some(ref etag) = cached_etag {
+        req = req.header("If-None-Match", etag);
+    }
+
+    let resp = match req.send().await {
         Ok(r) => r,
         Err(e) => return UpdateStatus::Error(format!("Could not reach GitHub: {e}")),
     };
 
     let status = resp.status();
+    if status.as_u16() == 304
+        && let Ok(map) = etag_cache().lock()
+        && let Some(entry) = map.get(&channel)
+    {
+        return match &entry.status {
+            UpdateStatus::UpToDate { current, .. } => UpdateStatus::UpToDate {
+                current: current.clone(),
+                checked_at: now_checked_label(),
+            },
+            other => other.clone(),
+        };
+    }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return UpdateStatus::Error(
             "GitHub API rate limit reached — try again in a few minutes.".to_string(),
         );
     }
     if status.as_u16() == 404 {
+        if let Ok(mut map) = etag_cache().lock() {
+            map.remove(&channel);
+        }
         return UpdateStatus::UpToDate {
             current: current_version().to_string(),
             checked_at: now_checked_label(),
@@ -342,12 +409,42 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         return UpdateStatus::Error(format!("GitHub returned HTTP {}", status.as_u16()));
     }
 
-    let releases: Vec<GitHubRelease> = match resp.json().await {
-        Ok(list) => list,
-        Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
+    let new_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let outcome = match channel {
+        UpdateChannel::Stable => match resp.json::<GitHubRelease>().await {
+            Ok(rel) => select_release_for_channel(
+                std::slice::from_ref(&rel),
+                current_version(),
+                channel,
+                now_checked_label(),
+            ),
+            Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
+        },
+        UpdateChannel::Beta => match resp.json::<Vec<GitHubRelease>>().await {
+            Ok(list) => {
+                select_release_for_channel(&list, current_version(), channel, now_checked_label())
+            }
+            Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
+        },
     };
 
-    select_release_for_channel(&releases, current_version(), channel, now_checked_label())
+    if let Some(etag) = new_etag
+        && let Ok(mut map) = etag_cache().lock()
+    {
+        map.insert(
+            channel,
+            CachedReleaseCheck {
+                etag,
+                status: outcome.clone(),
+            },
+        );
+    }
+    outcome
 }
 
 /// Resolves the staging path for a downloaded update (`%LOCALAPPDATA%\Airglow\Airglow.new.exe`,
@@ -409,43 +506,290 @@ pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String
     }
 }
 
+#[cfg(windows)]
 fn ps_single_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-#[cfg(windows)]
-fn verify_sha256_windows(path: &Path, expected_hex: &str) -> Result<()> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+fn encode_sha256_hex_lower(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
 
-    let path_str = path.to_string_lossy();
-    let script = format!(
-        "(Get-FileHash -LiteralPath {} -Algorithm SHA256).Hash",
-        ps_single_quote(&path_str)
-    );
-    let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .context("run PowerShell Get-FileHash")?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        bail!("SHA-256 verification failed: {}", err.trim());
+#[cfg(windows)]
+mod sha256_impl {
+    use anyhow::{Result, bail};
+    use core::ffi::c_void;
+
+    type BcryptAlgHandle = *mut c_void;
+    type BcryptHashHandle = *mut c_void;
+    type NtStatus = i32;
+
+    // "SHA256\0" in UTF-16LE
+    const BCRYPT_SHA256_ALGORITHM: [u16; 7] = [
+        b'S' as u16,
+        b'H' as u16,
+        b'A' as u16,
+        b'2' as u16,
+        b'5' as u16,
+        b'6' as u16,
+        0,
+    ];
+
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut BcryptAlgHandle,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptCloseAlgorithmProvider(h_algorithm: BcryptAlgHandle, dw_flags: u32) -> NtStatus;
+        fn BCryptCreateHash(
+            h_algorithm: BcryptAlgHandle,
+            ph_hash: *mut BcryptHashHandle,
+            pb_hash_object: *mut u8,
+            cb_hash_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptHashData(
+            h_hash: BcryptHashHandle,
+            pb_input: *const u8,
+            cb_input: u32,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptFinishHash(
+            h_hash: BcryptHashHandle,
+            pb_output: *mut u8,
+            cb_output: u32,
+            dw_flags: u32,
+        ) -> NtStatus;
+        fn BCryptDestroyHash(h_hash: BcryptHashHandle) -> NtStatus;
     }
-    let actual = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .to_ascii_lowercase();
-    let expected = expected_hex.trim().to_ascii_lowercase();
-    if actual != expected {
-        bail!("SHA-256 mismatch (expected {expected}, got {actual})");
+
+    pub struct StreamingSha256 {
+        alg: BcryptAlgHandle,
+        hash: BcryptHashHandle,
     }
-    Ok(())
+
+    impl StreamingSha256 {
+        pub fn new() -> Result<Self> {
+            let mut alg: BcryptAlgHandle = std::ptr::null_mut();
+            let st = unsafe {
+                BCryptOpenAlgorithmProvider(
+                    &mut alg,
+                    BCRYPT_SHA256_ALGORITHM.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if st < 0 || alg.is_null() {
+                bail!("CNG BCryptOpenAlgorithmProvider(SHA256) failed: 0x{:08x}", st as u32);
+            }
+            let mut hash: BcryptHashHandle = std::ptr::null_mut();
+            let st = unsafe {
+                BCryptCreateHash(
+                    alg,
+                    &mut hash,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    0,
+                )
+            };
+            if st < 0 || hash.is_null() {
+                unsafe {
+                    BCryptCloseAlgorithmProvider(alg, 0);
+                }
+                bail!("CNG BCryptCreateHash(SHA256) failed: 0x{:08x}", st as u32);
+            }
+            Ok(Self { alg, hash })
+        }
+
+        pub fn update(&mut self, data: &[u8]) -> Result<()> {
+            for chunk in data.chunks(1 << 30) {
+                let st = unsafe {
+                    BCryptHashData(self.hash, chunk.as_ptr(), chunk.len() as u32, 0)
+                };
+                if st < 0 {
+                    bail!("CNG BCryptHashData failed: 0x{:08x}", st as u32);
+                }
+            }
+            Ok(())
+        }
+
+        pub fn finish(self) -> Result<[u8; 32]> {
+            let mut digest = [0u8; 32];
+            let st = unsafe {
+                BCryptFinishHash(self.hash, digest.as_mut_ptr(), digest.len() as u32, 0)
+            };
+            if st < 0 {
+                bail!("CNG BCryptFinishHash failed: 0x{:08x}", st as u32);
+            }
+            Ok(digest)
+        }
+    }
+
+    impl Drop for StreamingSha256 {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hash.is_null() {
+                    BCryptDestroyHash(self.hash);
+                }
+                if !self.alg.is_null() {
+                    BCryptCloseAlgorithmProvider(self.alg, 0);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn verify_sha256_windows(_path: &Path, _expected_hex: &str) -> Result<()> {
-    Ok(())
+mod sha256_impl {
+    use anyhow::Result;
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    pub struct StreamingSha256 {
+        state: [u32; 8],
+        block: [u8; 64],
+        block_len: usize,
+        total_bits: u64,
+    }
+
+    impl StreamingSha256 {
+        pub fn new() -> Result<Self> {
+            Ok(Self {
+                state: [
+                    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                    0x1f83d9ab, 0x5be0cd19,
+                ],
+                block: [0u8; 64],
+                block_len: 0,
+                total_bits: 0,
+            })
+        }
+
+        fn compress(&mut self, chunk: &[u8; 64]) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            let adds = [a, b, c, d, e, f, g, h];
+            for (s, delta) in self.state.iter_mut().zip(adds) {
+                *s = s.wrapping_add(delta);
+            }
+        }
+
+        pub fn update(&mut self, mut data: &[u8]) -> Result<()> {
+            self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+            if self.block_len > 0 {
+                let need = 64 - self.block_len;
+                let take = need.min(data.len());
+                self.block[self.block_len..self.block_len + take].copy_from_slice(&data[..take]);
+                self.block_len += take;
+                data = &data[take..];
+                if self.block_len == 64 {
+                    let block = self.block;
+                    self.compress(&block);
+                    self.block_len = 0;
+                }
+            }
+            while data.len() >= 64 {
+                let mut chunk = [0u8; 64];
+                chunk.copy_from_slice(&data[..64]);
+                self.compress(&chunk);
+                data = &data[64..];
+            }
+            if !data.is_empty() {
+                self.block[..data.len()].copy_from_slice(data);
+                self.block_len = data.len();
+            }
+            Ok(())
+        }
+
+        pub fn finish(mut self) -> Result<[u8; 32]> {
+            let total_bits = self.total_bits;
+            self.block[self.block_len] = 0x80;
+            self.block_len += 1;
+            if self.block_len > 56 {
+                for b in &mut self.block[self.block_len..64] {
+                    *b = 0;
+                }
+                let block = self.block;
+                self.compress(&block);
+                self.block_len = 0;
+            }
+            for b in &mut self.block[self.block_len..56] {
+                *b = 0;
+            }
+            self.block[56..64].copy_from_slice(&total_bits.to_be_bytes());
+            let block = self.block;
+            self.compress(&block);
+            let mut out = [0u8; 32];
+            for (i, word) in self.state.iter().enumerate() {
+                out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            Ok(out)
+        }
+    }
 }
+
+use sha256_impl::StreamingSha256;
 
 /// Downloads `exe_url` to `%LOCALAPPDATA%\Airglow\Airglow.new.exe`, requires and verifies
 /// SHA-256 via `sha256_url`, and returns `UpdateStatus::ReadyToRestart` or `UpdateStatus::Error`.
@@ -480,7 +824,7 @@ where
         return UpdateStatus::Error("Checksum URL must use HTTPS.".to_string());
     }
 
-    let client = match build_http_client(120) {
+    let client = match shared_http_client() {
         Ok(c) => c,
         Err(e) => return UpdateStatus::Error(format!("Update client error: {e}")),
     };
@@ -488,7 +832,12 @@ where
     on_progress(0);
 
     // Fetch mandatory SHA256SUMS.txt before downloading the binary.
-    let expected_sha256 = match client.get(s_url).send().await {
+    let expected_sha256 = match client
+        .get(s_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+    {
         Ok(resp) if resp.status().is_success() => match resp.text().await {
             Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
                 Some(hash) => hash,
@@ -513,7 +862,12 @@ where
         }
     };
 
-    let mut resp = match client.get(&exe_url).send().await {
+    let mut resp = match client
+        .get(&exe_url)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => return UpdateStatus::Error(format!("Download failed: {e}")),
     };
@@ -532,9 +886,18 @@ where
         return UpdateStatus::Error(format!("Could not prepare update folder: {e}"));
     }
     let part_path = dest.with_extension("exe.part");
-    let mut file = match fs::File::create(&part_path) {
+    let file = match fs::File::create(&part_path) {
         Ok(f) => f,
         Err(e) => return UpdateStatus::Error(format!("Could not create staging file: {e}")),
+    };
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = match StreamingSha256::new() {
+        Ok(h) => h,
+        Err(e) => {
+            drop(writer);
+            let _ = fs::remove_file(&part_path);
+            return UpdateStatus::Error(format!("SHA-256 initialization failed: {e}"));
+        }
     };
 
     let mut downloaded: u64 = 0;
@@ -542,7 +905,13 @@ where
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
-                if let Err(e) = file.write_all(&chunk) {
+                if let Err(e) = hasher.update(&chunk) {
+                    drop(writer);
+                    let _ = fs::remove_file(&part_path);
+                    return UpdateStatus::Error(format!("SHA-256 hashing failed: {e}"));
+                }
+                if let Err(e) = writer.write_all(&chunk) {
+                    drop(writer);
                     let _ = fs::remove_file(&part_path);
                     return UpdateStatus::Error(format!("Failed writing update file: {e}"));
                 }
@@ -559,25 +928,37 @@ where
             }
             Ok(None) => break,
             Err(e) => {
+                drop(writer);
                 let _ = fs::remove_file(&part_path);
                 return UpdateStatus::Error(format!("Download interrupted: {e}"));
             }
         }
     }
-    if let Err(e) = file.flush() {
+    if let Err(e) = writer.flush() {
+        drop(writer);
         let _ = fs::remove_file(&part_path);
         return UpdateStatus::Error(format!("Failed flushing update file: {e}"));
     }
-    drop(file);
+    drop(writer);
 
     if downloaded < 1024 {
         let _ = fs::remove_file(&part_path);
         return UpdateStatus::Error("Downloaded file was unexpectedly small.".to_string());
     }
 
-    if let Err(e) = verify_sha256_windows(&part_path, &expected_sha256) {
+    let actual_digest = match hasher.finish() {
+        Ok(d) => encode_sha256_hex_lower(&d),
+        Err(e) => {
+            let _ = fs::remove_file(&part_path);
+            return UpdateStatus::Error(format!("SHA-256 verification failed: {e}"));
+        }
+    };
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if actual_digest != expected {
         let _ = fs::remove_file(&part_path);
-        return UpdateStatus::Error(format!("{e}"));
+        return UpdateStatus::Error(format!(
+            "SHA-256 mismatch (expected {expected}, got {actual_digest})"
+        ));
     }
 
     if dest.exists() {
@@ -922,5 +1303,37 @@ mod tests {
         let bytes = swap_script_bytes(&script);
         assert_eq!(bytes[..3], [0xEF, 0xBB, 0xBF]);
         assert!(String::from_utf8(bytes[3..].to_vec()).unwrap().contains("Jürgen"));
+    }
+
+    #[test]
+    fn streaming_sha256_matches_nist_fips_180_4_vectors() {
+        // Empty string
+        let h_empty = StreamingSha256::new().unwrap();
+        assert_eq!(
+            encode_sha256_hex_lower(&h_empty.finish().unwrap()),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+
+        // "abc" split across multiple chunks
+        let mut h_abc = StreamingSha256::new().unwrap();
+        h_abc.update(b"a").unwrap();
+        h_abc.update(b"bc").unwrap();
+        assert_eq!(
+            encode_sha256_hex_lower(&h_abc.finish().unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        // Two-block standard NIST vector
+        let mut h_multi = StreamingSha256::new().unwrap();
+        h_multi
+            .update(b"abcdbcdecdefdefgefghfghighijhijk")
+            .unwrap();
+        h_multi
+            .update(b"ijkljklmklmnlmnomnopnopq")
+            .unwrap();
+        assert_eq!(
+            encode_sha256_hex_lower(&h_multi.finish().unwrap()),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

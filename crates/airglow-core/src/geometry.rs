@@ -1,8 +1,7 @@
 //! Zone shapes -> LED positions on the shared 1.6 x 1.0 PC case canvas.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
 
 use crate::config::{ColorOrder, ZoneConfig};
@@ -141,9 +140,10 @@ pub struct ZoneGeometry {
 
 impl ZoneGeometry {
     pub fn from_layout(zone: &ZoneConfig) -> Self {
-        let mut canvas_pos = Vec::new();
-        let mut local = Vec::new();
-        let mut fan_index = Vec::new();
+        let total = zone.layout.total_leds();
+        let mut canvas_pos = Vec::with_capacity(total);
+        let mut local = Vec::with_capacity(total);
+        let mut fan_index = Vec::with_capacity(total);
         let mut fan_rings = Vec::new();
 
         match &zone.layout {
@@ -158,19 +158,26 @@ impl ZoneGeometry {
             } => {
                 let fan_count = (*fans).min(MAX_ZONE_FANS);
                 let per_fan = (*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
+                fan_rings.reserve(fan_count);
+                let (dy, dx) = angle.to_radians().sin_cos();
                 let r = *size * 0.5;
                 let gap = *size * 1.14;
+                // Precompute per-LED ring offsets once and reuse across every fan in the zone.
+                let mut ring_offsets = [([0.0f32; 2], 0.0f32); MAX_ZONE_LEDS_PER_FAN];
+                let inv_per_fan = 1.0 / per_fan.max(1) as f32;
+                for (i, slot) in ring_offsets.iter_mut().take(per_fan).enumerate() {
+                    let t = i as f32 * inv_per_fan;
+                    let (sth, cth) = (-PI * 0.5 + t * TAU).sin_cos();
+                    *slot = ([r * cth, r * sth], t);
+                }
+                let half_span = (fan_count as f32 - 1.0) * 0.5;
                 for f in 0..fan_count {
-                    let off = (f as f32 - (fan_count as f32 - 1.0) * 0.5) * gap;
+                    let off = (f as f32 - half_span) * gap;
                     let cx = *x + dx * off;
                     let cy = *y + dy * off;
                     fan_rings.push(([cx, cy], r));
-                    for i in 0..per_fan {
-                        let t = i as f32 / per_fan.max(1) as f32;
-                        let th = -PI * 0.5 + t * 2.0 * PI;
-                        canvas_pos.push([cx + r * th.cos(), cy + r * th.sin()]);
+                    for &([ox, oy], t) in ring_offsets.iter().take(per_fan) {
+                        canvas_pos.push([cx + ox, cy + oy]);
                         local.push(t);
                         fan_index.push(f);
                     }
@@ -190,11 +197,15 @@ impl ZoneGeometry {
                 reverse,
             } => {
                 let led_count = (*leds).min(MAX_ZONE_STRIP_LEDS);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
+                let (dy, dx) = angle.to_radians().sin_cos();
+                let inv_denom = if led_count > 1 {
+                    1.0 / (led_count - 1) as f32
+                } else {
+                    0.0
+                };
                 for i in 0..led_count {
                     let t = if led_count > 1 {
-                        i as f32 / (led_count - 1) as f32
+                        i as f32 * inv_denom
                     } else {
                         0.5
                     };
@@ -222,37 +233,44 @@ impl ZoneGeometry {
                 let n = (*leds).min(MAX_ZONE_MATRIX_LEDS);
                 let r_cnt = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
                 let c_cnt = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
-                let height = *length * r_cnt as f32 / c_cnt as f32;
+                let (dy, dx) = angle.to_radians().sin_cos();
+                let inv_c = 1.0 / c_cnt as f32;
+                let inv_r = 1.0 / r_cnt as f32;
+                let height = *length * r_cnt as f32 * inv_c;
+                let inv_local = 1.0 / c_cnt.saturating_sub(1).max(1) as f32;
 
-                let mut cell: HashMap<usize, (usize, usize)> = HashMap::new();
                 if map.is_empty() {
                     for led in 0..n {
                         let r = (led / c_cnt).min(r_cnt - 1);
                         let c = led % c_cnt;
-                        cell.insert(led, (r, c));
+                        let ox = ((c as f32 + 0.5) * inv_c - 0.5) * *length;
+                        let oy = ((r as f32 + 0.5) * inv_r - 0.5) * height;
+                        canvas_pos.push([*x + dx * ox - dy * oy, *y + dy * ox + dx * oy]);
+                        local.push(c as f32 * inv_local);
+                        fan_index.push(0);
                     }
                 } else {
+                    const UNSET: u16 = u16::MAX;
+                    let mut cells = vec![(UNSET, UNSET); n];
                     for (idx, &led_val) in map.iter().take(MAX_ZONE_MATRIX_MAP_LEN).enumerate() {
                         if led_val >= 0 {
                             let led = led_val as usize;
-                            if led < n {
-                                let r = (idx / c_cnt).min(r_cnt - 1);
-                                let c = idx % c_cnt;
-                                cell.entry(led).or_insert((r, c));
+                            if led < n && cells[led].0 == UNSET {
+                                let r = (idx / c_cnt).min(r_cnt - 1) as u16;
+                                let c = (idx % c_cnt) as u16;
+                                cells[led] = (r, c);
                             }
                         }
                     }
-                }
-
-                for led in 0..n {
-                    let (r, c) = cell.get(&led).copied().unwrap_or((r_cnt - 1, c_cnt - 1));
-                    let ox = ((c as f32 + 0.5) / c_cnt as f32 - 0.5) * *length;
-                    let oy = ((r as f32 + 0.5) / r_cnt as f32 - 0.5) * height;
-                    canvas_pos.push([*x + dx * ox - dy * oy, *y + dy * ox + dx * oy]);
-                    local.push(c as f32 / c_cnt.saturating_sub(1).max(1) as f32);
-                    fan_index.push(0);
+                    let fallback = ((r_cnt - 1) as u16, (c_cnt - 1) as u16);
+                    for &(raw_r, raw_c) in &cells {
+                        let (r, c) = if raw_r == UNSET { fallback } else { (raw_r, raw_c) };
+                        let ox = ((c as f32 + 0.5) * inv_c - 0.5) * *length;
+                        let oy = ((r as f32 + 0.5) * inv_r - 0.5) * height;
+                        canvas_pos.push([*x + dx * ox - dy * oy, *y + dy * ox + dx * oy]);
+                        local.push(c as f32 * inv_local);
+                        fan_index.push(0);
+                    }
                 }
                 if *reverse {
                     canvas_pos.reverse();
@@ -262,9 +280,10 @@ impl ZoneGeometry {
             }
         }
 
+        const INV_CANVAS_W: f32 = 1.0 / CANVAS_W;
         let norm_pos = canvas_pos
             .iter()
-            .map(|[cx, cy]| [(cx / CANVAS_W).clamp(0.0, 1.0), (cy / CANVAS_H).clamp(0.0, 1.0)])
+            .map(|[cx, cy]| [(cx * INV_CANVAS_W).clamp(0.0, 1.0), cy.clamp(0.0, 1.0)])
             .collect();
 
         Self {
@@ -274,6 +293,34 @@ impl ZoneGeometry {
             norm_pos,
             local,
             fan_index,
+            fan_rings: Arc::new(fan_rings),
+        }
+    }
+
+    /// Returns a copy translated by `(dx, dy)` in canvas units without recomputing trig or matrix maps.
+    pub fn translated(&self, dx: f32, dy: f32) -> Self {
+        const INV_CANVAS_W: f32 = 1.0 / CANVAS_W;
+        let canvas_pos: Vec<[f32; 2]> = self
+            .canvas_pos
+            .iter()
+            .map(|&[cx, cy]| [cx + dx, cy + dy])
+            .collect();
+        let norm_pos: Vec<[f32; 2]> = canvas_pos
+            .iter()
+            .map(|&[cx, cy]| [(cx * INV_CANVAS_W).clamp(0.0, 1.0), cy.clamp(0.0, 1.0)])
+            .collect();
+        let fan_rings: Vec<([f32; 2], f32)> = self
+            .fan_rings
+            .iter()
+            .map(|&([cx, cy], r)| ([cx + dx, cy + dy], r))
+            .collect();
+        Self {
+            zone_id: self.zone_id.clone(),
+            zone_name: self.zone_name.clone(),
+            canvas_pos: Arc::new(canvas_pos),
+            norm_pos,
+            local: self.local.clone(),
+            fan_index: self.fan_index.clone(),
             fan_rings: Arc::new(fan_rings),
         }
     }

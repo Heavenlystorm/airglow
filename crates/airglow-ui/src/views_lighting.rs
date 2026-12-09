@@ -7,15 +7,16 @@
 //! changes (profile, effect, colour, lights on) the selected tiles pop and glow, a soft band of
 //! light sweeps across the rig, and the colour wheel's knob slides to the new colour.
 
+use std::borrow::Cow;
 use std::f32::consts::FRAC_PI_2;
 
 use airglow_core::config::{DesignId, TempSource};
-use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind};
+use airglow_core::effects::{EffectId, HARMONIES};
 use airglow_core::journeys;
 use iced::border::Radius;
 use iced::gradient::Linear;
 use iced::widget::{
-    Space, button, checkbox, column, container, row, slider, text, text_input,
+    Column, Row, Space, button, checkbox, column, container, row, slider, text, text_input,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Gradient, Length, Padding, Radians, Shadow,
@@ -23,16 +24,16 @@ use iced::{
 };
 
 use crate::canvas_ambient::{AudioVisualizerCanvas, UiIcon, icon_canvas};
-use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view, color_wheel_view_eased};
+use crate::canvas_colorwheel::{ColorWheelMessage, color_wheel_view_eased};
 use crate::canvas_stage::{CaseStageCanvas, StageFlare, StageMessage};
 use crate::canvas_widgets::EffectThumbCanvas;
 use crate::motion::MotionLevel;
 use crate::theme::{self, DesignTokens};
-use crate::views::{
-    CURATED_SWATCHES, color_dot, pill_toggle, truncate_str,
+use crate::views::{CURATED_SWATCHES, color_dot, pill_toggle, truncate_str};
+use crate::views_palette::{
+    FlarePulse, ascii_contains_ignore_case, flare_pulse, mix, shift, watch_text_input,
 };
-use crate::views_palette::{FlarePulse, flare_pulse, mix, shift, watch_text_input};
-use crate::{AirglowApp, Message};
+use crate::{AirglowApp, Message, SceneParamPatch};
 
 /// The lighting flare as felt on this page: only while the lights are on, so switching them
 /// off doesn't pop anything.
@@ -57,6 +58,9 @@ fn tile_motion<'a>(
         return tile.into();
     }
     let s = app.motion.stagger(wave);
+    if s >= 0.999 && pop <= 0.0 {
+        return tile.into();
+    }
     shift(
         tile,
         Vector::new(0.0, (1.0 - s) * 12.0),
@@ -227,14 +231,7 @@ fn glass_color_picker<'a>(
     params: &airglow_core::effects::SceneParams,
     inner_w: f32,
 ) -> Element<'a, Message> {
-    let pick = |col: [u8; 3]| {
-        let mut next = params.clone();
-        next.color = col;
-        if let Some(first) = next.colors.first_mut() {
-            *first = col;
-        }
-        Message::UpdateSceneParams(next)
-    };
+    let pick = |col: [u8; 3]| Message::PatchSceneParams(SceneParamPatch::Primary(col));
     let wide = inner_w >= 156.0 + 20.0 + (6.0 * 24.0 + 5.0 * 8.0);
     let (wheel_d, sw, gap, per_row, col_gap) = if wide {
         (156.0, 24.0, 8.0, 6, 20.0)
@@ -297,21 +294,14 @@ fn glass_secondary_tray<'a>(
     inner_w: f32,
 ) -> Element<'a, Message> {
     let p = t.p;
-    let pick = |col: [u8; 3]| {
-        let mut next = params.clone();
-        next.secondary = col;
-        if next.colors.len() >= 2 {
-            next.colors[1] = col;
-        }
-        Message::UpdateSceneParams(next)
-    };
+    let pick = |col: [u8; 3]| Message::PatchSceneParams(SceneParamPatch::Secondary(col));
     // Nine swatches must fit one row inside the tray's 12px padding.
     let (sw, gap) = if inner_w - 24.0 >= 9.0 * 22.0 + 8.0 * 7.0 {
         (22.0, 7.0)
     } else {
         (20.0, 5.0)
     };
-    let colors: Vec<[u8; 3]> = CURATED_SWATCHES.iter().take(9).copied().collect();
+    let colors = &CURATED_SWATCHES[..9.min(CURATED_SWATCHES.len())];
     container(
         column![
             row![
@@ -335,7 +325,7 @@ fn glass_secondary_tray<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            glass_swatch_grid(t, &colors, params.secondary, sw, gap, 9, pick),
+            glass_swatch_grid(t, colors, params.secondary, sw, gap, 9, pick),
         ]
         .spacing(12),
     )
@@ -454,12 +444,14 @@ fn live_zone_dot_rgb(app: &AirglowApp, zone_id: &str, fallback: [u8; 3]) -> [u8;
     if let Some(frame) = app.snapshot.frames.iter().find(|f| f.zone_id == zone_id)
         && !frame.colors.is_empty()
     {
+        let step = (frame.colors.len() / 8).max(1);
         let mut best = frame.colors[0];
         let mut best_sum = 0u32;
         let mut r_acc = 0u32;
         let mut g_acc = 0u32;
         let mut b_acc = 0u32;
-        for &c in &frame.colors {
+        let mut count = 0u32;
+        for &c in frame.colors.iter().step_by(step) {
             let s = c[0] as u32 + c[1] as u32 + c[2] as u32;
             if s > best_sum {
                 best_sum = s;
@@ -468,8 +460,9 @@ fn live_zone_dot_rgb(app: &AirglowApp, zone_id: &str, fallback: [u8; 3]) -> [u8;
             r_acc += c[0] as u32;
             g_acc += c[1] as u32;
             b_acc += c[2] as u32;
+            count += 1;
         }
-        let n = frame.colors.len() as u32;
+        let n = count.max(1);
         let avg = [(r_acc / n) as u8, (g_acc / n) as u8, (b_acc / n) as u8];
         if best_sum > 48 {
             return [
@@ -483,106 +476,61 @@ fn live_zone_dot_rgb(app: &AirglowApp, zone_id: &str, fallback: [u8; 3]) -> [u8;
 }
 
 /// Produces a clean, human-friendly zone pill label without awkward mid-word truncation.
-fn compact_zone_pill_name(raw: &str) -> String {
+fn compact_zone_pill_name(raw: &str) -> Cow<'_, str> {
     let base = raw.split(':').next().unwrap_or(raw).trim();
-    let lower = base.to_ascii_lowercase();
-    if lower.contains("cpu") {
-        return "CPU".to_string();
+    let starts_ic = |s: &str, pfx: &str| {
+        s.as_bytes()
+            .get(..pfx.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(pfx.as_bytes()))
+    };
+    if ascii_contains_ignore_case(base, "cpu") {
+        return Cow::Borrowed("CPU");
     }
-    if lower.contains("motherboard") || lower == "mobo" {
-        return "Mobo".to_string();
+    if ascii_contains_ignore_case(base, "motherboard") || base.eq_ignore_ascii_case("mobo") {
+        return Cow::Borrowed("Mobo");
     }
-    if lower.starts_with("bottom") {
-        return "Bottom".to_string();
+    if starts_ic(base, "bottom") {
+        return Cow::Borrowed("Bottom");
     }
-    if lower.starts_with("front") {
-        return "Front".to_string();
+    if starts_ic(base, "front") {
+        return Cow::Borrowed("Front");
     }
-    if lower.starts_with("rear") {
-        return "Rear".to_string();
+    if starts_ic(base, "rear") {
+        return Cow::Borrowed("Rear");
     }
-    if lower.contains("rtx")
-        || lower.contains("radeon")
-        || lower.contains("geforce")
-        || lower.contains("gpu")
+    if ascii_contains_ignore_case(base, "rtx")
+        || ascii_contains_ignore_case(base, "radeon")
+        || ascii_contains_ignore_case(base, "geforce")
+        || ascii_contains_ignore_case(base, "gpu")
     {
-        return "GPU".to_string();
+        return Cow::Borrowed("GPU");
     }
-    if let Some(rest) = lower.strip_prefix("argb header ") {
-        let suffix = rest.trim();
+    if starts_ic(base, "argb header ") {
+        let suffix = base["argb header ".len()..].trim();
         if !suffix.is_empty() {
-            return format!("ARGB {}", suffix.to_uppercase());
+            return Cow::Owned(format!("ARGB {}", suffix.to_ascii_uppercase()));
         }
-        return "ARGB".to_string();
+        return Cow::Borrowed("ARGB");
     }
-    if lower.contains("ram") || lower.contains("dimm") || lower.contains("memory") {
-        return "RAM".to_string();
+    if ascii_contains_ignore_case(base, "ram")
+        || ascii_contains_ignore_case(base, "dimm")
+        || ascii_contains_ignore_case(base, "memory")
+    {
+        return Cow::Borrowed("RAM");
+    }
+    if !base.contains(" Gaming OC")
+        && !base.contains(" RGB Core")
+        && !base.contains(" RGB")
+        && !base.contains("header ")
+    {
+        return truncate_str(base, 14);
     }
     let cleaned = base
         .replace(" Gaming OC", "")
         .replace(" RGB Core", "")
         .replace(" RGB", "")
         .replace("header ", "");
-    truncate_str(cleaned.trim(), 14)
-}
-
-/// Multi-stop gradient swatch pills (`height: 36px` tactile buttons) for 1-click Colour Harmonies.
-fn harmony_palette_grid<'a>(
-    app: &'a AirglowApp,
-    t: DesignTokens,
-    _font: iced::Font,
-    per_row: usize,
-) -> Element<'a, Message> {
-    let p = t.p;
-    let mut grid = column![].spacing(5);
-    for (row_idx, chunk) in HARMONIES.chunks(per_row).enumerate() {
-        let mut r = row![].spacing(6);
-        for (col_idx, h) in chunk.iter().enumerate() {
-            let idx = row_idx * per_row + col_idx;
-            let grad_strip = iced::widget::canvas(
-                EffectThumbCanvas {
-                    effect: EffectId::Gradient,
-                    color: h.colors[0],
-                    secondary: h.colors[2],
-                    palette: p,
-                    accent_override: t.accent_override,
-                    anim_t: app.anim_t,
-                    selected: false,
-                    animated: false,
-                }
-                .with_custom_colors(h.colors[0], h.colors[2]),
-            )
-            .width(Length::Fixed(30.0))
-            .height(Length::Fixed(16.0));
-
-            let swatch_badge = container(grad_strip).clip(true);
-
-            r = r.push(
-                button(
-                    row![
-                        swatch_badge,
-                        color_dot(h.colors[1], 7.0),
-                        text(truncate_str(h.name, 16))
-                            .size(11.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 9])
-                .height(Length::Fixed(34.0))
-                .width(Length::Fill)
-                .style(theme::card_button(t, false))
-                .on_press(Message::ApplyHarmony(idx)),
-            );
-        }
-        for _ in chunk.len()..per_row {
-            r = r.push(Space::new().width(Length::Fill));
-        }
-        grid = grid.push(r);
-    }
-    grid.into()
+    Cow::Owned(truncate_str(cleaned.trim(), 14).into_owned())
 }
 
 /// Spacious 2×5 editorial palette cards (`height: 56px`) with lush 3-stop gradient bar and 3 jewel dots.
@@ -1229,7 +1177,7 @@ pub fn view_lighting<'a>(
     } else {
         5
     };
-    let mut shown_labels: Vec<String> = Vec::with_capacity(max_zone_pills);
+    let mut shown_labels: Vec<Cow<'_, str>> = Vec::with_capacity(max_zone_pills);
     for z in app.snapshot.config.zones.iter().filter(|z| z.enabled) {
         if shown_labels.len() >= max_zone_pills {
             break;
@@ -1237,7 +1185,7 @@ pub fn view_lighting<'a>(
         let short_lbl = compact_zone_pill_name(&z.name);
         let is_selected = app.selected_zone.as_deref() == Some(z.id.as_str());
         // Deduplicate multi-strip device sub-zones (unless this exact sub-zone is currently selected)
-        if !is_selected && shown_labels.iter().any(|prev| prev == &short_lbl) {
+        if !is_selected && shown_labels.iter().any(|prev| prev.as_ref() == short_lbl.as_ref()) {
             continue;
         }
         shown_labels.push(short_lbl.clone());
@@ -1245,8 +1193,8 @@ pub fn view_lighting<'a>(
         let dot_rgb = live_zone_dot_rgb(app, &z.id, active_params.color);
         let has_ov = scene.zone_overrides.contains_key(&z.id);
         let zid = z.id.clone();
-        let pill_text = if has_ov {
-            format!("{short_lbl} •")
+        let pill_text: Cow<'_, str> = if has_ov {
+            Cow::Owned(format!("{short_lbl} •"))
         } else {
             short_lbl
         };
@@ -1389,9 +1337,10 @@ pub fn view_lighting<'a>(
             } else {
                 12.5
             };
-            let mut effects_grid = column![].spacing(gap);
+            let mut grid_rows: Vec<Element<'a, Message>> =
+                Vec::with_capacity(EffectId::ALL.len().div_ceil(4));
             for (row_idx, chunk) in EffectId::ALL.chunks(4).enumerate() {
-                let mut r = row![].spacing(gap);
+                let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(4);
                 for (col_idx, &e) in chunk.iter().enumerate() {
                     let active = active_effect == e
                         && (e != EffectId::Studio || scene.active_studio_effect.is_none());
@@ -1412,7 +1361,7 @@ pub fn view_lighting<'a>(
                     let wave = row_idx + col_idx;
                     let pop = if active { pulse.pop } else { 0.0 };
                     if t.glass {
-                        r = r.push(tile_motion(
+                        r_items.push(tile_motion(
                             app,
                             button(
                                 column![
@@ -1449,23 +1398,11 @@ pub fn view_lighting<'a>(
                         continue;
                     }
 
-                    r = r.push(tile_motion(
+                    r_items.push(tile_motion(
                         app,
                         button(
                             column![
-                                container(thumb).width(Length::Fill).clip(true).style(move |_| {
-                                    iced::widget::container::Style {
-                                        border: Border {
-                                            radius: Radius::from(if p.square_corners {
-                                                0.0
-                                            } else {
-                                                8.0
-                                            }),
-                                            ..Default::default()
-                                        },
-                                        ..Default::default()
-                                    }
-                                }),
+                                container(thumb).width(Length::Fill).clip(true),
                                 text(e.label())
                                     .size(12.5)
                                     .font(theme::ui_semibold(t.design))
@@ -1482,9 +1419,9 @@ pub fn view_lighting<'a>(
                         pop,
                     ));
                 }
-                effects_grid = effects_grid.push(r);
+                grid_rows.push(Row::with_children(r_items).spacing(gap).into());
             }
-            effects_grid.into()
+            Column::with_children(grid_rows).spacing(gap).into()
         }
         1 => lighting_harmony_grid(app, active_params, t),
         _ => lighting_studio_looks_grid(app, t, font, gallery_inner_w),
@@ -1536,9 +1473,10 @@ pub fn view_lighting<'a>(
     // -----------------------------------------------------------------------
     // Understated 2-column compact Quick Profiles pill grid (symmetrical outer frames)
     let mut presets_grid = column![].spacing(8);
-    for chunk in app.snapshot.config.presets.chunks(2) {
+    for (chunk_idx, chunk) in app.snapshot.config.presets.chunks(2).enumerate() {
         let mut r = row![].spacing(8);
-        for preset in chunk {
+        for (in_chunk, preset) in chunk.iter().enumerate() {
+            let p_idx = chunk_idx * 2 + in_chunk;
             let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
             let can_delete = app.snapshot.config.presets.len() > 1
                 && !matches!(
@@ -1615,20 +1553,21 @@ pub fn view_lighting<'a>(
                 if can_delete && !delete_inline {
                     pill_row = pill_row.push(delete_btn([3, 5]));
                 }
-                r = r.push(shift(
-                    button(pill_row)
-                        .padding([9, 12])
-                        .width(Length::Fill)
-                        .style(tile_style(
-                            glass_tile_btn(t, active, 12.0, 1.5),
-                            active,
-                            accent,
-                            pulse,
-                        ))
-                        .on_press(Message::ApplyPreset(preset.id.clone())),
-                    Vector::ZERO,
-                    1.0 + 0.03 * pop,
-                ));
+                let btn = button(pill_row)
+                    .padding([9, 12])
+                    .width(Length::Fill)
+                    .style(tile_style(
+                        glass_tile_btn(t, active, 12.0, 1.5),
+                        active,
+                        accent,
+                        pulse,
+                    ))
+                    .on_press(Message::ApplyPresetIdx(p_idx));
+                r = r.push(if pop > 0.0 {
+                    shift(btn, Vector::ZERO, 1.0 + 0.03 * pop)
+                } else {
+                    btn.into()
+                });
                 continue;
             }
 
@@ -1636,7 +1575,7 @@ pub fn view_lighting<'a>(
                 .padding(0)
                 .width(Length::Fill)
                 .style(theme::btn_frameless(t))
-                .on_press(Message::ApplyPreset(preset.id.clone()));
+                .on_press(Message::ApplyPresetIdx(p_idx));
 
             let card_body: Element<'_, Message> = if can_delete {
                 row![
@@ -1653,14 +1592,15 @@ pub fn view_lighting<'a>(
                 select_btn.into()
             };
 
-            r = r.push(shift(
-                container(card_body)
-                    .padding([7, 10])
-                    .width(Length::Fill)
-                    .style(profile_frame_style(t, active, accent, pulse)),
-                Vector::ZERO,
-                1.0 + 0.03 * pop,
-            ));
+            let card = container(card_body)
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(profile_frame_style(t, active, accent, pulse));
+            r = r.push(if pop > 0.0 {
+                shift(card, Vector::ZERO, 1.0 + 0.03 * pop)
+            } else {
+                card.into()
+            });
         }
         if chunk.len() == 1 {
             let is_custom = app.snapshot.config.active_preset.is_none();
@@ -1840,42 +1780,36 @@ pub fn view_lighting<'a>(
     .width(Length::Fill);
 
     // Airy Unified Effect Inspector Card: 156px ColorWheel + #HEX + 2×6 curated swatches + Swap + pill sliders
-    // Swatches wrap onto as many rows as the inspector width allows (narrow windows).
-    let mut swatch_row = row![].spacing(7);
-    {
+    // Guard `t.glass` BEFORE building the non-glass swatch grid & color wheel so glass themes
+    // never construct and discard 12 swatch buttons + a second color wheel every frame.
+    let color_picker_block: Element<'_, Message> = if t.glass {
+        glass_color_picker(app, t, active_params, inspector_inner_w)
+    } else {
+        let mut swatch_row = row![].spacing(7);
         for &col in CURATED_SWATCHES.iter() {
             let selected = active_params.color == col;
-            let mut next = active_params.clone();
-            next.color = col;
-            if let Some(first) = next.colors.first_mut() {
-                *first = col;
-            }
             swatch_row = swatch_row.push(
                 button(Space::new().width(23).height(23))
                     .padding(0)
                     .width(Length::Fixed(23.0))
                     .height(Length::Fixed(23.0))
                     .style(theme::swatch_btn(col, selected, t))
-                    .on_press(Message::UpdateSceneParams(next)),
+                    .on_press(Message::PatchSceneParams(SceneParamPatch::Primary(col))),
             );
         }
-    }
-    let swatches_col = swatch_row.wrap().vertical_spacing(7);
+        let swatches_col = swatch_row.wrap().vertical_spacing(7);
 
-    let color_wheel_el = color_wheel_view_eased(
-        active_params.color,
-        p,
-        t.accent_override,
-        156.0,
-        app.motion.level,
-    )
-    .map(|msg| match msg {
-        ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
-    });
+        let color_wheel_el = color_wheel_view_eased(
+            active_params.color,
+            p,
+            t.accent_override,
+            156.0,
+            app.motion.level,
+        )
+        .map(|msg| match msg {
+            ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
+        });
 
-    let color_picker_block: Element<'_, Message> = if t.glass {
-        glass_color_picker(app, t, active_params, inspector_inner_w)
-    } else {
         row![
             color_wheel_el,
             column![
@@ -1927,18 +1861,13 @@ pub fn view_lighting<'a>(
         let mut sec_swatches = row![].spacing(7);
         for &col in CURATED_SWATCHES.iter().take(9) {
             let selected = active_params.secondary == col;
-            let mut next = active_params.clone();
-            next.secondary = col;
-            if next.colors.len() >= 2 {
-                next.colors[1] = col;
-            }
             sec_swatches = sec_swatches.push(
                 button(Space::new().width(21).height(21))
                     .padding(0)
                     .width(Length::Fixed(21.0))
                     .height(Length::Fixed(21.0))
                     .style(theme::swatch_btn(col, selected, t))
-                    .on_press(Message::UpdateSceneParams(next)),
+                    .on_press(Message::PatchSceneParams(SceneParamPatch::Secondary(col))),
             );
         }
         Some(
@@ -2114,18 +2043,12 @@ pub fn view_lighting<'a>(
             );
         }
         EffectId::Screen => {
-            let p_mirror = active_params.clone();
-            let p_sat = active_params.clone();
             controls_col = controls_col
                 .push(
                     checkbox(active_params.mirror)
                         .label("Mirror screen left-to-right")
                         .style(theme::checkbox_style(t))
-                        .on_toggle(move |v| {
-                            let mut n = p_mirror.clone();
-                            n.mirror = v;
-                            Message::UpdateSceneParams(n)
-                        }),
+                        .on_toggle(|v| Message::PatchSceneParams(SceneParamPatch::Mirror(v))),
                 )
                 .push(inspector_pill_slider(
                     t,
@@ -2136,17 +2059,10 @@ pub fn view_lighting<'a>(
                     100,
                     active_params.saturation as u16,
                     Some(t.pink_rose),
-                    move |v| {
-                        let mut n = p_sat.clone();
-                        n.saturation = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Saturation(v as u8)),
                 ));
         }
         EffectId::Spectrum => {
-            let p_sens = active_params.clone();
-            let p_hue = active_params.clone();
-            let p_ang = active_params.clone();
             controls_col = controls_col
                 .push(inspector_pill_slider(
                     t,
@@ -2157,11 +2073,7 @@ pub fn view_lighting<'a>(
                     100,
                     active_params.sensitivity as u16,
                     Some(t.data_primary),
-                    move |v| {
-                        let mut n = p_sens.clone();
-                        n.sensitivity = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Sensitivity(v as u8)),
                 ))
                 .push(inspector_pill_slider(
                     t,
@@ -2172,11 +2084,7 @@ pub fn view_lighting<'a>(
                     359,
                     active_params.hue_shift,
                     Some(t.pink_rose),
-                    move |v| {
-                        let mut n = p_hue.clone();
-                        n.hue_shift = v;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::HueShift(v)),
                 ))
                 .push(inspector_pill_slider(
                     t,
@@ -2187,16 +2095,10 @@ pub fn view_lighting<'a>(
                     359,
                     active_params.angle,
                     None,
-                    move |v| {
-                        let mut n = p_ang.clone();
-                        n.angle = v;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Angle(v)),
                 ));
         }
         EffectId::Pulse => {
-            let p_sens = active_params.clone();
-            let p_floor = active_params.clone();
             inspector_col = inspector_col
                 .push(color_studio_block)
                 .push(hairline_divider(t));
@@ -2210,11 +2112,7 @@ pub fn view_lighting<'a>(
                     100,
                     active_params.sensitivity as u16,
                     Some(t.pink_rose),
-                    move |v| {
-                        let mut n = p_sens.clone();
-                        n.sensitivity = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Sensitivity(v as u8)),
                 ))
                 .push(inspector_pill_slider(
                     t,
@@ -2225,20 +2123,12 @@ pub fn view_lighting<'a>(
                     60,
                     active_params.floor as u16,
                     Some(t.data_secondary),
-                    move |v| {
-                        let mut n = p_floor.clone();
-                        n.floor = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Floor(v as u8)),
                 ));
         }
         EffectId::Temperature | EffectId::Heatmap => {
-            let p_cool = active_params.clone();
-            let p_hot = active_params.clone();
             let mut src_btns = row![].spacing(3);
             for src in TempSource::ALL {
-                let mut n = active_params.clone();
-                n.temp_source = src;
                 let short = match src {
                     TempSource::Max => "Hotter",
                     TempSource::Cpu => "CPU",
@@ -2261,7 +2151,7 @@ pub fn view_lighting<'a>(
                             t,
                             active_params.temp_source == src,
                         ))
-                        .on_press(Message::UpdateSceneParams(n)),
+                        .on_press(Message::PatchSceneParams(SceneParamPatch::TempSource(src))),
                 );
             }
             inspector_col = inspector_col
@@ -2283,11 +2173,7 @@ pub fn view_lighting<'a>(
                     75,
                     active_params.cool_temp as u16,
                     Some(t.data_primary),
-                    move |v| {
-                        let mut n = p_cool.clone();
-                        n.cool_temp = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::CoolTemp(v as u8)),
                 ))
                 .push(inspector_pill_slider(
                     t,
@@ -2298,11 +2184,7 @@ pub fn view_lighting<'a>(
                     100,
                     active_params.hot_temp as u16,
                     Some(p.hot),
-                    move |v| {
-                        let mut n = p_hot.clone();
-                        n.hot_temp = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::HotTemp(v as u8)),
                 ));
         }
         EffectId::Off => {}
@@ -2454,9 +2336,6 @@ pub fn view_lighting<'a>(
                     .push(hairline_divider(t));
 
                 let eff_dur = journeys::effective_duration_s(meta.duration_s, active_params.speed);
-                let p_spd = active_params.clone();
-                let p_ang = active_params.clone();
-                let p_hue = active_params.clone();
                 controls_col = controls_col
                     .push(inspector_pill_slider(
                         t,
@@ -2467,11 +2346,7 @@ pub fn view_lighting<'a>(
                         100,
                         active_params.speed as u16,
                         Some(t.data_primary),
-                        move |v| {
-                            let mut n = p_spd.clone();
-                            n.speed = v as u8;
-                            Message::UpdateSceneParams(n)
-                        },
+                        |v| Message::PatchSceneParams(SceneParamPatch::Speed(v as u8)),
                     ))
                     .push(inspector_pill_slider(
                         t,
@@ -2482,11 +2357,7 @@ pub fn view_lighting<'a>(
                         359,
                         active_params.angle,
                         Some(t.data_secondary),
-                        move |v| {
-                            let mut n = p_ang.clone();
-                            n.angle = v;
-                            Message::UpdateSceneParams(n)
-                        },
+                        |v| Message::PatchSceneParams(SceneParamPatch::Angle(v)),
                     ))
                     .push(inspector_pill_slider(
                         t,
@@ -2497,17 +2368,11 @@ pub fn view_lighting<'a>(
                         359,
                         active_params.hue_shift,
                         Some(t.pink_rose),
-                        move |v| {
-                            let mut n = p_hue.clone();
-                            n.hue_shift = v;
-                            Message::UpdateSceneParams(n)
-                        },
+                        |v| Message::PatchSceneParams(SceneParamPatch::HueShift(v)),
                     ));
             }
         }
         _ => {
-            let p_spd = active_params.clone();
-            let p_ang = active_params.clone();
             inspector_col = inspector_col
                 .push(color_studio_block)
                 .push(hairline_divider(t));
@@ -2521,11 +2386,7 @@ pub fn view_lighting<'a>(
                     100,
                     active_params.speed as u16,
                     Some(t.data_primary),
-                    move |v| {
-                        let mut n = p_spd.clone();
-                        n.speed = v as u8;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Speed(v as u8)),
                 ))
                 .push(inspector_pill_slider(
                     t,
@@ -2536,11 +2397,7 @@ pub fn view_lighting<'a>(
                     359,
                     active_params.angle,
                     Some(t.data_secondary),
-                    move |v| {
-                        let mut n = p_ang.clone();
-                        n.angle = v;
-                        Message::UpdateSceneParams(n)
-                    },
+                    |v| Message::PatchSceneParams(SceneParamPatch::Angle(v)),
                 ));
         }
     }
@@ -2574,17 +2431,17 @@ pub fn view_lighting<'a>(
     .height(Length::Fill);
 
     let overrides = scene.zone_overrides.len();
-    let status_text = if t.glass {
+    let status_text: Cow<'static, str> = if t.glass {
         match (eff.on, overrides) {
-            (false, _) => "Lights off".to_string(),
-            (true, 0) => "Live output".to_string(),
-            (true, 1) => "Live output · 1 zone override".to_string(),
-            (true, n) => format!("Live output · {n} zone overrides"),
+            (false, _) => Cow::Borrowed("Lights off"),
+            (true, 0) => Cow::Borrowed("Live output"),
+            (true, 1) => Cow::Borrowed("Live output · 1 zone override"),
+            (true, n) => Cow::Owned(format!("Live output · {n} zone overrides")),
         }
     } else if eff.on {
-        format!("Live output · {overrides} override(s)")
+        Cow::Owned(format!("Live output · {overrides} override(s)"))
     } else {
-        "Blackout standby (lights off)".to_string()
+        Cow::Borrowed("Blackout standby (lights off)")
     };
     let inspector_footer = container(
         row![
@@ -2658,669 +2515,6 @@ pub fn view_lighting<'a>(
             .spacing(t.sp(16))
             .width(Length::Fill)
             .height(Length::Fill),
-    )
-    .padding([18, 26])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
-}
-
-#[allow(dead_code)]
-pub fn view_studio<'a>(
-    app: &'a AirglowApp,
-    t: DesignTokens,
-    font: iced::Font,
-) -> Element<'a, Message> {
-    let p = t.p;
-    let appr = &app.snapshot.config.appearance;
-    let unit = app.snapshot.config.settings.temp_unit;
-    let stack_cfg = &app.snapshot.config.scene.studio_stack;
-    let is_live = app.snapshot.config.scene.effect == EffectId::Studio;
-
-    let can_undo = !app.studio_undo.is_empty();
-    let can_redo = !app.studio_redo.is_empty();
-
-    let mut speed_mult_row = row![].spacing(3);
-    for (mult, label) in [(0.5_f32, "0.5×"), (1.0_f32, "1×"), (2.0_f32, "2×")] {
-        let active = (app.snapshot.studio_speed_mult - mult).abs() < 0.05;
-        speed_mult_row = speed_mult_row.push(
-            button(text(label).size(11.5).font(font))
-                .padding([5, 10])
-                .style(theme::segmented_pill_style(t, active))
-                .on_press(Message::SetStudioSpeedMult(mult)),
-        );
-    }
-
-    let mut undo_btn = button(text("Undo").size(12).font(font))
-        .padding([6, 12])
-        .style(theme::btn_secondary(t, false));
-    if can_undo {
-        undo_btn = undo_btn.on_press(Message::StudioUndo);
-    }
-
-    let mut redo_btn = button(text("Redo").size(12).font(font))
-        .padding([6, 12])
-        .style(theme::btn_secondary(t, false));
-    if can_redo {
-        redo_btn = redo_btn.on_press(Message::StudioRedo);
-    }
-
-    let top_bar = container(
-        row![
-            icon_canvas(UiIcon::Studio, theme::rgb(p.brass_hi), 18.0),
-            text(format!("Studio · {}", stack_cfg.name))
-                .size(18)
-                .font(theme::display_semibold(t.design)),
-            Space::new().width(8),
-            button(
-                row![
-                    icon_canvas(UiIcon::Sparkle, theme::rgb(t.pink_rose), 13.0),
-                    text("Surprise me").size(12).font(font),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 12])
-            .style(theme::btn_secondary(t, false))
-            .on_press(Message::StudioSurpriseMe),
-            undo_btn,
-            redo_btn,
-            Space::new().width(Length::Fill),
-            row![
-                pill_toggle(
-                    t,
-                    app.snapshot.studio_test_beat,
-                    Message::ToggleStudioTestBeat(!app.snapshot.studio_test_beat),
-                ),
-                text("Test beat")
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_2)),
-            ]
-            .spacing(7)
-            .align_y(Alignment::Center),
-            button(
-                text(if app.snapshot.studio_paused {
-                    "Play"
-                } else {
-                    "Pause"
-                })
-                .size(12)
-                .font(font),
-            )
-            .padding([6, 12])
-            .style(theme::btn_secondary(t, app.snapshot.studio_paused))
-            .on_press(Message::ToggleStudioPaused),
-            container(speed_mult_row)
-                .padding(3)
-                .style(theme::segmented_track_style(t)),
-            button(
-                text(if is_live {
-                    "Live on lights ✓"
-                } else {
-                    "Use on my lights"
-                })
-                .size(12)
-                .font(theme::ui_semibold(t.design)),
-            )
-            .padding([7, 15])
-            .style(theme::btn_primary(t))
-            .on_press(Message::SelectEffect(EffectId::Studio)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .padding([12, 16])
-    .style(theme::panel_style(t));
-
-    let mut layer_cards = column![
-        text("Layers")
-            .size(13.5)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(t.p.ink)),
-    ]
-    .spacing(6);
-
-    for layer in &stack_cfg.layers {
-        let selected = app.selected_layer == Some(layer.id);
-        let mut toggled = layer.clone();
-        toggled.enabled = !toggled.enabled;
-
-        let meta = if layer.react > 0 {
-            format!(
-                "{}% · {} · ♪{}%",
-                layer.opacity,
-                layer.blend.label(),
-                layer.react
-            )
-        } else {
-            format!("{}% · {}", layer.opacity, layer.blend.label())
-        };
-
-        layer_cards = layer_cards.push(
-            row![
-                button(
-                    row![
-                        color_dot(layer.color, 11.0),
-                        column![
-                            text(layer.kind.label())
-                                .size(12.5)
-                                .font(theme::ui_semibold(t.design)),
-                            text(meta)
-                                .size(10.5)
-                                .font(font)
-                                .color(theme::rgb(p.ink_3)),
-                        ]
-                        .spacing(1),
-                        Space::new().width(Length::Fill),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([8, 10])
-                .style(theme::card_button(t, selected))
-                .on_press(Message::SelectLayer(layer.id)),
-                button(text(if layer.enabled { "On" } else { "Off" }).size(10.5).font(font))
-                    .padding([8, 8])
-                    .style(theme::btn_secondary(t, layer.enabled))
-                    .on_press(Message::UpdateSelectedLayer(toggled)),
-                button(text("↑").size(10.5).font(font))
-                    .padding([8, 7])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::MoveLayer(layer.id, true)),
-                button(text("↓").size(10.5).font(font))
-                    .padding([8, 7])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::MoveLayer(layer.id, false)),
-                button(text("×").size(10.5).font(font))
-                    .padding([8, 8])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::RemoveLayer(layer.id)),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        );
-    }
-
-    let add_row = |kinds: &[LayerKind]| {
-        let mut r = row![].spacing(5);
-        for &kind in kinds {
-            r = r.push(
-                button(
-                    container(text(format!("+ {}", kind.label())).size(11).font(font))
-                        .center_x(Length::Fill),
-                )
-                .padding([5, 7])
-                .width(Length::Fill)
-                .style(theme::btn_secondary(t, false))
-                .on_press(Message::AddLayer(kind)),
-            );
-        }
-        r
-    };
-
-    let add_visual_1 = add_row(&[
-        LayerKind::Gradient,
-        LayerKind::Plasma,
-        LayerKind::Sparkles,
-        LayerKind::Comet,
-    ]);
-    let add_visual_2 = add_row(&[
-        LayerKind::Chase,
-        LayerKind::Scanner,
-        LayerKind::Wave,
-        LayerKind::Rainbow,
-    ]);
-    let add_visual_3 = add_row(&[LayerKind::Solid, LayerKind::Breathing]);
-    let add_music = add_row(&[LayerKind::Beat, LayerKind::Spectrum, LayerKind::Bass]);
-
-    let mut library_col = column![
-        text("Saved effects")
-            .size(13.5)
-            .font(theme::ui_semibold(t.design))
-            .color(theme::rgb(t.p.ink)),
-        row![
-            watch_text_input(
-                text_input("Effect name", &app.studio_save_name)
-                    .style(theme::text_input_style(t))
-                    .on_input(Message::StudioSaveNameChanged)
-                    .width(Length::Fill),
-            ),
-            button(text("Save").size(11.5).font(theme::ui_semibold(t.design)))
-                .padding([7, 13])
-                .style(theme::btn_primary(t))
-                .on_press(Message::SaveStudioEffect),
-        ]
-        .spacing(6),
-    ]
-    .spacing(7);
-
-    for saved in &app.snapshot.config.studio_effects {
-        let active = app.snapshot.config.scene.active_studio_effect.as_deref()
-            == Some(saved.id.as_str());
-        library_col = library_col.push(
-            row![
-                button(text(&saved.name).size(12).font(font))
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(theme::card_button(t, active))
-                    .on_press(Message::LoadStudioEffect(saved.id.clone())),
-                button(text("Dup").size(10.5).font(font))
-                    .padding([6, 8])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
-                button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 11.0))
-                    .padding([6, 7])
-                    .style(theme::btn_secondary(t, false))
-                    .on_press(Message::DeleteStudioEffect(saved.id.clone())),
-            ]
-            .spacing(4)
-            .align_y(Alignment::Center),
-        );
-    }
-
-    let left_panel = column![
-        container(
-            theme::styled_scrollable(
-                container(
-                    column![
-                        layer_cards,
-                        Space::new().height(4),
-                        text("Add visual layer")
-                            .size(10.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink_3)),
-                        add_visual_1,
-                        add_visual_2,
-                        add_visual_3,
-                        text("Add music layer")
-                            .size(10.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(t.pink_rose)),
-                        add_music,
-                    ]
-                    .spacing(6),
-                )
-                .padding(Padding {
-                    top: 0.0,
-                    right: 12.0,
-                    bottom: 0.0,
-                    left: 0.0,
-                })
-                .width(Length::Fill),
-                t,
-            )
-            .height(Length::Fill),
-        )
-        .padding(t.pad(14))
-        .height(Length::FillPortion(6))
-        .style(theme::panel_style(t)),
-        container(
-            theme::styled_scrollable(
-                container(library_col)
-                    .padding(Padding {
-                        top: 0.0,
-                        right: 12.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    })
-                    .width(Length::Fill),
-                t,
-            )
-            .height(Length::Fill),
-        )
-        .padding(t.pad(14))
-        .height(Length::FillPortion(4))
-        .style(theme::panel_style(t)),
-    ]
-    .spacing(t.sp(14))
-    .width(Length::FillPortion(4))
-    .height(Length::Fill);
-
-    let preview_frames = if !app.snapshot.studio_preview_frames.is_empty()
-        && app.snapshot.effective_scene.effect != EffectId::Studio
-    {
-        app.snapshot.studio_preview_frames.as_slice()
-    } else {
-        app.snapshot.frames.as_slice()
-    };
-    let active_zones = preview_frames.iter().filter(|f| f.enabled).count();
-    let total_leds: usize = preview_frames
-        .iter()
-        .filter(|f| f.enabled)
-        .map(|f| f.colors.len())
-        .sum();
-    let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: preview_frames,
-        zone_overrides: &app.snapshot.config.scene.zone_overrides,
-        palette: p,
-        accent_override: t.accent_override,
-        rig_style: appr.rig_style,
-        airflow_lines: appr.airflow_lines,
-        spinning_fans: appr.spinning_fans,
-        ambient_bloom: appr.ambient_bloom,
-        lights_on: true,
-        show_labels: false,
-        arrange_mode: false,
-        selected_zone: None,
-        active_effect: EffectId::Studio,
-        temp_unit: unit,
-        anim_t: app.anim_t,
-        fan_duty: app.snapshot.fan_duty,
-        cpu_temp: app.snapshot.sensors.cpu_temp,
-        gpu_temp: app.snapshot.sensors.gpu_temp,
-        ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: None,
-        animate_lighting: true,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-    let stage_el = Element::from(stage).map(Message::Stage);
-
-    let audio_active = app.snapshot.studio_test_beat
-        || app.snapshot.audio_bass > 0.03
-        || stack_cfg.layers.iter().any(|l| {
-            l.enabled
-                && (l.react > 0
-                    || matches!(l.kind, LayerKind::Beat | LayerKind::Spectrum | LayerKind::Bass))
-        });
-
-    let audio_eq = iced::widget::canvas(AudioVisualizerCanvas {
-        bands: app.snapshot.audio_bands,
-        bass: app.snapshot.audio_bass,
-        beat: app.snapshot.audio_frame.beat,
-        palette: p,
-        accent_override: t.accent_override,
-        active: audio_active,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(52.0));
-
-    let center_panel = container(
-        column![
-            row![
-                text(format!(
-                    "{:.0} fps · {active_zones} zones · {total_leds} LEDs",
-                    app.snapshot.fps
-                ))
-                .size(11.5)
-                .font(theme::mono_font())
-                .color(theme::rgb(p.ink_3)),
-                Space::new().width(Length::Fill),
-                text(if is_live {
-                    "Live on rig"
-                } else if app.snapshot.studio_test_beat {
-                    "Test beat active"
-                } else {
-                    "Real-rig preview"
-                })
-                .size(11)
-                .font(font)
-                .color(theme::rgb(if is_live || app.snapshot.studio_test_beat {
-                    t.pink_rose
-                } else {
-                    t.data_primary
-                })),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            container(stage_el)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .clip(true)
-                .style(theme::bento_stage_well_style(t)),
-            container(audio_eq)
-                .padding([6, 8])
-                .style(theme::well_style(t)),
-            inspector_pill_slider(
-                t,
-                font,
-                "Master speed (all layers)",
-                format!("{}%", stack_cfg.master_speed),
-                10,
-                200,
-                stack_cfg.master_speed as u16,
-                Some(p.brass_hi),
-                Message::SetStudioMasterSpeed,
-            ),
-            text("Colour harmonies")
-                .size(13.5)
-                .font(theme::ui_semibold(t.design))
-                .color(theme::rgb(t.p.ink)),
-            harmony_palette_grid(app, t, font, 2),
-        ]
-        .spacing(10)
-        .height(Length::Fill),
-    )
-    .padding(t.pad(15))
-    .width(Length::FillPortion(5))
-    .height(Length::Fill)
-    .style(theme::panel_style(t));
-
-    let inspector_body: Element<'_, Message> = if let Some(layer) = app
-        .selected_layer
-        .and_then(|id| stack_cfg.layers.iter().find(|l| l.id == id))
-        .or_else(|| stack_cfg.layers.first())
-    {
-        let mut blend_row = row![].spacing(3);
-        for b in BlendMode::ALL {
-            let mut next = layer.clone();
-            next.blend = b;
-            blend_row = blend_row.push(
-                button(container(text(b.label()).size(11.5).font(font)).center_x(Length::Fill))
-                    .padding([5, 6])
-                    .width(Length::Fill)
-                    .style(theme::segmented_pill_style(t, layer.blend == b))
-                    .on_press(Message::UpdateSelectedLayer(next)),
-            );
-        }
-
-        let studio_wheel = color_wheel_view(layer.color, p, t.accent_override, 132.0)
-            .map(|msg| match msg {
-            ColorWheelMessage::PickRgb(rgb) => Message::StudioColorPicked(rgb),
-        });
-
-        let mut swatches_primary_a = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().take(6) {
-            let mut next = layer.clone();
-            next.color = *col;
-            swatches_primary_a = swatches_primary_a.push(
-                button(Space::new().width(20).height(20))
-                    .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
-                    .style(theme::swatch_btn(*col, layer.color == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
-            );
-        }
-        let mut swatches_primary_b = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().skip(6).take(6) {
-            let mut next = layer.clone();
-            next.color = *col;
-            swatches_primary_b = swatches_primary_b.push(
-                button(Space::new().width(20).height(20))
-                    .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
-                    .style(theme::swatch_btn(*col, layer.color == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
-            );
-        }
-
-        let mut swatches_secondary = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().take(9) {
-            let mut next = layer.clone();
-            next.secondary = *col;
-            swatches_secondary = swatches_secondary.push(
-                button(Space::new().width(20).height(20))
-                    .padding(0)
-                    .width(Length::Fixed(21.0))
-                    .height(Length::Fixed(21.0))
-                    .style(theme::swatch_btn(*col, layer.secondary == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
-            );
-        }
-
-        let mut rev_next = layer.clone();
-        rev_next.reverse = !rev_next.reverse;
-
-        theme::styled_scrollable(
-            container(
-                column![
-                    text(format!("{} layer", layer.kind.label()))
-                        .size(12)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(p.brass_hi)),
-                    text("Blend mode").size(12).font(font),
-                    container(blend_row)
-                        .padding(3)
-                        .width(Length::Fill)
-                        .style(theme::segmented_track_style(t)),
-                    text("Primary colour").size(12).font(font),
-                    row![
-                        studio_wheel,
-                        column![
-                        row![
-                            color_dot(layer.color, 12.0),
-                            watch_text_input(
-                                text_input("#F48FB1", &app.studio_hex_draft)
-                                    .size(12)
-                                    .font(theme::mono_font())
-                                    .style(theme::text_input_style(t))
-                                    .on_input(Message::StudioHexDraftChanged)
-                                    .width(Length::Fill),
-                            ),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                        swatches_primary_a,
-                        swatches_primary_b,
-                    ]
-                    .spacing(7)
-                    .width(Length::Fill),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center),
-                text("Secondary colour").size(12).font(font),
-                swatches_secondary,
-                inspector_pill_slider(
-                    t,
-                    font,
-                    "Opacity",
-                    format!("{}%", layer.opacity),
-                    0,
-                    100,
-                    layer.opacity as u16,
-                    Some(p.brass_hi),
-                    |v| {
-                        let mut n = layer.clone();
-                        n.opacity = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                inspector_pill_slider(
-                    t,
-                    font,
-                    "Speed",
-                    format!("{}%", layer.speed),
-                    0,
-                    100,
-                    layer.speed as u16,
-                    Some(t.data_primary),
-                    |v| {
-                        let mut n = layer.clone();
-                        n.speed = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                inspector_pill_slider(
-                    t,
-                    font,
-                    "Scale / Tail",
-                    format!("{}%", layer.scale),
-                    5,
-                    100,
-                    layer.scale as u16,
-                    None,
-                    |v| {
-                        let mut n = layer.clone();
-                        n.scale = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                inspector_pill_slider(
-                    t,
-                    font,
-                    "Direction",
-                    format!("{}°", layer.angle),
-                    0,
-                    359,
-                    layer.angle,
-                    Some(t.data_secondary),
-                    |v| {
-                        let mut n = layer.clone();
-                        n.angle = v;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                inspector_pill_slider(
-                    t,
-                    font,
-                    "Music reactivity",
-                    format!("{}%", layer.react),
-                    0,
-                    100,
-                    layer.react as u16,
-                    Some(t.pink_rose),
-                    |v| {
-                        let mut n = layer.clone();
-                        n.react = v as u8;
-                        Message::UpdateSelectedLayer(n)
-                    },
-                ),
-                    checkbox(layer.reverse)
-                        .label("Reverse direction")
-                        .style(theme::checkbox_style(t))
-                        .on_toggle(move |_| Message::UpdateSelectedLayer(rev_next.clone())),
-                ]
-                .spacing(10),
-            )
-            .padding(Padding {
-                top: 0.0,
-                right: 12.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
-            .width(Length::Fill),
-            t,
-        )
-        .height(Length::Fill)
-        .into()
-    } else {
-        text("Add a layer on the left or press Surprise me to start composing.")
-            .size(13)
-            .font(font)
-            .color(theme::rgb(p.ink_3))
-            .into()
-    };
-
-    let right_panel = container(inspector_body)
-        .padding(t.pad(15))
-        .width(Length::FillPortion(4))
-        .height(Length::Fill)
-        .style(theme::panel_style(t));
-
-    container(
-        column![
-            top_bar,
-            row![left_panel, center_panel, right_panel]
-                .spacing(t.sp(14))
-                .height(Length::Fill),
-        ]
-        .spacing(t.sp(14))
-        .width(Length::Fill)
-        .height(Length::Fill),
     )
     .padding([18, 26])
     .width(Length::Fill)

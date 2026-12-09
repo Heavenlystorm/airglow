@@ -8,8 +8,9 @@ use crate::config::MIN_FAN_DUTY;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
@@ -74,55 +75,88 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+#[inline]
+fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
+    let Some((prefix, suffix)) = control_id.split_once("/control/") else {
+        return false;
+    };
+    fan_id
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix("/fan/"))
+        .is_some_and(|rest| rest == suffix)
+}
+
 /// Extracts all controllable non-GPU fan and pump channels from an LHM `data.json` tree.
 pub fn parse_lhm_fan_channels(
     root: &Value,
     configured: &BTreeMap<String, ChannelMode>,
 ) -> Vec<LhmFanChannel> {
-    #[derive(Clone)]
-    struct FlatSensor {
-        id: String,
-        name: String,
-        sensor_type: String,
-        hardware: String,
-        is_gpu: bool,
+    struct FlatSensor<'a> {
+        id: &'a str,
+        name: &'a str,
+        hardware: &'a str,
         value: Option<f32>,
     }
 
     fn parse_val(s: &str) -> Option<f32> {
-        let mut buf = String::new();
+        let mut buf = [0u8; 32];
+        let mut len = 0usize;
         let mut started = false;
         for ch in s.chars() {
             if ch.is_ascii_digit() || (ch == '-' && !started) {
                 started = true;
-                buf.push(ch);
+                if len < buf.len() {
+                    buf[len] = ch as u8;
+                    len += 1;
+                }
             } else if (ch == '.' || ch == ',') && started {
-                buf.push('.');
+                if len < buf.len() {
+                    buf[len] = b'.';
+                    len += 1;
+                }
             } else if started {
                 break;
             }
         }
-        buf.parse::<f32>().ok().filter(|v| v.is_finite())
+        if len == 0 {
+            return None;
+        }
+        std::str::from_utf8(&buf[..len])
+            .ok()?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite())
     }
 
-    fn walk(node: &Value, hw_name: &str, is_gpu: bool, out: &mut Vec<FlatSensor>) {
+    fn walk<'a>(
+        node: &'a Value,
+        hw_name: &'a str,
+        is_gpu: bool,
+        fans: &mut Vec<FlatSensor<'a>>,
+        controls: &mut Vec<FlatSensor<'a>>,
+    ) {
         let text = node.get("Text").and_then(Value::as_str).unwrap_or("");
-        let hid = node
-            .get("HardwareId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let img = node
-            .get("ImageURL")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let hid = node.get("HardwareId").and_then(Value::as_str).unwrap_or("");
+        let img = node.get("ImageURL").and_then(Value::as_str).unwrap_or("");
 
         let (next_hw, next_gpu) = if !hid.is_empty() {
-            let gpu = hid.contains("gpu")
-                || img.contains("nvidia")
-                || img.contains("ati")
-                || img.contains("gpu");
+            let gpu = contains_ascii_icase(hid, "gpu")
+                || contains_ascii_icase(img, "nvidia")
+                || contains_ascii_icase(img, "ati")
+                || contains_ascii_icase(img, "gpu");
             (if text.is_empty() { hw_name } else { text }, gpu)
         } else {
             (hw_name, is_gpu)
@@ -132,7 +166,7 @@ pub fn parse_lhm_fan_channels(
             && !children.is_empty()
         {
             for child in children {
-                walk(child, next_hw, next_gpu, out);
+                walk(child, next_hw, next_gpu, fans, controls);
             }
             return;
         }
@@ -140,54 +174,50 @@ pub fn parse_lhm_fan_channels(
         let Some(id) = node.get("SensorId").and_then(Value::as_str) else {
             return;
         };
-        let sensor_type = node
-            .get("Type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
+        let sensor_type = node.get("Type").and_then(Value::as_str).unwrap_or("");
+        let is_fan =
+            sensor_type.eq_ignore_ascii_case("fan") || sensor_type.eq_ignore_ascii_case("fans");
+        let is_control = sensor_type.eq_ignore_ascii_case("control")
+            || sensor_type.eq_ignore_ascii_case("controls");
+        if !is_fan && !is_control {
+            return;
+        }
         let value = node
             .get("Value")
             .and_then(Value::as_str)
             .and_then(parse_val);
-
-        out.push(FlatSensor {
-            id: id.to_string(),
-            name: text.to_string(),
-            sensor_type,
-            hardware: next_hw.to_string(),
-            is_gpu: next_gpu || id.to_ascii_lowercase().contains("/gpu"),
+        let sensor = FlatSensor {
+            id,
+            name: text,
+            hardware: next_hw,
             value,
-        });
+        };
+        if is_fan {
+            fans.push(sensor);
+        } else if !next_gpu && !contains_ascii_icase(id, "/gpu") {
+            controls.push(sensor);
+        }
     }
 
-    let mut flat = Vec::new();
-    walk(root, "", false, &mut flat);
+    let mut fans = Vec::with_capacity(16);
+    let mut controls = Vec::with_capacity(16);
+    walk(root, "", false, &mut fans, &mut controls);
 
-    let by_id: HashMap<&str, &FlatSensor> = flat.iter().map(|s| (s.id.as_str(), s)).collect();
-    let mut channels = Vec::new();
-
-    for s in &flat {
-        if !matches!(s.sensor_type.as_str(), "control" | "controls") || s.is_gpu {
-            continue;
-        }
-        let paired_fan = if s.id.contains("/control/") {
-            let fan_id = s.id.replace("/control/", "/fan/");
-            by_id.get(fan_id.as_str()).copied()
-        } else {
-            None
-        };
+    let mut channels = Vec::with_capacity(controls.len());
+    for s in &controls {
+        let paired_fan = fans.iter().find(|f| control_matches_fan_id(s.id, f.id));
         let rpm = paired_fan
             .and_then(|f| f.value)
             .filter(|v| *v >= 0.0)
             .map(|v| v.round() as u32);
-        let is_pump = s.name.to_ascii_lowercase().contains("pump")
-            || paired_fan.is_some_and(|f| f.name.to_ascii_lowercase().contains("pump"));
-        let mode = configured.get(&s.id).copied().unwrap_or(ChannelMode::Auto);
+        let is_pump = contains_ascii_icase(s.name, "pump")
+            || paired_fan.is_some_and(|f| contains_ascii_icase(f.name, "pump"));
+        let mode = configured.get(s.id).copied().unwrap_or(ChannelMode::Auto);
 
         channels.push(LhmFanChannel {
-            id: s.id.clone(),
-            name: s.name.clone(),
-            hardware: s.hardware.clone(),
+            id: s.id.to_string(),
+            name: s.name.to_string(),
+            hardware: s.hardware.to_string(),
             rpm,
             duty: s.value,
             is_pump,
@@ -216,12 +246,21 @@ pub fn restore_auto(lhm_url: &str, auth_header: Option<&str>, sensor_id: &str) -
     post_lhm_sensor_set(lhm_url, auth_header, sensor_id, "null")
 }
 
-fn build_sensor_set_request(
-    lhm_url: &str,
-    auth_header: Option<&str>,
-    sensor_id: &str,
-    value_param: &str,
-) -> Result<(SocketAddr, String)> {
+#[derive(Deserialize)]
+struct LhmSetReply<'a> {
+    #[serde(default, borrow)]
+    result: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    message: Option<Cow<'a, str>>,
+}
+
+struct ParsedLhmEndpoint {
+    addr: SocketAddr,
+    host_header: String,
+    base_path: String,
+}
+
+fn parse_lhm_endpoint(lhm_url: &str) -> Result<ParsedLhmEndpoint> {
     let trimmed = lhm_url.trim().trim_end_matches('/');
     let host_port_path = trimmed
         .strip_prefix("http://")
@@ -255,22 +294,56 @@ fn build_sensor_set_request(
         })
         .with_context(|| format!("resolve LHM address '{addr_str}'"))?;
 
+    Ok(ParsedLhmEndpoint {
+        addr,
+        host_header: normalized_host_port,
+        base_path,
+    })
+}
+
+fn build_sensor_set_request(
+    lhm_url: &str,
+    auth_header: Option<&str>,
+    sensor_id: &str,
+    value_param: &str,
+) -> Result<(SocketAddr, String)> {
+    let ep = parse_lhm_endpoint(lhm_url)?;
     let query = format!(
         "action=Set&id={}&value={}",
         url_encode(sensor_id),
         url_encode(value_param)
     );
-    let target = format!("{base_path}/Sensor?{query}");
+    let target = format!("{}/Sensor?{query}", ep.base_path);
 
     let mut req = format!(
-        "POST {target} HTTP/1.1\r\nHost: {normalized_host_port}\r\nContent-Length: 0\r\nConnection: close\r\n"
+        "POST {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n",
+        ep.host_header
     );
     if let Some(auth) = auth_header.filter(|a| !a.trim().is_empty()) {
-        req.push_str(&format!("Authorization: {}\r\n", auth.trim()));
+        req.push_str("Authorization: ");
+        req.push_str(auth.trim());
+        req.push_str("\r\n");
     }
     req.push_str("\r\n");
 
-    Ok((addr, req))
+    Ok((ep.addr, req))
+}
+
+fn parse_lhm_json_reply(body_bytes: &[u8]) -> Result<()> {
+    let reply: LhmSetReply<'_> = serde_json::from_slice(body_bytes)
+        .context("LibreHardwareMonitor returned invalid JSON")?;
+    if reply.result.as_deref() != Some("ok") {
+        let msg = reply
+            .message
+            .as_deref()
+            .unwrap_or("LibreHardwareMonitor refused")
+            .lines()
+            .next()
+            .unwrap_or("LibreHardwareMonitor refused");
+        let short: String = msg.chars().take(200).collect();
+        bail!("{short}");
+    }
+    Ok(())
 }
 
 fn parse_lhm_http_response(raw: &[u8]) -> Result<()> {
@@ -289,29 +362,19 @@ fn parse_lhm_http_response(raw: &[u8]) -> Result<()> {
         bail!("LibreHardwareMonitor answered HTTP {status_code}");
     }
 
-    let body_bytes = if header_text
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        decode_chunked(&raw[split + 4..])
-    } else {
-        raw[split + 4..].to_vec()
-    };
+    let is_chunked = header_text.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && contains_ascii_icase(v, "chunked")
+        })
+    });
 
-    let reply: Value = serde_json::from_slice(&body_bytes)
-        .context("LibreHardwareMonitor returned invalid JSON")?;
-    if reply.get("result").and_then(Value::as_str) != Some("ok") {
-        let msg = reply
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("LibreHardwareMonitor refused")
-            .lines()
-            .next()
-            .unwrap_or("LibreHardwareMonitor refused");
-        let short: String = msg.chars().take(200).collect();
-        bail!("{short}");
+    if is_chunked {
+        let decoded = decode_chunked(&raw[split + 4..]);
+        parse_lhm_json_reply(&decoded)
+    } else {
+        parse_lhm_json_reply(&raw[split + 4..])
     }
-    Ok(())
 }
 
 fn post_lhm_sensor_set(
@@ -324,22 +387,395 @@ fn post_lhm_sensor_set(
 
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
         .context("LibreHardwareMonitor didn't answer (connect)")?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     stream
         .write_all(req.as_bytes())
         .context("LibreHardwareMonitor didn't answer (write)")?;
 
-    let mut raw = Vec::with_capacity(4096);
+    let mut raw = Vec::with_capacity(512);
     crate::sensors::read_to_end_bounded(
         &mut stream,
         &mut raw,
         crate::sensors::LHM_MAX_BODY_BYTES,
-        std::time::Instant::now() + crate::sensors::LHM_READ_DEADLINE,
+        Instant::now() + HTTP_TIMEOUT,
     )
     .context("LibreHardwareMonitor didn't answer (read)")?;
 
     parse_lhm_http_response(&raw)
+}
+
+/// Persistent HTTP/1.1 keep-alive POST client for LHM fan control writes.
+/// Reuses one loopback TCP socket (`TCP_NODELAY`), caches parsed endpoint & percent-encoded
+/// sensor IDs, enforces strict `HTTP_TIMEOUT` (600ms) overall deadline, and avoids `Value` DOMs.
+struct LhmPostClient {
+    conn: Option<(SocketAddr, TcpStream)>,
+    cached_url: String,
+    cached_endpoint: Option<ParsedLhmEndpoint>,
+    encoded_ids: HashMap<String, String>,
+    req_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+    chunk_buf: Vec<u8>,
+}
+
+enum PostOutcome {
+    Ok,
+    /// LHM answered with HTTP non-200 or JSON refusal (host is reachable).
+    Rejected(anyhow::Error),
+    /// TCP connect/write/read failed (host likely unreachable/stalled).
+    Transport(anyhow::Error),
+}
+
+impl LhmPostClient {
+    fn new() -> Self {
+        Self {
+            conn: None,
+            cached_url: String::new(),
+            cached_endpoint: None,
+            encoded_ids: HashMap::new(),
+            req_buf: Vec::new(),
+            resp_buf: Vec::new(),
+            chunk_buf: Vec::new(),
+        }
+    }
+
+    fn post_sensor_set(
+        &mut self,
+        lhm_url: &str,
+        auth_header: Option<&str>,
+        sensor_id: &str,
+        value_param: &str,
+    ) -> PostOutcome {
+        if let Err(e) = validate_sensor_id(sensor_id) {
+            return PostOutcome::Rejected(e);
+        }
+        if self.cached_url != lhm_url || self.cached_endpoint.is_none() {
+            self.cached_url.clear();
+            self.cached_url.push_str(lhm_url);
+            self.cached_endpoint = parse_lhm_endpoint(lhm_url).ok();
+            self.conn = None;
+        }
+        let Some(ref ep) = self.cached_endpoint else {
+            return match parse_lhm_endpoint(lhm_url) {
+                Ok(_) => unreachable!(),
+                Err(e) => PostOutcome::Transport(e),
+            };
+        };
+        let addr = ep.addr;
+
+        if !self.encoded_ids.contains_key(sensor_id) {
+            self.encoded_ids
+                .insert(sensor_id.to_string(), url_encode(sensor_id));
+        }
+        let encoded_id = self.encoded_ids[sensor_id].as_str();
+
+        self.req_buf.clear();
+        self.req_buf.extend_from_slice(b"POST ");
+        self.req_buf.extend_from_slice(ep.base_path.as_bytes());
+        self.req_buf.extend_from_slice(b"/Sensor?action=Set&id=");
+        self.req_buf.extend_from_slice(encoded_id.as_bytes());
+        self.req_buf.extend_from_slice(b"&value=");
+        self.req_buf.extend_from_slice(value_param.as_bytes());
+        self.req_buf.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+        self.req_buf.extend_from_slice(ep.host_header.as_bytes());
+        self.req_buf
+            .extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n");
+        if let Some(auth) = auth_header.map(str::trim).filter(|a| !a.is_empty()) {
+            self.req_buf.extend_from_slice(b"Authorization: ");
+            self.req_buf.extend_from_slice(auth.as_bytes());
+            self.req_buf.extend_from_slice(b"\r\n");
+        }
+        self.req_buf.extend_from_slice(b"\r\n");
+
+        let had_existing = self
+            .conn
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == addr);
+        if !had_existing {
+            self.conn = None;
+        }
+
+        let max_attempts = if had_existing { 2 } else { 1 };
+        for attempt in 0..max_attempts {
+            if self.conn.is_none() {
+                let stream = match TcpStream::connect_timeout(&addr, HTTP_TIMEOUT) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return PostOutcome::Transport(
+                            anyhow::Error::new(e)
+                                .context("LibreHardwareMonitor didn't answer (connect)"),
+                        );
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+                self.conn = Some((addr, stream));
+            }
+
+            match self.exchange_once() {
+                PostOutcome::Ok => return PostOutcome::Ok,
+                PostOutcome::Rejected(e) => return PostOutcome::Rejected(e),
+                PostOutcome::Transport(e) => {
+                    self.conn = None;
+                    if attempt + 1 >= max_attempts {
+                        return PostOutcome::Transport(e);
+                    }
+                }
+            }
+        }
+        PostOutcome::Transport(anyhow::anyhow!("LibreHardwareMonitor didn't answer"))
+    }
+
+    fn exchange_once(&mut self) -> PostOutcome {
+        let Some((peer, mut stream)) = self.conn.take() else {
+            return PostOutcome::Transport(anyhow::anyhow!("no connection"));
+        };
+
+        if let Err(e) = stream.write_all(&self.req_buf) {
+            return PostOutcome::Transport(
+                anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (write)"),
+            );
+        }
+
+        let deadline = Instant::now() + HTTP_TIMEOUT;
+        self.resp_buf.clear();
+        let mut tmp = [0u8; 2048];
+        let mut scan_from = 0usize;
+        let split = loop {
+            if let Some(rel) = self.resp_buf[scan_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                break scan_from + rel;
+            }
+            scan_from = self.resp_buf.len().saturating_sub(3);
+            if self.resp_buf.len() >= 16 * 1024 {
+                return PostOutcome::Rejected(anyhow::anyhow!(
+                    "malformed HTTP response from LibreHardwareMonitor"
+                ));
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return PostOutcome::Transport(anyhow::anyhow!(
+                    "LibreHardwareMonitor didn't answer (read)"
+                ));
+            }
+            let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    return PostOutcome::Transport(anyhow::anyhow!(
+                        "LibreHardwareMonitor didn't answer (read)"
+                    ));
+                }
+                Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return PostOutcome::Transport(
+                        anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)"),
+                    );
+                }
+            }
+        };
+
+        let header_text = String::from_utf8_lossy(&self.resp_buf[..split]);
+        let mut lines = header_text.lines();
+        let status_line = lines.next().unwrap_or("");
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+
+        let mut content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut server_close = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                let val = v.trim();
+                if key.eq_ignore_ascii_case("content-length") {
+                    content_length = val.parse::<usize>().ok();
+                } else if key.eq_ignore_ascii_case("transfer-encoding")
+                    && contains_ascii_icase(val, "chunked")
+                {
+                    is_chunked = true;
+                } else if key.eq_ignore_ascii_case("connection")
+                    && contains_ascii_icase(val, "close")
+                {
+                    server_close = true;
+                }
+            }
+        }
+        drop(header_text);
+
+        let body_start = split + 4;
+        let mut keep_socket = !server_close;
+
+        let body_result: std::result::Result<bool, anyhow::Error> = if is_chunked {
+            self.chunk_buf.clear();
+            let mut cursor = body_start;
+            let mut ok = true;
+            loop {
+                let mut line_scan = cursor;
+                let line_end = loop {
+                    if let Some(rel) = self.resp_buf[line_scan..]
+                        .windows(2)
+                        .position(|w| w == b"\r\n")
+                    {
+                        break line_scan + rel;
+                    }
+                    line_scan = self.resp_buf.len().saturating_sub(1).max(cursor);
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() || self.resp_buf.len() >= crate::sensors::LHM_MAX_BODY_BYTES {
+                        ok = false;
+                        break 0;
+                    }
+                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => {
+                            ok = false;
+                            break 0;
+                        }
+                        Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                if !ok {
+                    break;
+                }
+                let size_str = String::from_utf8_lossy(&self.resp_buf[cursor..line_end]);
+                let size_hex = size_str.split(';').next().unwrap_or("").trim();
+                let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+                    ok = false;
+                    break;
+                };
+                cursor = line_end + 2;
+                if chunk_len == 0 {
+                    while self.resp_buf.len() < cursor + 2 {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            keep_socket = false;
+                            break;
+                        }
+                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                        match stream.read(&mut tmp) {
+                            Ok(0) | Err(_) => {
+                                keep_socket = false;
+                                break;
+                            }
+                            Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    break;
+                }
+                let Some(needed) = cursor.checked_add(chunk_len).and_then(|v| v.checked_add(2))
+                else {
+                    ok = false;
+                    break;
+                };
+                if needed > crate::sensors::LHM_MAX_BODY_BYTES {
+                    ok = false;
+                    break;
+                }
+                while self.resp_buf.len() < needed {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        ok = false;
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                        Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                    }
+                }
+                if !ok {
+                    break;
+                }
+                self.chunk_buf
+                    .extend_from_slice(&self.resp_buf[cursor..cursor + chunk_len]);
+                cursor += chunk_len + 2;
+            }
+            if ok {
+                Ok(true)
+            } else {
+                Err(anyhow::anyhow!("LibreHardwareMonitor didn't answer (read)"))
+            }
+        } else if let Some(cl) = content_length {
+            if cl > crate::sensors::LHM_MAX_BODY_BYTES {
+                return PostOutcome::Rejected(anyhow::anyhow!("response too large"));
+            }
+            let target_len = body_start + cl;
+            while self.resp_buf.len() < target_len {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return PostOutcome::Transport(anyhow::anyhow!(
+                        "LibreHardwareMonitor didn't answer (read)"
+                    ));
+                }
+                let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                let want = (target_len - self.resp_buf.len()).min(tmp.len());
+                match stream.read(&mut tmp[..want]) {
+                    Ok(0) => {
+                        return PostOutcome::Transport(anyhow::anyhow!(
+                            "LibreHardwareMonitor didn't answer (read)"
+                        ));
+                    }
+                    Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(e) => {
+                        return PostOutcome::Transport(
+                            anyhow::Error::new(e)
+                                .context("LibreHardwareMonitor didn't answer (read)"),
+                        );
+                    }
+                }
+            }
+            Ok(false)
+        } else {
+            keep_socket = false;
+            let cap = body_start.saturating_add(crate::sensors::LHM_MAX_BODY_BYTES);
+            match crate::sensors::read_to_end_bounded(&mut stream, &mut self.resp_buf, cap, deadline)
+            {
+                Ok(()) => Ok(false),
+                Err(e) => Err(
+                    anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)")
+                ),
+            }
+        };
+
+        let used_chunk_buf = match body_result {
+            Ok(v) => v,
+            Err(e) => return PostOutcome::Transport(e),
+        };
+
+        if keep_socket {
+            self.conn = Some((peer, stream));
+        }
+
+        if status_code != 200 {
+            return PostOutcome::Rejected(anyhow::anyhow!(
+                "LibreHardwareMonitor answered HTTP {status_code}"
+            ));
+        }
+
+        let body_bytes = if used_chunk_buf {
+            self.chunk_buf.as_slice()
+        } else if let Some(cl) = content_length {
+            &self.resp_buf[body_start..body_start + cl]
+        } else {
+            &self.resp_buf[body_start..]
+        };
+
+        match parse_lhm_json_reply(body_bytes) {
+            Ok(()) => PostOutcome::Ok,
+            Err(e) => PostOutcome::Rejected(e),
+        }
+    }
 }
 
 fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
@@ -370,8 +806,9 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Stateful controller that sends duties only on change (or every 30 s), backs off dead channels,
-/// and hands every driven channel back to BIOS/firmware control on shutdown.
+/// Stateful controller that sends duties only on change (or every 30 s) over a persistent
+/// HTTP/1.1 keep-alive connection, backs off dead channels, short-circuits on host transport
+/// failure, and hands every driven channel back to BIOS/firmware control on shutdown.
 pub struct LhmFanController {
     sent: HashMap<String, (Option<u8>, Option<Instant>)>,
     errors: HashMap<String, String>,
@@ -380,6 +817,7 @@ pub struct LhmFanController {
     last_lhm_url: Option<String>,
     last_auth_header: Option<String>,
     failsafe_duty: u8,
+    http: LhmPostClient,
 }
 
 impl Default for LhmFanController {
@@ -413,6 +851,7 @@ impl LhmFanController {
             last_lhm_url: None,
             last_auth_header: None,
             failsafe_duty: DEFAULT_DROP_FAILSAFE_DUTY,
+            http: LhmPostClient::new(),
         }
     }
 
@@ -447,31 +886,98 @@ impl LhmFanController {
         targets: &BTreeMap<String, u8>,
     ) {
         if !lhm_url.trim().is_empty() {
-            self.last_lhm_url = Some(lhm_url.to_string());
-            self.last_auth_header = auth_header.map(str::to_string);
+            if self.last_lhm_url.as_deref() != Some(lhm_url) {
+                self.last_lhm_url = Some(lhm_url.to_string());
+            }
+            if self.last_auth_header.as_deref() != auth_header {
+                self.last_auth_header = auth_header.map(str::to_string);
+            }
         }
-        self.apply_with(targets, false, |sid, val| match val {
-            Some(duty) => set_channel_duty(lhm_url, auth_header, sid, duty),
-            None => restore_auto(lhm_url, auth_header, sid),
+        let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        let mut host_down_err: Option<String> = None;
+        self.apply_with(targets, false, |sid, val| {
+            if let Some(ref msg) = host_down_err {
+                bail!("{msg}");
+            }
+            let val_buf;
+            let val_str = match val {
+                Some(duty) => {
+                    val_buf = duty.clamp(MIN_FAN_DUTY, 100).to_string();
+                    val_buf.as_str()
+                }
+                None => "null",
+            };
+            match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
+                PostOutcome::Ok => Ok(()),
+                PostOutcome::Rejected(e) => Err(e),
+                PostOutcome::Transport(e) => {
+                    host_down_err = Some(e.to_string());
+                    Err(e)
+                }
+            }
         });
+        self.http = http;
     }
 
     /// Immediately pushes every currently driven channel to at least `duty` (e.g. shutdown failsafe).
     pub fn failsafe(&mut self, lhm_url: &str, auth_header: Option<&str>, duty: u8) -> usize {
-        self.failsafe_with(duty, |sid, val| match val {
-            Some(d) => set_channel_duty(lhm_url, auth_header, sid, d),
-            None => restore_auto(lhm_url, auth_header, sid),
-        })
+        let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        let mut host_down_err: Option<String> = None;
+        let updated = self.failsafe_with(duty, |sid, val| {
+            if let Some(ref msg) = host_down_err {
+                bail!("{msg}");
+            }
+            let val_buf;
+            let val_str = match val {
+                Some(d) => {
+                    val_buf = d.clamp(MIN_FAN_DUTY, 100).to_string();
+                    val_buf.as_str()
+                }
+                None => "null",
+            };
+            match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
+                PostOutcome::Ok => Ok(()),
+                PostOutcome::Rejected(e) => Err(e),
+                PostOutcome::Transport(e) => {
+                    host_down_err = Some(e.to_string());
+                    Err(e)
+                }
+            }
+        });
+        self.http = http;
+        updated
     }
 
     /// Hands every channel Airglow drove back to its own control (`value=null`).
     pub fn release_all(&mut self, lhm_url: &str, auth_header: Option<&str>) {
-        self.release_all_with(|sid| restore_auto(lhm_url, auth_header, sid));
+        let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        let mut host_down_err: Option<String> = None;
+        self.release_all_with(|sid| {
+            if let Some(ref msg) = host_down_err {
+                bail!("{msg}");
+            }
+            match http.post_sensor_set(lhm_url, auth_header, sid, "null") {
+                PostOutcome::Ok => Ok(()),
+                PostOutcome::Rejected(e) => Err(e),
+                PostOutcome::Transport(e) => {
+                    host_down_err = Some(e.to_string());
+                    Err(e)
+                }
+            }
+        });
+        self.http = http;
     }
 
     /// Hands one specific channel back to Auto (`value=null`).
     pub fn release(&mut self, lhm_url: &str, auth_header: Option<&str>, sid: &str) {
-        self.release_one_with(sid, |s| restore_auto(lhm_url, auth_header, s));
+        let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        self.release_one_with(sid, |s| {
+            match http.post_sensor_set(lhm_url, auth_header, s, "null") {
+                PostOutcome::Ok => Ok(()),
+                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
+            }
+        });
+        self.http = http;
     }
 
     fn failsafe_with<F>(&mut self, duty: u8, mut send: F) -> usize
@@ -513,49 +1019,89 @@ impl LhmFanController {
         F: FnMut(&str, Option<u8>) -> Result<()>,
     {
         let now = Instant::now();
-        let mut budget = SENDS_PER_TICK;
 
-        let mut pending: Vec<(String, Option<u8>)> = self
-            .sent
-            .keys()
-            .filter(|sid| !targets.contains_key(*sid))
-            .map(|sid| (sid.clone(), None))
-            .collect();
-        for (sid, &duty) in targets {
-            pending.push((sid.clone(), Some(duty.clamp(MIN_FAN_DUTY, 100))));
+        // Zero-allocation fast-path: pre-filter to only channels that actually need sending
+        // or releasing right now (95%+ of steady-state 2s polls do nothing).
+        let mut needs_work = false;
+        if !self.release_retry_at.is_empty() {
+            for sid in targets.keys() {
+                self.release_retry_at.remove(sid);
+            }
+        }
+        for sid in self.sent.keys() {
+            if !targets.contains_key(sid)
+                && self
+                    .release_retry_at
+                    .get(sid)
+                    .is_none_or(|&at| now >= at)
+            {
+                needs_work = true;
+                break;
+            }
+        }
+        if !needs_work {
+            for (sid, &raw_duty) in targets {
+                let duty = raw_duty.clamp(MIN_FAN_DUTY, 100);
+                let urgent = force || duty >= 100;
+                if let Some((Some(last_duty), Some(last_ts))) = self.sent.get(sid)
+                    && *last_duty == duty
+                    && now.duration_since(*last_ts) < RESEND_INTERVAL
+                {
+                    continue;
+                }
+                if !urgent && self.retry_at.get(sid).is_some_and(|&at| now < at) {
+                    continue;
+                }
+                needs_work = true;
+                break;
+            }
+        }
+        if !needs_work {
+            return;
+        }
+
+        let mut budget = SENDS_PER_TICK;
+        let mut pending: Vec<(String, Option<u8>, bool, Option<Instant>)> = Vec::new();
+        for (sid, &(_, last_ts)) in &self.sent {
+            if !targets.contains_key(sid)
+                && self
+                    .release_retry_at
+                    .get(sid)
+                    .is_none_or(|&at| now >= at)
+            {
+                pending.push((sid.clone(), None, false, last_ts));
+            }
+        }
+        for (sid, &raw_duty) in targets {
+            let duty = raw_duty.clamp(MIN_FAN_DUTY, 100);
+            let urgent = force || duty >= 100;
+            let last_ts = match self.sent.get(sid) {
+                Some((Some(last_duty), Some(ts)))
+                    if *last_duty == duty && now.duration_since(*ts) < RESEND_INTERVAL =>
+                {
+                    continue;
+                }
+                Some((_, ts)) => *ts,
+                None => None,
+            };
+            if !urgent && self.retry_at.get(sid).is_some_and(|&at| now < at) {
+                continue;
+            }
+            pending.push((sid.clone(), Some(duty), urgent, last_ts));
         }
 
         // Urgent (100% thermal safety or forced failsafe) first, then oldest-sent first.
-        pending.sort_by_key(|(sid, duty)| {
-            let urgent = duty.is_some_and(|d| force || d >= 100);
-            let last_ts = self.sent.get(sid).and_then(|(_, ts)| *ts);
-            (!urgent, last_ts)
-        });
+        pending.sort_by_key(|(_, _, urgent, last_ts)| (!*urgent, *last_ts));
 
-        for (sid, maybe_duty) in pending {
+        for (sid, maybe_duty, urgent, _) in pending {
             let Some(duty) = maybe_duty else {
-                let can_try = self
-                    .release_retry_at
-                    .get(&sid)
-                    .is_none_or(|&at| now >= at);
-                if budget > 0 && can_try {
+                if budget > 0 {
                     budget -= 1;
                     self.release_one_with(&sid, |s| send(s, None));
                 }
                 continue;
             };
 
-            self.release_retry_at.remove(&sid);
-            let urgent = force || duty >= 100;
-            if let Some((Some(last_duty), Some(last_ts))) = self.sent.get(&sid)
-                && *last_duty == duty
-                && now.duration_since(*last_ts) < RESEND_INTERVAL
-            {
-                continue;
-            }
-            if !urgent && self.retry_at.get(&sid).is_some_and(|&at| now < at) {
-                continue;
-            }
             if !urgent {
                 if budget == 0 {
                     continue;

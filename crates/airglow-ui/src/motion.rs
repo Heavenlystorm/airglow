@@ -8,8 +8,8 @@
 //! is moving. Nothing animates while the window is hidden or unfocused, and the level follows
 //! the user's Motion setting (`Full`, `Reduced`, `Off`, or Windows' "Animation effects").
 
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::cell::Cell;
+use std::time::Instant;
 
 use airglow_core::config::MotionPref;
 
@@ -88,22 +88,72 @@ pub fn ease_out_back(t: f32) -> f32 {
     1.0 + c3 * (t - 1.0).powi(3) + c1 * (t - 1.0).powi(2)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Tween {
     from: f32,
     to: f32,
     start: Instant,
     dur: f32,
+    done: Cell<bool>,
 }
 
 impl Tween {
-    fn value(&self, now: Instant) -> f32 {
-        let t = now.duration_since(self.start).as_secs_f32() / self.dur.max(0.001);
+    fn new(from: f32, to: f32, start: Instant, dur: f32) -> Self {
+        let already_done = dur <= 0.0 || (to - from).abs() < f32::EPSILON;
+        Self {
+            from,
+            to,
+            start,
+            dur,
+            done: Cell::new(already_done),
+        }
+    }
+
+    #[inline]
+    fn value_at(&self, now: Instant) -> f32 {
+        if self.done.get() {
+            return self.to;
+        }
+        let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
+        if elapsed >= self.dur {
+            self.done.set(true);
+            return self.to;
+        }
+        let t = elapsed / self.dur.max(0.001);
         self.from + (self.to - self.from) * ease_out(t)
     }
 
-    fn done(&self, now: Instant) -> bool {
-        now.duration_since(self.start).as_secs_f32() >= self.dur
+    #[inline]
+    fn is_done_at(&self, now: Instant) -> bool {
+        if self.done.get() {
+            return true;
+        }
+        if now.saturating_duration_since(self.start).as_secs_f32() >= self.dur {
+            self.done.set(true);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+const KNOWN_SLOTS: usize = 11;
+
+#[inline]
+fn known_slot(key: &str) -> Option<usize> {
+    match key {
+        "cpu_temp" => Some(0),
+        "gpu_temp" => Some(1),
+        "ssd_temp" => Some(2),
+        "cpu_load" => Some(3),
+        "gpu_load" => Some(4),
+        "ram_load" => Some(5),
+        "cpu_power" => Some(6),
+        "gpu_power" => Some(7),
+        "total_power" => Some(8),
+        "net_down" => Some(9),
+        "fan_duty" => Some(10),
+        _ => None,
     }
 }
 
@@ -120,13 +170,20 @@ pub struct Motion {
     /// Main window focused and visible.
     pub focused: bool,
     epoch: Instant,
+    frame_now: Cell<Option<Instant>>,
     page_since: Instant,
     overlay_since: Instant,
     toast_since: Instant,
-    flare_since: Option<Instant>,
+    flare_since: Cell<Option<Instant>>,
     sample_since: Instant,
     sample_secs: f32,
-    tweens: HashMap<&'static str, Tween>,
+    page_settled: Cell<bool>,
+    overlay_settled: Cell<bool>,
+    toast_settled: Cell<bool>,
+    /// Fixed-slot storage for the 11 standard telemetry metrics (zero HashMap / SipHash overhead).
+    slots: [Option<Tween>; KNOWN_SLOTS],
+    /// Fallback storage for any custom/ad-hoc tween keys (empty in production).
+    extra_tweens: Vec<(&'static str, Tween)>,
     /// Navigation slots (sidebar row index) the last page change came from and went to,
     /// for gliding indicators. Tabs use their sidebar order; settings sections use 100+n.
     pub nav_from: u16,
@@ -140,13 +197,18 @@ impl Motion {
             level: MotionLevel::resolve(pref),
             focused: true,
             epoch: now,
+            frame_now: Cell::new(None),
             page_since: now,
             overlay_since: now,
             toast_since: now,
-            flare_since: None,
+            flare_since: Cell::new(None),
             sample_since: now,
             sample_secs: 2.0,
-            tweens: HashMap::new(),
+            page_settled: Cell::new(false),
+            overlay_settled: Cell::new(false),
+            toast_settled: Cell::new(false),
+            slots: std::array::from_fn(|_| None),
+            extra_tweens: Vec::new(),
             nav_from: 0,
             nav_to: 0,
         }
@@ -154,8 +216,51 @@ impl Motion {
 
     pub fn set_pref(&mut self, pref: MotionPref) {
         self.level = MotionLevel::resolve(pref);
+        self.page_settled.set(false);
+        self.overlay_settled.set(false);
+        self.toast_settled.set(false);
     }
 
+    /// Snapshots a single frame timestamp so all motion queries during one `view()` / tick
+    /// share a coherent clock without calling `Instant::now()` repeatedly.
+    #[inline]
+    pub fn stamp(&mut self, now: Instant) {
+        self.stamp_ref(now);
+    }
+
+    /// Immutable-receiver variant of [`Motion::stamp`] so `&self` callers (such as Iced's
+    /// `view(&self)`) can snapshot a coherent frame clock once per render pass.
+    #[inline]
+    pub fn stamp_ref(&self, now: Instant) {
+        self.frame_now.set(Some(now));
+        if let Some(t0) = self.flare_since.get()
+            && now.saturating_duration_since(t0).as_secs_f32() >= FLARE_SECS
+        {
+            self.flare_since.set(None);
+        }
+    }
+
+    /// Clears any stamped frame timestamp so getters read `Instant::now()` directly again.
+    #[inline]
+    pub fn clear_stamp(&mut self) {
+        self.frame_now.set(None);
+    }
+
+    #[inline]
+    fn now(&self) -> Instant {
+        self.frame_now.get().unwrap_or_else(Instant::now)
+    }
+
+    #[inline]
+    fn advance_stamp(&self, now: Instant) {
+        if let Some(f) = self.frame_now.get()
+            && now > f
+        {
+            self.frame_now.set(Some(now));
+        }
+    }
+
+    #[inline]
     fn scale(&self) -> f32 {
         match self.level {
             MotionLevel::Full => 1.0,
@@ -164,28 +269,53 @@ impl Motion {
         }
     }
 
+    #[inline]
     fn progress(&self, since: Instant, secs: f32, now: Instant) -> f32 {
         let s = self.scale();
         if s == 0.0 {
             return 1.0;
         }
-        (now.duration_since(since).as_secs_f32() / (secs * s)).clamp(0.0, 1.0)
+        (now.saturating_duration_since(since).as_secs_f32() / (secs * s)).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn page_full_end_secs(&self, has_charts: bool) -> f32 {
+        let s = self.scale();
+        let stagger_end = (12.0 * 0.045 + PAGE_SECS * 1.2) * s;
+        if has_charts {
+            // `reveal(index)` starts at `0.12 + index.min(12) * 0.05` and runs `REVEAL_SECS * s`.
+            (0.72 + REVEAL_SECS * s).max(stagger_end)
+        } else {
+            stagger_end
+        }
+    }
+
+    #[inline]
+    fn get_tween(&self, key: &str) -> Option<&Tween> {
+        if let Some(idx) = known_slot(key) {
+            return self.slots[idx].as_ref();
+        }
+        self.extra_tweens
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, tw)| tw)
     }
 
     // ---- events -----------------------------------------------------------------------
 
     /// A new page was opened: replay its entrance, chart reveals and count-ups.
     pub fn page_changed(&mut self, now: Instant) {
+        self.advance_stamp(now);
         self.page_since = now;
+        self.page_settled.set(false);
         if self.level == MotionLevel::Full {
-            for tw in self.tweens.values_mut() {
+            for tw in self.slots.iter_mut().flatten() {
                 let to = tw.to;
-                *tw = Tween {
-                    from: 0.0,
-                    to,
-                    start: now,
-                    dur: COUNT_SECS,
-                };
+                *tw = Tween::new(0.0, to, now, COUNT_SECS);
+            }
+            for (_, tw) in &mut self.extra_tweens {
+                let to = tw.to;
+                *tw = Tween::new(0.0, to, now, COUNT_SECS);
             }
         }
     }
@@ -200,7 +330,10 @@ impl Motion {
     /// Eased 0 → 1 progress of the navigation glide from `nav_from` to `nav_to`, with a
     /// gentle overshoot on Full motion.
     pub fn nav_glide(&self) -> f32 {
-        let p = self.progress(self.page_since, PAGE_SECS, Instant::now());
+        if self.level == MotionLevel::Off || self.page_settled.get() {
+            return 1.0;
+        }
+        let p = self.progress(self.page_since, PAGE_SECS, self.now());
         if self.level == MotionLevel::Full {
             ease_out_back(p)
         } else {
@@ -210,12 +343,16 @@ impl Motion {
 
     /// A floating layer (palette, profile menu, shortcuts, toast) appeared.
     pub fn overlay_opened(&mut self, now: Instant) {
+        self.advance_stamp(now);
         self.overlay_since = now;
+        self.overlay_settled.set(false);
     }
 
     /// A toast appeared (its own clock, so it never restarts an open sheet's entrance).
     pub fn toast_opened(&mut self, now: Instant) {
+        self.advance_stamp(now);
         self.toast_since = now;
+        self.toast_settled.set(false);
     }
 
     /// The window (re)opened: replay the page entrance without a stale navigation glide.
@@ -226,14 +363,16 @@ impl Motion {
 
     /// The lighting changed (profile, effect or colour): flare the backdrop and accents.
     pub fn flare(&mut self, now: Instant) {
+        self.advance_stamp(now);
         if self.level != MotionLevel::Off {
-            self.flare_since = Some(now);
+            self.flare_since.set(Some(now));
         }
     }
 
     /// A new telemetry sample arrived (drives live-graph glides).
     pub fn sample_arrived(&mut self, now: Instant) {
-        let gap = now.duration_since(self.sample_since).as_secs_f32();
+        self.advance_stamp(now);
+        let gap = now.saturating_duration_since(self.sample_since).as_secs_f32();
         if (0.5..6.0).contains(&gap) {
             self.sample_secs = self.sample_secs * 0.7 + gap * 0.3;
         }
@@ -241,35 +380,97 @@ impl Motion {
     }
 
     /// Feeds the latest raw value for `key`; the displayed value glides to it.
+    /// Applies a display-significance deadband for known telemetry keys in a single lookup so
+    /// sub-digit float jitter never triggers continuous 60 FPS redraw storms.
+    #[inline]
     pub fn track(&mut self, key: &'static str, value: f32, now: Instant) {
         if !value.is_finite() {
             return;
         }
-        match self.tweens.get_mut(key) {
-            Some(tw) => {
-                if (tw.to - value).abs() < f32::EPSILON {
-                    return;
+        self.advance_stamp(now);
+        if let Some(idx) = known_slot(key) {
+            match &mut self.slots[idx] {
+                Some(tw) => {
+                    let eps = if idx == 9 {
+                        (tw.to.abs() * 0.01).max(1024.0)
+                    } else {
+                        0.25
+                    };
+                    if (tw.to - value).abs() < eps {
+                        return;
+                    }
+                    let current = tw.value_at(now);
+                    *tw = Tween::new(current, value, now, RETARGET_SECS);
                 }
-                let current = tw.value(now);
-                *tw = Tween {
-                    from: current,
-                    to: value,
-                    start: now,
-                    dur: RETARGET_SECS,
-                };
+                slot @ None => {
+                    let initial_from = if self.level == MotionLevel::Full {
+                        0.0
+                    } else {
+                        value
+                    };
+                    *slot = Some(Tween::new(initial_from, value, now, COUNT_SECS));
+                }
             }
-            None => {
-                self.tweens.insert(
-                    key,
-                    Tween {
-                        from: if self.level == MotionLevel::Full { 0.0 } else { value },
-                        to: value,
-                        start: now,
-                        dur: COUNT_SECS,
-                    },
-                );
-            }
+            return;
         }
+        self.track_extra_with_epsilon(key, value, 0.01, now);
+    }
+
+    #[inline]
+    fn track_extra_with_epsilon(
+        &mut self,
+        key: &'static str,
+        value: f32,
+        eps: f32,
+        now: Instant,
+    ) {
+        if let Some((_, tw)) = self.extra_tweens.iter_mut().find(|(k, _)| *k == key) {
+            if (tw.to - value).abs() < eps {
+                return;
+            }
+            let current = tw.value_at(now);
+            *tw = Tween::new(current, value, now, RETARGET_SECS);
+        } else {
+            let initial_from = if self.level == MotionLevel::Full {
+                0.0
+            } else {
+                value
+            };
+            self.extra_tweens
+                .push((key, Tween::new(initial_from, value, now, COUNT_SECS)));
+        }
+    }
+
+    /// Feeds the latest raw value for `key` with an explicit change threshold `epsilon`.
+    /// Updates smaller than `epsilon` do not restart the tween.
+    #[inline]
+    pub fn track_with_epsilon(&mut self, key: &'static str, value: f32, epsilon: f32, now: Instant) {
+        if !value.is_finite() {
+            return;
+        }
+        self.advance_stamp(now);
+        let eps = epsilon.max(f32::EPSILON);
+        if let Some(idx) = known_slot(key) {
+            match &mut self.slots[idx] {
+                Some(tw) => {
+                    if (tw.to - value).abs() < eps {
+                        return;
+                    }
+                    let current = tw.value_at(now);
+                    *tw = Tween::new(current, value, now, RETARGET_SECS);
+                }
+                slot @ None => {
+                    let initial_from = if self.level == MotionLevel::Full {
+                        0.0
+                    } else {
+                        value
+                    };
+                    *slot = Some(Tween::new(initial_from, value, now, COUNT_SECS));
+                }
+            }
+            return;
+        }
+        self.track_extra_with_epsilon(key, value, eps, now);
     }
 
     // ---- reads (pure) -----------------------------------------------------------------
@@ -279,65 +480,105 @@ impl Motion {
         if self.level == MotionLevel::Off {
             return raw;
         }
-        match self.tweens.get(key) {
-            Some(tw) => tw.value(Instant::now()),
+        match self.get_tween(key) {
+            Some(tw) if tw.done.get() => tw.to,
+            Some(tw) => tw.value_at(self.now()),
             None => raw,
         }
     }
 
     /// Page entrance progress, eased (0 → 1).
     pub fn page(&self) -> f32 {
-        ease_out(self.progress(self.page_since, PAGE_SECS, Instant::now()))
+        if self.level == MotionLevel::Off || self.page_settled.get() {
+            return 1.0;
+        }
+        ease_out(self.progress(self.page_since, PAGE_SECS, self.now()))
     }
 
     /// Staggered entrance for the `index`-th item on the page (tiles, rows), eased.
+    #[inline]
     pub fn stagger(&self, index: usize) -> f32 {
         let s = self.scale();
-        if s == 0.0 {
+        if s == 0.0 || self.page_settled.get() {
             return 1.0;
         }
-        let delay = Duration::from_secs_f32((index.min(12) as f32) * 0.045 * s);
-        let start = self.page_since + delay;
-        let now = Instant::now();
-        if now < start {
+        let elapsed = self
+            .now()
+            .saturating_duration_since(self.page_since)
+            .as_secs_f32();
+        let delay = (index.min(12) as f32) * 0.045 * s;
+        if elapsed <= delay {
             return 0.0;
         }
-        ease_out(self.progress(start, PAGE_SECS * 1.2, now))
+        ease_out(((elapsed - delay) / (PAGE_SECS * 1.2 * s)).min(1.0))
     }
 
     /// Chart draw-in progress for the `index`-th chart on the page (0 → 1).
+    #[inline]
     pub fn reveal(&self, index: usize) -> f32 {
         let s = self.scale();
-        if s == 0.0 {
+        if s == 0.0 || self.page_settled.get() {
             return 1.0;
         }
-        let start = self.page_since + Duration::from_secs_f32(0.12 + (index.min(12) as f32) * 0.05);
-        let now = Instant::now();
-        if now < start {
+        let elapsed = self
+            .now()
+            .saturating_duration_since(self.page_since)
+            .as_secs_f32();
+        let delay = 0.12 + (index.min(12) as f32) * 0.05;
+        if elapsed <= delay {
             return 0.0;
         }
-        ease_in_out(self.progress(start, REVEAL_SECS, now))
+        ease_in_out(((elapsed - delay) / (REVEAL_SECS * s)).min(1.0))
     }
 
     /// Overlay entrance progress, eased (0 → 1).
     pub fn overlay(&self) -> f32 {
-        ease_out(self.progress(self.overlay_since, OVERLAY_SECS, Instant::now()))
+        if self.level == MotionLevel::Off || self.overlay_settled.get() {
+            return 1.0;
+        }
+        let p = self.progress(self.overlay_since, OVERLAY_SECS, self.now());
+        if p >= 1.0 {
+            self.overlay_settled.set(true);
+            return 1.0;
+        }
+        ease_out(p)
     }
 
     /// Toast entrance progress, eased (0 → 1).
     pub fn toast(&self) -> f32 {
-        ease_out(self.progress(self.toast_since, OVERLAY_SECS, Instant::now()))
+        if self.level == MotionLevel::Off || self.toast_settled.get() {
+            return 1.0;
+        }
+        let p = self.progress(self.toast_since, OVERLAY_SECS, self.now());
+        if p >= 1.0 {
+            self.toast_settled.set(true);
+            return 1.0;
+        }
+        ease_out(p)
+    }
+
+    #[inline]
+    fn flare_level_at(&self, now: Instant) -> f32 {
+        match self.flare_since.get() {
+            Some(t0) if self.level != MotionLevel::Off => {
+                let p = now.saturating_duration_since(t0).as_secs_f32() / FLARE_SECS;
+                if p >= 1.0 {
+                    self.flare_since.set(None);
+                    0.0
+                } else {
+                    (1.0 - p).powi(2)
+                }
+            }
+            _ => 0.0,
+        }
     }
 
     /// Flare intensity (1 at the moment of change → 0).
     pub fn flare_level(&self) -> f32 {
-        match self.flare_since {
-            Some(t0) if self.level != MotionLevel::Off => {
-                let p = Instant::now().duration_since(t0).as_secs_f32() / FLARE_SECS;
-                if p >= 1.0 { 0.0 } else { (1.0 - p).powi(2) }
-            }
-            _ => 0.0,
+        if self.level == MotionLevel::Off || self.flare_since.get().is_none() {
+            return 0.0;
         }
+        self.flare_level_at(self.now())
     }
 
     /// Phase between telemetry samples (0 right after a sample → 1 at the next one).
@@ -345,13 +586,17 @@ impl Motion {
         if self.level == MotionLevel::Off {
             return 1.0;
         }
-        (Instant::now().duration_since(self.sample_since).as_secs_f32() / self.sample_secs.max(0.5))
-            .clamp(0.0, 1.0)
+        (self
+            .now()
+            .saturating_duration_since(self.sample_since)
+            .as_secs_f32()
+            / self.sample_secs.max(0.5))
+        .clamp(0.0, 1.0)
     }
 
     /// Seconds on the ambient clock (frozen when ambient motion is not allowed).
     pub fn seconds(&self) -> f32 {
-        Instant::now().duration_since(self.epoch).as_secs_f32()
+        self.now().saturating_duration_since(self.epoch).as_secs_f32()
     }
 
     /// Continuous ambient motion (living backdrop, live-graph glides) is allowed.
@@ -359,33 +604,125 @@ impl Motion {
         self.level == MotionLevel::Full && self.focused
     }
 
-    /// Something transient is still moving.
-    pub fn busy(&self) -> bool {
+    /// Something transient relevant to the current view is still moving.
+    /// - `tracks_visible`: whether tracked telemetry readouts/gauges are visible on this view.
+    /// - `has_charts`: whether staggered chart reveals are visible on this view.
+    pub fn busy_for(&self, tracks_visible: bool, has_charts: bool) -> bool {
         if self.level == MotionLevel::Off || !self.focused {
             return false;
         }
-        let now = Instant::now();
         let s = self.scale();
-        let page_end = self.page_since + Duration::from_secs_f32((REVEAL_SECS + 0.8) * s);
-        let overlay_end = self.overlay_since + Duration::from_secs_f32(OVERLAY_SECS * s + 0.05);
-        let toast_end = self.toast_since + Duration::from_secs_f32(OVERLAY_SECS * s + 0.35);
-        now < page_end
-            || now < overlay_end
-            || now < toast_end
-            || self.flare_level() > 0.0
-            || self.tweens.values().any(|tw| !tw.done(now))
+        let need_now = !self.page_settled.get()
+            || !self.overlay_settled.get()
+            || !self.toast_settled.get()
+            || self.flare_since.get().is_some()
+            || (tracks_visible
+                && (self.slots.iter().flatten().any(|tw| !tw.done.get())
+                    || self.extra_tweens.iter().any(|(_, tw)| !tw.done.get())));
+        if !need_now {
+            return false;
+        }
+        let now = self.now();
+
+        if !self.page_settled.get() {
+            let page_elapsed = now.saturating_duration_since(self.page_since).as_secs_f32();
+            if page_elapsed >= self.page_full_end_secs(true) {
+                self.page_settled.set(true);
+            } else if page_elapsed < self.page_full_end_secs(has_charts) {
+                return true;
+            }
+        }
+        if !self.overlay_settled.get() {
+            let ov_elapsed = now.saturating_duration_since(self.overlay_since).as_secs_f32();
+            if ov_elapsed >= OVERLAY_SECS * s + 0.02 {
+                self.overlay_settled.set(true);
+            } else {
+                return true;
+            }
+        }
+        if !self.toast_settled.get() {
+            let toast_elapsed = now.saturating_duration_since(self.toast_since).as_secs_f32();
+            if toast_elapsed >= OVERLAY_SECS * s + 0.02 {
+                self.toast_settled.set(true);
+            } else {
+                return true;
+            }
+        }
+        if self.flare_since.get().is_some() && self.flare_level_at(now) > 0.0 {
+            return true;
+        }
+        if tracks_visible {
+            if self
+                .slots
+                .iter()
+                .flatten()
+                .any(|tw| !tw.is_done_at(now))
+            {
+                return true;
+            }
+            if self
+                .extra_tweens
+                .iter()
+                .any(|(_, tw)| !tw.is_done_at(now))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Something transient is still moving.
+    pub fn busy(&self) -> bool {
+        self.busy_for(true, true)
     }
 
     /// The app should be ticking frames now (transients, or ambient motion on a page that
     /// shows it).
+    #[inline]
     pub fn wants_frames(&self, ambient_visible: bool) -> bool {
-        self.busy() || (ambient_visible && self.ambient())
+        (ambient_visible && self.ambient()) || self.busy()
+    }
+
+    /// Recommended frame interval (in milliseconds) honoring `ui_fps_cap`:
+    /// - Transient animations (`busy_for`): `cap_ms` (16/33/66 ms)
+    /// - Live gliding charts (`has_charts` + ambient): `cap_ms.max(33)` (≤30 FPS)
+    /// - Ultra-slow Aurora sky drift alone (`aurora_sky_live` + ambient): `cap_ms.max(90)` (~11 FPS)
+    /// - Otherwise `None` (0 idle wakeups).
+    pub fn recommended_tick_ms(
+        &self,
+        tracks_visible: bool,
+        has_charts: bool,
+        aurora_sky_live: bool,
+        ui_fps_cap: u32,
+    ) -> Option<u64> {
+        if self.level == MotionLevel::Off || !self.focused {
+            return None;
+        }
+        let cap_ms = match ui_fps_cap {
+            1..=15 => 66,
+            16..=30 => 33,
+            _ => 16,
+        };
+        if self.busy_for(tracks_visible, has_charts) {
+            return Some(cap_ms);
+        }
+        if !self.ambient() {
+            return None;
+        }
+        if has_charts {
+            return Some(cap_ms.max(33));
+        }
+        if aurora_sky_live {
+            return Some(cap_ms.max(90));
+        }
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn easing_hits_endpoints() {
@@ -427,5 +764,31 @@ mod tests {
         m.page_changed(Instant::now());
         assert!(!m.busy());
         assert!(!m.wants_frames(true));
+        assert_eq!(m.recommended_tick_ms(true, true, true, 60), None);
+    }
+
+    #[test]
+    fn jitter_within_deadband_does_not_retrigger_busy_and_recommended_tick_scales() {
+        let mut m = Motion::new(MotionPref::Full);
+        let t0 = Instant::now();
+        m.page_changed(t0);
+        m.track("cpu_load", 36.0, t0);
+        // After entrance & tween settle
+        let t1 = t0 + Duration::from_secs(3);
+        m.stamp(t1);
+        assert!(!m.busy_for(true, true));
+        // Sub-display jitter (±0.05) should not restart the tween
+        m.track("cpu_load", 36.05, t1);
+        assert!(!m.busy_for(true, true));
+        // Aurora-only ambient drift gets ~90ms interval, honoring Eco cap
+        assert_eq!(m.recommended_tick_ms(false, false, true, 60), Some(90));
+        assert_eq!(m.recommended_tick_ms(false, true, true, 60), Some(33));
+        assert_eq!(m.recommended_tick_ms(false, true, true, 15), Some(66));
+        assert_eq!(m.recommended_tick_ms(false, false, false, 60), None);
+        // Real jump starts tween; hidden tabs (`tracks_visible = false`) stay idle!
+        m.track("cpu_load", 48.0, t1);
+        assert!(m.busy_for(true, false));
+        assert!(!m.busy_for(false, false));
+        assert_eq!(m.recommended_tick_ms(false, false, false, 60), None);
     }
 }
