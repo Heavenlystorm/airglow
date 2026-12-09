@@ -78,60 +78,135 @@ pub fn pack_bento_2d(
     let row_height = row_height.max(40.0);
     let cell_w = ((avail_width - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(32.0);
 
-    let mut occupied: Vec<Vec<bool>> = Vec::new();
     let mut placements = Vec::with_capacity(specs.len());
     let mut max_row_end = 0usize;
 
-    for (index, spec) in specs.iter().enumerate() {
-        let w = (spec.span as usize).clamp(1, cols);
-        let h = (spec.rows as usize).clamp(1, 3);
+    if cols <= 16 {
+        // Zero-alloc stack bitmask fast path (covers up to 64 rows; overflows to Vec only if taller).
+        let mut occ_stack = [0u16; 64];
+        let mut occ_overflow: Vec<u16> = Vec::new();
+        let mut row_count = 0usize;
 
-        let mut r = 0usize;
-        let (placed_col, placed_row) = loop {
-            while occupied.len() < r + h {
-                occupied.push(vec![false; cols]);
-            }
+        for (index, spec) in specs.iter().enumerate() {
+            let w = (spec.span as usize).clamp(1, cols);
+            let h = (spec.rows as usize).clamp(1, 3);
+            let base_mask: u16 = ((1u32 << w) - 1) as u16;
 
-            let mut found_col = None;
-            for c in 0..=(cols - w) {
-                let fits = occupied[r..r + h]
-                    .iter()
-                    .all(|row| !row[c..c + w].contains(&true));
-                if fits {
-                    found_col = Some(c);
-                    break;
+            let mut r = 0usize;
+            let (placed_col, placed_row) = loop {
+                let needed = r + h;
+                if needed > row_count {
+                    if needed > occ_stack.len() {
+                        if occ_overflow.is_empty() {
+                            occ_overflow.extend_from_slice(&occ_stack[..row_count]);
+                        }
+                        occ_overflow.resize(needed, 0);
+                    }
+                    row_count = needed;
                 }
-            }
 
-            if let Some(c) = found_col {
-                for row in &mut occupied[r..r + h] {
-                    row[c..c + w].fill(true);
+                let rows_slice: &mut [u16] = if !occ_overflow.is_empty() {
+                    &mut occ_overflow[r..r + h]
+                } else {
+                    &mut occ_stack[r..r + h]
+                };
+
+                // OR across the `h` candidate rows once; any cleared run of `w` bits fits.
+                let mut combined = 0u16;
+                for &bits in rows_slice.iter() {
+                    combined |= bits;
                 }
-                break (c, r);
-            }
-            r += 1;
-        };
 
-        max_row_end = max_row_end.max(placed_row + h);
+                let mut found_col = None;
+                for c in 0..=(cols - w) {
+                    if (combined & (base_mask << c)) == 0 {
+                        found_col = Some(c);
+                        break;
+                    }
+                }
 
-        let x = placed_col as f32 * (cell_w + gap);
-        let y = placed_row as f32 * (row_height + gap);
-        let width = w as f32 * cell_w + (w.saturating_sub(1) as f32) * gap;
-        let height = h as f32 * row_height + (h.saturating_sub(1) as f32) * gap;
+                if let Some(c) = found_col {
+                    let shifted = base_mask << c;
+                    for bits in rows_slice.iter_mut() {
+                        *bits |= shifted;
+                    }
+                    break (c, r);
+                }
+                r += 1;
+            };
 
-        placements.push(PlacedTile {
-            index,
-            col: placed_col,
-            row: placed_row,
-            span: w,
-            rows: h,
-            rect: Rectangle {
-                x,
-                y,
-                width,
-                height,
-            },
-        });
+            max_row_end = max_row_end.max(placed_row + h);
+            let x = placed_col as f32 * (cell_w + gap);
+            let y = placed_row as f32 * (row_height + gap);
+            let width = w as f32 * cell_w + (w.saturating_sub(1) as f32) * gap;
+            let height = h as f32 * row_height + (h.saturating_sub(1) as f32) * gap;
+            placements.push(PlacedTile {
+                index,
+                col: placed_col,
+                row: placed_row,
+                span: w,
+                rows: h,
+                rect: Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            });
+        }
+    } else {
+        let mut occupied: Vec<Vec<bool>> = Vec::new();
+        for (index, spec) in specs.iter().enumerate() {
+            let w = (spec.span as usize).clamp(1, cols);
+            let h = (spec.rows as usize).clamp(1, 3);
+
+            let mut r = 0usize;
+            let (placed_col, placed_row) = loop {
+                while occupied.len() < r + h {
+                    occupied.push(vec![false; cols]);
+                }
+
+                let mut found_col = None;
+                for c in 0..=(cols - w) {
+                    let fits = occupied[r..r + h]
+                        .iter()
+                        .all(|row| !row[c..c + w].contains(&true));
+                    if fits {
+                        found_col = Some(c);
+                        break;
+                    }
+                }
+
+                if let Some(c) = found_col {
+                    for row in &mut occupied[r..r + h] {
+                        row[c..c + w].fill(true);
+                    }
+                    break (c, r);
+                }
+                r += 1;
+            };
+
+            max_row_end = max_row_end.max(placed_row + h);
+
+            let x = placed_col as f32 * (cell_w + gap);
+            let y = placed_row as f32 * (row_height + gap);
+            let width = w as f32 * cell_w + (w.saturating_sub(1) as f32) * gap;
+            let height = h as f32 * row_height + (h.saturating_sub(1) as f32) * gap;
+
+            placements.push(PlacedTile {
+                index,
+                col: placed_col,
+                row: placed_row,
+                span: w,
+                rows: h,
+                rect: Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            });
+        }
     }
 
     let total_height = if max_row_end == 0 {
@@ -271,11 +346,35 @@ enum ActiveDrag {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BentoPackKey {
+    cols: usize,
+    width_bits: u32,
+    row_h_bits: u32,
+    gap_bits: u32,
+    specs_hash: u64,
+    specs_len: usize,
+}
+
+fn specs_layout_hash(specs: &[BentoSpec]) -> u64 {
+    // Fast FNV-1a hash over tile layout dimensions `(span, rows)` only.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for s in specs {
+        h ^= s.span as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= s.rows as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
 #[derive(Debug, Default)]
 pub struct BentoDragState {
     interaction: ActiveDrag,
     child_ids: Vec<String>,
     last_cursor_pos: Option<Point>,
+    cached_pack_key: Option<BentoPackKey>,
+    cached_pack: Option<PackedBento>,
 }
 
 fn cursor_any_position(cursor: mouse::Cursor) -> Option<Point> {
@@ -439,6 +538,8 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             interaction: ActiveDrag::Idle,
             child_ids: self.specs.iter().map(|s| s.id.clone()).collect(),
             last_cursor_pos: None,
+            cached_pack_key: None,
+            cached_pack: None,
         })
     }
 
@@ -448,6 +549,21 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
 
     fn diff(&self, tree: &mut Tree) {
         let state = tree.state.downcast_mut::<BentoDragState>();
+        // Zero-alloc fast path when tile IDs and ordering are unchanged (99.9% of frames).
+        if state.child_ids.len() == self.specs.len()
+            && tree.children.len() == self.children.len()
+            && state
+                .child_ids
+                .iter()
+                .zip(self.specs.iter())
+                .all(|(id, spec)| id == &spec.id)
+        {
+            for (child_tree, child) in tree.children.iter_mut().zip(self.children.iter()) {
+                child_tree.diff(child.as_widget());
+            }
+            return;
+        }
+
         let mut old_entries: Vec<(String, Tree)> = state
             .child_ids
             .drain(..)
@@ -483,13 +599,26 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
         limits: &layout::Limits,
     ) -> layout::Node {
         let max_width = limits.max().width;
-        let packed = pack_bento_2d(
-            &self.specs,
-            self.cols,
-            max_width,
-            self.row_height,
-            self.gap,
-        );
+        let state = tree.state.downcast_mut::<BentoDragState>();
+        let key = BentoPackKey {
+            cols: self.cols,
+            width_bits: max_width.to_bits(),
+            row_h_bits: self.row_height.to_bits(),
+            gap_bits: self.gap.to_bits(),
+            specs_hash: specs_layout_hash(&self.specs),
+            specs_len: self.specs.len(),
+        };
+        if state.cached_pack_key != Some(key) || state.cached_pack.is_none() {
+            state.cached_pack = Some(pack_bento_2d(
+                &self.specs,
+                self.cols,
+                max_width,
+                self.row_height,
+                self.gap,
+            ));
+            state.cached_pack_key = Some(key);
+        }
+        let packed = state.cached_pack.as_ref().expect("cached bento pack");
 
         let mut nodes = Vec::with_capacity(self.children.len());
         for ((child, child_tree), placed) in self

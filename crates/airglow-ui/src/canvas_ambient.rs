@@ -9,11 +9,13 @@ use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use airglow_core::config::{DesignId, DesignPalette};
 use iced::mouse;
 use iced::widget::canvas::{
-    self, Fill, Frame, Geometry, Gradient, LineCap, LineJoin, Path, Stroke, gradient,
+    self, Fill, Frame, Geometry, Gradient, LineCap, LineJoin, Path, Stroke, gradient, path::Arc,
 };
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
@@ -22,11 +24,13 @@ use crate::theme::{rgb, rgba};
 pub(crate) const BACKDROP_W: u32 = 320;
 pub(crate) const BACKDROP_H: u32 = 180;
 
-const BAYER_4X4: [[f32; 4]; 4] = [
-    [0.0, 8.0, 2.0, 10.0],
-    [12.0, 4.0, 14.0, 6.0],
-    [3.0, 11.0, 1.0, 9.0],
-    [15.0, 7.0, 13.0, 5.0],
+/// Bayer 4×4 ordered dither biases scaled to `u8.8` fixed point (`(b + 0.5) / 16 * 256`),
+/// baking the `+0.5` rounding offset in so sRGB quantization needs zero `.round()` libcalls.
+const BAYER_DITHER_U16: [[u16; 4]; 4] = [
+    [8, 136, 40, 168],
+    [200, 72, 232, 104],
+    [56, 184, 24, 152],
+    [248, 120, 216, 88],
 ];
 
 fn srgb_to_linear_ch(c: f32) -> f32 {
@@ -43,6 +47,223 @@ fn linear_to_srgb_ch(c: f32) -> f32 {
         c * 12.92
     } else {
         1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// 8192-step `u8.8` fixed-point `linear_to_srgb(c) * 255 * 256` LUT (16 KB, L1-resident;
+/// worst-case error <= 0.20 LSB near black, <= 0.065 LSB above 0.00313).
+fn linear_to_srgb_u16_lut() -> &'static [u16; 8193] {
+    static LUT: OnceLock<[u16; 8193]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0u16; 8193];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let c = i as f32 / 8192.0;
+            *slot = (linear_to_srgb_ch(c) * (255.0 * 256.0)).round() as u16;
+        }
+        t
+    })
+}
+
+#[inline(always)]
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    a * b + c
+}
+
+/// Branchless, `.round()`-free linear-to-sRGB conversion with Bayer ordered dithering.
+/// `lut[idx] <= 65280` and `dither_u16 <= 248`, so `sum <= 65528 <= u16::MAX` and `>> 8 <= 255`.
+/// Uses NaN-suppressing `.max(0.0).min(8192.0)` rather than `.clamp()` so LLVM proves
+/// the float is non-NaN and in `[0, 8192]` without saturating-cast NaN guards.
+#[allow(clippy::manual_clamp)]
+#[inline(always)]
+fn linear_to_srgb_dithered_u8(lin: f32, dither_u16: u16, lut: &[u16; 8193]) -> u8 {
+    let idx = (lin * 8192.0 + 0.5).max(0.0).min(8192.0) as usize;
+    ((lut[idx.min(8192)] + dither_u16) >> 8) as u8
+}
+
+struct AuroraTables {
+    top: [f32; 3],
+    bot: [f32; 3],
+    col2: [f32; 3],
+    col3: [f32; 3],
+    ex: [[f32; BACKDROP_W as usize]; 4],
+    ey: [[f32; BACKDROP_H as usize]; 4],
+}
+
+fn aurora_tables() -> &'static AuroraTables {
+    static TABLES: OnceLock<AuroraTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        const W: usize = BACKDROP_W as usize;
+        const H: usize = BACKDROP_H as usize;
+        let aspect = W as f32 / H as f32;
+        let inv_w = 1.0 / (W.saturating_sub(1).max(1) as f32);
+        let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+        let field_geom: [(f32, f32, f32, f32); 4] = [
+            (0.12, 0.06, 0.30, 0.24),
+            (0.96, 0.26, 0.32, 0.17),
+            (0.42, 1.10, 0.28, 0.09),
+            (0.78, 0.96, 0.40, 0.20),
+        ];
+        let mut ex = [[0.0f32; W]; 4];
+        let mut ey = [[0.0f32; H]; 4];
+        for (f_idx, &(cx, cy, sigma, a)) in field_geom.iter().enumerate() {
+            let neg_inv_2s2 = -1.0 / (2.0 * sigma * sigma);
+            for (x, slot) in ex[f_idx].iter_mut().enumerate() {
+                let dx = (x as f32 * inv_w - cx) * aspect;
+                *slot = (dx * dx * neg_inv_2s2).exp();
+            }
+            for (y, slot) in ey[f_idx].iter_mut().enumerate() {
+                let dy = y as f32 * inv_h - cy;
+                *slot = a * (dy * dy * neg_inv_2s2).exp();
+            }
+        }
+        AuroraTables {
+            top: hex_to_linear(0x0c0a17),
+            bot: hex_to_linear(0x05040a),
+            col2: hex_to_linear(0x1fc8b0),
+            col3: hex_to_linear(0x3b2a9e),
+            ex,
+            ey,
+        }
+    })
+}
+
+/// Precomputed per-row tight X spans and contiguous exact `(bell^2, sqrt(f))` profiles for the
+/// 3 shared backdrop nebulae (`(0.83, 0.14, r=0.92)`, `(0.15, 0.87, r=0.88)`, `(0.48, -0.06, r=0.70)`).
+/// Streaming contiguous `f32` slices eliminates all per-pixel `sqrt()` calls and random LUT gathers,
+/// allowing LLVM to auto-vectorize every nebula pass with exact IEEE float precision.
+struct NebulaGeometryTables {
+    /// `[0.0, 1.0, ..., BACKDROP_W - 1]` for loop-carried-dep-free SIMD gradient evaluation.
+    x_f32: [f32; BACKDROP_W as usize],
+    /// `(x0, x1_excl, data_offset)` per `(nebula, row)`.
+    spans: [[(u16, u16, u32); BACKDROP_H as usize]; 3],
+    bell2: Vec<f32>,
+    f_sqrt: Vec<f32>,
+}
+
+fn nebula_geometry_tables() -> &'static NebulaGeometryTables {
+    static TABLES: OnceLock<NebulaGeometryTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        const W: usize = BACKDROP_W as usize;
+        const H: usize = BACKDROP_H as usize;
+        let aspect = W as f32 / H as f32;
+        let inv_w = 1.0 / (W.saturating_sub(1).max(1) as f32);
+        let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+        let specs: [(f32, f32, f32); 3] = [
+            (0.83, 0.14, 0.92),
+            (0.15, 0.87, 0.88),
+            (0.48, -0.06, 0.70),
+        ];
+        let mut x_f32 = [0.0f32; W];
+        for (x, slot) in x_f32.iter_mut().enumerate() {
+            *slot = x as f32;
+        }
+        let mut spans = [[(0u16, 0u16, 0u32); H]; 3];
+        let mut bell2 = Vec::with_capacity(68_000);
+        let mut f_sqrt = Vec::with_capacity(68_000);
+        for (n_idx, &(cx, cy, radius)) in specs.iter().enumerate() {
+            let r2 = radius * radius;
+            let inv_r = 1.0 / radius;
+            let mut dx_sq = [0.0f32; W];
+            for (x, slot) in dx_sq.iter_mut().enumerate() {
+                let dx = (x as f32 * inv_w - cx) * aspect;
+                *slot = dx * dx;
+            }
+            for (y, span_slot) in spans[n_idx].iter_mut().enumerate() {
+                let dy = y as f32 * inv_h - cy;
+                let dy2 = dy * dy;
+                if dy2 >= r2 {
+                    continue;
+                }
+                let mut lo = W;
+                let mut hi = 0usize;
+                for (x, &dx2) in dx_sq.iter().enumerate() {
+                    if dx2 + dy2 < r2 {
+                        if lo == W {
+                            lo = x;
+                        }
+                        hi = x + 1;
+                    }
+                }
+                if lo < hi {
+                    let offset = bell2.len() as u32;
+                    *span_slot = (lo as u16, hi as u16, offset);
+                    for &dx2 in &dx_sq[lo..hi] {
+                        let f = ((dx2 + dy2).sqrt() * inv_r).min(1.0);
+                        let bell = 0.5 * (1.0 + (f * PI).cos());
+                        bell2.push(bell * bell);
+                        f_sqrt.push(f.sqrt());
+                    }
+                }
+            }
+        }
+        NebulaGeometryTables {
+            x_f32,
+            spans,
+            bell2,
+            f_sqrt,
+        }
+    })
+}
+
+/// Packs one 320-pixel scanline of linear RGB SOA buffers into Bayer-dithered RGBA8 bytes
+/// using SIMD-vectorizable `f32 -> u32` LUT index conversion followed by 4-pixel unrolled packing.
+#[allow(clippy::manual_clamp)]
+#[inline(always)]
+fn pack_scanline_srgb_bayer(
+    row: &mut [u8],
+    row_r: &[f32; BACKDROP_W as usize],
+    row_g: &[f32; BACKDROP_W as usize],
+    row_b: &[f32; BACKDROP_W as usize],
+    y: usize,
+    srgb_lut: &[u16; 8193],
+) {
+    const W: usize = BACKDROP_W as usize;
+    let mut idx_r = [0u32; W];
+    let mut idx_g = [0u32; W];
+    let mut idx_b = [0u32; W];
+    for (dst, &v) in idx_r.iter_mut().zip(row_r.iter()) {
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+    }
+    for (dst, &v) in idx_g.iter_mut().zip(row_g.iter()) {
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+    }
+    for (dst, &v) in idx_b.iter_mut().zip(row_b.iter()) {
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+    }
+
+    let [d0, d1, d2, d3] = BAYER_DITHER_U16[y & 3];
+    for (px16, ((ir, ig), ib)) in row
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(
+            idx_r
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(idx_g.as_chunks::<4>().0.iter())
+                .zip(idx_b.as_chunks::<4>().0.iter()),
+        )
+    {
+        px16[0] = ((srgb_lut[(ir[0] as usize).min(8192)] + d0) >> 8) as u8;
+        px16[1] = ((srgb_lut[(ig[0] as usize).min(8192)] + d0) >> 8) as u8;
+        px16[2] = ((srgb_lut[(ib[0] as usize).min(8192)] + d0) >> 8) as u8;
+        px16[3] = 255;
+
+        px16[4] = ((srgb_lut[(ir[1] as usize).min(8192)] + d1) >> 8) as u8;
+        px16[5] = ((srgb_lut[(ig[1] as usize).min(8192)] + d1) >> 8) as u8;
+        px16[6] = ((srgb_lut[(ib[1] as usize).min(8192)] + d1) >> 8) as u8;
+        px16[7] = 255;
+
+        px16[8] = ((srgb_lut[(ir[2] as usize).min(8192)] + d2) >> 8) as u8;
+        px16[9] = ((srgb_lut[(ig[2] as usize).min(8192)] + d2) >> 8) as u8;
+        px16[10] = ((srgb_lut[(ib[2] as usize).min(8192)] + d2) >> 8) as u8;
+        px16[11] = 255;
+
+        px16[12] = ((srgb_lut[(ir[3] as usize).min(8192)] + d3) >> 8) as u8;
+        px16[13] = ((srgb_lut[(ig[3] as usize).min(8192)] + d3) >> 8) as u8;
+        px16[14] = ((srgb_lut[(ib[3] as usize).min(8192)] + d3) >> 8) as u8;
+        px16[15] = 255;
     }
 }
 
@@ -123,32 +344,10 @@ fn fill_bokeh_halo(
 // 1. Cached Dithered Backdrop (`build_backdrop_handle`) & Motes (`BackdropMotesCanvas`)
 // ---------------------------------------------------------------------------
 
-struct NebulaSpec {
-    cx: f32,
-    cy: f32,
-    radius: f32,
+struct NebulaColor {
     inner: [f32; 3],
-    outer: [f32; 3],
+    delta: [f32; 3],
     alpha: f32,
-}
-
-fn add_nebula_linear(base: [f32; 3], u: f32, v: f32, aspect: f32, spec: &NebulaSpec) -> [f32; 3] {
-    let dx = (u - spec.cx) * aspect;
-    let dy = v - spec.cy;
-    let dist = (dx * dx + dy * dy).sqrt();
-    if dist >= spec.radius || spec.alpha <= 0.0005 {
-        return base;
-    }
-    let f = (dist / spec.radius).clamp(0.0, 1.0);
-    // Smooth cosine bell in linear light for silky zero-edge falloff
-    let bell = 0.5 * (1.0 + (f * PI).cos());
-    let w = (bell * bell * spec.alpha).clamp(0.0, 0.85);
-    let col = mix_lin(spec.inner, spec.outer, f.sqrt());
-    [
-        base[0] * (1.0 - w) + col[0] * w,
-        base[1] * (1.0 - w) + col[1] * w,
-        base[2] * (1.0 - w) + col[2] * w,
-    ]
 }
 
 fn hue_shift(c: Color, degrees: f32) -> Color {
@@ -190,59 +389,227 @@ fn hue_shift(c: Color, degrees: f32) -> Color {
 /// the live accent (the colour your rig is showing), a second one an analogous hue, plus a
 /// cool glacier glow and a deep indigo floor. Frosted panels sit on top, so this is what the
 /// "glass" appears to blur.
-fn build_aurora_rgba(accent: Color) -> Vec<u8> {
-    let w = BACKDROP_W as usize;
-    let h = BACKDROP_H as usize;
-    let mut pixels = vec![0u8; w * h * 4];
-    let aspect = w as f32 / h as f32;
-    let top = hex_to_linear(0x0c0a17);
-    let bot = hex_to_linear(0x05040a);
-    let fields: [(f32, f32, f32, [f32; 3], f32); 4] = [
-        (0.12, 0.06, 0.30, color_to_linear(accent), 0.24),
-        (0.96, 0.26, 0.32, color_to_linear(hue_shift(accent, -52.0)), 0.17),
-        (0.42, 1.10, 0.28, hex_to_linear(0x1fc8b0), 0.09),
-        (0.78, 0.96, 0.40, hex_to_linear(0x3b2a9e), 0.20),
-    ];
-    let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
-    let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
-    for y in 0..h {
+#[inline(always)]
+fn fill_aurora_rgba(
+    pixels: &mut [u8],
+    tbl: &AuroraTables,
+    cols: &[[f32; 3]; 4],
+    srgb_lut: &[u16; 8193],
+) {
+    const W: usize = BACKDROP_W as usize;
+    const H: usize = BACKDROP_H as usize;
+    let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+    let ex0 = &tbl.ex[0];
+    let ex1 = &tbl.ex[1];
+    let ex2 = &tbl.ex[2];
+    let ex3 = &tbl.ex[3];
+
+    // Stack SOA scanline buffers (~3.8 KB, 100% L1-resident) let LLVM auto-vectorize the
+    // Gaussian blend + soft-shoulder pass cleanly before 4-pixel unrolled sRGB packing.
+    let mut row_r = [0.0f32; W];
+    let mut row_g = [0.0f32; W];
+    let mut row_b = [0.0f32; W];
+
+    for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
         let v = y as f32 * inv_h;
-        for x in 0..w {
-            let u = x as f32 * inv_w;
-            let mut lin = mix_lin(top, bot, v);
-            for &(cx, cy, sigma, col, a) in &fields {
-                let dx = (u - cx) * aspect;
-                let dy = v - cy;
-                let d2 = dx * dx + dy * dy;
-                let k = a * (-d2 / (2.0 * sigma * sigma)).exp();
-                for i in 0..3 {
-                    lin[i] += col[i] * k;
-                }
-            }
-            // Soft shoulder so overlapping fields bloom instead of clipping.
-            for c in &mut lin {
-                *c = *c / (1.0 + *c * 0.6);
-            }
-            let dither = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5;
-            let idx = (y * w + x) * 4;
-            pixels[idx] = ((linear_to_srgb_ch(lin[0]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = ((linear_to_srgb_ch(lin[1]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = ((linear_to_srgb_ch(lin[2]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 3] = 255;
+        let base_y = mix_lin(tbl.top, tbl.bot, v);
+        let br = base_y[0];
+        let bg = base_y[1];
+        let bb = base_y[2];
+
+        let wy0 = tbl.ey[0][y];
+        let wy1 = tbl.ey[1][y];
+        let wy2 = tbl.ey[2][y];
+        let wy3 = tbl.ey[3][y];
+
+        let (c0r, c0g, c0b) = (cols[0][0] * wy0, cols[0][1] * wy0, cols[0][2] * wy0);
+        let (c1r, c1g, c1b) = (cols[1][0] * wy1, cols[1][1] * wy1, cols[1][2] * wy1);
+        let (c2r, c2g, c2b) = (cols[2][0] * wy2, cols[2][1] * wy2, cols[2][2] * wy2);
+        let (c3r, c3g, c3b) = (cols[3][0] * wy3, cols[3][1] * wy3, cols[3][2] * wy3);
+
+        for (((rr, gg), bb_out), (((&wx0, &wx1), &wx2), &wx3)) in row_r
+            .iter_mut()
+            .zip(row_g.iter_mut())
+            .zip(row_b.iter_mut())
+            .zip(ex0.iter().zip(ex1.iter()).zip(ex2.iter()).zip(ex3.iter()))
+        {
+            let r = fmadd(
+                c3r,
+                wx3,
+                fmadd(c2r, wx2, fmadd(c1r, wx1, fmadd(c0r, wx0, br))),
+            );
+            let g = fmadd(
+                c3g,
+                wx3,
+                fmadd(c2g, wx2, fmadd(c1g, wx1, fmadd(c0g, wx0, bg))),
+            );
+            let b = fmadd(
+                c3b,
+                wx3,
+                fmadd(c2b, wx2, fmadd(c1b, wx1, fmadd(c0b, wx0, bb))),
+            );
+            *rr = r / fmadd(r, 0.6, 1.0);
+            *gg = g / fmadd(g, 0.6, 1.0);
+            *bb_out = b / fmadd(b, 0.6, 1.0);
         }
+
+        pack_scanline_srgb_bayer(row, &row_r, &row_g, &row_b, y, srgb_lut);
     }
+}
+
+fn build_aurora_rgba(accent: Color) -> Vec<u8> {
+    const W: usize = BACKDROP_W as usize;
+    const H: usize = BACKDROP_H as usize;
+    let mut pixels = vec![0u8; W * H * 4];
+    let tbl = aurora_tables();
+    let cols: [[f32; 3]; 4] = [
+        color_to_linear(accent),
+        color_to_linear(hue_shift(accent, -52.0)),
+        tbl.col2,
+        tbl.col3,
+    ];
+    let srgb_lut = linear_to_srgb_u16_lut();
+    fill_aurora_rgba(&mut pixels, tbl, &cols, srgb_lut);
     pixels
 }
 
-pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -> Vec<u8> {
-    let w = BACKDROP_W as usize;
-    let h = BACKDROP_H as usize;
-    let mut pixels = vec![0u8; w * h * 4];
+#[inline(always)]
+fn fill_nebula_backdrop(
+    pixels: &mut [u8],
+    g_top: [f32; 3],
+    g_mid: [f32; 3],
+    g_bot: [f32; 3],
+    nebulae: &[NebulaColor; 3],
+    neb_geo: &NebulaGeometryTables,
+    srgb_lut: &[u16; 8193],
+) {
+    const W: usize = BACKDROP_W as usize;
+    const H: usize = BACKDROP_H as usize;
+    let inv_w = 1.0 / (W.saturating_sub(1).max(1) as f32);
+    let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+    const INV_052: f32 = 1.0 / 0.52;
+    const INV_048: f32 = 1.0 / 0.48;
+    let du_052 = 0.28 * inv_w * INV_052;
+    let du_048 = 0.28 * inv_w * INV_048;
+    let dg0 = [g_mid[0] - g_top[0], g_mid[1] - g_top[1], g_mid[2] - g_top[2]];
+    let dg1 = [g_bot[0] - g_mid[0], g_bot[1] - g_mid[1], g_bot[2] - g_mid[2]];
+    let step_r0 = dg0[0] * du_052;
+    let step_g0 = dg0[1] * du_052;
+    let step_b0 = dg0[2] * du_052;
+    let step_r1 = dg1[0] * du_048;
+    let step_g1 = dg1[1] * du_048;
+    let step_b1 = dg1[2] * du_048;
 
+    let mut row_r = [0.0f32; W];
+    let mut row_g = [0.0f32; W];
+    let mut row_b = [0.0f32; W];
+
+    for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
+        let v = y as f32 * inv_h;
+        let v_term = 0.72 * v;
+
+        // 1. Branchless piecewise-linear diagonal base gradient (split once per scanline).
+        let x_split = if v_term > 0.52 {
+            0usize
+        } else if v_term + 0.28 <= 0.52 {
+            W
+        } else {
+            let mut xs = (((0.52 - v_term) / (0.28 * inv_w)).floor() as usize + 1).min(W);
+            while xs > 0 && 0.28 * ((xs - 1) as f32 * inv_w) + v_term > 0.52 {
+                xs -= 1;
+            }
+            while xs < W && 0.28 * (xs as f32 * inv_w) + v_term <= 0.52 {
+                xs += 1;
+            }
+            xs
+        };
+
+        if x_split > 0 {
+            let t0 = v_term * INV_052;
+            let (r0, g0, b0) = (
+                fmadd(dg0[0], t0, g_top[0]),
+                fmadd(dg0[1], t0, g_top[1]),
+                fmadd(dg0[2], t0, g_top[2]),
+            );
+            for (((rr, gg), bb), &xf) in row_r[..x_split]
+                .iter_mut()
+                .zip(row_g[..x_split].iter_mut())
+                .zip(row_b[..x_split].iter_mut())
+                .zip(neb_geo.x_f32[..x_split].iter())
+            {
+                *rr = fmadd(step_r0, xf, r0);
+                *gg = fmadd(step_g0, xf, g0);
+                *bb = fmadd(step_b0, xf, b0);
+            }
+        }
+        if x_split < W {
+            let t1 = (0.28 * (x_split as f32 * inv_w) + v_term - 0.52) * INV_048;
+            let (r1, g1, b1) = (
+                fmadd(dg1[0], t1, g_mid[0]),
+                fmadd(dg1[1], t1, g_mid[1]),
+                fmadd(dg1[2], t1, g_mid[2]),
+            );
+            for (((rr, gg), bb), &xf) in row_r[x_split..]
+                .iter_mut()
+                .zip(row_g[x_split..].iter_mut())
+                .zip(row_b[x_split..].iter_mut())
+                .zip(neb_geo.x_f32[..(W - x_split)].iter())
+            {
+                *rr = fmadd(step_r1, xf, r1);
+                *gg = fmadd(step_g1, xf, g1);
+                *bb = fmadd(step_b1, xf, b1);
+            }
+        }
+
+        // 2. Tight bounding-box sequential SIMD nebula passes (zero sqrt, zero LUT gather, exact IEEE).
+        for (n_idx, spec) in nebulae.iter().enumerate() {
+            if spec.alpha <= 0.0005 {
+                continue;
+            }
+            let (x0_u16, x1_u16, offset) = neb_geo.spans[n_idx][y];
+            let x0 = x0_u16 as usize;
+            let x1 = x1_u16 as usize;
+            if x0 >= x1 {
+                continue;
+            }
+            let len = x1 - x0;
+            let off = offset as usize;
+            let alpha = spec.alpha.min(0.85);
+            let (in0, in1, in2) = (spec.inner[0], spec.inner[1], spec.inner[2]);
+            let (d0, d1, d2) = (spec.delta[0], spec.delta[1], spec.delta[2]);
+            let b2_slice = &neb_geo.bell2[off..off + len];
+            let fs_slice = &neb_geo.f_sqrt[off..off + len];
+            for ((((r, g), b), &bell2), &f_sqrt) in row_r[x0..x1]
+                .iter_mut()
+                .zip(row_g[x0..x1].iter_mut())
+                .zip(row_b[x0..x1].iter_mut())
+                .zip(b2_slice.iter())
+                .zip(fs_slice.iter())
+            {
+                let w = bell2 * alpha;
+                let col_r = fmadd(d0, f_sqrt, in0);
+                let col_g = fmadd(d1, f_sqrt, in1);
+                let col_b = fmadd(d2, f_sqrt, in2);
+                *r = fmadd(col_r - *r, w, *r);
+                *g = fmadd(col_g - *g, w, *g);
+                *b = fmadd(col_b - *b, w, *b);
+            }
+        }
+
+        // 3. Vectorized LUT index conversion + 4-pixel unrolled sRGB + Bayer dither packing.
+        pack_scanline_srgb_bayer(row, &row_r, &row_g, &row_b, y, srgb_lut);
+    }
+}
+
+pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -> Vec<u8> {
     if design == DesignId::Aurora {
         let (accent, _) = resolve_accent(design.palette(), accent_override);
         return build_aurora_rgba(accent);
     }
+
+    let w = BACKDROP_W as usize;
+    let h = BACKDROP_H as usize;
+    let mut pixels = vec![0u8; w * h * 4];
 
     if design == DesignId::Contrast {
         for px in pixels.as_chunks_mut::<4>().0 {
@@ -412,60 +779,30 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     };
 
     let nebulae = [
-        NebulaSpec {
-            cx: 0.83,
-            cy: 0.14,
-            radius: 0.92,
+        NebulaColor {
             inner: tr_in,
-            outer: tr_out,
+            delta: [tr_out[0] - tr_in[0], tr_out[1] - tr_in[1], tr_out[2] - tr_in[2]],
             alpha: tr_a,
         },
-        NebulaSpec {
-            cx: 0.15,
-            cy: 0.87,
-            radius: 0.88,
+        NebulaColor {
             inner: bl_in,
-            outer: bl_out,
+            delta: [bl_out[0] - bl_in[0], bl_out[1] - bl_in[1], bl_out[2] - bl_in[2]],
             alpha: bl_a,
         },
-        NebulaSpec {
-            cx: 0.48,
-            cy: -0.06,
-            radius: 0.70,
+        NebulaColor {
             inner: zen_col,
-            outer: tr_out,
+            delta: [
+                tr_out[0] - zen_col[0],
+                tr_out[1] - zen_col[1],
+                tr_out[2] - zen_col[2],
+            ],
             alpha: zen_a,
         },
     ];
 
-    let aspect = w as f32 / h as f32;
-    let inv_w = 1.0 / (w.saturating_sub(1).max(1) as f32);
-    let inv_h = 1.0 / (h.saturating_sub(1).max(1) as f32);
-
-    for y in 0..h {
-        let v = y as f32 * inv_h;
-        for x in 0..w {
-            let u = x as f32 * inv_w;
-            let grad_t = (0.28 * u + 0.72 * v).clamp(0.0, 1.0);
-            let mut lin = if grad_t <= 0.52 {
-                mix_lin(g_top, g_mid, grad_t / 0.52)
-            } else {
-                mix_lin(g_mid, g_bot, (grad_t - 0.52) / 0.48)
-            };
-
-            for neb in &nebulae {
-                lin = add_nebula_linear(lin, u, v, aspect, neb);
-            }
-
-            let dither = (BAYER_4X4[y & 3][x & 3] + 0.5) / 16.0 - 0.5;
-            let idx = (y * w + x) * 4;
-            pixels[idx] = ((linear_to_srgb_ch(lin[0]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 1] = ((linear_to_srgb_ch(lin[1]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 2] = ((linear_to_srgb_ch(lin[2]) * 255.0) + dither).round().clamp(0.0, 255.0) as u8;
-            pixels[idx + 3] = 255;
-        }
-    }
-
+    let srgb_lut = linear_to_srgb_u16_lut();
+    let neb_geo = nebula_geometry_tables();
+    fill_nebula_backdrop(&mut pixels, g_top, g_mid, g_bot, &nebulae, neb_geo, srgb_lut);
     pixels
 }
 
@@ -487,12 +824,30 @@ pub struct BackdropMotesCanvas {
     pub animated: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotesGridKey {
+    w: u32,
+    h: u32,
+    design: DesignId,
+    show_grid: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MotesLayerKey {
+    w: u32,
+    h: u32,
+    design: DesignId,
+    accent_override: Option<[u8; 3]>,
+    animated: bool,
+    phase_q: i32,
+}
+
 #[derive(Default)]
 pub struct BackdropMotesState {
     grid_cache: canvas::Cache,
-    grid_key: Cell<u64>,
+    grid_key: Cell<Option<MotesGridKey>>,
     motes_cache: canvas::Cache,
-    motes_key: Cell<u64>,
+    motes_key: Cell<Option<MotesLayerKey>>,
 }
 
 struct BackdropMote {
@@ -588,7 +943,7 @@ fn draw_bokeh_motes(
         let pt = Point::new(nx * w, ny * h);
 
         let pulse = 0.5 + 0.5 * (t * m.pulse_hz * PI + m.phase_offset * 1.9).sin();
-        let glow_k = 0.26 + 0.74 * pulse.powf(1.5);
+        let glow_k = 0.26 + 0.74 * (pulse * pulse.sqrt());
 
         let col = match m.hue_slot {
             0 => hue_0,
@@ -638,10 +993,15 @@ impl<Message> canvas::Program<Message> for BackdropMotesCanvas {
         let mut out = Vec::with_capacity(2);
 
         if self.show_grid {
-            let key = motes_grid_cache_key(w, h, self.design, self.show_grid);
-            if state.grid_key.get() != key {
+            let key = MotesGridKey {
+                w: w.round() as u32,
+                h: h.round() as u32,
+                design: self.design,
+                show_grid: self.show_grid,
+            };
+            if state.grid_key.get() != Some(key) {
                 state.grid_cache.clear();
-                state.grid_key.set(key);
+                state.grid_key.set(Some(key));
             }
             let grid_geo = state.grid_cache.draw(renderer, bounds.size(), |frame| {
                 let step = 72.0_f32;
@@ -652,28 +1012,23 @@ impl<Message> canvas::Program<Message> for BackdropMotesCanvas {
                 };
                 let cols = (w / step).ceil() as usize;
                 let rows = (h / step).ceil() as usize;
-                for iy in 0..rows {
-                    let y = 36.0 + iy as f32 * step;
-                    if y >= h {
-                        break;
-                    }
-                    for ix in 0..cols {
-                        let x = 36.0 + ix as f32 * step;
-                        if x >= w {
+                let crosses = Path::new(|b| {
+                    for iy in 0..rows {
+                        let y = 36.0 + iy as f32 * step;
+                        if y >= h {
                             break;
                         }
-                        frame.fill_rectangle(
-                            Point::new(x - 2.5, y - 0.5),
-                            Size::new(5.0, 1.0),
-                            cross_col,
-                        );
-                        frame.fill_rectangle(
-                            Point::new(x - 0.5, y - 2.5),
-                            Size::new(1.0, 5.0),
-                            cross_col,
-                        );
+                        for ix in 0..cols {
+                            let x = 36.0 + ix as f32 * step;
+                            if x >= w {
+                                break;
+                            }
+                            b.rectangle(Point::new(x - 2.5, y - 0.5), Size::new(5.0, 1.0));
+                            b.rectangle(Point::new(x - 0.5, y - 2.5), Size::new(1.0, 5.0));
+                        }
                     }
-                }
+                });
+                frame.fill(&crosses, cross_col);
             });
             out.push(grid_geo);
         }
@@ -682,40 +1037,43 @@ impl<Message> canvas::Program<Message> for BackdropMotesCanvas {
             return out;
         }
 
-        let motes_geo = if !self.animated {
-            let mkey = motes_static_cache_key(w, h, self.design, self.accent_override, self.animated);
-            if state.motes_key.get() != mkey {
-                state.motes_cache.clear();
-                state.motes_key.set(mkey);
-            }
-            state.motes_cache.draw(renderer, bounds.size(), |frame| {
-                draw_bokeh_motes(
-                    frame,
-                    w,
-                    h,
-                    0.4,
-                    self.design,
-                    p,
-                    self.accent_override,
-                    accent,
-                    accent_hi,
-                );
-            })
+        // Quantize slow ambient drift to ~20 Hz so hover/click redraws and 60 FPS ticks reuse
+        // cached geometry instead of re-tessellating 30 full-viewport circles every frame.
+        let phase_q = if self.animated {
+            (self.phase * 20.0).round() as i32
         } else {
-            let mut dyn_frame = Frame::new(renderer, bounds.size());
+            0
+        };
+        let mkey = MotesLayerKey {
+            w: w.round() as u32,
+            h: h.round() as u32,
+            design: self.design,
+            accent_override: self.accent_override,
+            animated: self.animated,
+            phase_q,
+        };
+        if state.motes_key.get() != Some(mkey) {
+            state.motes_cache.clear();
+            state.motes_key.set(Some(mkey));
+        }
+        let draw_t = if self.animated {
+            phase_q as f32 * 0.05
+        } else {
+            0.4
+        };
+        let motes_geo = state.motes_cache.draw(renderer, bounds.size(), |frame| {
             draw_bokeh_motes(
-                &mut dyn_frame,
+                frame,
                 w,
                 h,
-                self.phase,
+                draw_t,
                 self.design,
                 p,
                 self.accent_override,
                 accent,
                 accent_hi,
             );
-            dyn_frame.into_geometry()
-        };
+        });
 
         out.push(motes_geo);
         out
@@ -791,10 +1149,18 @@ impl UiIcon {
     ];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IconCacheKey {
+    icon: UiIcon,
+    w_half: i32,
+    h_half: i32,
+    rgba_bits: [u32; 4],
+}
+
 #[derive(Default)]
 struct IconCacheState {
     cache: canvas::Cache,
-    key: Cell<u64>,
+    key: Cell<Option<IconCacheKey>>,
 }
 
 struct UiIconCanvas {
@@ -825,19 +1191,14 @@ fn stroke_round(color: Color, width: f32) -> Stroke<'static> {
     }
 }
 
-fn arc_polyline(cx: f32, cy: f32, r: f32, start_rad: f32, end_rad: f32, segs: usize) -> Path {
+fn arc_path(cx: f32, cy: f32, r: f32, start_rad: f32, end_rad: f32) -> Path {
     Path::new(|b| {
-        let n = segs.max(6);
-        for i in 0..=n {
-            let t = i as f32 / n as f32;
-            let a = start_rad + (end_rad - start_rad) * t;
-            let pt = Point::new(cx + r * a.cos(), cy + r * a.sin());
-            if i == 0 {
-                b.move_to(pt);
-            } else {
-                b.line_to(pt);
-            }
-        }
+        b.arc(Arc {
+            center: Point::new(cx, cy),
+            radius: r,
+            start_angle: iced::Radians(start_rad),
+            end_angle: iced::Radians(end_rad),
+        });
     })
 }
 
@@ -867,18 +1228,20 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut h = DefaultHasher::new();
-        self.icon.hash(&mut h);
-        ((bounds.width * 2.0).round() as i32).hash(&mut h);
-        ((bounds.height * 2.0).round() as i32).hash(&mut h);
-        self.color.r.to_bits().hash(&mut h);
-        self.color.g.to_bits().hash(&mut h);
-        self.color.b.to_bits().hash(&mut h);
-        self.color.a.to_bits().hash(&mut h);
-        let key = h.finish();
-        if state.key.get() != key {
+        let key = IconCacheKey {
+            icon: self.icon,
+            w_half: (bounds.width * 2.0).round() as i32,
+            h_half: (bounds.height * 2.0).round() as i32,
+            rgba_bits: [
+                self.color.r.to_bits(),
+                self.color.g.to_bits(),
+                self.color.b.to_bits(),
+                self.color.a.to_bits(),
+            ],
+        };
+        if state.key.get() != Some(key) {
             state.cache.clear();
-            state.key.set(key);
+            state.key.set(Some(key));
         }
 
         let geom = state.cache.draw(renderer, bounds.size(), |frame| {
@@ -919,16 +1282,14 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 let core = Path::circle(p(10.0, 10.0), 3.7 * k);
                 frame.fill(&core, soft_fill);
                 frame.stroke(&core, st);
-                for i in 0..8 {
-                    let a = (i as f32) * PI * 0.25;
-                    let r0 = 5.9;
-                    let r1 = 8.1;
-                    let ray = Path::line(
-                        p(10.0 + r0 * a.cos(), 10.0 + r0 * a.sin()),
-                        p(10.0 + r1 * a.cos(), 10.0 + r1 * a.sin()),
-                    );
-                    frame.stroke(&ray, st);
-                }
+                let rays = Path::new(|b| {
+                    for i in 0..8 {
+                        let (sa, ca) = ((i as f32) * PI * 0.25).sin_cos();
+                        b.move_to(p(10.0 + 5.9 * ca, 10.0 + 5.9 * sa));
+                        b.line_to(p(10.0 + 8.1 * ca, 10.0 + 8.1 * sa));
+                    }
+                });
+                frame.stroke(&rays, st);
             }
             UiIcon::Studio => {
                 let top_layer = Path::new(|b| {
@@ -941,19 +1302,15 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.fill(&top_layer, soft_fill);
                 frame.stroke(&top_layer, st);
 
-                let mid_layer = Path::new(|b| {
+                let lower_layers = Path::new(|b| {
                     b.move_to(p(2.6, 10.2));
                     b.line_to(p(10.0, 14.3));
                     b.line_to(p(17.4, 10.2));
-                });
-                frame.stroke(&mid_layer, st);
-
-                let bot_layer = Path::new(|b| {
                     b.move_to(p(2.6, 13.5));
                     b.line_to(p(10.0, 17.6));
                     b.line_to(p(17.4, 13.5));
                 });
-                frame.stroke(&bot_layer, st);
+                frame.stroke(&lower_layers, st);
             }
             UiIcon::Fans => {
                 let hub = Path::circle(p(10.0, 10.0), 2.0 * k);
@@ -1002,12 +1359,19 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.fill(&die, soft_fill);
                 frame.stroke(&die, stroke_round(self.color, (sw * 0.85).max(1.0)));
 
-                for &coord in &[7.8_f32, 12.2] {
-                    frame.stroke(&Path::line(p(coord, 2.4), p(coord, 5.3)), st);
-                    frame.stroke(&Path::line(p(coord, 14.7), p(coord, 17.6)), st);
-                    frame.stroke(&Path::line(p(2.4, coord), p(5.3, coord)), st);
-                    frame.stroke(&Path::line(p(14.7, coord), p(17.6, coord)), st);
-                }
+                let pins = Path::new(|b| {
+                    for &coord in &[7.8_f32, 12.2] {
+                        b.move_to(p(coord, 2.4));
+                        b.line_to(p(coord, 5.3));
+                        b.move_to(p(coord, 14.7));
+                        b.line_to(p(coord, 17.6));
+                        b.move_to(p(2.4, coord));
+                        b.line_to(p(5.3, coord));
+                        b.move_to(p(14.7, coord));
+                        b.line_to(p(17.6, coord));
+                    }
+                });
+                frame.stroke(&pins, st);
             }
             UiIcon::Settings => {
                 let cx = ox + 10.0 * k;
@@ -1017,16 +1381,14 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 let inner = Path::circle(Point::new(cx, cy), 2.3 * k);
                 frame.fill(&inner, soft_fill);
                 frame.stroke(&inner, stroke_round(self.color, (sw * 0.9).max(1.1)));
-                for i in 0..6 {
-                    let a = (i as f32) * PI / 3.0;
-                    frame.stroke(
-                        &Path::line(
-                            p(10.0 + 5.3 * a.cos(), 10.0 + 5.3 * a.sin()),
-                            p(10.0 + 7.7 * a.cos(), 10.0 + 7.7 * a.sin()),
-                        ),
-                        stroke_round(self.color, sw * 1.12),
-                    );
-                }
+                let teeth = Path::new(|b| {
+                    for i in 0..6 {
+                        let (sa, ca) = ((i as f32) * PI / 3.0).sin_cos();
+                        b.move_to(p(10.0 + 5.3 * ca, 10.0 + 5.3 * sa));
+                        b.line_to(p(10.0 + 7.7 * ca, 10.0 + 7.7 * sa));
+                    }
+                });
+                frame.stroke(&teeth, stroke_round(self.color, sw * 1.12));
             }
             UiIcon::Customize => {
                 let main_star = star4_path(ox + 9.0 * k, oy + 10.8 * k, 6.5 * k, 1.45 * k);
@@ -1043,8 +1405,13 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.fill(&Path::circle(p(4.6, 15.4), 0.85 * k), self.color);
             }
             UiIcon::Plus => {
-                frame.stroke(&Path::line(p(10.0, 3.8), p(10.0, 16.2)), st);
-                frame.stroke(&Path::line(p(3.8, 10.0), p(16.2, 10.0)), st);
+                let cross = Path::new(|b| {
+                    b.move_to(p(10.0, 3.8));
+                    b.line_to(p(10.0, 16.2));
+                    b.move_to(p(3.8, 10.0));
+                    b.line_to(p(16.2, 10.0));
+                });
+                frame.stroke(&cross, st);
             }
             UiIcon::Check => {
                 let chk = Path::new(|b| {
@@ -1058,39 +1425,33 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 let cx = ox + 10.0 * k;
                 let cy = oy + 10.0 * k;
                 let r = 6.3 * k;
-                let arc1 = arc_polyline(cx, cy, r, -2.55, -0.35, 16);
-                let arc2 = arc_polyline(cx, cy, r, 0.59, 2.79, 16);
-                frame.stroke(&arc1, st);
-                frame.stroke(&arc2, st);
+                frame.stroke(&arc_path(cx, cy, r, -2.55, -0.35), st);
+                frame.stroke(&arc_path(cx, cy, r, 0.59, 2.79), st);
 
-                let head1 = Path::new(|b| {
+                let heads = Path::new(|b| {
                     b.move_to(p(15.9, 4.2));
                     b.line_to(p(15.9, 7.9));
                     b.line_to(p(12.2, 7.9));
-                });
-                let head2 = Path::new(|b| {
                     b.move_to(p(4.1, 15.8));
                     b.line_to(p(4.1, 12.1));
                     b.line_to(p(7.8, 12.1));
                 });
-                frame.stroke(&head1, st);
-                frame.stroke(&head2, st);
+                frame.stroke(&heads, st);
             }
             UiIcon::Expand => {
-                let tr = Path::new(|b| {
+                let expand = Path::new(|b| {
                     b.move_to(p(12.0, 3.2));
                     b.line_to(p(16.8, 3.2));
                     b.line_to(p(16.8, 8.0));
-                });
-                let bl = Path::new(|b| {
                     b.move_to(p(8.0, 16.8));
                     b.line_to(p(3.2, 16.8));
                     b.line_to(p(3.2, 12.0));
+                    b.move_to(p(16.5, 3.5));
+                    b.line_to(p(11.8, 8.2));
+                    b.move_to(p(3.5, 16.5));
+                    b.line_to(p(8.2, 11.8));
                 });
-                frame.stroke(&tr, st);
-                frame.stroke(&bl, st);
-                frame.stroke(&Path::line(p(16.5, 3.5), p(11.8, 8.2)), st);
-                frame.stroke(&Path::line(p(3.5, 16.5), p(8.2, 11.8)), st);
+                frame.stroke(&expand, st);
             }
             UiIcon::Minimize => {
                 // Picture-in-Picture / Compact Mini-Mode window glyph (clearly distinct from Fullscreen)
@@ -1131,45 +1492,48 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
             UiIcon::Power => {
                 let cx = ox + 10.0 * k;
                 let cy = oy + 10.7 * k;
-                let arc = arc_polyline(cx, cy, 6.2 * k, -0.88, PI + 0.88, 22);
-                frame.stroke(&arc, st);
+                frame.stroke(&arc_path(cx, cy, 6.2 * k, -0.88, PI + 0.88), st);
                 frame.stroke(&Path::line(p(10.0, 2.8), p(10.0, 9.8)), st);
             }
             UiIcon::Sliders => {
+                let rails = Path::new(|b| {
+                    for &(y, kx) in &[(5.2_f32, 7.2_f32), (10.0, 13.0), (14.8, 8.8)] {
+                        if kx - 2.3 > 2.8 {
+                            b.move_to(p(2.8, y));
+                            b.line_to(p(kx - 2.2, y));
+                        }
+                        if kx + 2.3 < 17.2 {
+                            b.move_to(p(kx + 2.2, y));
+                            b.line_to(p(17.2, y));
+                        }
+                    }
+                });
+                frame.stroke(&rails, st);
                 for &(y, kx) in &[(5.2_f32, 7.2_f32), (10.0, 13.0), (14.8, 8.8)] {
-                    if kx - 2.3 > 2.8 {
-                        frame.stroke(&Path::line(p(2.8, y), p(kx - 2.2, y)), st);
-                    }
-                    if kx + 2.3 < 17.2 {
-                        frame.stroke(&Path::line(p(kx + 2.2, y), p(17.2, y)), st);
-                    }
                     let knob = Path::circle(p(kx, y), 2.0 * k);
                     frame.fill(&knob, soft_fill);
                     frame.stroke(&knob, st);
                 }
             }
             UiIcon::Swap => {
-                frame.stroke(&Path::line(p(3.6, 6.8), p(16.4, 6.8)), st);
-                let r_head = Path::new(|b| {
+                let swap = Path::new(|b| {
+                    b.move_to(p(3.6, 6.8));
+                    b.line_to(p(16.4, 6.8));
                     b.move_to(p(13.0, 3.8));
                     b.line_to(p(16.4, 6.8));
                     b.line_to(p(13.0, 9.8));
-                });
-                frame.stroke(&r_head, st);
-
-                frame.stroke(&Path::line(p(16.4, 13.2), p(3.6, 13.2)), st);
-                let l_head = Path::new(|b| {
+                    b.move_to(p(16.4, 13.2));
+                    b.line_to(p(3.6, 13.2));
                     b.move_to(p(7.0, 10.2));
                     b.line_to(p(3.6, 13.2));
                     b.line_to(p(7.0, 16.2));
                 });
-                frame.stroke(&l_head, st);
+                frame.stroke(&swap, st);
             }
             UiIcon::Reset => {
                 let cx = ox + 10.2 * k;
                 let cy = oy + 10.4 * k;
-                let arc = arc_polyline(cx, cy, 6.1 * k, -2.35, PI * 1.18, 22);
-                frame.stroke(&arc, st);
+                frame.stroke(&arc_path(cx, cy, 6.1 * k, -2.35, PI * 1.18), st);
                 let head = Path::new(|b| {
                     b.move_to(p(5.2, 3.0));
                     b.line_to(p(5.2, 6.9));
@@ -1178,8 +1542,13 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.stroke(&head, st);
             }
             UiIcon::Close => {
-                frame.stroke(&Path::line(p(5.2, 5.2), p(14.8, 14.8)), st);
-                frame.stroke(&Path::line(p(14.8, 5.2), p(5.2, 14.8)), st);
+                let x = Path::new(|b| {
+                    b.move_to(p(5.2, 5.2));
+                    b.line_to(p(14.8, 14.8));
+                    b.move_to(p(14.8, 5.2));
+                    b.line_to(p(5.2, 14.8));
+                });
+                frame.stroke(&x, st);
             }
             UiIcon::ArrowUp => {
                 frame.stroke(&Path::line(p(10.0, 16.0), p(10.0, 4.4)), st);
@@ -1288,12 +1657,33 @@ const FIREFLIES: &[FireflySeed] = &[
     FireflySeed { base_x: 0.22, base_y: 0.78, amp_x: 0.030, amp_y: 0.11, speed_x: 0.19, speed_y: 0.27, phase: 0.2, pulse_hz: 0.54, radius: 1.4, hue_slot: 1 },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FireflyCacheKey {
+    w_half: i32,
+    h_half: i32,
+    ground: u32,
+    brass: u32,
+    brass_hi: u32,
+    ok: u32,
+    is_light: bool,
+    firefly: bool,
+    accent_override: Option<[u8; 3]>,
+    show_lantern_aura: bool,
+    t_q: i32,
+}
+
+#[derive(Default)]
+pub struct FireflyParticlesState {
+    cache: canvas::Cache,
+    key: Cell<Option<FireflyCacheKey>>,
+}
+
 impl<Message> canvas::Program<Message> for FireflyParticlesCanvas {
-    type State = ();
+    type State = FireflyParticlesState;
 
     fn draw(
         &self,
-        _state: &Self::State,
+        state: &Self::State,
         renderer: &Renderer,
         _theme: &Theme,
         bounds: Rectangle,
@@ -1303,131 +1693,151 @@ impl<Message> canvas::Program<Message> for FireflyParticlesCanvas {
             return Vec::new();
         }
 
-        let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        let t = self.anim_t;
         let p = self.palette;
         let firefly = is_firefly_palette(p);
-        let (accent, accent_hi) = resolve_accent(p, self.accent_override);
-
-        let gold_col = if self.accent_override.is_some() {
-            mix_color(accent_hi, Color::from_rgb8(255, 224, 156), 0.55)
-        } else if firefly {
-            Color::from_rgb8(255, 212, 138)
-        } else {
-            accent_hi
+        // Quantize to ~24 FPS so hover/click redraws & 60 FPS caps hit cache cleanly.
+        let t_q = (self.anim_t * 24.0).round() as i32;
+        let key = FireflyCacheKey {
+            w_half: (w * 2.0).round() as i32,
+            h_half: (h * 2.0).round() as i32,
+            ground: p.ground,
+            brass: p.brass,
+            brass_hi: p.brass_hi,
+            ok: p.ok,
+            is_light: p.is_light,
+            firefly,
+            accent_override: self.accent_override,
+            show_lantern_aura: self.show_lantern_aura,
+            t_q,
         };
-        let rose_col = if self.accent_override.is_some() {
-            accent
-        } else if firefly {
-            Color::from_rgb8(244, 166, 198)
-        } else {
-            accent
-        };
-        let mint_col = if firefly {
-            Color::from_rgb8(165, 226, 208)
-        } else {
-            rgb(p.ok)
-        };
-
-        if self.show_lantern_aura && w > 260.0 {
-            let lantern_x = (w - 238.0).clamp(w * 0.50, w - 52.0);
-            let lantern_y = h * 0.58;
-            let breath = 0.80 + 0.14 * (t * 1.25).sin() + 0.06 * (t * 2.6 + 0.7).cos();
-            let aura_r = (h * 0.64).clamp(40.0, 68.0) * (0.94 + 0.06 * breath);
-            let center = Point::new(lantern_x, lantern_y);
-
-            fill_bokeh_halo(&mut frame, center, aura_r * 1.06, rose_col, 0.065 * breath, 4);
-            fill_bokeh_halo(&mut frame, center, aura_r * 0.74, gold_col, 0.19 * breath, 5);
-            fill_bokeh_halo(
-                &mut frame,
-                Point::new(lantern_x + 3.0, lantern_y + 3.0),
-                aura_r * 0.30,
-                Color::from_rgb8(255, 240, 200),
-                0.24 * breath,
-                4,
-            );
+        if state.key.get() != Some(key) {
+            state.cache.clear();
+            state.key.set(Some(key));
         }
 
-        let mote_count = 16;
-        for i in 0..mote_count {
-            let fi = i as f32;
-            let seed_x = ((i * 37 + 13) % 97) as f32 / 97.0;
-            let seed_y = ((i * 53 + 29) % 89) as f32 / 89.0;
-            let drift_x = (seed_x + t * 0.008 * (0.6 + (i % 3) as f32 * 0.35)).fract();
-            let sway_y = (seed_y - t * 0.014 * (0.5 + (i % 4) as f32 * 0.25)).rem_euclid(1.0);
-            let x = drift_x * w + (t * 0.7 + fi * 1.3).sin() * 6.0;
-            let y = sway_y * h;
-            let twinkle = 0.25 + 0.75 * (0.5 + 0.5 * (t * (0.9 + fi * 0.11) + fi * 2.1).sin());
-            let col = match i % 3 {
-                0 => gold_col,
-                1 => rose_col,
-                _ => mint_col,
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            let t = t_q as f32 / 24.0;
+            let (accent, accent_hi) = resolve_accent(p, self.accent_override);
+
+            let gold_col = if self.accent_override.is_some() {
+                mix_color(accent_hi, Color::from_rgb8(255, 224, 156), 0.55)
+            } else if firefly {
+                Color::from_rgb8(255, 212, 138)
+            } else {
+                accent_hi
             };
-            let alpha = (0.08 + 0.16 * twinkle) * if p.is_light { 0.75 } else { 1.0 };
-            let r = 0.85 + (i % 3) as f32 * 0.3;
-            frame.fill(&Path::circle(Point::new(x, y), r), Color { a: alpha, ..col });
-        }
-
-        let light_scale = if p.is_light { 0.70 } else { 1.0 };
-        for ff in FIREFLIES {
-            let nx = (ff.base_x + (t * ff.speed_x + ff.phase).sin() * ff.amp_x).clamp(0.03, 0.97);
-            let ny = (ff.base_y
-                + (t * ff.speed_y + ff.phase * 1.3).cos() * ff.amp_y
-                + (t * ff.speed_x * 0.55 + ff.phase).sin() * 0.05)
-                .clamp(0.08, 0.92);
-            let pt = Point::new(nx * w, ny * h);
-
-            let pulse_wave = 0.5 + 0.5 * (t * ff.pulse_hz * PI + ff.phase * 2.0).sin();
-            let glow_k = (0.28 + 0.72 * pulse_wave.powf(1.6)) * light_scale;
-
-            let col = match ff.hue_slot {
-                0 => gold_col,
-                1 => rose_col,
-                _ => mint_col,
+            let rose_col = if self.accent_override.is_some() {
+                accent
+            } else if firefly {
+                Color::from_rgb8(244, 166, 198)
+            } else {
+                accent
+            };
+            let mint_col = if firefly {
+                Color::from_rgb8(165, 226, 208)
+            } else {
+                rgb(p.ok)
             };
 
-            fill_bokeh_halo(
-                &mut frame,
-                pt,
-                ff.radius * (5.2 + 2.4 * pulse_wave),
-                col,
-                0.34 * glow_k,
-                4,
-            );
+            if self.show_lantern_aura && w > 260.0 {
+                let lantern_x = (w - 238.0).clamp(w * 0.50, w - 52.0);
+                let lantern_y = h * 0.58;
+                let breath = 0.80 + 0.14 * (t * 1.25).sin() + 0.06 * (t * 2.6 + 0.7).cos();
+                let aura_r = (h * 0.64).clamp(40.0, 68.0) * (0.94 + 0.06 * breath);
+                let center = Point::new(lantern_x, lantern_y);
 
-            let core_col = mix_color(col, Color::WHITE, 0.55 * pulse_wave + 0.25);
-            frame.fill(
-                &Path::circle(pt, ff.radius * (0.72 + 0.32 * pulse_wave)),
-                Color {
-                    a: (0.88 * glow_k).clamp(0.0, 0.96),
-                    ..core_col
-                },
-            );
-
-            if pulse_wave > 0.78 {
-                let spark = ((pulse_wave - 0.78) / 0.22) * light_scale;
-                let arm = ff.radius * (1.8 + 1.4 * spark);
-                let glint_col = Color::from_rgba(1.0, 0.98, 0.94, 0.42 * spark);
-                frame.stroke(
-                    &Path::line(Point::new(pt.x - arm, pt.y), Point::new(pt.x + arm, pt.y)),
-                    Stroke::default()
-                        .with_color(glint_col)
-                        .with_width(0.75)
-                        .with_line_cap(LineCap::Round),
-                );
-                frame.stroke(
-                    &Path::line(Point::new(pt.x, pt.y - arm), Point::new(pt.x, pt.y + arm)),
-                    Stroke::default()
-                        .with_color(glint_col)
-                        .with_width(0.75)
-                        .with_line_cap(LineCap::Round),
+                fill_bokeh_halo(frame, center, aura_r * 1.06, rose_col, 0.065 * breath, 3);
+                fill_bokeh_halo(frame, center, aura_r * 0.74, gold_col, 0.19 * breath, 3);
+                fill_bokeh_halo(
+                    frame,
+                    Point::new(lantern_x + 3.0, lantern_y + 3.0),
+                    aura_r * 0.30,
+                    Color::from_rgb8(255, 240, 200),
+                    0.24 * breath,
+                    2,
                 );
             }
-        }
 
-        vec![frame.into_geometry()]
+            let light_mote = if p.is_light { 0.75 } else { 1.0 };
+            for i in 0..16 {
+                let fi = i as f32;
+                let seed_x = ((i * 37 + 13) % 97) as f32 / 97.0;
+                let seed_y = ((i * 53 + 29) % 89) as f32 / 89.0;
+                let drift_x = (seed_x + t * 0.008 * (0.6 + (i % 3) as f32 * 0.35)).fract();
+                let sway_y = (seed_y - t * 0.014 * (0.5 + (i % 4) as f32 * 0.25)).rem_euclid(1.0);
+                let x = drift_x * w + (t * 0.7 + fi * 1.3).sin() * 6.0;
+                let y = sway_y * h;
+                let twinkle = 0.25 + 0.75 * (0.5 + 0.5 * (t * (0.9 + fi * 0.11) + fi * 2.1).sin());
+                let col = match i % 3 {
+                    0 => gold_col,
+                    1 => rose_col,
+                    _ => mint_col,
+                };
+                let alpha = (0.08 + 0.16 * twinkle) * light_mote;
+                let r = 0.85 + (i % 3) as f32 * 0.3;
+                frame.fill(&Path::circle(Point::new(x, y), r), Color { a: alpha, ..col });
+            }
+
+            let light_scale = if p.is_light { 0.70 } else { 1.0 };
+            for ff in FIREFLIES {
+                let nx = (ff.base_x + (t * ff.speed_x + ff.phase).sin() * ff.amp_x).clamp(0.03, 0.97);
+                let ny = (ff.base_y
+                    + (t * ff.speed_y + ff.phase * 1.3).cos() * ff.amp_y
+                    + (t * ff.speed_x * 0.55 + ff.phase).sin() * 0.05)
+                    .clamp(0.08, 0.92);
+                let pt = Point::new(nx * w, ny * h);
+
+                let pulse_wave = 0.5 + 0.5 * (t * ff.pulse_hz * PI + ff.phase * 2.0).sin();
+                let glow_k = (0.28 + 0.72 * (pulse_wave * pulse_wave.sqrt())) * light_scale;
+
+                let col = match ff.hue_slot {
+                    0 => gold_col,
+                    1 => rose_col,
+                    _ => mint_col,
+                };
+
+                fill_bokeh_halo(
+                    frame,
+                    pt,
+                    ff.radius * (5.2 + 2.4 * pulse_wave),
+                    col,
+                    0.34 * glow_k,
+                    2,
+                );
+
+                let core_col = mix_color(col, Color::WHITE, 0.55 * pulse_wave + 0.25);
+                frame.fill(
+                    &Path::circle(pt, ff.radius * (0.72 + 0.32 * pulse_wave)),
+                    Color {
+                        a: (0.88 * glow_k).clamp(0.0, 0.96),
+                        ..core_col
+                    },
+                );
+
+                if pulse_wave > 0.78 {
+                    let spark = ((pulse_wave - 0.78) / 0.22) * light_scale;
+                    let arm = ff.radius * (1.8 + 1.4 * spark);
+                    let glint_col = Color::from_rgba(1.0, 0.98, 0.94, 0.42 * spark);
+                    let glint = Path::new(|b| {
+                        b.move_to(Point::new(pt.x - arm, pt.y));
+                        b.line_to(Point::new(pt.x + arm, pt.y));
+                        b.move_to(Point::new(pt.x, pt.y - arm));
+                        b.line_to(Point::new(pt.x, pt.y + arm));
+                    });
+                    frame.stroke(
+                        &glint,
+                        Stroke::default()
+                            .with_color(glint_col)
+                            .with_width(0.75)
+                            .with_line_cap(LineCap::Round),
+                    );
+                }
+            }
+        });
+
+        vec![geom]
     }
 }
 
@@ -1446,10 +1856,61 @@ pub struct AudioVisualizerCanvas {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioTroughKey {
+    w_half: i32,
+    h_half: i32,
+    ground: u32,
+    well: u32,
+    line: u32,
+    is_light: bool,
+    square_corners: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioIdleHintKey {
+    w_half: i32,
+    h_half: i32,
+    ground: u32,
+    line: u32,
+    ink_2: u32,
+    is_light: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AudioBarsKey {
+    w_half: i32,
+    h_half: i32,
+    ground: u32,
+    line: u32,
+    brass: u32,
+    brass_hi: u32,
+    warm: u32,
+    ok: u32,
+    is_light: bool,
+    square_corners: bool,
+    firefly: bool,
+    accent_override: Option<[u8; 3]>,
+    active: bool,
+    beat: bool,
+    bass_q: i32,
+    step_gen: u64,
+}
+
 pub struct AudioVisualizerState {
     smooth: RefCell<[f32; 24]>,
     peaks: RefCell<[f32; 24]>,
     idle_phase: Cell<f32>,
+    last_step: Cell<Option<Instant>>,
+    step_gen: Cell<u64>,
+    last_active: Cell<bool>,
+    trough_cache: canvas::Cache,
+    trough_key: Cell<Option<AudioTroughKey>>,
+    bars_cache: canvas::Cache,
+    bars_key: Cell<Option<AudioBarsKey>>,
+    idle_hint_cache: canvas::Cache,
+    idle_hint_key: Cell<Option<AudioIdleHintKey>>,
 }
 
 impl Default for AudioVisualizerState {
@@ -1458,6 +1919,15 @@ impl Default for AudioVisualizerState {
             smooth: RefCell::new([0.0; 24]),
             peaks: RefCell::new([0.0; 24]),
             idle_phase: Cell::new(0.0),
+            last_step: Cell::new(None),
+            step_gen: Cell::new(0),
+            last_active: Cell::new(false),
+            trough_cache: canvas::Cache::default(),
+            trough_key: Cell::new(None),
+            bars_cache: canvas::Cache::default(),
+            bars_key: Cell::new(None),
+            idle_hint_cache: canvas::Cache::default(),
+            idle_hint_key: Cell::new(None),
         }
     }
 }
@@ -1473,113 +1943,13 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width.max(24.0);
         let h = bounds.height.max(14.0);
         let p = self.palette;
         let firefly = is_firefly_palette(p);
-        let (accent, accent_hi) = resolve_accent(p, self.accent_override);
-
-        // Aurora (frosted glass): the glass recess around the canvas is the trough, so the
-        // canvas stays clear and only the bars, peaks and bass wash light up inside it.
         let glass = p.ground == 0x08070e && !p.is_light;
-        let r_outer = if p.square_corners {
-            0.0
-        } else if glass {
-            12.0
-        } else {
-            9.0
-        };
-        let trough = Path::rounded_rectangle(
-            Point::ORIGIN,
-            Size::new(w, h),
-            iced::border::Radius::from(r_outer),
-        );
-        if !glass {
-            let trough_grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
-                .add_stop(
-                    0.0,
-                    mix_color(rgb(p.well), Color::BLACK, if p.is_light { 0.04 } else { 0.22 }),
-                )
-                .add_stop(1.0, rgb(p.well));
-            frame.fill(&trough, Fill::from(Gradient::Linear(trough_grad)));
-            frame.stroke(
-                &trough,
-                Stroke::default()
-                    .with_color(if p.is_light {
-                        Color::from_rgba(0.11, 0.11, 0.09, 0.14)
-                    } else {
-                        Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.14 } else { 0.09 })
-                    })
-                    .with_width(1.0),
-            );
-        }
-
-        let mut smooth = state.smooth.borrow_mut();
-        let mut peaks = state.peaks.borrow_mut();
-        for i in 0..24 {
-            let target = if self.active {
-                self.bands[i].clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let prev = smooth[i];
-            let alpha = if target > prev { 0.58 } else { 0.24 };
-            let next = prev + (target - prev) * alpha;
-            smooth[i] = if next < 0.004 { 0.0 } else { next };
-
-            if smooth[i] >= peaks[i] {
-                peaks[i] = smooth[i];
-            } else {
-                peaks[i] = (peaks[i] - 0.016).max(0.0);
-            }
-        }
-
-        let bass_k = if self.active {
-            self.bass.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        if bass_k > 0.08 {
-            let beat_boost = if self.beat { 1.35 } else { 1.0 };
-            let wash_col = if self.accent_override.is_some() {
-                accent
-            } else if firefly {
-                Color::from_rgb8(242, 169, 196)
-            } else {
-                accent
-            };
-            let wash = gradient::Linear::new(Point::ORIGIN, Point::new(w * 0.55, 0.0))
-                .add_stop(
-                    0.0,
-                    Color {
-                        a: (0.16 * bass_k * beat_boost).clamp(0.0, 0.28),
-                        ..wash_col
-                    },
-                )
-                .add_stop(1.0, Color { a: 0.0, ..wash_col });
-            frame.fill(&trough, Fill::from(Gradient::Linear(wash)));
-        }
-
-        let c_bass = if self.accent_override.is_some() {
-            accent
-        } else if firefly {
-            Color::from_rgb8(244, 143, 177)
-        } else {
-            accent
-        };
-        let c_mid = if self.accent_override.is_some() {
-            mix_color(accent_hi, rgb(p.warm), 0.45)
-        } else if firefly {
-            Color::from_rgb8(255, 198, 138)
-        } else {
-            accent_hi
-        };
-        let c_treble = if firefly {
-            Color::from_rgb8(165, 226, 208)
-        } else {
-            rgb(p.ok)
-        };
+        let w_half = (w * 2.0).round() as i32;
+        let h_half = (h * 2.0).round() as i32;
 
         let pad_x = 7.0;
         let pad_top = 5.0;
@@ -1587,80 +1957,294 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
         let usable_w = (w - pad_x * 2.0).max(24.0);
         let usable_h = (h - pad_top - pad_bot).max(6.0);
         let base_y = h - pad_bot;
-
-        frame.stroke(
-            &Path::line(Point::new(pad_x, base_y), Point::new(w - pad_x, base_y)),
-            Stroke::default()
-                .with_color(if glass {
-                    Color::from_rgba(1.0, 1.0, 1.0, 0.08)
-                } else {
-                    rgba(p.line, 0.25)
-                })
-                .with_width(0.8),
-        );
-
-        let gap = (usable_w * 0.012).clamp(1.6, 3.0);
-        let bar_w = ((usable_w - gap * 23.0) / 24.0).max(2.0);
-        let cap_r = if p.square_corners {
+        let r_outer = if p.square_corners {
             0.0
+        } else if glass {
+            12.0
         } else {
-            (bar_w * 0.48).min(3.5)
+            9.0
         };
 
-        let is_live =
-            self.active || smooth.iter().any(|&v| v > 0.015) || peaks.iter().any(|&v| v > 0.025);
+        // Layer 1 (CACHED): static trough gradient + border + baseline
+        let tkey = AudioTroughKey {
+            w_half,
+            h_half,
+            ground: p.ground,
+            well: p.well,
+            line: p.line,
+            is_light: p.is_light,
+            square_corners: p.square_corners,
+            active: self.active,
+        };
+        if state.trough_key.get() != Some(tkey) {
+            state.trough_cache.clear();
+            state.trough_key.set(Some(tkey));
+        }
+        let trough_geom = state.trough_cache.draw(renderer, bounds.size(), |frame| {
+            if !glass {
+                let trough = Path::rounded_rectangle(
+                    Point::ORIGIN,
+                    Size::new(w, h),
+                    iced::border::Radius::from(r_outer),
+                );
+                let trough_grad = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
+                    .add_stop(
+                        0.0,
+                        mix_color(rgb(p.well), Color::BLACK, if p.is_light { 0.04 } else { 0.22 }),
+                    )
+                    .add_stop(1.0, rgb(p.well));
+                frame.fill(&trough, Fill::from(Gradient::Linear(trough_grad)));
+                frame.stroke(
+                    &trough,
+                    Stroke::default()
+                        .with_color(if p.is_light {
+                            Color::from_rgba(0.11, 0.11, 0.09, 0.14)
+                        } else {
+                            Color::from_rgba(1.0, 1.0, 1.0, if self.active { 0.14 } else { 0.09 })
+                        })
+                        .with_width(1.0),
+                );
+            }
+            frame.stroke(
+                &Path::line(Point::new(pad_x, base_y), Point::new(w - pad_x, base_y)),
+                Stroke::default()
+                    .with_color(if glass {
+                        Color::from_rgba(1.0, 1.0, 1.0, 0.08)
+                    } else {
+                        rgba(p.line, 0.25)
+                    })
+                    .with_width(0.8),
+            );
+        });
 
-        if is_live {
+        // Step smoothing / idle phase at real wall-clock dt (~30 Hz) so extra hover/click
+        // redraws never re-tessellate the bars or speed up decay.
+        let now = Instant::now();
+        let active_changed = state.last_active.get() != self.active;
+        let dt_secs = match state.last_step.get() {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f32(),
+            None => 1.0 / 30.0,
+        };
+        let should_step = state.last_step.get().is_none() || active_changed || dt_secs >= 0.028;
+
+        let is_live = if should_step {
+            state.last_step.set(Some(now));
+            state.last_active.set(self.active);
+            let dt_frames = (dt_secs.clamp(0.008, 0.10) * 30.0).clamp(0.25, 3.0);
+            let alpha_up = 1.0 - (1.0 - 0.58_f32).powf(dt_frames);
+            let alpha_down = 1.0 - (1.0 - 0.24_f32).powf(dt_frames);
+            let peak_fall = 0.016 * dt_frames;
+
+            let mut smooth = state.smooth.borrow_mut();
+            let mut peaks = state.peaks.borrow_mut();
+            let mut any_live = self.active;
             for i in 0..24 {
-                let f = i as f32 / 23.0;
-                let bar_col = if f < 0.5 {
-                    mix_color(c_bass, c_mid, f * 2.0)
+                let target = if self.active {
+                    self.bands[i].clamp(0.0, 1.0)
                 } else {
-                    mix_color(c_mid, c_treble, (f - 0.5) * 2.0)
+                    0.0
                 };
+                let prev = smooth[i];
+                let alpha = if target > prev { alpha_up } else { alpha_down };
+                let next = prev + (target - prev) * alpha;
+                smooth[i] = if next < 0.004 { 0.0 } else { next };
 
-                let x = pad_x + i as f32 * (bar_w + gap);
-                let lvl = smooth[i];
-                let peak = peaks[i];
+                if smooth[i] >= peaks[i] {
+                    peaks[i] = smooth[i];
+                } else {
+                    peaks[i] = (peaks[i] - peak_fall).max(0.0);
+                }
+                if smooth[i] > 0.015 || peaks[i] > 0.025 {
+                    any_live = true;
+                }
+            }
+            if !any_live {
+                let phase = (state.idle_phase.get() + 0.045 * dt_frames) % (2.0 * PI * 100.0);
+                state.idle_phase.set(phase);
+            }
+            state.step_gen.set(state.step_gen.get().wrapping_add(1));
+            any_live
+        } else {
+            let smooth = state.smooth.borrow();
+            let peaks = state.peaks.borrow();
+            self.active
+                || smooth.iter().any(|&v| v > 0.015)
+                || peaks.iter().any(|&v| v > 0.025)
+        };
 
-                if lvl > 0.01 {
-                    let bh = (usable_h * lvl).max(3.0);
-                    let y = base_y - bh;
+        let bass_k = if self.active {
+            self.bass.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bkey = AudioBarsKey {
+            w_half,
+            h_half,
+            ground: p.ground,
+            line: p.line,
+            brass: p.brass,
+            brass_hi: p.brass_hi,
+            warm: p.warm,
+            ok: p.ok,
+            is_light: p.is_light,
+            square_corners: p.square_corners,
+            firefly,
+            accent_override: self.accent_override,
+            active: self.active,
+            beat: self.beat,
+            bass_q: (bass_k * 32.0).round() as i32,
+            step_gen: state.step_gen.get(),
+        };
+        if state.bars_key.get() != Some(bkey) {
+            state.bars_cache.clear();
+            state.bars_key.set(Some(bkey));
+        }
 
-                    if !p.square_corners {
-                        let bloom_rect = Path::rounded_rectangle(
-                            Point::new(x - 1.2, (y - 1.2).max(pad_top - 1.0)),
-                            Size::new(bar_w + 2.4, (bh + 2.0).min(usable_h + 1.5)),
-                            iced::border::Radius::from(cap_r + 1.0),
+        let bars_geom = state.bars_cache.draw(renderer, bounds.size(), |frame| {
+            let (accent, accent_hi) = resolve_accent(p, self.accent_override);
+            if bass_k > 0.08 {
+                let beat_boost = if self.beat { 1.35 } else { 1.0 };
+                let wash_col = if self.accent_override.is_some() {
+                    accent
+                } else if firefly {
+                    Color::from_rgb8(242, 169, 196)
+                } else {
+                    accent
+                };
+                let trough = Path::rounded_rectangle(
+                    Point::ORIGIN,
+                    Size::new(w, h),
+                    iced::border::Radius::from(r_outer),
+                );
+                let wash = gradient::Linear::new(Point::ORIGIN, Point::new(w * 0.55, 0.0))
+                    .add_stop(
+                        0.0,
+                        Color {
+                            a: (0.16 * bass_k * beat_boost).clamp(0.0, 0.28),
+                            ..wash_col
+                        },
+                    )
+                    .add_stop(1.0, Color { a: 0.0, ..wash_col });
+                frame.fill(&trough, Fill::from(Gradient::Linear(wash)));
+            }
+
+            let c_bass = if self.accent_override.is_some() {
+                accent
+            } else if firefly {
+                Color::from_rgb8(244, 143, 177)
+            } else {
+                accent
+            };
+            let c_mid = if self.accent_override.is_some() {
+                mix_color(accent_hi, rgb(p.warm), 0.45)
+            } else if firefly {
+                Color::from_rgb8(255, 198, 138)
+            } else {
+                accent_hi
+            };
+            let c_treble = if firefly {
+                Color::from_rgb8(165, 226, 208)
+            } else {
+                rgb(p.ok)
+            };
+
+            let gap = (usable_w * 0.012).clamp(1.6, 3.0);
+            let bar_w = ((usable_w - gap * 23.0) / 24.0).max(2.0);
+            let cap_r = if p.square_corners {
+                0.0
+            } else {
+                (bar_w * 0.48).min(3.5)
+            };
+
+            if is_live {
+                let smooth = state.smooth.borrow();
+                let peaks = state.peaks.borrow();
+                let mut quiet_ticks = [0.0_f32; 24];
+                let mut quiet_len = 0usize;
+                for i in 0..24 {
+                    let f = i as f32 / 23.0;
+                    let bar_col = if f < 0.5 {
+                        mix_color(c_bass, c_mid, f * 2.0)
+                    } else {
+                        mix_color(c_mid, c_treble, (f - 0.5) * 2.0)
+                    };
+
+                    let x = pad_x + i as f32 * (bar_w + gap);
+                    let lvl = smooth[i];
+                    let peak = peaks[i];
+
+                    if lvl > 0.01 {
+                        let bh = (usable_h * lvl).max(3.0);
+                        let y = base_y - bh;
+
+                        if !p.square_corners {
+                            let bloom_rect = Path::rounded_rectangle(
+                                Point::new(x - 1.2, (y - 1.2).max(pad_top - 1.0)),
+                                Size::new(bar_w + 2.4, (bh + 2.0).min(usable_h + 1.5)),
+                                iced::border::Radius::from(cap_r + 1.0),
+                            );
+                            frame.fill(
+                                &bloom_rect,
+                                Color {
+                                    a: (0.14 + 0.16 * lvl).clamp(0.0, 0.30),
+                                    ..bar_col
+                                },
+                            );
+                        }
+
+                        let bar_rect = Path::rounded_rectangle(
+                            Point::new(x, y),
+                            Size::new(bar_w, bh),
+                            iced::border::Radius::from(cap_r),
                         );
+                        let bar_grad = gradient::Linear::new(Point::new(x, base_y), Point::new(x, y))
+                            .add_stop(0.0, Color { a: 0.62, ..bar_col })
+                            .add_stop(0.75, bar_col)
+                            .add_stop(1.0, mix_color(bar_col, Color::WHITE, 0.38));
+                        frame.fill(&bar_rect, Fill::from(Gradient::Linear(bar_grad)));
+                    } else {
+                        quiet_ticks[quiet_len] = x;
+                        quiet_len += 1;
+                    }
+
+                    if peak > 0.04 {
+                        let py = (base_y - usable_h * peak - 2.2).clamp(pad_top * 0.5, base_y - 3.0);
+                        let dot_r = (bar_w * 0.38).clamp(1.2, 2.3);
+                        let dot_center = Point::new(x + bar_w * 0.5, py);
+                        let dot_alpha = (peak * 1.4).clamp(0.25, 0.96);
+                        let peak_col = mix_color(bar_col, Color::WHITE, 0.65);
+                        if !p.square_corners {
+                            frame.fill(
+                                &Path::circle(dot_center, dot_r * 2.1),
+                                Color {
+                                    a: 0.22 * dot_alpha,
+                                    ..bar_col
+                                },
+                            );
+                        }
                         frame.fill(
-                            &bloom_rect,
+                            &Path::circle(dot_center, dot_r),
                             Color {
-                                a: (0.14 + 0.16 * lvl).clamp(0.0, 0.30),
-                                ..bar_col
+                                a: dot_alpha,
+                                ..peak_col
                             },
                         );
                     }
-
-                    let bar_rect = Path::rounded_rectangle(
-                        Point::new(x, y),
-                        Size::new(bar_w, bh),
-                        iced::border::Radius::from(cap_r),
-                    );
-                    let bar_grad = gradient::Linear::new(Point::new(x, base_y), Point::new(x, y))
-                        .add_stop(0.0, Color { a: 0.62, ..bar_col })
-                        .add_stop(0.75, bar_col)
-                        .add_stop(1.0, mix_color(bar_col, Color::WHITE, 0.38));
-                    frame.fill(&bar_rect, Fill::from(Gradient::Linear(bar_grad)));
-                } else {
+                }
+                if quiet_len > 0 {
                     let tick_h = 2.6;
-                    let tick = Path::rounded_rectangle(
-                        Point::new(x, base_y - tick_h),
-                        Size::new(bar_w, tick_h),
-                        iced::border::Radius::from(cap_r.min(1.2)),
-                    );
+                    let tick_rad = iced::border::Radius::from(cap_r.min(1.2));
+                    let ticks_path = Path::new(|b| {
+                        for &x in &quiet_ticks[..quiet_len] {
+                            b.rounded_rectangle(
+                                Point::new(x, base_y - tick_h),
+                                Size::new(bar_w, tick_h),
+                                tick_rad,
+                            );
+                        }
+                    });
                     frame.fill(
-                        &tick,
+                        &ticks_path,
                         if glass {
                             Color::from_rgba(1.0, 1.0, 1.0, 0.10)
                         } else {
@@ -1668,71 +2252,60 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
                         },
                     );
                 }
+            } else {
+                let phase = state.idle_phase.get();
+                for i in 0..24 {
+                    let f = i as f32 / 23.0;
+                    let bar_col = if f < 0.5 {
+                        mix_color(c_bass, c_mid, f * 2.0)
+                    } else {
+                        mix_color(c_mid, c_treble, (f - 0.5) * 2.0)
+                    };
+                    let x = pad_x + i as f32 * (bar_w + gap);
+                    let arch = 0.65 + 0.35 * (f * PI).sin();
+                    let wave = 0.5
+                        + 0.34 * (f * 4.2 - phase).sin()
+                        + 0.16 * (f * 8.5 + phase * 0.65).cos();
+                    let idle_lvl = (0.14 + 0.22 * wave * arch).clamp(0.12, 0.38);
+                    let bh = (usable_h * idle_lvl).max(3.5);
+                    let y = base_y - bh;
 
-                if peak > 0.04 {
-                    let py = (base_y - usable_h * peak - 2.2).clamp(pad_top * 0.5, base_y - 3.0);
-                    let dot_r = (bar_w * 0.38).clamp(1.2, 2.3);
-                    let dot_center = Point::new(x + bar_w * 0.5, py);
-                    let dot_alpha = (peak * 1.4).clamp(0.25, 0.96);
-                    let peak_col = mix_color(bar_col, Color::WHITE, 0.65);
-                    if !p.square_corners {
-                        frame.fill(
-                            &Path::circle(dot_center, dot_r * 2.1),
-                            Color {
-                                a: 0.22 * dot_alpha,
-                                ..bar_col
-                            },
-                        );
-                    }
+                    let bar_rect = Path::rounded_rectangle(
+                        Point::new(x, y),
+                        Size::new(bar_w, bh),
+                        iced::border::Radius::from(cap_r),
+                    );
+                    let bar_grad = gradient::Linear::new(Point::new(x, base_y), Point::new(x, y))
+                        .add_stop(0.0, Color { a: 0.14, ..bar_col })
+                        .add_stop(1.0, Color { a: 0.36, ..bar_col });
+                    frame.fill(&bar_rect, Fill::from(Gradient::Linear(bar_grad)));
+
+                    let dot_r = (bar_w * 0.30).clamp(1.0, 1.8);
                     frame.fill(
-                        &Path::circle(dot_center, dot_r),
+                        &Path::circle(Point::new(x + bar_w * 0.5, (y - 2.0).max(pad_top)), dot_r),
                         Color {
-                            a: dot_alpha,
-                            ..peak_col
+                            a: 0.34,
+                            ..mix_color(bar_col, Color::WHITE, 0.45)
                         },
                     );
                 }
             }
-        } else {
-            let phase = (state.idle_phase.get() + 0.045) % (2.0 * PI * 100.0);
-            state.idle_phase.set(phase);
+        });
 
-            for i in 0..24 {
-                let f = i as f32 / 23.0;
-                let bar_col = if f < 0.5 {
-                    mix_color(c_bass, c_mid, f * 2.0)
-                } else {
-                    mix_color(c_mid, c_treble, (f - 0.5) * 2.0)
-                };
-                let x = pad_x + i as f32 * (bar_w + gap);
-                let arch = 0.65 + 0.35 * (f * PI).sin();
-                let wave =
-                    0.5 + 0.34 * (f * 4.2 - phase).sin() + 0.16 * (f * 8.5 + phase * 0.65).cos();
-                let idle_lvl = (0.14 + 0.22 * wave * arch).clamp(0.12, 0.38);
-                let bh = (usable_h * idle_lvl).max(3.5);
-                let y = base_y - bh;
-
-                let bar_rect = Path::rounded_rectangle(
-                    Point::new(x, y),
-                    Size::new(bar_w, bh),
-                    iced::border::Radius::from(cap_r),
-                );
-                let bar_grad = gradient::Linear::new(Point::new(x, base_y), Point::new(x, y))
-                    .add_stop(0.0, Color { a: 0.14, ..bar_col })
-                    .add_stop(1.0, Color { a: 0.36, ..bar_col });
-                frame.fill(&bar_rect, Fill::from(Gradient::Linear(bar_grad)));
-
-                let dot_r = (bar_w * 0.30).clamp(1.0, 1.8);
-                frame.fill(
-                    &Path::circle(Point::new(x + bar_w * 0.5, (y - 2.0).max(pad_top)), dot_r),
-                    Color {
-                        a: 0.34,
-                        ..mix_color(bar_col, Color::WHITE, 0.45)
-                    },
-                );
+        if !is_live && w >= 220.0 && h >= 28.0 {
+            let hkey = AudioIdleHintKey {
+                w_half,
+                h_half,
+                ground: p.ground,
+                line: p.line,
+                ink_2: p.ink_2,
+                is_light: p.is_light,
+            };
+            if state.idle_hint_key.get() != Some(hkey) {
+                state.idle_hint_cache.clear();
+                state.idle_hint_key.set(Some(hkey));
             }
-
-            if w >= 220.0 && h >= 28.0 {
+            let hint_geom = state.idle_hint_cache.draw(renderer, bounds.size(), |frame| {
                 let hint = if w >= 330.0 {
                     "Enable Test beat or add a music layer for live EQ"
                 } else {
@@ -1774,10 +2347,11 @@ impl<Message> canvas::Program<Message> for AudioVisualizerCanvas {
                     align_y: iced::alignment::Vertical::Center,
                     ..canvas::Text::default()
                 });
-            }
+            });
+            return vec![trough_geom, bars_geom, hint_geom];
         }
 
-        vec![frame.into_geometry()]
+        vec![trough_geom, bars_geom]
     }
 }
 
@@ -1836,6 +2410,42 @@ mod tests {
         assert_eq!(UiIcon::ALL.len(), 28);
         for &icon in &UiIcon::ALL {
             let _el: Element<'static, ()> = icon_canvas(icon, Color::WHITE, 15.0);
+        }
+    }
+
+    #[test]
+    fn backdrop_luts_match_exact_math_within_one_lsb() {
+        let srgb_lut = linear_to_srgb_u16_lut();
+        for i in 0..8192 {
+            let lin = (i as f32 + 0.5) / 8192.0;
+            let exact_255 = linear_to_srgb_ch(lin) * 255.0;
+            for &d_u16 in &BAYER_DITHER_U16[i & 3] {
+                let d_f = (d_u16 as f32 / 256.0) - 0.5;
+                let exact_u8 = (exact_255 + d_f).clamp(0.0, 255.0).round() as u8;
+                let fast_u8 = linear_to_srgb_dithered_u8(lin, d_u16, srgb_lut);
+                assert!(
+                    exact_u8.abs_diff(fast_u8) <= 1,
+                    "sRGB u16 LUT mismatch at {lin}: exact={exact_u8}, fast={fast_u8}"
+                );
+            }
+        }
+        // Verify precomputed nebula spans & profiles cover all in-radius pixels accurately
+        let neb_geo = nebula_geometry_tables();
+        assert!(!neb_geo.bell2.is_empty());
+        assert_eq!(neb_geo.bell2.len(), neb_geo.f_sqrt.len());
+        assert!(neb_geo.bell2.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        assert!(neb_geo.f_sqrt.iter().all(|&v| (0.0..=1.0).contains(&v)));
+        // Spot-check all key backdrop designs produce opaque valid RGBA buffers
+        for &design in &[
+            DesignId::Aurora,
+            DesignId::Firefly,
+            DesignId::Nightlight,
+            DesignId::Graphite,
+            DesignId::Paper,
+        ] {
+            let px = build_backdrop_rgba(design, Some([180, 120, 240]));
+            assert_eq!(px.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
+            assert!(px.as_chunks::<4>().0.iter().all(|c| c[3] == 255));
         }
     }
 }

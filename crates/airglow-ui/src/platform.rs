@@ -24,10 +24,12 @@ pub enum SingleInstanceResult {
 mod imp {
     use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
+
+    static CACHED_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
     type Handle = isize;
 
@@ -140,6 +142,7 @@ mod imp {
             l_param: isize,
         ) -> i32;
         fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
+        fn IsWindow(h_wnd: isize) -> i32;
         fn IsWindowVisible(h_wnd: isize) -> i32;
         fn GetWindow(h_wnd: isize, u_cmd: u32) -> isize;
         fn IsIconic(h_wnd: isize) -> i32;
@@ -254,14 +257,42 @@ mod imp {
         decode_wide_null(&buf)
     }
 
+    /// Clears the cached main-window `HWND` (call on `WindowClosed`).
+    pub fn invalidate_cached_main_window() {
+        CACHED_MAIN_HWND.store(0, Ordering::Relaxed);
+    }
+
     /// Synchronously inspects the process's visible top-level Airglow window via Win32
     /// (`IsZoomed` / `IsIconic`) so resize/close handlers can reliably distinguish maximized
     /// and minimized states without racing asynchronous window queries.
+    /// Caches the resolved `HWND` in `CACHED_MAIN_HWND` so move/resize bursts avoid `EnumWindows`.
     pub fn query_main_window_state() -> Option<MainWindowWin32State> {
+        let our_pid = unsafe { GetCurrentProcessId() };
+        let cached = CACHED_MAIN_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+            let mut pid: u32 = 0;
+            let valid = unsafe {
+                IsWindow(cached) != 0
+                    && IsWindowVisible(cached) != 0
+                    && GetWindow(cached, GW_OWNER) == 0
+                    && {
+                        GetWindowThreadProcessId(cached, &mut pid);
+                        pid == our_pid
+                    }
+            };
+            if valid {
+                return Some(MainWindowWin32State {
+                    maximized: unsafe { IsZoomed(cached) } != 0,
+                    minimized: unsafe { IsIconic(cached) } != 0,
+                });
+            }
+            CACHED_MAIN_HWND.store(0, Ordering::Relaxed);
+        }
+
         struct EnumCtx {
             pid: u32,
-            titled_match: Option<MainWindowWin32State>,
-            fallback_match: Option<MainWindowWin32State>,
+            titled_match: Option<(isize, MainWindowWin32State)>,
+            fallback_match: Option<(isize, MainWindowWin32State)>,
         }
 
         unsafe extern "system" fn enum_proc(hwnd: isize, lparam: isize) -> i32 {
@@ -300,28 +331,37 @@ mod imp {
             if title_len >= AIRGLOW_PREFIX.len() as i32
                 && title_buf[..AIRGLOW_PREFIX.len()] == AIRGLOW_PREFIX
             {
-                ctx.titled_match = Some(MainWindowWin32State {
-                    maximized,
-                    minimized,
-                });
+                ctx.titled_match = Some((
+                    hwnd,
+                    MainWindowWin32State {
+                        maximized,
+                        minimized,
+                    },
+                ));
                 return 0;
             }
             if ctx.fallback_match.is_none() {
                 if minimized {
-                    ctx.fallback_match = Some(MainWindowWin32State {
-                        maximized,
-                        minimized,
-                    });
+                    ctx.fallback_match = Some((
+                        hwnd,
+                        MainWindowWin32State {
+                            maximized,
+                            minimized,
+                        },
+                    ));
                 } else {
                     let mut rect = Rect::default();
                     if unsafe { GetWindowRect(hwnd, &mut rect) } != 0
                         && rect.right - rect.left >= 200
                         && rect.bottom - rect.top >= 200
                     {
-                        ctx.fallback_match = Some(MainWindowWin32State {
-                            maximized,
-                            minimized,
-                        });
+                        ctx.fallback_match = Some((
+                            hwnd,
+                            MainWindowWin32State {
+                                maximized,
+                                minimized,
+                            },
+                        ));
                     }
                 }
             }
@@ -329,14 +369,20 @@ mod imp {
         }
 
         let mut ctx = EnumCtx {
-            pid: unsafe { GetCurrentProcessId() },
+            pid: our_pid,
             titled_match: None,
             fallback_match: None,
         };
         unsafe {
             EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
         }
-        ctx.titled_match.or(ctx.fallback_match)
+        let found = ctx.titled_match.or(ctx.fallback_match);
+        if let Some((hwnd, state)) = found {
+            CACHED_MAIN_HWND.store(hwnd, Ordering::Relaxed);
+            Some(state)
+        } else {
+            None
+        }
     }
 
     pub struct SingleInstanceGuard {
@@ -653,6 +699,8 @@ mod imp {
     use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
     use std::sync::Arc;
 
+    pub fn invalidate_cached_main_window() {}
+
     pub fn query_main_window_state() -> Option<MainWindowWin32State> {
         None
     }
@@ -694,7 +742,8 @@ mod imp {
 }
 
 pub use imp::{
-    GlobalHotkeyManager, SingleInstanceGuard, pick_json_backup_file, query_main_window_state,
+    GlobalHotkeyManager, SingleInstanceGuard, invalidate_cached_main_window,
+    pick_json_backup_file, query_main_window_state,
 };
 
 #[cfg(test)]

@@ -56,13 +56,9 @@ impl FanHysteresis {
     }
 }
 
-pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
+#[inline]
+fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32) -> f32 {
     let min_duty = MIN_FAN_DUTY as f32;
-    if points.is_empty() {
-        return 50.0;
-    }
-    let mut sorted = points.to_vec();
-    sorted.sort_by_key(|p| p.temp);
     if temp <= sorted[0].temp as f32 {
         return (sorted[0].duty as f32).clamp(min_duty, 100.0);
     }
@@ -80,6 +76,25 @@ pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
         .map(|p| p.duty as f32)
         .unwrap_or(100.0)
         .clamp(min_duty, 100.0)
+}
+
+pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
+    if points.is_empty() {
+        return 50.0;
+    }
+    if points.windows(2).all(|w| w[0].temp <= w[1].temp) {
+        return curve_duty_sorted(points, temp);
+    }
+    if points.len() <= 16 {
+        let mut stack = [CurvePoint { temp: 0, duty: 0 }; 16];
+        let slice = &mut stack[..points.len()];
+        slice.copy_from_slice(points);
+        slice.sort_unstable_by_key(|p| p.temp);
+        return curve_duty_sorted(slice, temp);
+    }
+    let mut sorted = points.to_vec();
+    sorted.sort_unstable_by_key(|p| p.temp);
+    curve_duty_sorted(&sorted, temp)
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {

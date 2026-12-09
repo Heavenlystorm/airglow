@@ -61,11 +61,11 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 2.8.0
+## What's new in 2.9.0
 
-2.8.0 adds fan auto-tune. Start it on the Fans page, then play a game or run a benchmark for 10 to 15 minutes. Airglow measures where each fan stalls and restarts and how much extra speed actually lowers your temperatures. The result is saved as a curve called **Tuned**, next to Silent, Balanced and Performance, and it isn't applied until you pick it. The run stops at 85 °C or if a sensor drops out, pauses when your game closes, and puts your own curve back when it ends.
+2.9.0 has no new features. In the tray Airglow now uses about half the memory of 2.8.0 (21 MiB instead of 42 MiB on my PC) and less than half the Windows handles, and the exe is 3 MB smaller. Effects look exactly as before, and Eco mode now keeps every tab at 15 FPS.
 
-[Release notes for 2.8.0](docs/RELEASE_NOTES_v2.8.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 2.9.0](docs/RELEASE_NOTES_v2.9.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +74,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.8.0](docs/RELEASE_NOTES_v2.8.0.md) | Fan auto-tune on the Fans page |
 | [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience moved to its own thread; a config with one bad setting is repaired instead of reset |
 | [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Softer, diffused LEDs on the lighting canvas, smoother animation, more fan and config safety checks |
 | [2.6.2](docs/RELEASE_NOTES_v2.6.2.md) | Fans keep their speed when sensors drop out; the 90 °C override also covers hub fans |

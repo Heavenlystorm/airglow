@@ -3,6 +3,8 @@
 //! and saturation clamped, greys and white fall back to the design's own accent) and every
 //! change crossfades over roughly 400 ms instead of snapping.
 
+use std::sync::OnceLock;
+
 use airglow_core::config::SceneConfig;
 use airglow_core::effects::EffectId;
 
@@ -80,15 +82,38 @@ fn from_hsl(h: f32, s: f32, l: f32) -> [f32; 3] {
     [hue(h + 1.0 / 3.0), hue(h), hue(h - 1.0 / 3.0)]
 }
 
-fn rel_luminance(c: [f32; 3]) -> f32 {
-    let lin = |v: f32| {
-        if v <= 0.04045 {
-            v / 12.92
-        } else {
-            ((v + 0.055) / 1.055).powf(2.4)
+/// 256-step linear-interpolated sRGB-to-linear LUT (max error < 1e-5, eliminates `powf(2.4)`).
+fn srgb_to_linear_lut() -> &'static [f32; 257] {
+    static LUT: OnceLock<[f32; 257]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 257];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let v = i as f32 / 256.0;
+            *slot = if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            };
         }
-    };
-    0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+        t
+    })
+}
+
+#[inline]
+fn srgb_to_linear_fast(v: f32) -> f32 {
+    let lut = srgb_to_linear_lut();
+    let scaled = v.clamp(0.0, 1.0) * 256.0;
+    let idx = (scaled as usize).min(255);
+    let frac = scaled - idx as f32;
+    let a = lut[idx];
+    a + (lut[idx + 1] - a) * frac
+}
+
+#[inline]
+fn rel_luminance(c: [f32; 3]) -> f32 {
+    0.2126 * srgb_to_linear_fast(c[0])
+        + 0.7152 * srgb_to_linear_fast(c[1])
+        + 0.0722 * srgb_to_linear_fast(c[2])
 }
 
 /// Tunes an LED colour into a legible UI accent for a dark ground, or `None` when it carries
@@ -99,20 +124,41 @@ pub fn tune_for_ui(c: [u8; 3]) -> Option<[u8; 3]> {
         return None;
     }
     let s2 = s.clamp(0.58, 0.92);
-    let mut l2 = l.clamp(0.60, 0.72);
+    let l0 = l.clamp(0.60, 0.72);
     // Deep blues and violets read darker than their HSL lightness: lift them until dark
     // text on an accent fill and accent text on the ground both stay readable.
-    let mut rgbf = from_hsl(h, s2, l2);
-    let mut guard = 0;
-    while rel_luminance(rgbf) < 0.30 && l2 < 0.82 && guard < 16 {
-        l2 += 0.015;
-        rgbf = from_hsl(h, s2, l2);
-        guard += 1;
+    let mut rgbf = from_hsl(h, s2, l0);
+    if rel_luminance(rgbf) < 0.30 && l0 < 0.82 {
+        // Binary search over the exact same discrete 0.015 steps (at most 4 evals vs 16).
+        let max_steps = (((0.82 - l0) / 0.015).ceil() as u32).clamp(1, 16);
+        let mut lo = 1u32;
+        let mut hi = max_steps;
+        let mut best_rgb = from_hsl(h, s2, l0 + max_steps as f32 * 0.015);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let cand = from_hsl(h, s2, l0 + mid as f32 * 0.015);
+            if rel_luminance(cand) >= 0.30 {
+                hi = mid;
+                best_rgb = cand;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        rgbf = if lo == max_steps {
+            best_rgb
+        } else {
+            let cand = from_hsl(h, s2, l0 + lo as f32 * 0.015);
+            if rel_luminance(cand) >= 0.30 {
+                cand
+            } else {
+                best_rgb
+            }
+        };
     }
     Some([
-        (rgbf[0] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (rgbf[1] * 255.0).round().clamp(0.0, 255.0) as u8,
-        (rgbf[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+        (rgbf[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (rgbf[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (rgbf[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
     ])
 }
 
@@ -123,6 +169,7 @@ pub struct LiveAccent {
     target: [f32; 3],
     default: [u8; 3],
     animating: bool,
+    last_input: Option<(Option<[u8; 3]>, u32)>,
 }
 
 impl LiveAccent {
@@ -134,16 +181,21 @@ impl LiveAccent {
             target: f,
             default: d,
             animating: false,
+            last_input: None,
         }
     }
 
     /// Points the accent at the scene's colour (or the design default). With `instant`, the
     /// shown colour jumps there (first frame, design switch).
     pub fn retarget(&mut self, scene: &SceneConfig, default_hex: u32, instant: bool) {
+        let raw = scene_colour(scene);
+        let key = (raw, default_hex);
+        if !instant && self.last_input == Some(key) {
+            return;
+        }
+        self.last_input = Some(key);
         self.default = hex_arr(default_hex);
-        let want = scene_colour(scene)
-            .and_then(tune_for_ui)
-            .unwrap_or(self.default);
+        let want = raw.and_then(tune_for_ui).unwrap_or(self.default);
         let wf = [want[0] as f32, want[1] as f32, want[2] as f32];
         if instant {
             self.shown = wf;
@@ -155,10 +207,12 @@ impl LiveAccent {
         }
     }
 
+    #[inline]
     fn distance(&self) -> f32 {
-        (0..3)
-            .map(|i| (self.target[i] - self.shown[i]).abs())
-            .fold(0.0, f32::max)
+        (self.target[0] - self.shown[0])
+            .abs()
+            .max((self.target[1] - self.shown[1]).abs())
+            .max((self.target[2] - self.shown[2]).abs())
     }
 
     /// Advances the crossfade by `dt` seconds. Returns true while still moving.
