@@ -90,13 +90,16 @@ pub fn describe_days_mask(mask: u8) -> String {
         return "Sat–Sun".to_string();
     }
     const NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    NAMES
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| (m & (1 << i)) != 0)
-        .map(|(_, n)| *n)
-        .collect::<Vec<_>>()
-        .join(", ")
+    let mut out = String::with_capacity(33);
+    for (i, name) in NAMES.iter().enumerate() {
+        if (m & (1 << i)) != 0 {
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(name);
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,12 +125,16 @@ impl Action {
             Self::LightsOff => "turn the lights off".to_string(),
             Self::Dim { brightness } => format!("dim the lights to {brightness}%"),
             Self::FanCurve { curve } => {
+                let mut out = String::with_capacity("switch the fans to ".len() + curve.len());
+                out.push_str("switch the fans to ");
                 let mut ch = curve.chars();
-                let cap = match ch.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), ch.as_str()),
-                    None => String::new(),
-                };
-                format!("switch the fans to {cap}")
+                if let Some(first) = ch.next() {
+                    for up in first.to_uppercase() {
+                        out.push(up);
+                    }
+                    out.push_str(ch.as_str());
+                }
+                out
             }
         }
     }
@@ -270,6 +277,28 @@ pub fn in_time_window_on_day(
     }
 }
 
+#[inline]
+fn contains_exe_icase(running_exes: &HashSet<String>, exe: &str) -> bool {
+    let trimmed = exe.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes.iter().any(u8::is_ascii_uppercase) {
+        return running_exes.contains(trimmed);
+    }
+    if bytes.len() <= 256 {
+        let mut buf = [0u8; 256];
+        for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = src.to_ascii_lowercase();
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+            return running_exes.contains(lower);
+        }
+    }
+    running_exes.contains(&trimmed.to_ascii_lowercase())
+}
+
 pub fn is_rule_active(
     rule: &AutomationRule,
     ctx: &AutomationContext<'_>,
@@ -289,9 +318,7 @@ pub fn is_rule_active(
             (*end_hour, *end_min),
             *days_mask,
         ),
-        Trigger::AppRunning { exe } => ctx
-            .running_exes
-            .contains(&exe.trim().to_ascii_lowercase()),
+        Trigger::AppRunning { exe } => contains_exe_icase(ctx.running_exes, exe),
         Trigger::Idle { minutes } => ctx.idle_secs >= (*minutes as u64) * 60,
         Trigger::Locked => ctx.locked,
         Trigger::TempAbove { source, temp_c } => {
@@ -303,6 +330,108 @@ pub fn is_rule_active(
             fans::source_temp(ctx.sensors, *source).is_some_and(|t| t >= limit)
         }
     }
+}
+
+/// Allocation-minimizing companion to [`evaluate_rules`] that reuses `out` and updates
+/// `prev_active` in place. Returns `true` when `out` changed compared to its previous value.
+pub fn evaluate_rules_into(
+    rules: &[AutomationRule],
+    paused: bool,
+    ctx: &AutomationContext<'_>,
+    prev_active: &mut HashSet<String>,
+    presets: &[Preset],
+    out: &mut AutomationStatus,
+) -> bool {
+    if paused {
+        let changed = !out.paused
+            || !out.active_ids.is_empty()
+            || out.light_winner.is_some()
+            || out.fan_winner.is_some();
+        out.paused = true;
+        out.active_ids.clear();
+        out.light_winner = None;
+        out.fan_winner = None;
+        prev_active.clear();
+        return changed;
+    }
+
+    let mut active_idx = 0usize;
+    let mut same_active = !out.paused;
+    let mut light_winner: Option<&str> = None;
+    let mut fan_winner: Option<&str> = None;
+
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let was_active = prev_active.contains(rule.id.as_str());
+        if !is_rule_active(rule, ctx, was_active) {
+            continue;
+        }
+        if same_active
+            && out.active_ids.get(active_idx).map(String::as_str) != Some(rule.id.as_str())
+        {
+            same_active = false;
+        }
+        active_idx += 1;
+
+        match &rule.action {
+            Action::LightsOff | Action::Dim { .. } => {
+                if light_winner.is_none() {
+                    light_winner = Some(rule.id.as_str());
+                }
+            }
+            Action::ApplyPreset { preset } => {
+                if light_winner.is_none() || fan_winner.is_none() {
+                    let found = presets.iter().find(|p| &p.id == preset);
+                    if light_winner.is_none() && found.is_some() {
+                        light_winner = Some(rule.id.as_str());
+                    }
+                    if fan_winner.is_none() && found.is_some_and(|p| !p.fan_curve.is_empty()) {
+                        fan_winner = Some(rule.id.as_str());
+                    }
+                }
+            }
+            Action::FanCurve { .. } => {
+                if fan_winner.is_none() {
+                    fan_winner = Some(rule.id.as_str());
+                }
+            }
+        }
+    }
+
+    let unchanged = same_active
+        && active_idx == out.active_ids.len()
+        && out.light_winner.as_deref() == light_winner
+        && out.fan_winner.as_deref() == fan_winner;
+
+    if unchanged {
+        if prev_active.len() != out.active_ids.len()
+            || !out.active_ids.iter().all(|id| prev_active.contains(id.as_str()))
+        {
+            prev_active.clear();
+            prev_active.extend(out.active_ids.iter().cloned());
+        }
+        return false;
+    }
+
+    out.paused = false;
+    out.active_ids.clear();
+    out.active_ids.reserve(active_idx);
+    for rule in rules {
+        if !rule.enabled {
+            continue;
+        }
+        let was_active = prev_active.contains(rule.id.as_str());
+        if is_rule_active(rule, ctx, was_active) {
+            out.active_ids.push(rule.id.clone());
+        }
+    }
+    out.light_winner = light_winner.map(str::to_string);
+    out.fan_winner = fan_winner.map(str::to_string);
+    prev_active.clear();
+    prev_active.extend(out.active_ids.iter().cloned());
+    true
 }
 
 pub fn evaluate_rules(

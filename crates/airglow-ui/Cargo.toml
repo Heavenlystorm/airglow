@@ -8,6 +8,11 @@ license.workspace = true
 airglow-core = { path = "../airglow-core" }
 anyhow.workspace = true
 iced.workspace = true
+image.workspace = true
 muda.workspace = true
 tokio.workspace = true
 tray-icon.workspace = true
+
+[[bench]]
+name = "ui_perf"
+harness = false

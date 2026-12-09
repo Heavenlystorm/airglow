@@ -671,17 +671,27 @@ pub fn mono_font() -> Font {
 pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>) -> Theme {
     type ThemeCacheKey = (DesignId, Option<[u8; 3]>);
     type ThemeCacheEntry = (ThemeCacheKey, Theme);
+    struct ThemeCache {
+        slots: [Option<ThemeCacheEntry>; 4],
+        next: usize,
+    }
     thread_local! {
-        static CACHE: RefCell<Option<ThemeCacheEntry>> = const { RefCell::new(None) };
+        static CACHE: RefCell<ThemeCache> = const {
+            RefCell::new(ThemeCache {
+                slots: [None, None, None, None],
+                next: 0,
+            })
+        };
     }
     let key = (design, accent_override);
     CACHE.with(|cell| {
-        if let Some(cached) = cell
-            .borrow()
-            .as_ref()
-            .and_then(|(k, th)| (*k == key).then(|| th.clone()))
         {
-            return cached;
+            let cache = cell.borrow();
+            for entry in cache.slots.iter().flatten() {
+                if entry.0 == key {
+                    return entry.1.clone();
+                }
+            }
         }
         let t = DesignTokens::for_appearance(design, accent_override, false);
         let p = t.p;
@@ -701,7 +711,10 @@ pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>
                 danger: rgb(p.hot),
             },
         );
-        *cell.borrow_mut() = Some((key, built.clone()));
+        let mut cache = cell.borrow_mut();
+        let idx = cache.next;
+        cache.slots[idx] = Some((key, built.clone()));
+        cache.next = (idx + 1) & 3;
         built
     })
 }

@@ -6,6 +6,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use crate::automations::{ALL_DAYS_MASK, Action, AutomationRule, Trigger, default_rules};
 use crate::effects::{
@@ -1186,32 +1189,44 @@ pub enum OverviewTileKind {
 }
 
 impl OverviewTileKind {
+    pub const BUILTIN_CONTROLS: &'static [Self] = &[
+        Self::Lighting,
+        Self::Profiles,
+        Self::Fans,
+        Self::Hardware,
+        Self::DeskDisplay,
+        Self::Lookbook,
+    ];
+
+    pub const BUILTIN_SENSORS: &'static [Self] = &[
+        Self::CpuTemp,
+        Self::GpuTemp,
+        Self::GpuHotspot,
+        Self::LiquidTemp,
+        Self::CpuLoad,
+        Self::GpuLoad,
+        Self::RamUsage,
+        Self::DriveTemp,
+        Self::PowerDraw,
+        Self::CostEfficiency,
+        Self::NetDown,
+        Self::NetUp,
+    ];
+
+    pub const fn builtin_controls_slice() -> &'static [Self] {
+        Self::BUILTIN_CONTROLS
+    }
+
+    pub const fn builtin_sensors_slice() -> &'static [Self] {
+        Self::BUILTIN_SENSORS
+    }
+
     pub fn builtin_controls() -> Vec<Self> {
-        vec![
-            Self::Lighting,
-            Self::Profiles,
-            Self::Fans,
-            Self::Hardware,
-            Self::DeskDisplay,
-            Self::Lookbook,
-        ]
+        Self::BUILTIN_CONTROLS.to_vec()
     }
 
     pub fn builtin_sensors() -> Vec<Self> {
-        vec![
-            Self::CpuTemp,
-            Self::GpuTemp,
-            Self::GpuHotspot,
-            Self::LiquidTemp,
-            Self::CpuLoad,
-            Self::GpuLoad,
-            Self::RamUsage,
-            Self::DriveTemp,
-            Self::PowerDraw,
-            Self::CostEfficiency,
-            Self::NetDown,
-            Self::NetUp,
-        ]
+        Self::BUILTIN_SENSORS.to_vec()
     }
 
     pub fn label(&self) -> &str {
@@ -1554,7 +1569,19 @@ impl OverviewWorkspace {
         }
     }
 
+    /// Returns a cached slice of built-in starter workspace templates without reallocating.
+    pub fn starter_templates_slice() -> &'static [Self] {
+        static TEMPLATES: OnceLock<Vec<OverviewWorkspace>> = OnceLock::new();
+        TEMPLATES
+            .get_or_init(Self::build_starter_templates)
+            .as_slice()
+    }
+
     pub fn starter_templates() -> Vec<Self> {
+        Self::starter_templates_slice().to_vec()
+    }
+
+    fn build_starter_templates() -> Vec<Self> {
         vec![
             Self {
                 id: "gaming".to_string(),
@@ -1797,22 +1824,25 @@ fn default_active_workspace_id() -> String {
 }
 
 fn slugify_id(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
     let mut prev_dash = false;
-    for ch in raw.trim().to_ascii_lowercase().chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() {
-            out.push(ch);
+            out.push(ch.to_ascii_lowercase());
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
             prev_dash = true;
         }
     }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
         fallback.to_string()
     } else {
-        trimmed
+        out
     }
 }
 
@@ -1833,8 +1863,8 @@ pub struct WindowState {
 }
 
 impl WindowState {
-    /// Clamps saved physical window dimensions and drops invalid or wildly off-screen positions.
-    pub fn normalized(mut self) -> Self {
+    /// Clamps saved physical window dimensions and drops invalid or wildly off-screen positions in place.
+    pub fn normalize_in_place(&mut self) {
         self.width = self
             .width
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -1850,10 +1880,19 @@ impl WindowState {
                 self.y = None;
             }
         }
-        self.last_tab = self
-            .last_tab
-            .map(|t| t.trim().to_ascii_lowercase())
-            .filter(|t| !t.is_empty());
+        if let Some(ref mut tab) = self.last_tab {
+            let trimmed = tab.trim();
+            if trimmed.is_empty() {
+                self.last_tab = None;
+            } else if trimmed.len() != tab.len() || tab.bytes().any(|b| b.is_ascii_uppercase()) {
+                *tab = trimmed.to_ascii_lowercase();
+            }
+        }
+    }
+
+    /// Clamps saved physical window dimensions and drops invalid or wildly off-screen positions.
+    pub fn normalized(mut self) -> Self {
+        self.normalize_in_place();
         self
     }
 }
@@ -1903,14 +1942,21 @@ impl AppConfig {
         self.settings.fan_failsafe_duty = self.settings.fan_failsafe_duty.clamp(MIN_FAN_DUTY, 100);
         // 0 would freeze the fans at their current duty; very large steps defeat smoothing.
         self.settings.fan_max_step = self.settings.fan_max_step.clamp(1, 25);
+        let mut has_empty_curve = false;
         for points in self.fan_curves.values_mut() {
-            for pt in points.iter_mut() {
-                pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
+            if points.is_empty() {
+                has_empty_curve = true;
+            } else {
+                for pt in points.iter_mut() {
+                    pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
+                }
             }
         }
         // An empty curve has no duty to give (the fans would sit on a fixed fallback whatever
         // the temperature), and a missing active curve has the same effect: repair both.
-        self.fan_curves.retain(|_, points| !points.is_empty());
+        if has_empty_curve {
+            self.fan_curves.retain(|_, points| !points.is_empty());
+        }
         if self.fan_curves.is_empty() {
             self.fan_curves = default_curves();
         }
@@ -1929,84 +1975,119 @@ impl AppConfig {
         for zone in &mut self.zones {
             zone.layout.normalize();
         }
-        self.window_state = self.window_state.clone().normalized();
+        self.window_state.normalize_in_place();
 
         if self.overview_workspaces.is_empty() {
             self.overview_workspaces = default_overview_workspaces();
         }
-        let mut seen_ws_ids: Vec<String> = Vec::with_capacity(self.overview_workspaces.len());
-        for (idx, ws) in self.overview_workspaces.iter_mut().enumerate() {
-            if ws.name.trim().is_empty() {
-                ws.name = format!("Workspace {}", idx + 1);
+        for idx in 0..self.overview_workspaces.len() {
+            {
+                let ws = &mut self.overview_workspaces[idx];
+                if ws.name.trim().is_empty() {
+                    ws.name = format!("Workspace {}", idx + 1);
+                }
+                let trimmed_id = ws.id.trim();
+                if trimmed_id.is_empty() {
+                    ws.id = slugify_id(&ws.name, &format!("workspace-{}", idx + 1));
+                } else if trimmed_id.len() != ws.id.len() {
+                    ws.id = trimmed_id.to_string();
+                }
             }
-            let base_id = if ws.id.trim().is_empty() {
-                slugify_id(&ws.name, &format!("workspace-{}", idx + 1))
-            } else {
-                ws.id.trim().to_string()
+            let ws_is_dup = {
+                let cur = self.overview_workspaces[idx].id.as_str();
+                self.overview_workspaces[..idx]
+                    .iter()
+                    .any(|prev| prev.id == cur)
             };
-            let mut candidate = base_id.clone();
-            let mut suffix = 2usize;
-            while seen_ws_ids.iter().any(|existing| existing == &candidate) {
-                candidate = format!("{base_id}-{suffix}");
-                suffix += 1;
+            if ws_is_dup {
+                let base_id = self.overview_workspaces[idx].id.clone();
+                let mut suffix = 2usize;
+                let unique = loop {
+                    let candidate = format!("{base_id}-{suffix}");
+                    if !self.overview_workspaces[..idx]
+                        .iter()
+                        .any(|prev| prev.id == candidate)
+                    {
+                        break candidate;
+                    }
+                    suffix += 1;
+                };
+                self.overview_workspaces[idx].id = unique;
             }
-            ws.id = candidate.clone();
-            seen_ws_ids.push(candidate);
 
+            let ws = &mut self.overview_workspaces[idx];
             let is_default_ws = ws.id == "default"
                 || ws.id == "my-workspace"
                 || ws.name.eq_ignore_ascii_case("my workspace");
-            let missing_gpu_load = !ws
-                .tiles
-                .iter()
-                .any(|t| matches!(t.kind, OverviewTileKind::GpuLoad));
-            let has_custom_sensor = ws
-                .tiles
-                .iter()
-                .any(|t| matches!(t.kind, OverviewTileKind::CustomSensor { .. }));
-            let has_legacy_tall_profiles = ws
-                .tiles
-                .iter()
-                .any(|t| matches!(t.kind, OverviewTileKind::Profiles) && (t.tall || t.rows >= 2));
-            let has_legacy_v21_spans = !ws.tiles.is_empty()
-                && ws.tiles.iter().all(|t| t.style == TileStyle::Auto)
-                && ws
-                    .tiles
-                    .iter()
-                    .any(|t| matches!(t.kind, OverviewTileKind::PowerDraw) && t.span == 1)
-                && ws
-                    .tiles
-                    .iter()
-                    .any(|t| matches!(t.kind, OverviewTileKind::Fans) && t.span == 2);
-            if is_default_ws
-                && missing_gpu_load
-                && !has_custom_sensor
-                && (has_legacy_tall_profiles || has_legacy_v21_spans)
-            {
-                ws.tiles = OverviewWorkspace::default_workspace().tiles;
+            if is_default_ws && !ws.tiles.is_empty() {
+                let mut has_gpu_load = false;
+                let mut has_custom_sensor = false;
+                let mut has_legacy_tall_profiles = false;
+                let mut all_auto_style = true;
+                let mut has_power_span1 = false;
+                let mut has_fans_span2 = false;
+                for t in &ws.tiles {
+                    if t.style != TileStyle::Auto {
+                        all_auto_style = false;
+                    }
+                    match t.kind {
+                        OverviewTileKind::GpuLoad => {
+                            has_gpu_load = true;
+                            break;
+                        }
+                        OverviewTileKind::CustomSensor { .. } => {
+                            has_custom_sensor = true;
+                            break;
+                        }
+                        OverviewTileKind::Profiles if t.tall || t.rows >= 2 => {
+                            has_legacy_tall_profiles = true;
+                        }
+                        OverviewTileKind::PowerDraw if t.span == 1 => has_power_span1 = true,
+                        OverviewTileKind::Fans if t.span == 2 => has_fans_span2 = true,
+                        _ => {}
+                    }
+                }
+                let has_legacy_v21_spans = all_auto_style && has_power_span1 && has_fans_span2;
+                if !has_gpu_load
+                    && !has_custom_sensor
+                    && (has_legacy_tall_profiles || has_legacy_v21_spans)
+                {
+                    ws.tiles = OverviewWorkspace::default_workspace().tiles;
+                }
             }
 
-            let mut seen_tile_ids: Vec<String> = Vec::with_capacity(ws.tiles.len());
-            for (tidx, tile) in ws.tiles.iter_mut().enumerate() {
-                tile.span = tile.span.clamp(1, 4);
-                if tile.rows == 0 {
-                    tile.rows = if tile.tall { 2 } else { 1 };
+            for tidx in 0..ws.tiles.len() {
+                {
+                    let tile = &mut ws.tiles[tidx];
+                    tile.span = tile.span.clamp(1, 4);
+                    if tile.rows == 0 {
+                        tile.rows = if tile.tall { 2 } else { 1 };
+                    }
+                    tile.rows = tile.rows.clamp(1, 3);
+                    tile.tall = tile.rows >= 2;
+                    let trimmed = tile.id.trim();
+                    if trimmed.is_empty() {
+                        tile.id = format!("{}-{}", tile.kind.id_prefix(), tidx + 1);
+                    } else if trimmed.len() != tile.id.len() {
+                        tile.id = trimmed.to_string();
+                    }
                 }
-                tile.rows = tile.rows.clamp(1, 3);
-                tile.tall = tile.rows >= 2;
-                let base_tid = if tile.id.trim().is_empty() {
-                    format!("{}-{}", tile.kind.id_prefix(), tidx + 1)
-                } else {
-                    tile.id.trim().to_string()
+                let tile_is_dup = {
+                    let cur = ws.tiles[tidx].id.as_str();
+                    ws.tiles[..tidx].iter().any(|prev| prev.id == cur)
                 };
-                let mut tcand = base_tid.clone();
-                let mut tsuf = 2usize;
-                while seen_tile_ids.iter().any(|existing| existing == &tcand) {
-                    tcand = format!("{base_tid}-{tsuf}");
-                    tsuf += 1;
+                if tile_is_dup {
+                    let base_tid = ws.tiles[tidx].id.clone();
+                    let mut tsuf = 2usize;
+                    let unique = loop {
+                        let tcand = format!("{base_tid}-{tsuf}");
+                        if !ws.tiles[..tidx].iter().any(|prev| prev.id == tcand) {
+                            break tcand;
+                        }
+                        tsuf += 1;
+                    };
+                    ws.tiles[tidx].id = unique;
                 }
-                tile.id = tcand.clone();
-                seen_tile_ids.push(tcand);
             }
         }
 
@@ -2146,11 +2227,11 @@ impl AppConfig {
     }
 
     pub fn reset_active_workspace(&mut self) {
-        let active_id = self.active_workspace().id.clone();
-        let template_tiles = OverviewWorkspace::starter_templates()
-            .into_iter()
+        let active_id = self.active_workspace().id.as_str();
+        let template_tiles = OverviewWorkspace::starter_templates_slice()
+            .iter()
             .find(|t| t.id == active_id)
-            .map(|t| t.tiles)
+            .map(|t| t.tiles.clone())
             .unwrap_or_else(|| OverviewWorkspace::default_workspace().tiles);
         self.active_workspace_mut().tiles = template_tiles;
     }
@@ -2169,12 +2250,12 @@ impl AppConfig {
         if self.overview_workspaces.len() >= 12 {
             return self.active_workspace_id.clone();
         }
-        let templates = OverviewWorkspace::starter_templates();
+        let templates = OverviewWorkspace::starter_templates_slice();
         let matched_template = template_id.and_then(|tid| {
-            let needle = tid.trim().to_ascii_lowercase();
+            let needle = tid.trim();
             templates
                 .iter()
-                .find(|t| t.id == needle || t.name.to_ascii_lowercase() == needle)
+                .find(|t| t.id.eq_ignore_ascii_case(needle) || t.name.eq_ignore_ascii_case(needle))
         });
 
         let trimmed_name = name.trim();
@@ -2678,11 +2759,12 @@ fn summarize_repairs(notes: &[String]) -> String {
     }
 }
 
-/// Reads the config, retrying briefly: at autostart a backup, sync or antivirus tool may hold
-/// the file for a moment, and that must not count as "unreadable".
+/// Reads the config, retrying briefly with exponential backoff: at autostart a backup, sync
+/// or antivirus tool may hold the file for a moment, and that must not count as "unreadable".
 fn read_config_with_retry(path: &Path) -> std::io::Result<String> {
+    const RETRY_DELAYS_MS: [u64; 5] = [20, 40, 80, 150, 300];
     let mut last_err = None;
-    for attempt in 0..6 {
+    for attempt in 0..=RETRY_DELAYS_MS.len() {
         match fs::read_to_string(path) {
             Ok(raw) => return Ok(raw),
             Err(e)
@@ -2695,11 +2777,20 @@ fn read_config_with_retry(path: &Path) -> std::io::Result<String> {
             }
             Err(e) => last_err = Some(e),
         }
-        if attempt < 5 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
+        if let Some(&delay_ms) = RETRY_DELAYS_MS.get(attempt) {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         }
     }
     Err(last_err.unwrap_or_else(|| std::io::Error::other("config read failed")))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 pub struct ConfigStore {
@@ -2707,7 +2798,11 @@ pub struct ConfigStore {
     path: PathBuf,
     /// Set when `config.json` existed but could be neither read nor backed up. Saving must then
     /// back it up first (or refuse), so defaults never silently replace the user's real file.
-    unsaved_original: std::sync::atomic::AtomicBool,
+    unsaved_original: AtomicBool,
+    /// Avoids repeating `create_dir_all` on every save once the parent directory exists.
+    dir_ensured: AtomicBool,
+    /// `(fnv1a_64, len)` of the last payload durably saved by this store instance.
+    last_saved_fingerprint: Mutex<Option<(u64, usize)>>,
 }
 
 impl ConfigStore {
@@ -2717,7 +2812,9 @@ impl ConfigStore {
         Self {
             dir,
             path,
-            unsaved_original: std::sync::atomic::AtomicBool::new(false),
+            unsaved_original: AtomicBool::new(false),
+            dir_ensured: AtomicBool::new(false),
+            last_saved_fingerprint: Mutex::new(None),
         }
     }
 
@@ -2729,21 +2826,8 @@ impl ConfigStore {
         self.path.exists()
     }
 
-    /// Loads `config.json`, returning a structured outcome. If an existing `config.json` fails
-    /// to read or parse, it is preserved by renaming to `config.json.corrupt-<unix_secs>` and
-    /// a user-facing notice is returned alongside normalized defaults.
-    pub fn load_with_report(&self) -> ConfigLoadOutcome {
-        if !self.path.exists() {
-            let mut cfg = AppConfig::default();
-            cfg.normalize();
-            return ConfigLoadOutcome {
-                config: cfg,
-                notice: None,
-                loaded_from_corrupt: false,
-            };
-        }
-
-        match read_config_with_retry(&self.path) {
+    fn finish_load_with_report(&self, read_res: std::io::Result<String>) -> ConfigLoadOutcome {
+        match read_res {
             Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
                 Ok(mut cfg) => {
                     cfg.normalize();
@@ -2784,8 +2868,7 @@ impl ConfigStore {
                         bak.display()
                     ),
                     None => {
-                        self.unsaved_original
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        self.unsaved_original.store(true, Ordering::SeqCst);
                         format!(
                             "Could not read config file ({err}); loaded defaults. Your file is \
                              kept untouched until it can be backed up."
@@ -2800,6 +2883,24 @@ impl ConfigStore {
                     loaded_from_corrupt: true,
                 }
             }
+        }
+    }
+
+    /// Loads `config.json`, returning a structured outcome. If an existing `config.json` fails
+    /// to read or parse, it is preserved by renaming to `config.json.corrupt-<unix_secs>` and
+    /// a user-facing notice is returned alongside normalized defaults.
+    pub fn load_with_report(&self) -> ConfigLoadOutcome {
+        match read_config_with_retry(&self.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut cfg = AppConfig::default();
+                cfg.normalize();
+                ConfigLoadOutcome {
+                    config: cfg,
+                    notice: None,
+                    loaded_from_corrupt: false,
+                }
+            }
+            other => self.finish_load_with_report(other),
         }
     }
 
@@ -2825,8 +2926,7 @@ impl ConfigStore {
             }
             None => {
                 // Without a backup, the original must survive: the next save backs it up first.
-                self.unsaved_original
-                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                self.unsaved_original.store(true, Ordering::SeqCst);
                 format!(
                     "Repaired config.json in memory: {summary}. Everything else was kept; the \
                      file on disk is untouched until it can be backed up."
@@ -2848,8 +2948,9 @@ impl ConfigStore {
     /// report); otherwise on first launch attempts to auto-migrate from `%APPDATA%\Airglow`.
     /// Returns `(outcome, did_auto_migrate)`.
     pub fn load_or_migrate_with_report(&self) -> (ConfigLoadOutcome, bool) {
-        if self.exists() {
-            return (self.load_with_report(), false);
+        match read_config_with_retry(&self.path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            other => return (self.finish_load_with_report(other), false),
         }
         let mut cfg = AppConfig::default();
         if let Some(py_dir) = default_python_airglow_dir()
@@ -2896,26 +2997,226 @@ impl ConfigStore {
     }
 
     pub fn save(&self, cfg: &AppConfig) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).context("create config directory")?;
+        let mut buf = Vec::with_capacity(32 * 1024);
+        self.save_with_buf(cfg, &mut buf)
+    }
+
+    fn save_with_buf(&self, cfg: &AppConfig, buf: &mut Vec<u8>) -> Result<()> {
+        if !self.dir_ensured.load(Ordering::Acquire) {
+            if let Some(parent) = self.path.parent() {
+                fs::create_dir_all(parent).context("create config directory")?;
+            }
+            self.dir_ensured.store(true, Ordering::Release);
         }
-        if self.unsaved_original.load(std::sync::atomic::Ordering::SeqCst) && self.path.exists() {
+        if self.unsaved_original.load(Ordering::SeqCst) && self.path.exists() {
             // The real config could not be read at startup: preserve it before replacing it.
             if backup_corrupt_config(&self.path).is_none() {
                 bail!("config.json is still unreadable; not overwriting it with defaults");
             }
-            self.unsaved_original
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.unsaved_original.store(false, Ordering::SeqCst);
         }
+        buf.clear();
+        serde_json::to_writer_pretty(&mut *buf, cfg)?;
+        let fp = (fnv1a_64(buf), buf.len());
+        if let Ok(guard) = self.last_saved_fingerprint.lock()
+            && *guard == Some(fp)
+            && fs::metadata(&self.path)
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == buf.len() as u64)
+        {
+            return Ok(());
+        }
+
         let tmp = self.path.with_extension("json.tmp");
-        let payload = serde_json::to_string_pretty(cfg)?;
-        let mut file = fs::File::create(&tmp).context("create temp config")?;
-        file.write_all(payload.as_bytes())
-            .context("write temp config")?;
+        let mut file = match fs::File::create(&tmp) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = self.path.parent() {
+                    fs::create_dir_all(parent).context("create config directory")?;
+                }
+                fs::File::create(&tmp).context("create temp config")?
+            }
+            Err(e) => return Err(e).context("create temp config"),
+        };
+        file.write_all(buf).context("write temp config")?;
         file.sync_all().context("sync temp config")?;
         drop(file);
         fs::rename(&tmp, &self.path).context("replace config file")?;
+        if let Ok(mut guard) = self.last_saved_fingerprint.lock() {
+            *guard = Some(fp);
+        }
         Ok(())
+    }
+
+    /// Consumes this store into a lazy, coalescing background [`ConfigWriter`].
+    pub fn into_writer(self) -> ConfigWriter {
+        ConfigWriter::new(self)
+    }
+}
+
+struct ConfigWriteState {
+    next_gen: u64,
+    completed_gen: u64,
+    in_flight: bool,
+    pending: Option<(u64, Arc<AppConfig>)>,
+    last_error: Option<String>,
+    shutdown: bool,
+}
+
+/// Asynchronous, coalescing config persistence worker that keeps atomic `fsync` + `rename`
+/// disk I/O off the 60 Hz lighting/engine loop while guaranteeing durable flush on shutdown.
+///
+/// The background `"airglow-config-writer"` thread is spawned lazily on the first [`Self::submit`].
+pub struct ConfigWriter {
+    store: Arc<ConfigStore>,
+    state: Arc<(Mutex<ConfigWriteState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConfigWriter {
+    pub fn new(store: ConfigStore) -> Self {
+        Self {
+            store: Arc::new(store),
+            state: Arc::new((
+                Mutex::new(ConfigWriteState {
+                    next_gen: 0,
+                    completed_gen: 0,
+                    in_flight: false,
+                    pending: None,
+                    last_error: None,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+            thread: None,
+        }
+    }
+
+    pub fn store(&self) -> &ConfigStore {
+        &self.store
+    }
+
+    fn ensure_started(&mut self) {
+        if self.thread.is_some() {
+            return;
+        }
+        let store = Arc::clone(&self.store);
+        let state = Arc::clone(&self.state);
+        self.thread = std::thread::Builder::new()
+            .name("airglow-config-writer".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*state;
+                let mut scratch = Vec::with_capacity(32 * 1024);
+                loop {
+                    let job = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while st.pending.is_none() && !st.shutdown {
+                            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(j) = st.pending.take() {
+                            st.in_flight = true;
+                            Some(j)
+                        } else if st.shutdown {
+                            None
+                        } else {
+                            continue;
+                        }
+                    };
+                    let Some((gen_id, cfg)) = job else {
+                        break;
+                    };
+                    let err = store.save_with_buf(&cfg, &mut scratch).err().map(|e| e.to_string());
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    st.in_flight = false;
+                    if gen_id > st.completed_gen {
+                        st.completed_gen = gen_id;
+                    }
+                    st.last_error = err;
+                    cv.notify_all();
+                }
+            })
+            .ok();
+    }
+
+    /// Enqueues a config snapshot for background atomic write, coalescing any older unsaved snapshot.
+    /// Returns the monotonic generation ID associated with this submission.
+    pub fn submit(&mut self, cfg: Arc<AppConfig>) -> u64 {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let gen_id = {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.next_gen = st.next_gen.saturating_add(1);
+            let id = st.next_gen;
+            if self.thread.is_some() {
+                st.pending = Some((id, cfg));
+                cv.notify_one();
+                return id;
+            }
+            id
+        };
+        // Fallback if OS thread creation failed: write synchronously so updates are never dropped.
+        let err = self.store.save(&cfg).err().map(|e| e.to_string());
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.completed_gen = gen_id;
+        st.last_error = err;
+        gen_id
+    }
+
+    /// Convenience wrapper that clones `cfg` into an `Arc` and submits it for background persistence.
+    pub fn submit_cloned(&mut self, cfg: &AppConfig) -> u64 {
+        self.submit(Arc::new(cfg.clone()))
+    }
+
+    /// Returns `(completed_generation, last_error)` without blocking.
+    pub fn status(&self) -> (u64, Option<String>) {
+        let (lock, _) = &*self.state;
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (st.completed_gen, st.last_error.clone())
+    }
+
+    /// Blocks until every previously submitted config snapshot has been written and synced to disk.
+    pub fn flush(&mut self) -> Result<()> {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while (st.pending.is_some() || st.in_flight) && self.thread.is_some() {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(ref err) = st.last_error {
+            bail!("{err}");
+        }
+        Ok(())
+    }
+
+    /// Discards any older queued snapshot, waits for any in-flight background write to finish,
+    /// and persists `cfg` synchronously.
+    pub fn save_sync(&mut self, cfg: &AppConfig) -> Result<()> {
+        let (lock, cv) = &*self.state;
+        {
+            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending = None;
+            while st.in_flight && self.thread.is_some() {
+                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let res = self.store.save(cfg);
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.completed_gen = st.next_gen;
+        st.last_error = res.as_ref().err().map(|e| e.to_string());
+        res
+    }
+}
+
+impl Drop for ConfigWriter {
+    fn drop(&mut self) {
+        if let Some(handle) = self.thread.take() {
+            {
+                let (lock, cv) = &*self.state;
+                let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                st.shutdown = true;
+                cv.notify_all();
+            }
+            let _ = handle.join();
+        }
     }
 }
 
@@ -4258,6 +4559,46 @@ mod tests {
         assert_eq!(cfg.presets.len(), 1);
         assert_eq!(cfg.presets[0].id, "ember");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_writer_coalesces_flushes_and_store_skips_unchanged_saves() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_cfg_writer_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let mut writer = ConfigStore::new(&dir).into_writer();
+        for brightness in [40u8, 55, 70, 88] {
+            let mut cfg = AppConfig::default();
+            cfg.scene.brightness = brightness;
+            writer.submit(Arc::new(cfg));
+        }
+        writer.flush().expect("flush background config writes");
+        let loaded = writer.store().load_or_default();
+        assert_eq!(loaded.scene.brightness, 88);
+
+        // Second identical save hits content-fingerprint skip path and preserves valid file.
+        writer.store().save(&loaded).expect("noop save");
+        assert_eq!(writer.store().load_or_default().scene.brightness, 88);
+
+        // Static / cached slice helpers match Vec constructors.
+        assert_eq!(
+            OverviewTileKind::builtin_controls_slice(),
+            OverviewTileKind::builtin_controls().as_slice()
+        );
+        assert_eq!(
+            OverviewTileKind::builtin_sensors_slice(),
+            OverviewTileKind::builtin_sensors().as_slice()
+        );
+        assert_eq!(
+            OverviewWorkspace::starter_templates_slice(),
+            OverviewWorkspace::starter_templates().as_slice()
+        );
+
+        drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
 }

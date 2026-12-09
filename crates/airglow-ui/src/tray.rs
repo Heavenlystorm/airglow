@@ -14,6 +14,9 @@ use crate::brand;
 
 const BRIGHTNESS_LEVELS: [u8; 5] = [100, 75, 50, 25, 10];
 const TRAY_STATUS_THROTTLE: Duration = Duration::from_secs(1);
+const TRAY_TOOLTIP_CADENCE: Duration = Duration::from_secs(5);
+const TRAY_TOOLTIP_TEMP_DEADBAND: f32 = 2.0;
+const TRAY_TOOLTIP_DUTY_DEADBAND: u8 = 3;
 
 static TRAY_EVENTS: Mutex<Vec<TrayIconEvent>> = Mutex::new(Vec::new());
 static MENU_EVENTS: Mutex<Vec<MenuEvent>> = Mutex::new(Vec::new());
@@ -177,6 +180,11 @@ pub struct TrayController {
     last_sync: Option<Instant>,
     last_icon_update: Option<Instant>,
     last_lights_for_icon: bool,
+    last_tooltip_update: Option<Instant>,
+    last_tooltip_cpu: Option<f32>,
+    last_tooltip_gpu: Option<f32>,
+    last_tooltip_duty: u8,
+    last_tooltip_unit: u8,
 }
 
 fn presets_match_borrowed<'a, I>(snapshot: &[(String, String)], presets: I) -> bool
@@ -331,6 +339,11 @@ impl TrayController {
             last_sync: None,
             last_icon_update: None,
             last_lights_for_icon: state.lights_on,
+            last_tooltip_update: None,
+            last_tooltip_cpu: None,
+            last_tooltip_gpu: None,
+            last_tooltip_duty: u8::MAX,
+            last_tooltip_unit: u8::MAX,
         })
     }
 
@@ -497,10 +510,57 @@ impl TrayController {
         self.update_status_at(now, avg_rgb, lights_on, &tip);
     }
 
-    fn update_status_at(&mut self, now: Instant, avg_rgb: [u8; 3], lights_on: bool, tooltip: &str) {
+    /// Throttled status sync with ±2°C / ±3% deadband & 5s cadence for tooltip IPC so ±1°C
+    /// sensor noise doesn't trigger `Shell_NotifyIconW` every second.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_status_telemetry(
+        &mut self,
+        now: Instant,
+        avg_rgb: [u8; 3],
+        lights_on: bool,
+        cpu_temp: Option<f32>,
+        gpu_temp: Option<f32>,
+        fan_duty: u8,
+        unit_id: u8,
+        make_tooltip: impl FnOnce() -> String,
+    ) {
+        if !self.should_sync_status(now, lights_on) {
+            return;
+        }
+        let lights_changed = lights_on != self.last_lights_for_icon;
+        self.update_icon_at(now, avg_rgb, lights_on);
+
+        let temp_moved = |prev: Option<f32>, cur: Option<f32>| match (prev, cur) {
+            (Some(a), Some(b)) => (a - b).abs() >= TRAY_TOOLTIP_TEMP_DEADBAND,
+            (None, None) => false,
+            _ => true,
+        };
+        let tooltip_due = self.last_tooltip_update.is_none_or(|t| {
+            lights_changed
+                || unit_id != self.last_tooltip_unit
+                || fan_duty.abs_diff(self.last_tooltip_duty) >= TRAY_TOOLTIP_DUTY_DEADBAND
+                || temp_moved(self.last_tooltip_cpu, cpu_temp)
+                || temp_moved(self.last_tooltip_gpu, gpu_temp)
+                || now.saturating_duration_since(t) >= TRAY_TOOLTIP_CADENCE
+        });
+        if tooltip_due {
+            self.last_tooltip_update = Some(now);
+            self.last_tooltip_cpu = cpu_temp;
+            self.last_tooltip_gpu = gpu_temp;
+            self.last_tooltip_duty = fan_duty;
+            self.last_tooltip_unit = unit_id;
+            let tip = make_tooltip();
+            if tip != self.last_tooltip {
+                self.last_tooltip = tip;
+                let _ = self.tray.set_tooltip(Some(&self.last_tooltip));
+            }
+        }
+    }
+
+    fn update_icon_at(&mut self, now: Instant, avg_rgb: [u8; 3], lights_on: bool) {
         self.last_sync = Some(now);
         let target = if lights_on { avg_rgb } else { [80, 84, 90] };
-        let key = (target[0] / 16, target[1] / 16, target[2] / 16);
+        let key = (target[0] / 24, target[1] / 24, target[2] / 24);
         if should_regenerate_icon(
             key,
             self.last_tint_key,
@@ -519,6 +579,10 @@ impl TrayController {
         } else {
             self.last_lights_for_icon = lights_on;
         }
+    }
+
+    fn update_status_at(&mut self, now: Instant, avg_rgb: [u8; 3], lights_on: bool, tooltip: &str) {
+        self.update_icon_at(now, avg_rgb, lights_on);
         if tooltip != self.last_tooltip {
             self.last_tooltip = tooltip.to_string();
             let _ = self.tray.set_tooltip(Some(tooltip));

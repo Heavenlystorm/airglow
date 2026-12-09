@@ -62,6 +62,42 @@ pub fn encode_packet(device_idx: u32, pkt_type: u32, payload: &[u8]) -> Vec<u8> 
     buf
 }
 
+#[inline]
+fn append_reordered_orgb_colors(colors: &[[u8; 3]], order: ColorOrder, out: &mut Vec<u8>) {
+    match order {
+        ColorOrder::Rgb => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[r, g, b, 0]);
+            }
+        }
+        ColorOrder::Rbg => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[r, b, g, 0]);
+            }
+        }
+        ColorOrder::Bgr => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[b, g, r, 0]);
+            }
+        }
+        ColorOrder::Brg => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[b, r, g, 0]);
+            }
+        }
+        ColorOrder::Gbr => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[g, b, r, 0]);
+            }
+        }
+        ColorOrder::Grb => {
+            for &[r, g, b] in colors {
+                out.extend_from_slice(&[g, r, b, 0]);
+            }
+        }
+    }
+}
+
 pub fn encode_update_leds_into(colors: &[[u8; 3]], order: ColorOrder, out: &mut Vec<u8>) {
     let count = colors.len().min(u16::MAX as usize);
     let body_len = 2 + count * 4;
@@ -70,11 +106,36 @@ pub fn encode_update_leds_into(colors: &[[u8; 3]], order: ColorOrder, out: &mut 
     out.reserve(total_size as usize);
     out.extend_from_slice(&total_size.to_le_bytes());
     out.extend_from_slice(&(count as u16).to_le_bytes());
-    for &rgb in &colors[..count] {
-        let [r, g, b] = order.reorder(rgb);
-        let packed: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
-        out.extend_from_slice(&packed.to_le_bytes());
-    }
+    append_reordered_orgb_colors(&colors[..count], order, out);
+}
+
+#[inline]
+fn append_packet_frame(device_idx: u32, pkt_type: u32, payload: &[u8], out: &mut Vec<u8>) {
+    out.reserve(16 + payload.len());
+    out.extend_from_slice(ORGB_MAGIC);
+    out.extend_from_slice(&device_idx.to_le_bytes());
+    out.extend_from_slice(&pkt_type.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(payload);
+}
+
+#[inline]
+fn append_update_leds_packet(
+    device_idx: u32,
+    colors: &[[u8; 3]],
+    order: ColorOrder,
+    out: &mut Vec<u8>,
+) {
+    let count = colors.len().min(u16::MAX as usize);
+    let total_size = (6 + count * 4) as u32;
+    out.reserve(16 + total_size as usize);
+    out.extend_from_slice(ORGB_MAGIC);
+    out.extend_from_slice(&device_idx.to_le_bytes());
+    out.extend_from_slice(&PKT_UPDATE_LEDS.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    append_reordered_orgb_colors(&colors[..count], order, out);
 }
 
 pub fn encode_update_leds(colors: &[[u8; 3]], order: ColorOrder) -> Vec<u8> {
@@ -87,10 +148,12 @@ pub struct OpenRgbClient {
     stream: Option<TcpStream>,
     protocol: u32,
     controllers: Vec<OpenRgbControllerInfo>,
+    controller_slugs: Vec<String>,
     last_sent: Vec<Vec<[u8; 3]>>,
     last_keepalive: Instant,
     payload_buf: Vec<u8>,
     pkt_buf: Vec<u8>,
+    scratch_rgb: Vec<[u8; 3]>,
 }
 
 impl OpenRgbClient {
@@ -99,10 +162,12 @@ impl OpenRgbClient {
             stream: None,
             protocol: 3,
             controllers: Vec::new(),
+            controller_slugs: Vec::new(),
             last_sent: Vec::new(),
             last_keepalive: Instant::now(),
             payload_buf: Vec::with_capacity(2048),
-            pkt_buf: Vec::with_capacity(2064),
+            pkt_buf: Vec::with_capacity(4096),
+            scratch_rgb: Vec::with_capacity(512),
         }
     }
 
@@ -110,9 +175,14 @@ impl OpenRgbClient {
         self.stream.is_some()
     }
 
+    pub fn controller_slugs(&self) -> &[String] {
+        &self.controller_slugs
+    }
+
     pub fn disconnect(&mut self) {
         self.stream = None;
         self.controllers.clear();
+        self.controller_slugs.clear();
         self.last_sent.clear();
     }
 
@@ -236,6 +306,7 @@ impl OpenRgbClient {
 
         let loaded_count = controllers.len() as u32;
         self.protocol = protocol;
+        self.controller_slugs = controllers.iter().map(|c| slugify(&c.name)).collect();
         self.controllers = controllers.clone();
         self.last_sent = vec![Vec::new(); controllers.len()];
         self.stream = Some(stream);
@@ -248,6 +319,72 @@ impl OpenRgbClient {
         }
     }
 
+    fn sync_controller_slugs(&mut self) {
+        if self.controller_slugs.len() != self.controllers.len() {
+            self.controller_slugs = self.controllers.iter().map(|c| slugify(&c.name)).collect();
+        }
+    }
+
+    /// Zero-allocation, single-syscall batched frame push using pre-resolved
+    /// `(controller_slot, zone_indices)` routes directly from `ZoneFrame` slices.
+    pub fn push_routed_frames(
+        &mut self,
+        routes: &[(usize, Vec<usize>)],
+        frames: &[crate::engine::ZoneFrame],
+    ) {
+        if self.stream.is_none() || self.controllers.is_empty() || routes.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
+        self.pkt_buf.clear();
+
+        for (ctrl_slot, zone_indices) in routes {
+            let Some(ctrl) = self.controllers.get(*ctrl_slot) else {
+                continue;
+            };
+            self.scratch_rgb.clear();
+            for &zi in zone_indices {
+                if let Some(frame) = frames.get(zi) {
+                    self.scratch_rgb.extend_from_slice(&frame.colors);
+                }
+            }
+            if self.scratch_rgb.is_empty()
+                || (!force
+                    && self
+                        .last_sent
+                        .get(*ctrl_slot)
+                        .is_some_and(|prev| prev.as_slice() == self.scratch_rgb.as_slice()))
+            {
+                continue;
+            }
+            append_update_leds_packet(
+                ctrl.index,
+                &self.scratch_rgb,
+                ColorOrder::Rgb,
+                &mut self.pkt_buf,
+            );
+            if let Some(slot) = self.last_sent.get_mut(*ctrl_slot) {
+                slot.clear();
+                slot.extend_from_slice(&self.scratch_rgb);
+            }
+        }
+
+        let mut any_failed = false;
+        if !self.pkt_buf.is_empty()
+            && let Some(stream) = self.stream.as_mut()
+            && stream.write_all(&self.pkt_buf).is_err()
+        {
+            any_failed = true;
+        }
+        if force {
+            self.last_keepalive = now;
+        }
+        if any_failed {
+            self.disconnect();
+        }
+    }
+
     /// Sends every controller only the LEDs of its own zones. `by_slug` is keyed by the
     /// controller-name slug used in zone ids (`gigabyte-geforce-rtx-5080-gaming-oc`);
     /// controllers without zones are left alone.
@@ -255,28 +392,49 @@ impl OpenRgbClient {
         if self.stream.is_none() || self.controllers.is_empty() || by_slug.is_empty() {
             return;
         }
+        self.sync_controller_slugs();
         let now = Instant::now();
         let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
+        self.pkt_buf.clear();
+
+        let mut dirty_slots = [usize::MAX; 32];
+        let mut dirty_count = 0usize;
+        for (i, (ctrl, slug)) in self
+            .controllers
+            .iter()
+            .zip(self.controller_slugs.iter())
+            .enumerate()
+        {
+            let Some(colors) = by_slug.get(slug.as_str()) else {
+                continue;
+            };
+            if colors.is_empty()
+                || (!force && self.last_sent.get(i).is_some_and(|prev| prev == colors))
+            {
+                continue;
+            }
+            append_update_leds_packet(ctrl.index, colors, ColorOrder::Rgb, &mut self.pkt_buf);
+            if dirty_count < dirty_slots.len() {
+                dirty_slots[dirty_count] = i;
+                dirty_count += 1;
+            }
+        }
+
         let mut any_failed = false;
-        if let Some(stream) = self.stream.as_mut() {
-            for (i, ctrl) in self.controllers.iter().enumerate() {
-                let Some(colors) = by_slug.get(&slugify(&ctrl.name)) else {
-                    continue;
-                };
-                if colors.is_empty()
-                    || (!force && self.last_sent.get(i).is_some_and(|prev| prev == colors))
-                {
-                    continue;
-                }
-                encode_update_leds_into(colors, ColorOrder::Rgb, &mut self.payload_buf);
-                encode_packet_into(ctrl.index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
-                if stream.write_all(&self.pkt_buf).is_err() {
-                    any_failed = true;
-                    break;
-                }
-                if let Some(slot) = self.last_sent.get_mut(i) {
-                    slot.clear();
-                    slot.extend_from_slice(colors);
+        if !self.pkt_buf.is_empty()
+            && let Some(stream) = self.stream.as_mut()
+        {
+            if stream.write_all(&self.pkt_buf).is_err() {
+                any_failed = true;
+            } else {
+                for &i in &dirty_slots[..dirty_count] {
+                    if let Some(slug) = self.controller_slugs.get(i)
+                        && let Some(colors) = by_slug.get(slug.as_str())
+                        && let Some(slot) = self.last_sent.get_mut(i)
+                    {
+                        slot.clear();
+                        slot.extend_from_slice(colors);
+                    }
                 }
             }
         }
@@ -304,28 +462,36 @@ impl OpenRgbClient {
             return;
         }
 
-        // Encode UpdateLEDs body once per frame outside the controller loop into reusable scratch.
+        // Encode UpdateLEDs body once per frame outside the controller loop into reusable scratch,
+        // then batch all dirty controllers' framed packets into one TCP write_all syscall.
         encode_update_leds_into(colors, order, &mut self.payload_buf);
+        self.pkt_buf.clear();
+
+        let mut dirty_slots = [usize::MAX; 32];
+        let mut dirty_count = 0usize;
+        for (i, ctrl) in self.controllers.iter().enumerate() {
+            if !force && self.last_sent.get(i).is_some_and(|prev| prev.as_slice() == colors) {
+                continue;
+            }
+            append_packet_frame(ctrl.index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
+            if dirty_count < dirty_slots.len() {
+                dirty_slots[dirty_count] = i;
+                dirty_count += 1;
+            }
+        }
 
         let mut any_failed = false;
-        if let Some(stream) = self.stream.as_mut() {
-            for (i, ctrl) in self.controllers.iter().enumerate() {
-                if !force && self.last_sent.get(i).is_some_and(|prev| prev.as_slice() == colors) {
-                    continue;
-                }
-                encode_packet_into(
-                    ctrl.index,
-                    PKT_UPDATE_LEDS,
-                    &self.payload_buf,
-                    &mut self.pkt_buf,
-                );
-                if stream.write_all(&self.pkt_buf).is_err() {
-                    any_failed = true;
-                    break;
-                }
-                if let Some(slot) = self.last_sent.get_mut(i) {
-                    slot.clear();
-                    slot.extend_from_slice(colors);
+        if !self.pkt_buf.is_empty()
+            && let Some(stream) = self.stream.as_mut()
+        {
+            if stream.write_all(&self.pkt_buf).is_err() {
+                any_failed = true;
+            } else {
+                for &i in &dirty_slots[..dirty_count] {
+                    if let Some(slot) = self.last_sent.get_mut(i) {
+                        slot.clear();
+                        slot.extend_from_slice(colors);
+                    }
                 }
             }
         }

@@ -20,7 +20,9 @@ use airglow_core::sensors;
 use iced::border::Radius;
 use iced::font::Weight;
 use iced::gradient::Linear;
-use iced::widget::{Space, button, column, container, mouse_area, row, stack, text, tooltip};
+use iced::widget::{
+    Column, Space, button, column, container, mouse_area, row, stack, text, tooltip,
+};
 use iced::{
     Alignment, Background, Border, Color, Element, Font, Gradient, Length, Padding, Radians,
     Shadow, Theme, Vector,
@@ -269,19 +271,17 @@ fn font_regular(t: DesignTokens) -> Font {
 
 /// Splits a formatted reading into its figure and unit ("49°C" -> "49", "°C"; "136 W" -> "136",
 /// "W"). Readings without a leading figure ("—") come back whole.
-fn split_unit(value: &str) -> (String, String) {
+#[allow(dead_code)]
+fn split_unit(value: &str) -> (&str, &str) {
     let cut = value
         .char_indices()
         .find(|&(_, c)| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '−'))
         .map(|(i, _)| i)
         .unwrap_or(value.len());
     if cut == 0 {
-        return (value.to_string(), String::new());
+        return (value, "");
     }
-    (
-        value[..cut].to_string(),
-        value[cut..].trim_start().to_string(),
-    )
+    (&value[..cut], value[cut..].trim_start())
 }
 
 fn flat(radius: f32) -> Border {
@@ -306,7 +306,7 @@ fn brand_mark<'a>(t: DesignTokens, size: f32) -> Element<'a, Message> {
     .into()
 }
 
-fn active_profile(app: &AirglowApp) -> (String, String, [u8; 3]) {
+fn active_profile(app: &AirglowApp) -> (&str, &str, [u8; 3]) {
     let cfg = &app.snapshot.config;
     let scene = &app.snapshot.effective_scene;
     match cfg
@@ -315,13 +315,13 @@ fn active_profile(app: &AirglowApp) -> (String, String, [u8; 3]) {
         .and_then(|pid| cfg.presets.iter().find(|pr| pr.id == pid))
     {
         Some(pr) => (
-            pr.name.clone(),
-            pr.effect.label().to_string(),
+            pr.name.as_str(),
+            pr.effect.label(),
             views::scene_dot_color(pr.effect, &pr.params),
         ),
         None => (
-            scene.effect.label().to_string(),
-            "Custom lighting".to_string(),
+            scene.effect.label(),
+            "Custom lighting",
             views::scene_dot_color(scene.effect, &scene.params),
         ),
     }
@@ -426,6 +426,12 @@ fn nav_row_style_lit(
     lit: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
+        if lit <= 0.001 && !plate {
+            return nav_row_style(t, false)(theme, status);
+        }
+        if lit >= 0.999 && plate {
+            return nav_row_style(t, true)(theme, status);
+        }
         let on = nav_row_style(t, true)(theme, status);
         let off = nav_row_style(t, false)(theme, status);
         let mut style = if plate { on } else { off };
@@ -445,7 +451,13 @@ fn sub_item_style_lit(
     lit: f32,
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
+        if lit <= 0.001 {
+            return theme::sidebar_sub_item_style(t, false)(theme, status);
+        }
         let on = theme::sidebar_sub_item_style(t, true)(theme, status);
+        if lit >= 0.999 {
+            return on;
+        }
         let mut style = theme::sidebar_sub_item_style(t, false)(theme, status);
         style.text_color = mix(style.text_color, on.text_color, lit);
         style
@@ -609,11 +621,14 @@ fn status_card_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
 
 /// Hairline inside the footer module.
 fn card_rule<'a>(t: DesignTokens) -> Element<'a, Message> {
-    container(Space::new())
-        .width(Length::Fill)
-        .height(Length::Fixed(1.0))
-        .style(theme::rule_style(t))
-        .into()
+    let c = if t.glass {
+        theme::glass_fill(0.07)
+    } else if t.design == airglow_core::config::DesignId::Contrast {
+        theme::rgb(t.p.line)
+    } else {
+        theme::rgb(t.appbar_border)
+    };
+    views::rule_line(c, true)
 }
 
 /// Solid backing behind the peeking sidebar so the page never shows through the glass. It
@@ -723,57 +738,84 @@ fn profile_avatar<'a>(
 
 struct Readout {
     label: &'static str,
-    value: String,
+    figure: std::borrow::Cow<'static, str>,
+    unit: &'static str,
     color: u32,
 }
 
 fn readouts(app: &AirglowApp, t: DesignTokens) -> Vec<Readout> {
+    const DEFAULT_PINS: [&str; 2] = ["cpu_temp", "gpu_temp"];
     let p = t.p;
     let s = &app.snapshot.sensors;
     let unit = app.snapshot.config.settings.temp_unit;
-    let mut out = Vec::new();
-    let pins = &app.snapshot.config.appearance.header_pins;
-    let pins: Vec<&str> = if pins.is_empty() {
-        vec!["cpu_temp", "gpu_temp"]
+    let temp_unit_str = unit.suffix();
+    let cfg_pins = &app.snapshot.config.appearance.header_pins;
+    let cap = if cfg_pins.is_empty() {
+        DEFAULT_PINS.len()
     } else {
-        pins.iter().map(String::as_str).collect()
+        cfg_pins.len()
     };
-    let cpu_temp = s.cpu_temp.map(|v| glided(app, "cpu_temp", v));
-    let gpu_temp = s.gpu_temp.map(|v| glided(app, "gpu_temp", v));
-    for pin in pins {
-        match pin {
-            "cpu_temp" => out.push(Readout {
+    let mut out = Vec::with_capacity(cap);
+    let mut push_pin = |pin: &str| match pin {
+        "cpu_temp" => {
+            let v = s.cpu_temp.map(|x| glided(app, "cpu_temp", x));
+            let (figure, u) = match v {
+                Some(c) => (views::int_cow_f32(unit.convert(c)), temp_unit_str),
+                None => (std::borrow::Cow::Borrowed("—"), ""),
+            };
+            out.push(Readout {
                 label: "CPU",
-                value: sensors::format_temp(cpu_temp, unit),
-                color: views::thermal_temp_color(cpu_temp, t, p.ink),
-            }),
-            "gpu_temp" => out.push(Readout {
+                figure,
+                unit: u,
+                color: views::thermal_temp_color(v, t, p.ink),
+            });
+        }
+        "gpu_temp" => {
+            let v = s.gpu_temp.map(|x| glided(app, "gpu_temp", x));
+            let (figure, u) = match v {
+                Some(c) => (views::int_cow_f32(unit.convert(c)), temp_unit_str),
+                None => (std::borrow::Cow::Borrowed("—"), ""),
+            };
+            out.push(Readout {
                 label: "GPU",
-                value: sensors::format_temp(gpu_temp, unit),
-                color: views::thermal_temp_color(gpu_temp, t, p.ink),
-            }),
-            "total_power" => out.push(Readout {
+                figure,
+                unit: u,
+                color: views::thermal_temp_color(v, t, p.ink),
+            });
+        }
+        "total_power" => {
+            let (figure, u) = match s.total_power_w {
+                Some(v) => (views::int_cow_f32(glided(app, "total_power", v)), "W"),
+                None => (std::borrow::Cow::Borrowed("—"), ""),
+            };
+            out.push(Readout {
                 label: "Power",
-                value: s
-                    .total_power_w
-                    .map(|v| format!("{:.0} W", glided(app, "total_power", v)))
-                    .unwrap_or_else(|| "—".to_string()),
+                figure,
+                unit: u,
                 color: p.ink,
-            }),
-            "fan_duty" => out.push(Readout {
-                label: "Fans",
-                value: format!(
-                    "{:.0}%",
-                    glided(app, "fan_duty", app.snapshot.fan_duty as f32)
-                ),
-                color: p.ink,
-            }),
-            "ram_load" => out.push(Readout {
-                label: "Memory",
-                value: format!("{:.0}%", glided(app, "ram_load", s.ram_load)),
-                color: p.ink,
-            }),
-            _ => {}
+            });
+        }
+        "fan_duty" => out.push(Readout {
+            label: "Fans",
+            figure: views::int_cow_f32(glided(app, "fan_duty", app.snapshot.fan_duty as f32)),
+            unit: "%",
+            color: p.ink,
+        }),
+        "ram_load" => out.push(Readout {
+            label: "Memory",
+            figure: views::int_cow_f32(glided(app, "ram_load", s.ram_load)),
+            unit: "%",
+            color: p.ink,
+        }),
+        _ => {}
+    };
+    if cfg_pins.is_empty() {
+        for pin in DEFAULT_PINS {
+            push_pin(pin);
+        }
+    } else {
+        for pin in cfg_pins {
+            push_pin(pin.as_str());
         }
     }
     out
@@ -851,10 +893,20 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
         Space::new().width(Length::Fill),
         hint(
             button(
-                text(if app.snapshot.config.appearance.ui_scale_pct == 0 {
-                    format!("Auto {scale_pct}%")
-                } else {
-                    format!("{scale_pct}%")
+                text(match (app.snapshot.config.appearance.ui_scale_pct == 0, scale_pct) {
+                    (true, 100) => std::borrow::Cow::Borrowed("Auto 100%"),
+                    (true, 115) => std::borrow::Cow::Borrowed("Auto 115%"),
+                    (true, 125) => std::borrow::Cow::Borrowed("Auto 125%"),
+                    (true, 140) => std::borrow::Cow::Borrowed("Auto 140%"),
+                    (true, 150) => std::borrow::Cow::Borrowed("Auto 150%"),
+                    (false, 85) => std::borrow::Cow::Borrowed("85%"),
+                    (false, 100) => std::borrow::Cow::Borrowed("100%"),
+                    (false, 115) => std::borrow::Cow::Borrowed("115%"),
+                    (false, 125) => std::borrow::Cow::Borrowed("125%"),
+                    (false, 140) => std::borrow::Cow::Borrowed("140%"),
+                    (false, 150) => std::borrow::Cow::Borrowed("150%"),
+                    (true, p) => std::borrow::Cow::Owned(format!("Auto {p}%")),
+                    (false, p) => std::borrow::Cow::Owned(format!("{p}%")),
                 })
                 .size(11.5)
                 .font(font)
@@ -878,25 +930,28 @@ fn glass_status_module<'a>(app: &'a AirglowApp, t: DesignTokens) -> Element<'a, 
     let p = t.p;
     let med = medium(t);
     let numeral = theme::numeral_regular(t.design);
-    let rs = readouts(app, t);
+    let rs_vec = readouts(app, t);
+    let has_readouts = !rs_vec.is_empty();
+    let mut rs = rs_vec.into_iter();
     let mut grid = column![].spacing(10);
-    for pair in rs.chunks(2) {
+    while let Some(first) = rs.next() {
+        let second = rs.next();
+        let is_single = second.is_none();
         let mut r = row![].spacing(10);
-        for rd in pair {
+        for rd in std::iter::once(first).chain(second) {
             // Big light figure with a small quiet unit, like the readings on the page cards.
-            let (figure, unit) = split_unit(&rd.value);
             let mut value = row![
-                text(figure)
+                text(rd.figure)
                     .size(22)
                     .font(numeral)
                     .color(theme::rgb(rd.color)),
             ]
             .spacing(2)
             .align_y(Alignment::End);
-            if !unit.is_empty() {
+            if !rd.unit.is_empty() {
                 value = value.push(
                     container(
-                        text(unit)
+                        text(rd.unit)
                             .size(12)
                             .font(font_regular(t))
                             .color(theme::rgb(p.ink_3)),
@@ -918,14 +973,14 @@ fn glass_status_module<'a>(app: &'a AirglowApp, t: DesignTokens) -> Element<'a, 
                 .width(Length::Fill),
             );
         }
-        if pair.len() == 1 {
+        if is_single {
             r = r.push(Space::new().width(Length::Fill));
         }
         grid = grid.push(r);
     }
 
     let mut col = column![].width(Length::Fill);
-    if !rs.is_empty() {
+    if has_readouts {
         col = col
             .push(container(grid).padding(Padding {
                 top: 12.0,
@@ -974,11 +1029,11 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         row![
             profile_avatar(t, prof_dot, 30.0, flare_pulse(app)),
             column![
-                text(views::truncate_str(&prof_name, 18))
+                text(views::truncate_str(prof_name, 18))
                     .size(13)
                     .font(semibold)
                     .color(theme::rgb(p.ink)),
-                text(views::truncate_str(&prof_sub, 22))
+                text(views::truncate_str(prof_sub, 22))
                     .size(12)
                     .font(med)
                     .color(theme::rgb(p.ink_3)),
@@ -1032,13 +1087,13 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     .on_press(Message::ToggleCommandPalette);
 
     // Navigation groups. Group labels sit on the icon column, quiet and small.
-    let mut nav = column![].spacing(NAV_GAP);
+    let mut nav_items: Vec<Element<'a, Message>> = Vec::with_capacity(12);
     let upd = update_available(app);
     // After a tab change the plate and its bar travel on a layer under the rows; meanwhile
     // the rows hold back their own plate and cross-fade their ink.
     let travel = tab_travel(app);
     for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
-        nav = nav.push(
+        nav_items.push(
             container(text(*group).size(11.5).font(semibold).color(theme::rgb(p.ink_3)))
                 .padding(Padding {
                     top: if gi == 0 { 14.0 } else { 18.0 },
@@ -1046,7 +1101,8 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                     bottom: 6.0,
                     left: 16.0,
                 })
-                .height(Length::Fixed(group_label_h(gi))),
+                .height(Length::Fixed(group_label_h(gi)))
+                .into(),
         );
         for &tab in tabs.iter() {
             let active = app.tab == tab;
@@ -1062,11 +1118,18 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             } else {
                 med
             };
-            let mut item = row![
+            let bar_h = if glass { 14.0 } else { 16.0 };
+            let nav_bar: Element<'a, Message> = if plate {
                 container(Space::new())
                     .width(Length::Fixed(3.0))
-                    .height(Length::Fixed(if glass { 14.0 } else { 16.0 }))
-                    .style(nav_bar_style(t, plate)),
+                    .height(Length::Fixed(bar_h))
+                    .style(nav_bar_style(t, true))
+                    .into()
+            } else {
+                Space::new().width(3.0).height(bar_h).into()
+            };
+            let mut item = row![
+                nav_bar,
                 icon_canvas(tab_icon(tab), icon_col, 16.0),
                 text(tab.label()).size(14).font(label_font),
                 Space::new().width(Length::Fill),
@@ -1076,7 +1139,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             if tab == Tab::Settings && upd {
                 item = item.push(views::status_dot(p.brass_hi, 6.0));
             }
-            nav = nav.push(
+            nav_items.push(
                 button(item)
                     .padding(Padding {
                         top: 8.0,
@@ -1087,15 +1150,17 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                     .width(Length::Fill)
                     .height(Length::Fixed(NAV_ROW_H))
                     .style(nav_row_style_lit(t, plate, lit))
-                    .on_press(Message::SelectTab(tab)),
+                    .on_press(Message::SelectTab(tab))
+                    .into(),
             );
 
             // Settings sections nest under Settings while it is open.
             if tab == Tab::Settings && active {
-                nav = nav.push(settings_sections(app, t, font, upd));
+                nav_items.push(settings_sections(app, t, font, upd));
             }
         }
     }
+    let nav = Column::with_children(nav_items).spacing(NAV_GAP);
 
     // Footer: live readouts + lights switch + window tools
     let footer: Element<'a, Message> = if glass {
@@ -1106,11 +1171,18 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         let numeral = theme::numeral_regular(design);
         let mut readout_col = column![].spacing(5);
         for r in readouts(app, t) {
+            let val_text: std::borrow::Cow<'static, str> = if r.unit.is_empty() {
+                r.figure
+            } else if r.unit == "W" {
+                std::borrow::Cow::Owned(format!("{} {}", r.figure, r.unit))
+            } else {
+                std::borrow::Cow::Owned(format!("{}{}", r.figure, r.unit))
+            };
             readout_col = readout_col.push(
                 row![
                     text(r.label).size(12).font(med).color(theme::rgb(p.ink_3)),
                     Space::new().width(Length::Fill),
-                    text(r.value)
+                    text(val_text)
                         .size(15)
                         .font(numeral)
                         .color(theme::rgb(r.color)),
@@ -1171,40 +1243,55 @@ fn settings_sections<'a>(
     // After a section change the lit stretch of guide travels down (or up) the line while
     // the two labels cross-fade; other designs cross-fade the labels alone.
     let travel = section_travel(app);
-    let mut col = column![].spacing(0);
+    let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(SettingsSection::ALL.len());
     for sec in SettingsSection::ALL {
         let sec_active = app.settings_section == sec;
         let lit = travel.map_or(if sec_active { 1.0 } else { 0.0 }, |tr| tr.lit(sec));
         if t.glass {
             let lit_guide = sec_active && travel.is_none();
-            let mut label =
-                text(sec.short_label())
-                    .size(13)
-                    .font(if sec_active { theme::ui_semibold(t.design) } else { med });
+            let mut label = text(sec.short_label())
+                .size(13)
+                .font(if sec_active {
+                    theme::ui_semibold(t.design)
+                } else {
+                    med
+                });
             if lit > 0.0 {
                 label = label.color(mix(theme::rgb(p.ink_2), theme::rgb(p.ink), lit));
             }
-            let mut sec_row =
-                row![label, Space::new().width(Length::Fill)].align_y(Alignment::Center);
-            if sec == SettingsSection::Updates && upd {
-                sec_row = sec_row.push(views::status_dot(p.brass_hi, 6.0));
-            }
+            let btn_body: Element<'a, Message> = if sec == SettingsSection::Updates && upd {
+                row![
+                    label,
+                    Space::new().width(Length::Fill),
+                    views::status_dot(p.brass_hi, 6.0),
+                ]
+                .height(Length::Fixed(SEC_ROW_H))
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                label
+                    .height(Length::Fixed(SEC_ROW_H))
+                    .align_y(iced::alignment::Vertical::Center)
+                    .into()
+            };
             // The guide sits on the icon's centre line (x = 26); labels line up with the
             // destination labels above (x = 41).
             let guide_w = if lit_guide { 2.0 } else { 1.0 };
-            col = col.push(
+            let guide_el: Element<'a, Message> = if lit_guide {
+                container(Space::new())
+                    .width(Length::Fixed(guide_w))
+                    .height(Length::Fixed(SEC_GUIDE_ON_H))
+                    .style(guide_style(t, true))
+                    .into()
+            } else {
+                views::solid_bar(theme::glass_fill(0.10), 1.0, SEC_ROW_H, 1.0)
+            };
+            rows.push(
                 row![
                     Space::new().width(Length::Fixed(26.0 - guide_w / 2.0)),
-                    container(Space::new())
-                        .width(Length::Fixed(guide_w))
-                        .height(Length::Fixed(if lit_guide {
-                            SEC_GUIDE_ON_H
-                        } else {
-                            SEC_ROW_H
-                        }))
-                        .style(guide_style(t, lit_guide)),
+                    guide_el,
                     Space::new().width(Length::Fixed(5.0 - guide_w / 2.0)),
-                    button(container(sec_row).center_y(Length::Fixed(SEC_ROW_H)))
+                    button(btn_body)
                         .padding(Padding {
                             top: 0.0,
                             right: 10.0,
@@ -1215,7 +1302,8 @@ fn settings_sections<'a>(
                         .style(theme::sidebar_sub_item_style(t, sec_active))
                         .on_press(Message::SelectSettingsSection(sec)),
                 ]
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .into(),
             );
         } else {
             let mut sec_row = row![
@@ -1230,7 +1318,7 @@ fn settings_sections<'a>(
             if sec == SettingsSection::Updates && upd {
                 sec_row = sec_row.push(views::status_dot(p.brass_hi, 6.0));
             }
-            col = col.push(
+            rows.push(
                 button(sec_row)
                     .padding(Padding {
                         top: 5.0,
@@ -1240,10 +1328,12 @@ fn settings_sections<'a>(
                     })
                     .width(Length::Fill)
                     .style(sub_item_style_lit(t, lit))
-                    .on_press(Message::SelectSettingsSection(sec)),
+                    .on_press(Message::SelectSettingsSection(sec))
+                    .into(),
             );
         }
     }
+    let col = Column::with_children(rows).spacing(0);
     if t.glass {
         container(stack![col].push(section_indicator(t, travel)))
             .padding(Padding {
@@ -1604,10 +1694,10 @@ mod tests {
 
     #[test]
     fn readings_split_into_figure_and_unit() {
-        assert_eq!(split_unit("49°C"), ("49".into(), "°C".into()));
-        assert_eq!(split_unit("136 W"), ("136".into(), "W".into()));
-        assert_eq!(split_unit("45%"), ("45".into(), "%".into()));
-        assert_eq!(split_unit("—"), ("—".into(), String::new()));
-        assert_eq!(split_unit("72"), ("72".into(), String::new()));
+        assert_eq!(split_unit("49°C"), ("49", "°C"));
+        assert_eq!(split_unit("136 W"), ("136", "W"));
+        assert_eq!(split_unit("45%"), ("45", "%"));
+        assert_eq!(split_unit("—"), ("—", ""));
+        assert_eq!(split_unit("72"), ("72", ""));
     }
 }

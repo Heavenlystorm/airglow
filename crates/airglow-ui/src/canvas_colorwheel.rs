@@ -8,9 +8,7 @@
 //! always tracks the pointer directly.
 
 use std::cell::Cell;
-use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
-use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -18,7 +16,7 @@ use airglow_core::config::{DesignId, DesignPalette};
 use airglow_core::effects::hsv_to_rgb;
 use iced::mouse;
 use iced::widget::canvas::{
-    self, Action, Event, Frame, Geometry, LineCap, Path, Stroke, path::Arc,
+    self, Action, Event, Geometry, LineCap, Path, Stroke, path::Arc,
 };
 use iced::widget::{container, image, stack};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme, window};
@@ -35,25 +33,34 @@ fn hsv_wheel_handle() -> &'static image::Handle {
         let mut pixels = vec![0u8; (DIM * DIM * 4) as usize];
         let center = (DIM as f32 - 1.0) * 0.5;
         let radius = center - 1.5;
+        let max_r = radius + 0.75;
+        let max_r2 = max_r * max_r;
+        let inv_r = 1.0 / radius;
+        let inv_2pi = 1.0 / (2.0 * PI);
 
         for y in 0..DIM {
+            let dy = y as f32 - center;
+            let dy2 = dy * dy;
             for x in 0..DIM {
                 let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                let dist = dx.hypot(dy);
-                let edge_alpha = (radius + 0.75 - dist).clamp(0.0, 1.0);
+                let d2 = dx * dx + dy2;
+                if d2 >= max_r2 {
+                    continue;
+                }
+                let dist = d2.sqrt();
+                let edge_alpha = (max_r - dist).clamp(0.0, 1.0);
                 if edge_alpha <= 0.001 {
                     continue;
                 }
-                let sat = (dist / radius).clamp(0.0, 1.0);
+                let sat = (dist * inv_r).clamp(0.0, 1.0);
                 // Smooth gentle saturation curve matching visual perception without hard center spot
-                let hue = (dy.atan2(dx) / (2.0 * PI)).rem_euclid(1.0);
+                let hue = (dy.atan2(dx) * inv_2pi).rem_euclid(1.0);
                 let [r, g, b] = hsv_to_rgb(hue, sat, 1.0);
                 let idx = ((y * DIM + x) * 4) as usize;
-                pixels[idx] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-                pixels[idx + 1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-                pixels[idx + 2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
-                pixels[idx + 3] = (edge_alpha * 255.0).round() as u8;
+                pixels[idx] = (r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[idx + 1] = (g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[idx + 2] = (b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                pixels[idx + 3] = (edge_alpha * 255.0 + 0.5) as u8;
             }
         }
         image::Handle::from_rgba(DIM, DIM, pixels)
@@ -135,17 +142,16 @@ impl Knob {
             self.from.1 + (to.1 - self.from.1) * e,
         );
         let mag = raw_pos.0.hypot(raw_pos.1);
-        let pos = if mag > 1.0 {
-            (raw_pos.0 / mag, raw_pos.1 / mag)
+        let (pos, sat) = if mag > 1.0 {
+            ((raw_pos.0 / mag, raw_pos.1 / mag), 1.0)
         } else {
-            raw_pos
+            (raw_pos, mag)
         };
         // The puck shows the colour it is passing over (brightness blending from the old
         // colour to the new), rather than a muddy mix of the two ends.
         let value = |c: Color| c.r.max(c.g).max(c.b);
         let v = value(self.from_col) + (value(to_col) - value(self.from_col)) * motion::ease_out(p);
         let hue = (pos.1.atan2(pos.0) / (2.0 * PI)).rem_euclid(1.0);
-        let sat = pos.0.hypot(pos.1).min(1.0);
         let [r, g, b] = hsv_to_rgb(hue, sat, v.clamp(0.0, 1.0));
         let col = Color::from_rgb(r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
         (pos, col, (PI * p).sin())
@@ -157,10 +163,35 @@ struct ColorWheelBezel {
     accent_override: Option<[u8; 3]>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WheelStaticKey {
+    w_half: i32,
+    h_half: i32,
+    ground: u32,
+    well: u32,
+    line: u32,
+    brass: u32,
+    accent_override: Option<[u8; 3]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WheelPuckKey {
+    w_half: i32,
+    h_half: i32,
+    px_q: i32,
+    py_q: i32,
+    lift_q: i32,
+    col_rgb: [u8; 3],
+    dragging: bool,
+    glass: bool,
+    is_light: bool,
+    ground: u32,
+}
+
 #[derive(Default)]
 struct BezelState {
     cache: canvas::Cache,
-    key: Cell<u64>,
+    key: Cell<Option<WheelStaticKey>>,
 }
 
 impl<Message> canvas::Program<Message> for ColorWheelBezel {
@@ -179,10 +210,10 @@ impl<Message> canvas::Program<Message> for ColorWheelBezel {
         let firefly = is_firefly_palette(p);
         let accent = resolve_accent(p, self.accent_override);
 
-        let key = cache_key(bounds, p, self.accent_override);
-        if state.key.get() != key {
+        let key = static_cache_key(bounds, p, self.accent_override);
+        if state.key.get() != Some(key) {
             state.cache.clear();
-            state.key.set(key);
+            state.key.set(Some(key));
         }
 
         let bezel = state.cache.draw(renderer, bounds.size(), |frame| {
@@ -307,7 +338,11 @@ fn wheel<'a>(
 pub struct ColorWheelState {
     dragging: bool,
     wheel_cache: canvas::Cache,
-    wheel_key: Cell<u64>,
+    wheel_key: Cell<Option<WheelStaticKey>>,
+    puck_cache: canvas::Cache,
+    puck_key: Cell<Option<WheelPuckKey>>,
+    resting_rgb: Cell<Option<[u8; 3]>>,
+    resting_offset: Cell<(f32, f32)>,
     knob: Option<Knob>,
 }
 
@@ -375,16 +410,20 @@ fn pick_rgb_at(bounds: Rectangle, pos: Point) -> [u8; 3] {
     ]
 }
 
-fn cache_key(bounds: Rectangle, p: DesignPalette, accent_override: Option<[u8; 3]>) -> u64 {
-    let mut h = DefaultHasher::new();
-    ((bounds.width * 2.0).round() as i32).hash(&mut h);
-    ((bounds.height * 2.0).round() as i32).hash(&mut h);
-    p.ground.hash(&mut h);
-    p.well.hash(&mut h);
-    p.line.hash(&mut h);
-    p.brass.hash(&mut h);
-    accent_override.hash(&mut h);
-    h.finish()
+fn static_cache_key(
+    bounds: Rectangle,
+    p: DesignPalette,
+    accent_override: Option<[u8; 3]>,
+) -> WheelStaticKey {
+    WheelStaticKey {
+        w_half: (bounds.width * 2.0).round() as i32,
+        h_half: (bounds.height * 2.0).round() as i32,
+        ground: p.ground,
+        well: p.well,
+        line: p.line,
+        brass: p.brass,
+        accent_override,
+    }
 }
 
 impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
@@ -397,12 +436,17 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<ColorWheelMessage>> {
-        let (center, radius) = wheel_geometry(bounds);
-
         match event {
             // Every frame starts here: notice a new colour and keep frames coming while the
             // puck travels. Picks from dragging on the wheel follow the pointer at once.
             Event::Window(window::Event::RedrawRequested(_)) => {
+                // Fast path when puck is already resting on `self.rgb`: zero syscalls/trig.
+                if let Some(k) = state.knob
+                    && k.to == self.rgb
+                    && k.since.is_none()
+                {
+                    return None;
+                }
                 let now = Instant::now();
                 let knob = match state.knob {
                     Some(k) if k.to == self.rgb => k,
@@ -429,8 +473,11 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let pos = cursor.position_in(bounds)?;
-                let dist = ((pos.x - center.x).powi(2) + (pos.y - center.y).powi(2)).sqrt();
-                if dist <= radius + 6.0 {
+                let (center, radius) = wheel_geometry(bounds);
+                let dx = pos.x - center.x;
+                let dy = pos.y - center.y;
+                let max_r = radius + 6.0;
+                if dx * dx + dy * dy <= max_r * max_r {
                     state.dragging = true;
                     return Some(
                         Action::publish(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos)))
@@ -470,10 +517,10 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
 
         // Layer 1 (CACHED): Crisp optical rim + inner specular bevel + top-left glass catchlight
         // (Rendered ABOVE the smooth 256×256 HSV disc layer in `color_wheel_view`.)
-        let key = cache_key(bounds, p, self.accent_override);
-        if state.wheel_key.get() != key {
+        let key = static_cache_key(bounds, p, self.accent_override);
+        if state.wheel_key.get() != Some(key) {
             state.wheel_cache.clear();
-            state.wheel_key.set(key);
+            state.wheel_key.set(Some(key));
         }
 
         let glass = is_glass_palette(p);
@@ -513,14 +560,13 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
             );
         });
 
-        // Layer 2 (DYNAMIC): Soft 4-ring luminous jewel halo + crisp white-rimmed selector puck
-        let mut frame = Frame::new(renderer, bounds.size());
+        // Layer 2 (CACHED WHEN RESTING): Soft 4-ring luminous jewel halo + selector puck.
         // A travelling puck (or one whose new colour `update` hasn't seen yet) is drawn where
-        // it is; a resting one exactly as before.
+        // it is; a resting one reuses cached unit-disc offset + cached Geometry (0 tessellations).
         let travel = state
             .knob
             .filter(|k| self.knob_secs > 0.0 && (k.since.is_some() || k.to != self.rgb));
-        let (current_col, puck, lift) = match travel {
+        let (current_col, col_rgb, puck, lift) = match travel {
             Some(k) => {
                 let ((mut ox, mut oy), col, lift) =
                     k.at(Instant::now(), self.knob_secs, self.knob_overshoot);
@@ -530,85 +576,121 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
                     oy /= mag;
                 }
                 let reach = radius - 2.0;
-                (col, Point::new(center.x + ox * reach, center.y + oy * reach), lift)
+                let c8 = [
+                    (col.r.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (col.g.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (col.b.clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                ];
+                (
+                    col,
+                    c8,
+                    Point::new(center.x + ox * reach, center.y + oy * reach),
+                    lift,
+                )
             }
             None => {
-                let (h, s, _v) = rgb_to_hsv(self.rgb);
-                let angle = h * 2.0 * PI;
-                let dist = s * (radius - 2.0);
+                let (ox, oy) = if state.resting_rgb.get() == Some(self.rgb) {
+                    state.resting_offset.get()
+                } else {
+                    let off = knob_offset(self.rgb);
+                    state.resting_rgb.set(Some(self.rgb));
+                    state.resting_offset.set(off);
+                    off
+                };
+                let reach = radius - 2.0;
                 (
                     Color::from_rgb8(self.rgb[0], self.rgb[1], self.rgb[2]),
-                    Point::new(center.x + angle.cos() * dist, center.y + angle.sin() * dist),
+                    self.rgb,
+                    Point::new(center.x + ox * reach, center.y + oy * reach),
                     0.0,
                 )
             }
         };
 
-        // Soft outer ambient jewel halo fading outward over 4 concentric rings (subtler on light themes)
-        // Glass: a gentler, more even glow that starts just outside the light-edged bezel.
-        let halo_scale = if p.is_light { 0.56 } else { 1.0 };
-        let halo_rings: &[(f32, f32, f32)] = if glass {
-            &[
-                (5.6, 1.8, 0.20),
-                (7.1, 1.8, 0.13),
-                (8.6, 1.8, 0.075),
-                (10.1, 1.8, 0.035),
-            ]
-        } else {
-            &[
-                (5.1, 2.3, 0.30),
-                (6.8, 2.1, 0.20),
-                (8.4, 1.9, 0.11),
-                (10.0, 1.6, 0.05),
-            ]
+        let pkey = WheelPuckKey {
+            w_half: key.w_half,
+            h_half: key.h_half,
+            px_q: (puck.x * 4.0).round() as i32,
+            py_q: (puck.y * 4.0).round() as i32,
+            lift_q: (lift * 64.0).round() as i32,
+            col_rgb,
+            dragging: state.dragging,
+            glass,
+            is_light: p.is_light,
+            ground: p.ground,
         };
-        for &(dr, w_ring, base_a) in halo_rings {
-            frame.stroke(
-                &Path::circle(center, radius + dr),
-                Stroke::default()
-                    .with_color(Color {
-                        a: (base_a * halo_scale).clamp(0.0, 0.35),
+        if state.puck_key.get() != Some(pkey) {
+            state.puck_cache.clear();
+            state.puck_key.set(Some(pkey));
+        }
+
+        let puck_geom = state.puck_cache.draw(renderer, bounds.size(), |frame| {
+            // Soft outer ambient jewel halo fading outward over 4 concentric rings (subtler on light themes)
+            // Glass: a gentler, more even glow that starts just outside the light-edged bezel.
+            let halo_scale = if p.is_light { 0.56 } else { 1.0 };
+            let halo_rings: &[(f32, f32, f32)] = if glass {
+                &[
+                    (5.6, 1.8, 0.20),
+                    (7.1, 1.8, 0.13),
+                    (8.6, 1.8, 0.075),
+                    (10.1, 1.8, 0.035),
+                ]
+            } else {
+                &[
+                    (5.1, 2.3, 0.30),
+                    (6.8, 2.1, 0.20),
+                    (8.4, 1.9, 0.11),
+                    (10.0, 1.6, 0.05),
+                ]
+            };
+            for &(dr, w_ring, base_a) in halo_rings {
+                frame.stroke(
+                    &Path::circle(center, radius + dr),
+                    Stroke::default()
+                        .with_color(Color {
+                            a: (base_a * halo_scale).clamp(0.0, 0.35),
+                            ..current_col
+                        })
+                        .with_width(w_ring),
+                );
+            }
+
+            // In flight the puck lifts: a touch larger, its shadow dropping further and softer.
+            let puck_r = if state.dragging { 8.2 } else { 6.8 } + 1.4 * lift;
+            if state.dragging {
+                frame.fill(
+                    &Path::circle(puck, puck_r + 5.5),
+                    Color {
+                        a: 0.26,
                         ..current_col
-                    })
-                    .with_width(w_ring),
-            );
-        }
-
-        // In flight the puck lifts: a touch larger, its shadow dropping further and softer.
-        let puck_r = if state.dragging { 8.2 } else { 6.8 } + 1.4 * lift;
-        if state.dragging {
+                    },
+                );
+            }
+            // Soft drop shadow beneath selector puck
             frame.fill(
-                &Path::circle(puck, puck_r + 5.5),
-                Color {
-                    a: 0.26,
-                    ..current_col
-                },
+                &Path::circle(Point::new(puck.x, puck.y + 1.4 + 2.2 * lift), puck_r + 1.8),
+                Color::from_rgba(
+                    0.0,
+                    0.0,
+                    0.0,
+                    (if glass { 0.38 } else { 0.48 }) * (1.0 - 0.35 * lift),
+                ),
             );
-        }
-        // Soft drop shadow beneath selector puck
-        frame.fill(
-            &Path::circle(Point::new(puck.x, puck.y + 1.4 + 2.2 * lift), puck_r + 1.8),
-            Color::from_rgba(
-                0.0,
-                0.0,
-                0.0,
-                (if glass { 0.38 } else { 0.48 }) * (1.0 - 0.35 * lift),
-            ),
-        );
-        // Selected RGB fill + crisp dark outer hairline + white ring
-        frame.fill(&Path::circle(puck, puck_r), current_col);
-        frame.stroke(
-            &Path::circle(puck, puck_r + 1.0),
-            Stroke::default()
-                .with_color(rgba(p.ground, 0.78))
-                .with_width(1.3),
-        );
-        frame.stroke(
-            &Path::circle(puck, puck_r),
-            Stroke::default().with_color(Color::WHITE).with_width(2.1),
-        );
+            // Selected RGB fill + crisp dark outer hairline + white ring
+            frame.fill(&Path::circle(puck, puck_r), current_col);
+            frame.stroke(
+                &Path::circle(puck, puck_r + 1.0),
+                Stroke::default()
+                    .with_color(rgba(p.ground, 0.78))
+                    .with_width(1.3),
+            );
+            frame.stroke(
+                &Path::circle(puck, puck_r),
+                Stroke::default().with_color(Color::WHITE).with_width(2.1),
+            );
+        });
 
-        vec![static_wheel, frame.into_geometry()]
+        vec![static_wheel, puck_geom]
     }
 
     fn mouse_interaction(
@@ -622,8 +704,10 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
         }
         if let Some(pos) = cursor.position_in(bounds) {
             let (center, radius) = wheel_geometry(bounds);
-            let dist = ((pos.x - center.x).powi(2) + (pos.y - center.y).powi(2)).sqrt();
-            if dist <= radius + 5.0 {
+            let dx = pos.x - center.x;
+            let dy = pos.y - center.y;
+            let max_r = radius + 5.0;
+            if dx * dx + dy * dy <= max_r * max_r {
                 return mouse::Interaction::Crosshair;
             }
         }

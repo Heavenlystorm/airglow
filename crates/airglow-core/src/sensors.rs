@@ -1,24 +1,52 @@
 //! Sensor polling: LibreHardwareMonitor JSON tree (with Basic Auth) + native Windows sysinfo + demo fallback.
 
-use serde::{Deserialize, Serialize};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use sysinfo::{Networks, Pid, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
+use sysinfo::Networks;
+#[cfg(not(windows))]
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
 use crate::config::TempUnit;
+
+mod arc_str_serde {
+    use serde::{Deserializer, Serializer};
+    use std::sync::Arc;
+
+    pub fn serialize<S: Serializer>(val: &Arc<str>, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(val)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<str>, D::Error> {
+        struct ArcStrVisitor;
+        impl<'de> serde::de::Visitor<'de> for ArcStrVisitor {
+            type Value = Arc<str>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Arc::from(v))
+            }
+        }
+        deserializer.deserialize_str(ArcStrVisitor)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SensorReading {
     pub id: String,
     pub name: String,
-    pub hardware: String,
-    pub hw_kind: String,
-    pub sensor_type: String,
-    pub unit: String,
+    #[serde(with = "arc_str_serde")]
+    pub hardware: Arc<str>,
+    pub hw_kind: Cow<'static, str>,
+    pub sensor_type: Cow<'static, str>,
+    pub unit: Cow<'static, str>,
     pub value: f32,
 }
 
@@ -150,21 +178,39 @@ pub(crate) fn read_to_end_bounded(
     }
 }
 
+enum BodySlice {
+    Raw(std::ops::Range<usize>),
+    Chunked,
+}
+
 /// Persistent HTTP/1.1 keep-alive client for LibreHardwareMonitor (`http://127.0.0.1:8085/data.json`).
-/// Reuses one loopback TCP socket across 2s polls (eliminating ephemeral `TIME_WAIT` churn)
-/// and transparently reconnects once if LHM closes an idle socket.
+/// Reuses one loopback TCP socket across 2s polls (eliminating ephemeral `TIME_WAIT` churn),
+/// caches the parsed address and request bytes, uses a single receive buffer for `Content-Length`
+/// responses, enforces an overall read deadline, and applies exponential backoff when LHM is down.
 struct LhmKeepAliveClient {
     conn: Option<(SocketAddr, TcpStream)>,
     raw_buf: Vec<u8>,
     body_buf: Vec<u8>,
+    io_buf: Vec<u8>,
+    cached_url: String,
+    cached_auth: Option<String>,
+    cached_target: Option<(SocketAddr, Vec<u8>)>,
+    consecutive_failures: u8,
+    next_retry_at: Option<Instant>,
 }
 
 impl LhmKeepAliveClient {
     fn new() -> Self {
         Self {
             conn: None,
-            raw_buf: Vec::with_capacity(80 * 1024),
-            body_buf: Vec::with_capacity(80 * 1024),
+            raw_buf: Vec::new(),
+            body_buf: Vec::new(),
+            io_buf: Vec::new(),
+            cached_url: String::new(),
+            cached_auth: None,
+            cached_target: None,
+            consecutive_failures: 0,
+            next_retry_at: None,
         }
     }
 
@@ -172,24 +218,64 @@ impl LhmKeepAliveClient {
         self.conn = None;
     }
 
-    fn fetch_bytes<'a>(&'a mut self, base_url: &str, auth_header: Option<&str>) -> Option<&'a [u8]> {
-        let (addr, host, path) = parse_lhm_url(base_url)?;
-        let mut req = String::with_capacity(128);
-        req.push_str("GET ");
-        req.push_str(&path);
-        req.push_str(" HTTP/1.1\r\nHost: ");
-        req.push_str(&host);
-        req.push_str("\r\nConnection: keep-alive\r\n");
-        if let Some(auth) = auth_header
-            && !auth.is_empty()
-            && !auth.contains('\r')
-            && !auth.contains('\n')
-        {
-            req.push_str("Authorization: ");
-            req.push_str(auth);
-            req.push_str("\r\n");
+    fn reset_backoff(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_retry_at = None;
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        // Short cap: fan curves read these temperatures, so after LHM restarts the feed should
+        // come back within a few seconds. The backoff only spares a hung LHM repeated 3 s reads.
+        let delay = match self.consecutive_failures {
+            1 => Duration::from_millis(1500),
+            2 => Duration::from_secs(3),
+            _ => Duration::from_secs(5),
+        };
+        self.next_retry_at = Some(Instant::now() + delay);
+    }
+
+    fn ensure_cached_request(&mut self, base_url: &str, auth_header: Option<&str>) -> Option<SocketAddr> {
+        let url_changed = self.cached_url != base_url;
+        if url_changed || self.cached_auth.as_deref() != auth_header {
+            if url_changed {
+                self.reset_backoff();
+            }
+            self.cached_url.clear();
+            self.cached_url.push_str(base_url);
+            self.cached_auth = auth_header.map(str::to_string);
+            self.cached_target = parse_lhm_url(base_url).map(|(addr, host, path)| {
+                let mut req = Vec::with_capacity(128);
+                req.extend_from_slice(b"GET ");
+                req.extend_from_slice(path.as_bytes());
+                req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+                req.extend_from_slice(host.as_bytes());
+                req.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
+                if let Some(auth) = auth_header
+                    && !auth.is_empty()
+                    && !auth.contains('\r')
+                    && !auth.contains('\n')
+                {
+                    req.extend_from_slice(b"Authorization: ");
+                    req.extend_from_slice(auth.as_bytes());
+                    req.extend_from_slice(b"\r\n");
+                }
+                req.extend_from_slice(b"\r\n");
+                (addr, req)
+            });
         }
-        req.push_str("\r\n");
+        self.cached_target.as_ref().map(|(addr, _)| *addr)
+    }
+
+    fn fetch_bytes<'a>(&'a mut self, base_url: &str, auth_header: Option<&str>) -> Option<&'a [u8]> {
+        let addr = self.ensure_cached_request(base_url, auth_header)?;
+
+        if self
+            .next_retry_at
+            .is_some_and(|at| Instant::now() < at)
+        {
+            return None;
+        }
 
         // Try reusing an existing keep-alive socket first; if stale/reset, retry once on a fresh socket.
         let had_existing = self
@@ -203,53 +289,79 @@ impl LhmKeepAliveClient {
         let max_attempts = if had_existing { 2 } else { 1 };
         for attempt in 0..max_attempts {
             if self.conn.is_none() {
-                let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(350)).ok()?;
+                let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
+                    self.record_failure();
+                    return None;
+                };
                 let _ = stream.set_nodelay(true);
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
                 let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
                 self.conn = Some((addr, stream));
             }
 
-            let ok = self.exchange_once(req.as_bytes());
-            if ok {
-                return Some(&self.body_buf);
+            if let Some(slice) = self.exchange_once() {
+                self.reset_backoff();
+                return Some(match slice {
+                    BodySlice::Raw(range) => &self.raw_buf[range],
+                    BodySlice::Chunked => &self.body_buf,
+                });
             }
             self.disconnect();
             if attempt + 1 >= max_attempts {
+                self.record_failure();
                 return None;
             }
         }
+        self.record_failure();
         None
     }
 
-    fn exchange_once(&mut self, req_bytes: &[u8]) -> bool {
-        let Some((_, mut stream)) = self.conn.take() else {
-            return false;
-        };
-        let addr = stream.peer_addr().ok();
+    fn exchange_once(&mut self) -> Option<BodySlice> {
+        const BASE_READ_TIMEOUT: Duration = Duration::from_millis(700);
+        let (peer_addr, mut stream) = self.conn.take()?;
+        let (_, req_bytes) = self.cached_target.as_ref()?;
+        let req_bytes = req_bytes.as_slice();
 
         if stream.write_all(req_bytes).is_err() {
-            return false;
+            return None;
         }
 
+        let deadline = Instant::now() + LHM_READ_DEADLINE;
+        if self.raw_buf.capacity() < 64 * 1024 {
+            self.raw_buf.reserve(64 * 1024);
+        }
         self.raw_buf.clear();
-        let mut tmp = [0u8; 8192];
+        if self.io_buf.is_empty() {
+            self.io_buf.resize(32 * 1024, 0);
+        }
+        let mut timeout_tightened = false;
+        let mut scan_from = 0usize;
         let split = loop {
-            if let Some(pos) = self.raw_buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
+            if let Some(rel) = self.raw_buf[scan_from..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+            {
+                break scan_from + rel;
             }
+            scan_from = self.raw_buf.len().saturating_sub(3);
             if self.raw_buf.len() >= LHM_MAX_HEADER_BYTES {
-                return false;
+                return None;
             }
-            match stream.read(&mut tmp) {
-                Ok(0) | Err(_) => return false,
-                Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            if left < BASE_READ_TIMEOUT {
+                let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                timeout_tightened = true;
+            }
+            match stream.read(&mut self.io_buf) {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
             }
         };
 
-        let Ok(head_str) = std::str::from_utf8(&self.raw_buf[..split]) else {
-            return false;
-        };
+        let head_str = std::str::from_utf8(&self.raw_buf[..split]).ok()?;
         let mut lines = head_str.lines();
         let status_line = lines.next().unwrap_or("");
         let status_ok = status_line
@@ -257,7 +369,7 @@ impl LhmKeepAliveClient {
             .nth(1)
             .is_some_and(|code| code == "200");
         if !status_ok {
-            return false;
+            return None;
         }
 
         let mut content_length: Option<usize> = None;
@@ -284,96 +396,123 @@ impl LhmKeepAliveClient {
         let body_start = split + 4;
         let mut keep_socket = !server_close;
 
-        if is_chunked {
+        let body_slice = if is_chunked {
             self.body_buf.clear();
             let mut cursor = body_start;
             loop {
+                let mut line_scan = cursor;
                 let line_end = loop {
-                    if let Some(rel) = self.raw_buf[cursor..].windows(2).position(|w| w == b"\r\n")
+                    if let Some(rel) = self.raw_buf[line_scan..]
+                        .windows(2)
+                        .position(|w| w == b"\r\n")
                     {
-                        break cursor + rel;
+                        break line_scan + rel;
                     }
+                    line_scan = self.raw_buf.len().saturating_sub(1).max(cursor);
                     if self.raw_buf.len() >= LHM_MAX_BODY_BYTES {
-                        return false;
+                        return None;
                     }
-                    match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => return false,
-                        Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    if left < BASE_READ_TIMEOUT {
+                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                        timeout_tightened = true;
+                    }
+                    match stream.read(&mut self.io_buf) {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
                     }
                 };
-                let Ok(size_str) = std::str::from_utf8(&self.raw_buf[cursor..line_end]) else {
-                    return false;
-                };
+                let size_str = std::str::from_utf8(&self.raw_buf[cursor..line_end]).ok()?;
                 let size_hex = size_str.split(';').next().unwrap_or("").trim();
-                let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-                    return false;
-                };
+                let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
                 cursor = line_end + 2;
                 if chunk_len == 0 {
                     // Consume trailing CRLF after terminating zero-length chunk
                     while self.raw_buf.len() < cursor + 2 {
-                        match stream.read(&mut tmp) {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            keep_socket = false;
+                            break;
+                        }
+                        if left < BASE_READ_TIMEOUT {
+                            let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                            timeout_tightened = true;
+                        }
+                        match stream.read(&mut self.io_buf) {
                             Ok(0) | Err(_) => {
                                 keep_socket = false;
                                 break;
                             }
-                            Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                            Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
                         }
                     }
                     break;
                 }
                 if self.body_buf.len().saturating_add(chunk_len) > LHM_MAX_BODY_BYTES {
-                    return false;
+                    return None;
                 }
-                let needed = cursor + chunk_len + 2;
+                let needed = cursor.checked_add(chunk_len)?.checked_add(2)?;
                 while self.raw_buf.len() < needed {
-                    match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => return false,
-                        Ok(n) => self.raw_buf.extend_from_slice(&tmp[..n]),
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    if left < BASE_READ_TIMEOUT {
+                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                        timeout_tightened = true;
+                    }
+                    match stream.read(&mut self.io_buf) {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
                     }
                 }
                 self.body_buf
                     .extend_from_slice(&self.raw_buf[cursor..cursor + chunk_len]);
                 cursor += chunk_len + 2;
             }
+            BodySlice::Chunked
         } else if let Some(cl) = content_length {
             if cl > LHM_MAX_BODY_BYTES {
-                return false;
+                return None;
             }
-            let have = self.raw_buf.len().saturating_sub(body_start);
-            self.body_buf.clear();
-            self.body_buf.reserve(cl);
-            let copy_now = have.min(cl);
-            self.body_buf
-                .extend_from_slice(&self.raw_buf[body_start..body_start + copy_now]);
-            if copy_now < cl {
-                let start = self.body_buf.len();
-                self.body_buf.resize(cl, 0);
-                if stream.read_exact(&mut self.body_buf[start..]).is_err() {
-                    return false;
+            let target_len = body_start.checked_add(cl)?;
+            if target_len > self.raw_buf.len() {
+                self.raw_buf.reserve(target_len - self.raw_buf.len());
+                while self.raw_buf.len() < target_len {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return None;
+                    }
+                    if left < BASE_READ_TIMEOUT {
+                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+                        timeout_tightened = true;
+                    }
+                    let want = (target_len - self.raw_buf.len()).min(self.io_buf.len());
+                    match stream.read(&mut self.io_buf[..want]) {
+                        Ok(0) | Err(_) => return None,
+                        Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                    }
                 }
             }
+            BodySlice::Raw(body_start..target_len)
         } else {
-            // Unknown framing: read until EOF and do not reuse the socket.
+            // Unknown framing: read until EOF directly into `raw_buf` and do not reuse the socket.
             keep_socket = false;
-            self.body_buf.clear();
-            self.body_buf.extend_from_slice(&self.raw_buf[body_start..]);
-            if read_to_end_bounded(
-                &mut stream,
-                &mut self.body_buf,
-                LHM_MAX_BODY_BYTES,
-                std::time::Instant::now() + LHM_READ_DEADLINE,
-            )
-            .is_err()
-            {
-                return false;
-            }
-        }
+            let cap = body_start.saturating_add(LHM_MAX_BODY_BYTES);
+            read_to_end_bounded(&mut stream, &mut self.raw_buf, cap, deadline).ok()?;
+            BodySlice::Raw(body_start..self.raw_buf.len())
+        };
 
-        if keep_socket && let Some(peer) = addr {
-            self.conn = Some((peer, stream));
+        if keep_socket {
+            if timeout_tightened {
+                let _ = stream.set_read_timeout(Some(BASE_READ_TIMEOUT));
+            }
+            self.conn = Some((peer_addr, stream));
         }
-        true
+        Some(body_slice)
     }
 }
 
@@ -400,12 +539,305 @@ fn parse_lhm_url(base_url: &str) -> Option<(SocketAddr, String, String)> {
     Some((addr, host.to_string(), path))
 }
 
+#[cfg(windows)]
+mod win_telemetry {
+    use std::ffi::c_void;
+    use std::time::Instant;
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        #[inline]
+        fn as_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessTimes(
+            h_process: *mut c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    type HKey = isize;
+    const HKEY_LOCAL_MACHINE: HKey = 0x80000002u32 as i32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            h_key: HKey,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut HKey,
+        ) -> i32;
+        fn RegQueryValueExW(
+            h_key: HKey,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: HKey) -> i32;
+    }
+
+    pub struct WinSysSampler {
+        prev_sys_idle: u64,
+        prev_sys_kernel: u64,
+        prev_sys_user: u64,
+        has_sys_baseline: bool,
+        prev_proc_time: u64,
+        prev_proc_wall: Instant,
+        has_proc_baseline: bool,
+        logical_cpus: f64,
+    }
+
+    impl WinSysSampler {
+        pub fn new() -> Self {
+            let logical_cpus = std::thread::available_parallelism()
+                .map(|n| n.get().max(1) as f64)
+                .unwrap_or(1.0);
+            let mut sampler = Self {
+                prev_sys_idle: 0,
+                prev_sys_kernel: 0,
+                prev_sys_user: 0,
+                has_sys_baseline: false,
+                prev_proc_time: 0,
+                prev_proc_wall: Instant::now(),
+                has_proc_baseline: false,
+                logical_cpus,
+            };
+            let _ = sampler.sample_cpu_load();
+            let _ = sampler.sample_self_process();
+            sampler
+        }
+
+        /// Direct Win32 `GetSystemTimes` global CPU usage (~200 ns, zero PDH init/counters).
+        pub fn sample_cpu_load(&mut self) -> f32 {
+            let (mut idle, mut kernel, mut user) =
+                (FileTime::default(), FileTime::default(), FileTime::default());
+            if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+                return 0.0;
+            }
+            let (i, k, u) = (idle.as_u64(), kernel.as_u64(), user.as_u64());
+            let pct = if self.has_sys_baseline {
+                let di = i.saturating_sub(self.prev_sys_idle);
+                let dk = k.saturating_sub(self.prev_sys_kernel);
+                let du = u.saturating_sub(self.prev_sys_user);
+                // `kernel` includes `idle` time on Windows.
+                let total = dk.saturating_add(du);
+                if total > 0 {
+                    let busy = total.saturating_sub(di);
+                    ((busy as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            self.prev_sys_idle = i;
+            self.prev_sys_kernel = k;
+            self.prev_sys_user = u;
+            self.has_sys_baseline = true;
+            pct
+        }
+
+        /// Direct Win32 `GlobalMemoryStatusEx` returning `(total_bytes, used_bytes)`.
+        pub fn sample_memory(&self) -> (u64, u64) {
+            let mut ms = MemoryStatusEx {
+                dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+                dw_memory_load: 0,
+                ull_total_phys: 0,
+                ull_avail_phys: 0,
+                ull_total_page_file: 0,
+                ull_avail_page_file: 0,
+                ull_total_virtual: 0,
+                ull_avail_virtual: 0,
+                ull_avail_extended_virtual: 0,
+            };
+            if unsafe { GlobalMemoryStatusEx(&mut ms) } == 0 {
+                return (0, 0);
+            }
+            (ms.ull_total_phys, ms.ull_total_phys.saturating_sub(ms.ull_avail_phys))
+        }
+
+        /// Direct Win32 `GetCurrentProcess` + `GetProcessTimes` + `K32GetProcessMemoryInfo`
+        /// (<2 µs, zero Toolhelp32 snapshot, zero OS process enumeration).
+        pub fn sample_self_process(&mut self) -> (f32, f32) {
+            let handle = unsafe { GetCurrentProcess() };
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let now = Instant::now();
+            let cpu = if unsafe {
+                GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+            } != 0
+            {
+                let cur = kernel.as_u64().saturating_add(user.as_u64());
+                let pct = if self.has_proc_baseline {
+                    let dt_100ns = now.duration_since(self.prev_proc_wall).as_secs_f64() * 1e7;
+                    let dproc = cur.saturating_sub(self.prev_proc_time) as f64;
+                    if dt_100ns > 1.0 {
+                        ((dproc / (dt_100ns * self.logical_cpus)) * 100.0).clamp(0.0, 100.0) as f32
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                self.prev_proc_time = cur;
+                self.prev_proc_wall = now;
+                self.has_proc_baseline = true;
+                pct
+            } else {
+                0.0
+            };
+
+            let mut pmc = ProcessMemoryCounters {
+                cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                ..ProcessMemoryCounters::default()
+            };
+            let mem_mb = if unsafe {
+                K32GetProcessMemoryInfo(
+                    handle,
+                    &mut pmc,
+                    std::mem::size_of::<ProcessMemoryCounters>() as u32,
+                )
+            } != 0
+            {
+                pmc.working_set_size as f32 / (1024.0 * 1024.0)
+            } else {
+                0.0
+            };
+            (cpu, mem_mb)
+        }
+    }
+
+    pub fn read_cpu_brand_name() -> Option<String> {
+        let subkey: Vec<u16> = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let value_name: Vec<u16> = "ProcessorNameString"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey: HKey = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut size_bytes = 0u32;
+        let rc_len = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut size_bytes,
+            )
+        };
+        if rc_len != ERROR_SUCCESS || size_bytes < 2 {
+            unsafe { RegCloseKey(hkey) };
+            return None;
+        }
+        let mut buf = vec![0u16; (size_bytes as usize).div_ceil(2)];
+        let rc_val = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut size_bytes,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        if rc_val != ERROR_SUCCESS {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let brand = String::from_utf16_lossy(&buf).trim().to_string();
+        (!brand.is_empty()).then_some(brand)
+    }
+}
+
 pub struct SensorPoller {
+    #[cfg(windows)]
+    win_sys: win_telemetry::WinSysSampler,
+    #[cfg(not(windows))]
     sys: System,
-    networks: Networks,
-    last_net_poll: Instant,
+    #[cfg(not(windows))]
     current_pid: Option<Pid>,
-    cached_cpu_name: String,
+    networks: Option<Networks>,
+    last_net_poll: Instant,
+    cached_cpu_name: Option<String>,
     ever_connected_lhm: bool,
     missed_lhm_polls: u8,
     last_lhm_snap: Option<Arc<SensorSnapshot>>,
@@ -414,72 +846,118 @@ pub struct SensorPoller {
 
 impl SensorPoller {
     pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-        let current_pid = get_current_pid().ok();
-        if let Some(pid) = current_pid {
-            sys.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&[pid]),
-                true,
-                ProcessRefreshKind::nothing().with_cpu().with_memory(),
-            );
+        #[cfg(windows)]
+        {
+            Self {
+                win_sys: win_telemetry::WinSysSampler::new(),
+                networks: None,
+                last_net_poll: Instant::now(),
+                cached_cpu_name: None,
+                ever_connected_lhm: false,
+                missed_lhm_polls: 0,
+                last_lhm_snap: None,
+                lhm_client: LhmKeepAliveClient::new(),
+            }
         }
-        let cached_cpu_name = sys
+        #[cfg(not(windows))]
+        {
+            let mut sys = System::new();
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            let current_pid = get_current_pid().ok();
+            if let Some(pid) = current_pid {
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::Some(&[pid]),
+                    true,
+                    ProcessRefreshKind::nothing().with_cpu().with_memory(),
+                );
+            }
+            let cached_cpu_name = sys
+                .cpus()
+                .first()
+                .map(|c| c.brand().trim().to_string())
+                .filter(|s| !s.is_empty());
+            Self {
+                sys,
+                current_pid,
+                networks: None,
+                last_net_poll: Instant::now(),
+                cached_cpu_name,
+                ever_connected_lhm: false,
+                missed_lhm_polls: 0,
+                last_lhm_snap: None,
+                lhm_client: LhmKeepAliveClient::new(),
+            }
+        }
+    }
+
+    /// Resets any unreachable-LHM reconnect backoff so the next `poll_arc` connects immediately.
+    pub fn reset_lhm_backoff(&mut self) {
+        self.lhm_client.reset_backoff();
+    }
+
+    fn cpu_name_fallback(&mut self) -> String {
+        if let Some(ref name) = self.cached_cpu_name {
+            return name.clone();
+        }
+        #[cfg(windows)]
+        let resolved = win_telemetry::read_cpu_brand_name()
+            .unwrap_or_else(|| "Processor".to_string());
+        #[cfg(not(windows))]
+        let resolved = self
+            .sys
             .cpus()
             .first()
             .map(|c| c.brand().trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Processor".to_string());
-        let networks = Networks::new_with_refreshed_list();
-        Self {
-            sys,
-            networks,
-            last_net_poll: Instant::now(),
-            current_pid,
-            cached_cpu_name,
-            ever_connected_lhm: false,
-            missed_lhm_polls: 0,
-            last_lhm_snap: None,
-            lhm_client: LhmKeepAliveClient::new(),
-        }
+        self.cached_cpu_name = Some(resolved.clone());
+        resolved
     }
 
     fn sample_self_process(&mut self) -> (f32, f32) {
-        let Some(pid) = self.current_pid else {
-            return (0.0, 0.0);
-        };
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing().with_cpu().with_memory(),
-        );
-        let logical_cpus = self.sys.cpus().len().max(1) as f32;
-        if let Some(proc_info) = self.sys.process(pid) {
-            let cpu = (proc_info.cpu_usage() / logical_cpus).clamp(0.0, 100.0);
-            let mem_mb = proc_info.memory() as f32 / (1024.0 * 1024.0);
-            (cpu, mem_mb)
-        } else {
-            (0.0, 0.0)
+        #[cfg(windows)]
+        {
+            self.win_sys.sample_self_process()
+        }
+        #[cfg(not(windows))]
+        {
+            let Some(pid) = self.current_pid else {
+                return (0.0, 0.0);
+            };
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[pid]),
+                true,
+                ProcessRefreshKind::nothing().with_cpu().with_memory(),
+            );
+            let logical_cpus = self.sys.cpus().len().max(1) as f32;
+            if let Some(proc_info) = self.sys.process(pid) {
+                let cpu = (proc_info.cpu_usage() / logical_cpus).clamp(0.0, 100.0);
+                let mem_mb = proc_info.memory() as f32 / (1024.0 * 1024.0);
+                (cpu, mem_mb)
+            } else {
+                (0.0, 0.0)
+            }
         }
     }
 
-    /// Polls LHM over a persistent HTTP/1.1 keep-alive connection using zero-DOM borrowed JSON
-    /// deserialization and returns a shared `Arc<SensorSnapshot>` to avoid deep-cloning 200+
-    /// sensor readings into `last_lhm_snap` and `airglow-engine`.
-    pub fn poll_arc(
-        &mut self,
-        lhm_url: &str,
-        auth_header: Option<&str>,
-        demo_mode: bool,
-        elapsed_s: f32,
-    ) -> Arc<SensorSnapshot> {
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        let (app_cpu_pct, app_mem_mb) = self.sample_self_process();
-        let cpu_load = self.sys.global_cpu_usage();
-        let total_mem = self.sys.total_memory();
-        let used_mem = self.sys.used_memory();
+    fn sample_cpu_and_memory(&mut self) -> (f32, f32, Option<f32>, Option<f32>) {
+        #[cfg(windows)]
+        let (cpu_load, total_mem, used_mem) = {
+            let cpu = self.win_sys.sample_cpu_load();
+            let (total, used) = self.win_sys.sample_memory();
+            (cpu, total, used)
+        };
+        #[cfg(not(windows))]
+        let (cpu_load, total_mem, used_mem) = {
+            self.sys.refresh_cpu_usage();
+            self.sys.refresh_memory();
+            (
+                self.sys.global_cpu_usage(),
+                self.sys.total_memory(),
+                self.sys.used_memory(),
+            )
+        };
         let ram_load = if total_mem > 0 {
             (used_mem as f32 / total_mem as f32) * 100.0
         } else {
@@ -487,56 +965,75 @@ impl SensorPoller {
         };
         let ram_total_gb = (total_mem > 0).then(|| total_mem as f32 / (1024.0 * 1024.0 * 1024.0));
         let ram_used_gb = (total_mem > 0).then(|| used_mem as f32 / (1024.0 * 1024.0 * 1024.0));
+        (cpu_load, ram_load, ram_used_gb, ram_total_gb)
+    }
 
+    fn sample_networks_lazy(&mut self) -> (f32, f32) {
         let now = Instant::now();
+        let Some(ref mut nets) = self.networks else {
+            self.networks = Some(Networks::new_with_refreshed_list());
+            self.last_net_poll = now;
+            return (0.0, 0.0);
+        };
         let net_dt = now.duration_since(self.last_net_poll).as_secs_f32().max(0.1);
         self.last_net_poll = now;
-        self.networks.refresh(false);
+        nets.refresh(false);
         let mut rx_bytes = 0u64;
         let mut tx_bytes = 0u64;
-        for data in self.networks.values() {
+        for data in nets.values() {
             rx_bytes = rx_bytes.saturating_add(data.received());
             tx_bytes = tx_bytes.saturating_add(data.transmitted());
         }
-        let sys_net_down = rx_bytes as f32 / net_dt;
-        let sys_net_up = tx_bytes as f32 / net_dt;
+        (rx_bytes as f32 / net_dt, tx_bytes as f32 / net_dt)
+    }
 
-        if self.cached_cpu_name == "Processor"
-            && let Some(brand) = self
-                .sys
-                .cpus()
-                .first()
-                .map(|c| c.brand().trim())
-                .filter(|s| !s.is_empty())
-        {
-            self.cached_cpu_name = brand.to_string();
-        }
+    /// Polls LHM over a persistent HTTP/1.1 keep-alive connection using streaming single-pass
+    /// JSON deserialization and returns a shared `Arc<SensorSnapshot>` to avoid deep-cloning
+    /// 200+ sensor readings into `last_lhm_snap` and `airglow-engine`.
+    pub fn poll_arc(
+        &mut self,
+        lhm_url: &str,
+        auth_header: Option<&str>,
+        demo_mode: bool,
+        elapsed_s: f32,
+    ) -> Arc<SensorSnapshot> {
+        let (app_cpu_pct, app_mem_mb) = self.sample_self_process();
 
         if let Some(json_bytes) = self.lhm_client.fetch_bytes(lhm_url, auth_header)
             && let Some(mut snap) = parse_lhm_bytes(json_bytes)
         {
             snap.online = true;
             snap.lhm_connected = true;
-            if snap.cpu_load == 0.0 {
-                snap.cpu_load = cpu_load;
+            let need_sys_cpu_mem = snap.cpu_load == 0.0
+                || snap.ram_load == 0.0
+                || snap.ram_used_gb.is_none()
+                || snap.ram_total_gb.is_none();
+            if need_sys_cpu_mem {
+                let (cpu_load, ram_load, ram_used_gb, ram_total_gb) = self.sample_cpu_and_memory();
+                if snap.cpu_load == 0.0 {
+                    snap.cpu_load = cpu_load;
+                }
+                if snap.ram_load == 0.0 {
+                    snap.ram_load = ram_load;
+                }
+                if snap.ram_used_gb.is_none() {
+                    snap.ram_used_gb = ram_used_gb;
+                }
+                if snap.ram_total_gb.is_none() {
+                    snap.ram_total_gb = ram_total_gb;
+                }
             }
-            if snap.ram_load == 0.0 {
-                snap.ram_load = ram_load;
-            }
-            if snap.ram_used_gb.is_none() {
-                snap.ram_used_gb = ram_used_gb;
-            }
-            if snap.ram_total_gb.is_none() {
-                snap.ram_total_gb = ram_total_gb;
-            }
-            if snap.net_down_bps.is_none() {
-                snap.net_down_bps = Some(sys_net_down);
-            }
-            if snap.net_up_bps.is_none() {
-                snap.net_up_bps = Some(sys_net_up);
+            if snap.net_down_bps.is_none() || snap.net_up_bps.is_none() {
+                let (sys_net_down, sys_net_up) = self.sample_networks_lazy();
+                if snap.net_down_bps.is_none() {
+                    snap.net_down_bps = Some(sys_net_down);
+                }
+                if snap.net_up_bps.is_none() {
+                    snap.net_up_bps = Some(sys_net_up);
+                }
             }
             if snap.cpu_name == "Processor" {
-                snap.cpu_name = self.cached_cpu_name.clone();
+                snap.cpu_name = self.cpu_name_fallback();
             }
             snap.app_cpu_pct = app_cpu_pct;
             snap.app_mem_mb = app_mem_mb;
@@ -546,6 +1043,9 @@ impl SensorPoller {
             self.last_lhm_snap = Some(Arc::clone(&arc));
             return arc;
         }
+
+        let (cpu_load, ram_load, ram_used_gb, ram_total_gb) = self.sample_cpu_and_memory();
+        let (sys_net_down, sys_net_up) = self.sample_networks_lazy();
 
         // Once real LHM telemetry has been observed, never fall back to synthetic demo sine waves:
         // hold the last real LHM reading across up to 2 transient HTTP misses, then report offline.
@@ -565,6 +1065,7 @@ impl SensorPoller {
                 prev.app_mem_mb = app_mem_mb;
                 return Arc::new(prev);
             }
+            let cpu_name = self.cpu_name_fallback();
             return Arc::new(SensorSnapshot {
                 online: false,
                 lhm_connected: false,
@@ -574,13 +1075,14 @@ impl SensorPoller {
                 ram_total_gb,
                 net_down_bps: Some(sys_net_down),
                 net_up_bps: Some(sys_net_up),
-                cpu_name: self.cached_cpu_name.clone(),
+                cpu_name,
                 app_cpu_pct,
                 app_mem_mb,
                 ..SensorSnapshot::default()
             });
         }
 
+        let cpu_name = self.cpu_name_fallback();
         if demo_mode {
             // Smooth simulated telemetry mixed with real CPU/RAM/Network stats from sysinfo.
             let wave_a = (elapsed_s * 0.35).sin();
@@ -613,7 +1115,7 @@ impl SensorPoller {
                 cpu_power_w: Some(cpu_power),
                 gpu_power_w: Some(gpu_power),
                 total_power_w: Some(cpu_power + gpu_power + 35.0),
-                cpu_name: self.cached_cpu_name.clone(),
+                cpu_name,
                 gpu_name: "Demo GPU".to_string(),
                 lhm_fan_channels: Vec::new(),
                 readings: Vec::new(),
@@ -631,15 +1133,15 @@ impl SensorPoller {
             ram_total_gb,
             net_down_bps: Some(sys_net_down),
             net_up_bps: Some(sys_net_up),
-            cpu_name: self.cached_cpu_name.clone(),
+            cpu_name,
             app_cpu_pct,
             app_mem_mb,
             ..SensorSnapshot::default()
         })
     }
 
-    /// Refreshes the persistent process table once (only when `collect_exes` or
-    /// `check_conflicts` is true) and returns optional running exe names and conflicts.
+    /// Scans running processes once (only when `collect_exes` or `check_conflicts` is true)
+    /// and returns optional running exe names and conflicts.
     pub fn poll_processes(
         &mut self,
         collect_exes: bool,
@@ -648,22 +1150,70 @@ impl SensorPoller {
         if !collect_exes && !check_conflicts {
             return (None, None);
         }
-        self.sys.refresh_processes_specifics(
-            ProcessesToUpdate::All,
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        let exes = collect_exes.then(|| {
-            self.sys
-                .processes()
-                .values()
-                .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
-                .collect()
-        });
-        let conflicts = check_conflicts.then(|| {
-            crate::system::detect_conflicting_apps_from_refreshed_system(&mut self.sys, None)
-        });
-        (exes, conflicts)
+        #[cfg(windows)]
+        {
+            crate::system::scan_processes_win32(collect_exes, None, check_conflicts, None)
+        }
+        #[cfg(not(windows))]
+        {
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            let exes = collect_exes.then(|| {
+                self.sys
+                    .processes()
+                    .values()
+                    .map(|p| p.name().to_string_lossy().to_ascii_lowercase())
+                    .collect()
+            });
+            let conflicts = check_conflicts.then(|| {
+                crate::system::detect_conflicting_apps_from_refreshed_system(&mut self.sys, None)
+            });
+            (exes, conflicts)
+        }
+    }
+
+    /// Targeted process scan that only collects running exes matching `watched_exes_lower`
+    /// (plus optional conflict detection) in a single pass with near-zero heap allocations.
+    pub fn poll_processes_matching(
+        &mut self,
+        watched_exes_lower: Option<&[String]>,
+        check_conflicts: bool,
+    ) -> (Option<HashSet<String>>, Option<Vec<crate::system::ConflictingApp>>) {
+        let watched = watched_exes_lower.filter(|w| !w.is_empty());
+        if watched.is_none() && !check_conflicts {
+            return (None, None);
+        }
+        #[cfg(windows)]
+        {
+            crate::system::scan_processes_win32(false, watched, check_conflicts, None)
+        }
+        #[cfg(not(windows))]
+        {
+            self.sys.refresh_processes_specifics(
+                ProcessesToUpdate::All,
+                true,
+                ProcessRefreshKind::nothing(),
+            );
+            let exes = watched.map(|targets| {
+                let mut found = HashSet::with_capacity(targets.len());
+                for p in self.sys.processes().values() {
+                    let raw = p.name().to_string_lossy();
+                    for t in targets {
+                        if !found.contains(t.as_str()) && raw.eq_ignore_ascii_case(t) {
+                            found.insert(t.clone());
+                        }
+                    }
+                }
+                found
+            });
+            let conflicts = check_conflicts.then(|| {
+                crate::system::detect_conflicting_apps_from_refreshed_system(&mut self.sys, None)
+            });
+            (exes, conflicts)
+        }
     }
 }
 
@@ -677,13 +1227,27 @@ impl Default for SensorPoller {
 fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
     let hb = haystack.as_bytes();
     let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
+    let nlen = nb.len();
+    if nlen == 0 {
         return true;
     }
-    if hb.len() < nb.len() {
+    if hb.len() < nlen {
         return false;
     }
-    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    let first_lo = nb[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let limit = hb.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        let b = hb[i];
+        if (b == first_lo || b == first_hi)
+            && hb[i + 1..i + nlen].eq_ignore_ascii_case(&nb[1..])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[inline]
@@ -700,7 +1264,8 @@ fn ends_with_ascii_icase(haystack: &str, suffix_lower: &str) -> bool {
     hb.len() >= sb.len() && hb[hb.len() - sb.len()..].eq_ignore_ascii_case(sb)
 }
 
-fn parse_number(s: &str) -> Option<f32> {
+#[cold]
+fn parse_number_fallback(s: &str) -> Option<f32> {
     let mut buf = [0u8; 32];
     let mut len = 0usize;
     let mut started = false;
@@ -726,13 +1291,84 @@ fn parse_number(s: &str) -> Option<f32> {
     std::str::from_utf8(&buf[..len]).ok()?.parse::<f32>().ok()
 }
 
+#[inline]
+fn parse_number(s: &str) -> Option<f32> {
+    const POW10_INV: [f64; 10] = [
+        1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9,
+    ];
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'-' {
+        i += 1;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let neg = bytes[i] == b'-';
+    if neg {
+        i += 1;
+        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+            return None;
+        }
+    }
+    let mut int_part: u64 = 0;
+    let mut digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        if digits < 15 {
+            int_part = int_part * 10 + (bytes[i] - b'0') as u64;
+        }
+        digits += 1;
+        i += 1;
+    }
+    let mut frac_part: u64 = 0;
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b',') {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            if frac_digits < 9 {
+                frac_part = frac_part * 10 + (bytes[i] - b'0') as u64;
+                frac_digits += 1;
+            }
+            digits += 1;
+            i += 1;
+        }
+        if i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b',') {
+            return parse_number_fallback(s);
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if digits > 15 || (i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E')) {
+        return parse_number_fallback(s);
+    }
+    let mut val = int_part as f64;
+    if frac_digits > 0 {
+        val += frac_part as f64 * POW10_INV[frac_digits];
+    }
+    if neg {
+        val = -val;
+    }
+    Some(val as f32)
+}
+
+#[inline]
 fn throughput_multiplier(val_str: &str) -> f32 {
-    if contains_ascii_icase(val_str, "gb/s") {
-        1024.0 * 1024.0 * 1024.0
-    } else if contains_ascii_icase(val_str, "mb/s") {
+    let b = val_str.as_bytes();
+    let mut end = b.len();
+    while end > 0 && b[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end < 4 || b[end - 2] != b'/' || !b[end - 1].eq_ignore_ascii_case(&b's') {
+        return 1.0;
+    }
+    let unit = &b[end - 4..end - 2];
+    if unit.eq_ignore_ascii_case(b"mb") {
         1024.0 * 1024.0
-    } else if contains_ascii_icase(val_str, "kb/s") {
+    } else if unit.eq_ignore_ascii_case(b"kb") {
         1024.0
+    } else if unit.eq_ignore_ascii_case(b"gb") {
+        1024.0 * 1024.0 * 1024.0
     } else {
         1.0
     }
@@ -812,219 +1448,776 @@ fn classify_hw_fields(hid: &str, img: &str, text: &str) -> Option<&'static str> 
     None
 }
 
-#[derive(Deserialize)]
-struct LhmNode<'a> {
-    #[serde(rename = "Text", default, borrow)]
-    text: Option<Cow<'a, str>>,
-    #[serde(rename = "HardwareId", default, borrow)]
-    hardware_id: Option<Cow<'a, str>>,
-    #[serde(rename = "ImageURL", default, borrow)]
-    image_url: Option<Cow<'a, str>>,
-    #[serde(rename = "SensorId", default, borrow)]
-    sensor_id: Option<Cow<'a, str>>,
-    #[serde(rename = "Type", default, borrow)]
-    sensor_type: Option<Cow<'a, str>>,
-    #[serde(rename = "Value", default, borrow)]
-    value: Option<Cow<'a, str>>,
-    #[serde(rename = "Children", default, borrow)]
-    children: Vec<LhmNode<'a>>,
+/// Zero-copy optional borrowed string (`Cow::Borrowed` when unescaped, `Cow::Owned` only when escaped).
+struct BorrowedOptStr<'de>(Option<Cow<'de, str>>);
+
+impl<'de> Deserialize<'de> for BorrowedOptStr<'de> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrVisitor;
+        impl<'de> Visitor<'de> for StrVisitor {
+            type Value = BorrowedOptStr<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional string")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(BorrowedOptStr(Some(Cow::Borrowed(v))))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(BorrowedOptStr(Some(Cow::Owned(v.to_owned()))))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(BorrowedOptStr(Some(Cow::Owned(v))))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BorrowedOptStr(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(BorrowedOptStr(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_str(self)
+            }
+        }
+        deserializer.deserialize_option(StrVisitor)
+    }
 }
 
-fn flatten_lhm_node(
-    node: &LhmNode<'_>,
-    hw_kind: &str,
-    hw_name: &str,
-    group: &str,
-    out: &mut Vec<SensorReading>,
-) {
-    let text = node.text.as_deref().unwrap_or("");
-    if !node.children.is_empty() {
-        let mut cur_hw = hw_kind;
-        let mut cur_name = hw_name;
-        let hid = node.hardware_id.as_deref().unwrap_or("");
-        let img = node.image_url.as_deref().unwrap_or("");
-        if let Some(kind) = classify_hw_fields(hid, img, text) {
-            cur_hw = kind;
-            cur_name = text;
+#[derive(Clone, Copy)]
+struct ParsedLhmValue {
+    num: Option<f32>,
+    throughput_mult: f32,
+}
+
+impl<'de> Deserialize<'de> for ParsedLhmValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValVisitor;
+        impl<'de> Visitor<'de> for ValVisitor {
+            type Value = ParsedLhmValue;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("LHM string value or null")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(ParsedLhmValue {
+                    num: parse_number(v),
+                    throughput_mult: throughput_multiplier(v),
+                })
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedLhmValue {
+                    num: None,
+                    throughput_mult: 1.0,
+                })
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ParsedLhmValue {
+                    num: None,
+                    throughput_mult: 1.0,
+                })
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
         }
-        for child in &node.children {
-            let next_group = if !child.children.is_empty() && child.hardware_id.is_none() {
-                child.text.as_deref().unwrap_or(group)
+        deserializer.deserialize_option(ValVisitor)
+    }
+}
+
+struct CanonicalType(Option<Cow<'static, str>>);
+
+#[inline]
+fn canonical_sensor_type(raw: &str) -> Cow<'static, str> {
+    let first = match raw.as_bytes().first() {
+        Some(&b) => b.to_ascii_lowercase(),
+        None => return Cow::Borrowed(""),
+    };
+    match first {
+        b't' => {
+            if raw.eq_ignore_ascii_case("temperature") {
+                Cow::Borrowed("temperature")
+            } else if raw.eq_ignore_ascii_case("temperatures") {
+                Cow::Borrowed("temperatures")
+            } else if raw.eq_ignore_ascii_case("throughput") {
+                Cow::Borrowed("throughput")
             } else {
-                group
-            };
-            flatten_lhm_node(child, cur_hw, cur_name, next_group, out);
+                Cow::Owned(raw.to_ascii_lowercase())
+            }
         }
-        return;
+        b'l' => {
+            if raw.eq_ignore_ascii_case("load") {
+                Cow::Borrowed("load")
+            } else if raw.eq_ignore_ascii_case("level") {
+                Cow::Borrowed("level")
+            } else {
+                Cow::Owned(raw.to_ascii_lowercase())
+            }
+        }
+        b'p' => {
+            if raw.eq_ignore_ascii_case("power") {
+                Cow::Borrowed("power")
+            } else if raw.eq_ignore_ascii_case("powers") {
+                Cow::Borrowed("powers")
+            } else {
+                Cow::Owned(raw.to_ascii_lowercase())
+            }
+        }
+        b'c' => {
+            if raw.eq_ignore_ascii_case("clock") {
+                Cow::Borrowed("clock")
+            } else if raw.eq_ignore_ascii_case("control") {
+                Cow::Borrowed("control")
+            } else if raw.eq_ignore_ascii_case("controls") {
+                Cow::Borrowed("controls")
+            } else if raw.eq_ignore_ascii_case("current") {
+                Cow::Borrowed("current")
+            } else {
+                Cow::Owned(raw.to_ascii_lowercase())
+            }
+        }
+        b'v' if raw.eq_ignore_ascii_case("voltage") => Cow::Borrowed("voltage"),
+        b'f' => {
+            if raw.eq_ignore_ascii_case("fan") {
+                Cow::Borrowed("fan")
+            } else if raw.eq_ignore_ascii_case("fans") {
+                Cow::Borrowed("fans")
+            } else if raw.eq_ignore_ascii_case("flow") {
+                Cow::Borrowed("flow")
+            } else if raw.eq_ignore_ascii_case("frequency") {
+                Cow::Borrowed("frequency")
+            } else if raw.eq_ignore_ascii_case("factor") {
+                Cow::Borrowed("factor")
+            } else {
+                Cow::Owned(raw.to_ascii_lowercase())
+            }
+        }
+        b'd' if raw.eq_ignore_ascii_case("data") => Cow::Borrowed("data"),
+        b's' if raw.eq_ignore_ascii_case("smalldata") => Cow::Borrowed("smalldata"),
+        _ => Cow::Owned(raw.to_ascii_lowercase()),
     }
-
-    let Some(val_str) = node.value.as_deref() else {
-        return;
-    };
-    let Some(mut val) = parse_number(val_str) else {
-        return;
-    };
-    let sensor_type = node
-        .sensor_type
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(group)
-        .to_ascii_lowercase();
-    if sensor_type == "throughput" {
-        val *= throughput_multiplier(val_str);
-    }
-    let id = node
-        .sensor_id
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("{hw_name}/{group}/{text}"));
-
-    let unit = sensor_unit(&sensor_type).to_string();
-    out.push(SensorReading {
-        id,
-        name: text.to_string(),
-        hardware: hw_name.to_string(),
-        hw_kind: hw_kind.to_string(),
-        sensor_type,
-        unit,
-        value: val,
-    });
 }
 
-fn pick_sensor<'a>(
-    readings: &'a [SensorReading],
-    hw_kind: &str,
-    type_word: &str,
-    prefer: &[&str],
-) -> Option<&'a SensorReading> {
-    for word in prefer {
-        if let Some(found) = readings.iter().find(|r| {
-            r.hw_kind == hw_kind
-                && r.sensor_type.contains(type_word)
-                && contains_ascii_icase(&r.name, word)
-        }) {
-            return Some(found);
+impl<'de> Deserialize<'de> for CanonicalType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TypeVisitor;
+        impl<'de> Visitor<'de> for TypeVisitor {
+            type Value = CanonicalType;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("optional LHM sensor type string")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                if v.is_empty() {
+                    Ok(CanonicalType(None))
+                } else {
+                    Ok(CanonicalType(Some(canonical_sensor_type(v))))
+                }
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CanonicalType(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CanonicalType(None))
+            }
+            fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
+                d.deserialize_any(self)
+            }
         }
+        deserializer.deserialize_option(TypeVisitor)
     }
-    readings
-        .iter()
-        .filter(|r| r.hw_kind == hw_kind && r.sensor_type.contains(type_word))
-        .max_by(|a, b| a.value.total_cmp(&b.value))
 }
 
-/// Parses raw LibreHardwareMonitor `/data.json` bytes directly via zero-copy borrowed `LhmNode<'a>`
-/// without allocating an intermediate `serde_json::Value` DOM.
+fn empty_arc_str() -> &'static Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    EMPTY.get_or_init(|| Arc::from(""))
+}
+
+/// Streaming serde visitor that flattens LibreHardwareMonitor's JSON tree directly into `out`
+/// without allocating intermediate `LhmNode` structs or `Vec<LhmNode>` child vectors.
+/// Shares a single `Arc<str>` per hardware subtree and `&'static str` `Cow`s for metadata.
+struct LhmNodeSeed<'ctx> {
+    hw_kind: &'static str,
+    hw_name: &'ctx Arc<str>,
+    group: &'ctx str,
+    is_root: bool,
+    out: &'ctx mut Vec<SensorReading>,
+}
+
+struct LhmChildrenSeed<'ctx> {
+    hw_kind: &'static str,
+    hw_name: &'ctx Arc<str>,
+    group: &'ctx str,
+    out: &'ctx mut Vec<SensorReading>,
+}
+
+impl<'de> DeserializeSeed<'de> for LhmChildrenSeed<'_> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ChildrenVisitor<'ctx> {
+            hw_kind: &'static str,
+            hw_name: &'ctx Arc<str>,
+            group: &'ctx str,
+            out: &'ctx mut Vec<SensorReading>,
+        }
+
+        impl<'de> Visitor<'de> for ChildrenVisitor<'_> {
+            type Value = usize;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("LHM Children array")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut count = 0usize;
+                while seq
+                    .next_element_seed(LhmNodeSeed {
+                        hw_kind: self.hw_kind,
+                        hw_name: self.hw_name,
+                        group: self.group,
+                        is_root: false,
+                        out: self.out,
+                    })?
+                    .is_some()
+                {
+                    count += 1;
+                }
+                Ok(count)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(0)
+            }
+        }
+
+        deserializer.deserialize_any(ChildrenVisitor {
+            hw_kind: self.hw_kind,
+            hw_name: self.hw_name,
+            group: self.group,
+            out: self.out,
+        })
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        enum Field {
+            Text,
+            HardwareId,
+            ImageUrl,
+            SensorId,
+            SensorType,
+            Value,
+            Children,
+            Ignore,
+        }
+
+        impl<'de> Deserialize<'de> for Field {
+            fn deserialize<D2: Deserializer<'de>>(deserializer: D2) -> Result<Self, D2::Error> {
+                struct FieldVisitor;
+                impl<'de> Visitor<'de> for FieldVisitor {
+                    type Value = Field;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("LHM node field")
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Field, E> {
+                        Ok(match v {
+                            "Text" => Field::Text,
+                            "HardwareId" => Field::HardwareId,
+                            "ImageURL" => Field::ImageUrl,
+                            "SensorId" => Field::SensorId,
+                            "Type" => Field::SensorType,
+                            "Value" => Field::Value,
+                            "Children" => Field::Children,
+                            _ => Field::Ignore,
+                        })
+                    }
+                }
+                deserializer.deserialize_identifier(FieldVisitor)
+            }
+        }
+
+        struct NodeVisitor<'ctx> {
+            hw_kind: &'static str,
+            hw_name: &'ctx Arc<str>,
+            group: &'ctx str,
+            is_root: bool,
+            out: &'ctx mut Vec<SensorReading>,
+        }
+
+        impl<'de> Visitor<'de> for NodeVisitor<'_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("LHM JSON node object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                let mut text: Option<Cow<'de, str>> = None;
+                let mut hardware_id: Option<Cow<'de, str>> = None;
+                let mut image_url: Option<Cow<'de, str>> = None;
+                let mut sensor_id: Option<Cow<'de, str>> = None;
+                let mut sensor_type: Option<Cow<'static, str>> = None;
+                let mut value: Option<ParsedLhmValue> = None;
+                let mut child_count = 0usize;
+                let mut children_range: Option<(usize, usize)> = None;
+                let mut passed_kind: &'static str = self.hw_kind;
+                let mut passed_used_self_hw = true;
+                let mut late_hw_field = false;
+
+                while let Some(key) = map.next_key::<Field>()? {
+                    match key {
+                        Field::Text => {
+                            text = map.next_value::<BorrowedOptStr<'de>>()?.0;
+                            if children_range.is_some() {
+                                late_hw_field = true;
+                            }
+                        }
+                        Field::HardwareId => {
+                            hardware_id = map.next_value::<BorrowedOptStr<'de>>()?.0;
+                            if children_range.is_some() {
+                                late_hw_field = true;
+                            }
+                        }
+                        Field::ImageUrl => {
+                            image_url = map.next_value::<BorrowedOptStr<'de>>()?.0;
+                            if children_range.is_some() {
+                                late_hw_field = true;
+                            }
+                        }
+                        Field::SensorId => {
+                            sensor_id = map.next_value::<BorrowedOptStr<'de>>()?.0;
+                        }
+                        Field::SensorType => {
+                            sensor_type = map.next_value::<CanonicalType>()?.0;
+                        }
+                        Field::Value => {
+                            value = Some(map.next_value::<ParsedLhmValue>()?);
+                        }
+                        Field::Children => {
+                            let cur_text = text.as_deref().unwrap_or("");
+                            let hid = hardware_id.as_deref().unwrap_or("");
+                            let img = image_url.as_deref().unwrap_or("");
+                            let mut owned_hw_arc: Option<Arc<str>> = None;
+                            let (cur_hw, cur_name): (&'static str, &Arc<str>) =
+                                if let Some(kind) = classify_hw_fields(hid, img, cur_text) {
+                                    passed_kind = kind;
+                                    passed_used_self_hw = false;
+                                    if cur_text == self.hw_name.as_ref() {
+                                        (kind, self.hw_name)
+                                    } else {
+                                        (kind, owned_hw_arc.insert(Arc::from(cur_text)))
+                                    }
+                                } else {
+                                    passed_kind = self.hw_kind;
+                                    passed_used_self_hw = true;
+                                    (self.hw_kind, self.hw_name)
+                                };
+                            let child_group = if !self.is_root && hardware_id.is_none() {
+                                text.as_deref().unwrap_or(self.group)
+                            } else {
+                                self.group
+                            };
+                            let start = self.out.len();
+                            let n = map.next_value_seed(LhmChildrenSeed {
+                                hw_kind: cur_hw,
+                                hw_name: cur_name,
+                                group: child_group,
+                                out: self.out,
+                            })?;
+                            child_count += n;
+                            if n > 0 {
+                                children_range = Some((start, self.out.len()));
+                            }
+                        }
+                        Field::Ignore => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+
+                if child_count > 0 {
+                    // Rare fallback if HardwareId/ImageURL/Text appeared after Children in JSON.
+                    if late_hw_field
+                        && let Some((start, end)) = children_range
+                    {
+                        let cur_text = text.as_deref().unwrap_or("");
+                        let hid = hardware_id.as_deref().unwrap_or("");
+                        let img = image_url.as_deref().unwrap_or("");
+                        let prev_name = if passed_used_self_hw {
+                            self.hw_name.as_ref()
+                        } else {
+                            ""
+                        };
+                        if let Some(kind) = classify_hw_fields(hid, img, cur_text)
+                            && (kind != passed_kind || cur_text != prev_name)
+                        {
+                            let new_hw: Arc<str> = Arc::from(cur_text);
+                            for r in &mut self.out[start..end] {
+                                if r.hw_kind.as_ref() == passed_kind
+                                    && (r.hardware.as_ref() == prev_name || r.hardware.is_empty())
+                                {
+                                    r.hw_kind = Cow::Borrowed(kind);
+                                    r.hardware = Arc::clone(&new_hw);
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let Some(parsed) = value else {
+                    return Ok(());
+                };
+                let Some(mut val) = parsed.num else {
+                    return Ok(());
+                };
+                let st = sensor_type.unwrap_or_else(|| canonical_sensor_type(self.group));
+                if st.as_ref() == "throughput" {
+                    val *= parsed.throughput_mult;
+                }
+                let unit = Cow::Borrowed(sensor_unit(st.as_ref()));
+                let id = match sensor_id {
+                    Some(Cow::Owned(s)) if !s.is_empty() => s,
+                    Some(Cow::Borrowed(s)) if !s.is_empty() => s.to_owned(),
+                    _ => format!(
+                        "{}/{}/{}",
+                        self.hw_name,
+                        self.group,
+                        text.as_deref().unwrap_or("")
+                    ),
+                };
+                let name = match text {
+                    Some(Cow::Owned(s)) => s,
+                    Some(Cow::Borrowed(s)) => s.to_owned(),
+                    None => String::new(),
+                };
+                self.out.push(SensorReading {
+                    id,
+                    name,
+                    hardware: Arc::clone(self.hw_name),
+                    hw_kind: Cow::Borrowed(self.hw_kind),
+                    sensor_type: st,
+                    unit,
+                    value: val,
+                });
+                Ok(())
+            }
+        }
+
+        deserializer.deserialize_map(NodeVisitor {
+            hw_kind: self.hw_kind,
+            hw_name: self.hw_name,
+            group: self.group,
+            is_root: self.is_root,
+            out: self.out,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BestPick {
+    rank: u8,
+    val: f32,
+    found: bool,
+}
+
+impl BestPick {
+    const fn new() -> Self {
+        Self {
+            rank: u8::MAX,
+            val: f32::NEG_INFINITY,
+            found: false,
+        }
+    }
+
+    #[inline]
+    fn consider(&mut self, name: &str, value: f32, prefer: &[&str]) {
+        for (idx, word) in prefer.iter().enumerate() {
+            let idx_u8 = idx as u8;
+            if idx_u8 >= self.rank {
+                break;
+            }
+            if contains_ascii_icase(name, word) {
+                self.rank = idx_u8;
+                self.val = value;
+                self.found = true;
+                return;
+            }
+        }
+        if self.rank == u8::MAX
+            && (!self.found || value.total_cmp(&self.val) != std::cmp::Ordering::Less)
+        {
+            self.val = value;
+            self.found = true;
+        }
+    }
+
+    #[inline]
+    fn get(self) -> Option<f32> {
+        self.found.then_some(self.val)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GpuPicks {
+    temp: BestPick,
+    hotspot: BestPick,
+    load: BestPick,
+    power: BestPick,
+}
+
+impl GpuPicks {
+    const fn new() -> Self {
+        Self {
+            temp: BestPick::new(),
+            hotspot: BestPick::new(),
+            load: BestPick::new(),
+            power: BestPick::new(),
+        }
+    }
+}
+
+#[inline]
+fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
+    let Some((prefix, suffix)) = control_id.split_once("/control/") else {
+        return false;
+    };
+    fan_id
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix("/fan/"))
+        .is_some_and(|rest| rest == suffix)
+}
+
+/// Parses raw LibreHardwareMonitor `/data.json` bytes directly via a streaming serde visitor
+/// without allocating an intermediate `serde_json::Value` DOM or `LhmNode` tree, then extracts
+/// all telemetry and fan channels in a single pass.
 pub fn parse_lhm_bytes(json_bytes: &[u8]) -> Option<SensorSnapshot> {
-    let root: LhmNode<'_> = serde_json::from_slice(json_bytes).ok()?;
-    let mut flat = Vec::with_capacity(256);
-    flatten_lhm_node(&root, "other", "", "", &mut flat);
+    let mut flat = Vec::with_capacity(280);
+    let mut de = serde_json::Deserializer::from_slice(json_bytes);
+    LhmNodeSeed {
+        hw_kind: "other",
+        hw_name: empty_arc_str(),
+        group: "",
+        is_root: true,
+        out: &mut flat,
+    }
+    .deserialize(&mut de)
+    .ok()?;
     Some(finalize_lhm_snapshot(flat))
 }
 
+struct SmallIndexList {
+    inline: [usize; 32],
+    len: usize,
+    overflow: Vec<usize>,
+}
+
+impl SmallIndexList {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline: [0; 32],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = idx;
+            self.len += 1;
+        } else {
+            self.overflow.push(idx);
+        }
+    }
+
+    #[inline]
+    fn total_len(&self) -> usize {
+        self.len + self.overflow.len()
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.inline[..self.len]
+            .iter()
+            .chain(self.overflow.iter())
+            .copied()
+    }
+}
+
 fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
-    let mut snap = SensorSnapshot::default();
-    let has_discrete_gpu = flat.iter().any(|r| r.hw_kind == "gpu");
-    let gpu_kind = if has_discrete_gpu { "gpu" } else { "igpu" };
+    let mut has_discrete_gpu = false;
+    let mut cpu_name_idx: Option<usize> = None;
+    let mut gpu_name_idx: Option<usize> = None;
+    let mut igpu_name_idx: Option<usize> = None;
 
-    if let Some(cpu_r) = flat.iter().find(|r| r.hw_kind == "cpu" && !r.hardware.is_empty()) {
-        snap.cpu_name = cpu_r.hardware.clone();
+    let mut cpu_temp = BestPick::new();
+    let mut cpu_load = BestPick::new();
+    let mut cpu_power = BestPick::new();
+    let mut dgpu = GpuPicks::new();
+    let mut igpu = GpuPicks::new();
+    let mut ssd_temp = BestPick::new();
+    let mut net_down = BestPick::new();
+    let mut net_up = BestPick::new();
+    let mut liquid_temp: Option<f32> = None;
+
+    let mut fan_indices = SmallIndexList::new();
+    let mut control_indices = SmallIndexList::new();
+
+    for (i, r) in flat.iter().enumerate() {
+        let st = r.sensor_type.as_ref();
+        let (is_temp, is_load, is_power, is_throughput, is_fan, is_control) = match st {
+            "temperature" | "temperatures" => (true, false, false, false, false, false),
+            "load" => (false, true, false, false, false, false),
+            "power" | "powers" => (false, false, true, false, false, false),
+            "throughput" => (false, false, false, true, false, false),
+            "fan" | "fans" => (false, false, false, false, true, false),
+            "control" | "controls" => (false, false, false, false, false, true),
+            "clock" | "voltage" | "data" | "smalldata" | "level" | "flow" | "current"
+            | "frequency" | "factor" => (false, false, false, false, false, false),
+            _ => (
+                st.contains("temperature"),
+                st.contains("load"),
+                st.contains("power"),
+                st.contains("throughput"),
+                false,
+                false,
+            ),
+        };
+
+        let hw_kind = r.hw_kind.as_ref();
+        match hw_kind {
+            "cpu" => {
+                if cpu_name_idx.is_none() && !r.hardware.is_empty() {
+                    cpu_name_idx = Some(i);
+                }
+                if is_temp {
+                    cpu_temp.consider(&r.name, r.value, &["tctl/tdie", "tdie", "package", "core max"]);
+                } else if is_load {
+                    cpu_load.consider(&r.name, r.value, &["total"]);
+                } else if is_power {
+                    cpu_power.consider(&r.name, r.value, &["package"]);
+                }
+            }
+            "gpu" => {
+                has_discrete_gpu = true;
+                if gpu_name_idx.is_none() && !r.hardware.is_empty() {
+                    gpu_name_idx = Some(i);
+                }
+                if is_temp {
+                    dgpu.temp.consider(&r.name, r.value, &["gpu core", "edge", "core"]);
+                    dgpu.hotspot
+                        .consider(&r.name, r.value, &["hot spot", "hotspot", "junction"]);
+                } else if is_load {
+                    dgpu.load
+                        .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
+                } else if is_power {
+                    dgpu.power.consider(
+                        &r.name,
+                        r.value,
+                        &["gpu package", "gpu power", "board power", "package", "total"],
+                    );
+                }
+            }
+            "igpu" => {
+                if igpu_name_idx.is_none() && !r.hardware.is_empty() {
+                    igpu_name_idx = Some(i);
+                }
+                if !has_discrete_gpu {
+                    if is_temp {
+                        igpu.temp.consider(&r.name, r.value, &["gpu core", "edge", "core"]);
+                        igpu.hotspot
+                            .consider(&r.name, r.value, &["hot spot", "hotspot", "junction"]);
+                    } else if is_load {
+                        igpu.load
+                            .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
+                    } else if is_power {
+                        igpu.power.consider(
+                            &r.name,
+                            r.value,
+                            &["gpu package", "gpu power", "board power", "package", "total"],
+                        );
+                    }
+                }
+            }
+            "storage" => {
+                if is_temp {
+                    ssd_temp.consider(&r.name, r.value, &["composite", "temperature"]);
+                }
+            }
+            "network" => {
+                if is_throughput {
+                    net_down.consider(&r.name, r.value, &["download"]);
+                    net_up.consider(&r.name, r.value, &["upload"]);
+                }
+            }
+            "memory" => {}
+            _ => {
+                // Liquid coolant: never CPU/GPU/storage/memory/network, must be in 5..=85 C
+                if liquid_temp.is_none()
+                    && is_temp
+                    && (5.0..=85.0).contains(&r.value)
+                    && (contains_ascii_icase(&r.name, "liquid")
+                        || contains_ascii_icase(&r.name, "coolant")
+                        || contains_ascii_icase(&r.name, "water"))
+                {
+                    liquid_temp = Some(r.value);
+                }
+            }
+        }
+
+        if is_fan {
+            fan_indices.push(i);
+        } else if is_control && !matches!(hw_kind, "gpu" | "igpu") {
+            control_indices.push(i);
+        }
     }
-    if let Some(gpu_r) = flat
-        .iter()
-        .find(|r| r.hw_kind == gpu_kind && !r.hardware.is_empty())
-    {
-        snap.gpu_name = gpu_r.hardware.clone();
-    }
 
-    snap.cpu_temp = pick_sensor(
-        &flat,
-        "cpu",
-        "temperature",
-        &["tctl/tdie", "tdie", "package", "core max"],
-    )
-    .map(|r| r.value);
-    snap.cpu_load = pick_sensor(&flat, "cpu", "load", &["total"])
-        .map(|r| r.value)
-        .unwrap_or(0.0);
-    snap.cpu_power_w = pick_sensor(&flat, "cpu", "power", &["package"]).map(|r| r.value);
-
-    snap.gpu_temp =
-        pick_sensor(&flat, gpu_kind, "temperature", &["gpu core", "edge", "core"]).map(|r| r.value);
-    snap.gpu_hotspot = pick_sensor(
-        &flat,
-        gpu_kind,
-        "temperature",
-        &["hot spot", "hotspot", "junction"],
-    )
-    .map(|r| r.value);
-    snap.gpu_load = pick_sensor(&flat, gpu_kind, "load", &["gpu core", "core", "d3d 3d"])
-        .map(|r| r.value)
-        .unwrap_or(0.0);
-    snap.gpu_power_w = pick_sensor(
-        &flat,
-        gpu_kind,
-        "power",
-        &["gpu package", "gpu power", "board power", "package", "total"],
-    )
-    .map(|r| r.value);
-
-    // Liquid coolant: never CPU/GPU/storage/memory/network, must be in 5..=85 C
-    snap.liquid_temp = flat
-        .iter()
-        .find(|r| {
-            r.sensor_type.contains("temperature")
-                && !matches!(
-                    r.hw_kind.as_str(),
-                    "cpu" | "gpu" | "igpu" | "storage" | "memory" | "network"
-                )
-                && (contains_ascii_icase(&r.name, "liquid")
-                    || contains_ascii_icase(&r.name, "coolant")
-                    || contains_ascii_icase(&r.name, "water"))
-                && (5.0..=85.0).contains(&r.value)
+    let gpu = if has_discrete_gpu { dgpu } else { igpu };
+    let mut snap = SensorSnapshot {
+        cpu_name: cpu_name_idx
+            .map(|i| flat[i].hardware.to_string())
+            .unwrap_or_else(|| "Processor".to_string()),
+        gpu_name: (if has_discrete_gpu {
+            gpu_name_idx
+        } else {
+            igpu_name_idx
         })
-        .map(|r| r.value);
-
-    // Drive temperature (SSD/NVMe)
-    snap.ssd_temp = pick_sensor(
-        &flat,
-        "storage",
-        "temperature",
-        &["composite", "temperature"],
-    )
-    .map(|r| r.value);
-
-    // Network download/upload throughput from LHM (if present)
-    snap.net_down_bps = pick_sensor(&flat, "network", "throughput", &["download"]).map(|r| r.value);
-    snap.net_up_bps = pick_sensor(&flat, "network", "throughput", &["upload"]).map(|r| r.value);
+        .map(|i| flat[i].hardware.to_string())
+        .unwrap_or_else(|| "Graphics".to_string()),
+        cpu_temp: cpu_temp.get(),
+        cpu_load: cpu_load.get().unwrap_or(0.0),
+        cpu_power_w: cpu_power.get(),
+        gpu_temp: gpu.temp.get(),
+        gpu_hotspot: gpu.hotspot.get(),
+        gpu_load: gpu.load.get().unwrap_or(0.0),
+        gpu_power_w: gpu.power.get(),
+        liquid_temp,
+        ssd_temp: ssd_temp.get(),
+        net_down_bps: net_down.get(),
+        net_up_bps: net_up.get(),
+        ..SensorSnapshot::default()
+    };
 
     if let (Some(c), Some(g)) = (snap.cpu_power_w, snap.gpu_power_w) {
         snap.total_power_w = Some(c + g + 30.0);
     }
 
-    // LHM controllable fan/pump channels (excluding GPU fans)
-    let by_id: HashMap<&str, &SensorReading> =
-        flat.iter().map(|r| (r.id.as_str(), r)).collect();
-    for r in &flat {
-        if !matches!(r.sensor_type.as_str(), "control" | "controls")
-            || matches!(r.hw_kind.as_str(), "gpu" | "igpu")
-        {
-            continue;
-        }
-        let fan_candidate = if r.id.contains("/control/") {
-            Some(r.id.replace("/control/", "/fan/"))
-        } else {
-            None
-        };
-        let paired_fan = fan_candidate
-            .as_deref()
-            .and_then(|fid| by_id.get(fid).copied());
+    // LHM controllable fan/pump channels (excluding GPU fans), paired without HashMap or replace()
+    snap.lhm_fan_channels.reserve(control_indices.total_len());
+    for ci in control_indices.iter() {
+        let r = &flat[ci];
+        let paired_fan = fan_indices
+            .iter()
+            .map(|fi| &flat[fi])
+            .find(|f| control_matches_fan_id(&r.id, &f.id));
         let is_pump = contains_ascii_icase(&r.name, "pump")
             || paired_fan.is_some_and(|f| contains_ascii_icase(&f.name, "pump"));
         snap.lhm_fan_channels.push(LhmFanReading {
             id: r.id.clone(),
             name: r.name.clone(),
-            hardware: r.hardware.clone(),
+            hardware: r.hardware.to_string(),
             fan_id: paired_fan.map(|f| f.id.clone()),
             rpm: paired_fan.map(|f| f.value.round().clamp(0.0, u16::MAX as f32) as u16),
             duty: Some(r.value),
@@ -1342,5 +2535,42 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn parse_lhm_bytes_interns_metadata_and_fast_number_parser_matches_edge_cases() {
+        assert_eq!(parse_number("61,4 °C"), Some(61.4));
+        assert_eq!(parse_number("-12.5 °C"), Some(-12.5));
+        assert_eq!(parse_number("1.180 V"), Some(1.18));
+        assert_eq!(parse_number("0.0 %"), Some(0.0));
+        assert_eq!(parse_number("1320 RPM"), Some(1320.0));
+        assert_eq!(parse_number("N/A"), None);
+        assert_eq!(parse_number("-"), None);
+        assert_eq!(parse_number("1234567890123456.5 Hz"), Some(1234567890123456.5_f32));
+
+        let raw = br#"{
+            "Text": "Computer",
+            "Children": [{
+                "Text": "AMD Ryzen 7 9800X3D",
+                "HardwareId": "/amdcpu/0",
+                "Children": [
+                    { "SensorId": "/amdcpu/0/temperature/2", "Text": "Core (Tctl/Tdie)", "Type": "Temperature", "Value": "61,4 \u00b0C" },
+                    { "SensorId": "/amdcpu/0/power/0", "Text": "Package", "Type": "Power", "Value": "72.6 W" }
+                ]
+            }]
+        }"#;
+        let snap = parse_lhm_bytes(raw).expect("parse succeeds");
+        assert_eq!(snap.readings.len(), 2);
+        // Hardware Arc<str> is shared across sibling readings on the same hardware node.
+        assert!(Arc::ptr_eq(&snap.readings[0].hardware, &snap.readings[1].hardware));
+        assert!(matches!(snap.readings[0].hw_kind, Cow::Borrowed("cpu")));
+        assert!(matches!(snap.readings[0].sensor_type, Cow::Borrowed("temperature")));
+        assert!(matches!(snap.readings[0].unit, Cow::Borrowed("°C")));
+        assert!(matches!(snap.readings[1].unit, Cow::Borrowed("W")));
+
+        // JSON serde roundtrip preserves identical values.
+        let encoded = serde_json::to_string(&snap.readings[0]).unwrap();
+        let decoded: SensorReading = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, snap.readings[0]);
     }
 }

@@ -201,13 +201,538 @@ pub struct CloseConflictResult {
     pub services: Vec<String>,
 }
 
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
 fn path_matches(entry: &KnownConflict, exe_path: Option<&Path>) -> bool {
     match entry.path_must_have {
         None => true,
         Some(needle) => exe_path
             .and_then(|p| p.to_str())
-            .is_some_and(|s| s.to_ascii_lowercase().contains(needle)),
+            .is_some_and(|s| contains_ascii_icase(s, needle)),
     }
+}
+
+#[cfg(windows)]
+mod win_proc {
+    use super::{
+        CloseConflictResult, ConflictingApp, KNOWN_CONFLICTS, KnownConflict, contains_ascii_icase,
+    };
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const MAX_PATH: usize = 260;
+
+    const fn build_conflict_masks() -> (u64, u32) {
+        let mut len_mask = 0u64;
+        let mut first_mask = 0u32;
+        let mut i = 0;
+        while i < KNOWN_CONFLICTS.len() {
+            let bytes = KNOWN_CONFLICTS[i].exe.as_bytes();
+            if bytes.len() < 64 {
+                len_mask |= 1u64 << bytes.len();
+            }
+            if !bytes.is_empty() {
+                let b = bytes[0];
+                if b >= b'a' && b <= b'z' {
+                    first_mask |= 1u32 << (b - b'a');
+                }
+            }
+            i += 1;
+        }
+        (len_mask, first_mask)
+    }
+
+    const CONFLICT_MASKS: (u64, u32) = build_conflict_masks();
+
+    #[inline]
+    fn may_match_conflict(wide: &[u16]) -> bool {
+        let len = wide.len();
+        if len == 0 || len >= 64 || (CONFLICT_MASKS.0 & (1u64 << len)) == 0 {
+            return false;
+        }
+        let first = wide[0];
+        if first >= 128 {
+            return false;
+        }
+        let lc = (first as u8).to_ascii_lowercase();
+        lc.is_ascii_lowercase() && (CONFLICT_MASKS.1 & (1u32 << (lc - b'a'))) != 0
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    mod nt_proc {
+        use core::ffi::c_void;
+
+        const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
+        const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+        #[repr(C)]
+        struct UnicodeString {
+            length: u16,
+            maximum_length: u16,
+            _pad: u32,
+            buffer: *const u16,
+        }
+
+        #[repr(C)]
+        struct SystemProcessInformation {
+            next_entry_offset: u32,
+            number_of_threads: u32,
+            _reserved1: [u8; 48],
+            image_name: UnicodeString,
+            base_priority: i32,
+            _pad_pid: u32,
+            unique_process_id: usize,
+        }
+
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn NtQuerySystemInformation(
+                system_information_class: u32,
+                system_information: *mut c_void,
+                system_information_length: u32,
+                return_length: *mut u32,
+            ) -> i32;
+        }
+
+        /// Queries the live process list into `buf` via `NtQuerySystemInformation(SystemProcessInformation)`
+        /// (0 kernel handles, reuses caller buffer) and invokes `visit(pid, image_name_utf16)` for each entry.
+        pub fn for_each_process<F: FnMut(u32, &[u16])>(buf: &mut Vec<u8>, mut visit: F) -> bool {
+            if buf.len() < 256 * 1024 {
+                buf.resize(256 * 1024, 0);
+            }
+            let mut ret_len = 0u32;
+            let mut status = -1i32;
+            for _ in 0..5 {
+                let cap_u32 = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+                status = unsafe {
+                    NtQuerySystemInformation(
+                        SYSTEM_PROCESS_INFORMATION_CLASS,
+                        buf.as_mut_ptr() as *mut c_void,
+                        cap_u32,
+                        &mut ret_len,
+                    )
+                };
+                if status >= 0 {
+                    break;
+                }
+                if status != STATUS_INFO_LENGTH_MISMATCH {
+                    return false;
+                }
+                let needed = (ret_len as usize).max(buf.len().saturating_mul(2)) + 65_536;
+                // Safety cap against pathological allocation.
+                if needed > 64 * 1024 * 1024 {
+                    return false;
+                }
+                buf.resize(needed, 0);
+            }
+            if status < 0 {
+                return false;
+            }
+            let valid_len = (ret_len as usize).min(buf.len());
+            let base_ptr = buf.as_ptr() as usize;
+            let end_ptr = base_ptr.saturating_add(valid_len);
+            let hdr_size = std::mem::size_of::<SystemProcessInformation>();
+            let mut offset = 0usize;
+
+            while offset.saturating_add(hdr_size) <= valid_len {
+                // SAFETY: `offset + hdr_size <= valid_len <= buf.len()`; use `read_unaligned`
+                // so alignment is guaranteed regardless of entry offset.
+                let info = unsafe {
+                    std::ptr::read_unaligned(
+                        buf.as_ptr().add(offset) as *const SystemProcessInformation
+                    )
+                };
+                let byte_len = info.image_name.length as usize;
+                let str_ptr = info.image_name.buffer as usize;
+                if byte_len >= 2
+                    && (byte_len & 1) == 0
+                    && str_ptr != 0
+                    && (str_ptr & 1) == 0
+                    && str_ptr >= base_ptr
+                    && str_ptr.saturating_add(byte_len) <= end_ptr
+                {
+                    let wide = unsafe {
+                        std::slice::from_raw_parts(info.image_name.buffer, byte_len / 2)
+                    };
+                    visit(info.unique_process_id as u32, wide);
+                }
+                if info.next_entry_offset == 0 {
+                    break;
+                }
+                offset = match offset.checked_add(info.next_entry_offset as usize) {
+                    Some(next) if next > offset => next,
+                    _ => break,
+                };
+            }
+            true
+        }
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; MAX_PATH],
+    }
+
+    impl Default for ProcessEntry32W {
+        fn default() -> Self {
+            Self {
+                dw_size: std::mem::size_of::<Self>() as u32,
+                cnt_usage: 0,
+                th32_process_id: 0,
+                th32_default_heap_id: 0,
+                th32_module_id: 0,
+                cnt_threads: 0,
+                th32_parent_process_id: 0,
+                pc_pri_class_base: 0,
+                dw_flags: 0,
+                sz_exe_file: [0u16; MAX_PATH],
+            }
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn QueryFullProcessImageNameW(
+            h_process: *mut c_void,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct HandleGuard(*mut c_void);
+
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn wide_str_slice(buf: &[u16]) -> &[u16] {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        &buf[..len]
+    }
+
+    #[inline]
+    fn wide_eq_ascii_lower(wide: &[u16], ascii_lower: &str) -> bool {
+        let ab = ascii_lower.as_bytes();
+        if wide.len() != ab.len() {
+            return false;
+        }
+        wide.iter()
+            .zip(ab.iter())
+            .all(|(&w, &a)| w < 128 && (w as u8).to_ascii_lowercase() == a)
+    }
+
+    #[inline]
+    fn wide_eq_lower_str(wide: &[u16], lower_target: &str) -> bool {
+        if lower_target.is_ascii() {
+            wide_eq_ascii_lower(wide, lower_target)
+        } else {
+            String::from_utf16_lossy(wide).to_ascii_lowercase() == lower_target
+        }
+    }
+
+    fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+        if pid == 0 {
+            return None;
+        }
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(handle);
+        image_path_of(handle).map(PathBuf::from)
+    }
+
+    /// Full image path of an open process handle (needs `PROCESS_QUERY_LIMITED_INFORMATION`).
+    fn image_path_of(handle: *mut c_void) -> Option<String> {
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
+        if ok == 0 || size == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
+    }
+
+    fn wide_path_contains_ascii_lower(pid: u32, needle_lower: &str) -> bool {
+        let Some(path) = query_process_image_path(pid) else {
+            return false;
+        };
+        path.to_str()
+            .is_some_and(|s| contains_ascii_icase(s, needle_lower))
+    }
+
+    fn for_each_running_process<F: FnMut(u32, &[u16])>(mut visit: F) {
+        #[cfg(target_pointer_width = "64")]
+        {
+            static NT_BUF: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
+            let lock = NT_BUF.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut guard) = lock.lock()
+                && nt_proc::for_each_process(&mut guard, &mut visit)
+            {
+                return;
+            }
+        }
+
+        // Fallback via Toolhelp32 if NtQuerySystemInformation is unavailable or contended.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let _snap_guard = HandleGuard(snap);
+        let mut entry = ProcessEntry32W::default();
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let wide = wide_str_slice(&entry.sz_exe_file);
+            if !wide.is_empty() {
+                visit(entry.th32_process_id, wide);
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+    }
+
+    /// Single-pass Windows process scan (`NtQuerySystemInformation` with Toolhelp32 fallback)
+    /// that collects optional running exe names (all exes, or only those in `watched_exes_lower`)
+    /// and/or detects conflicting RGB apps, opening ZERO `OpenProcess` handles for ordinary
+    /// processes and retaining ZERO kernel handles.
+    pub fn scan_processes(
+        collect_all_exes: bool,
+        watched_exes_lower: Option<&[String]>,
+        check_conflicts: bool,
+        lit_vendors: Option<&[&str]>,
+    ) -> (Option<HashSet<String>>, Option<Vec<ConflictingApp>>) {
+        let want_exes = collect_all_exes || watched_exes_lower.is_some();
+        if !want_exes && !check_conflicts {
+            return (None, None);
+        }
+
+        let mut exes = want_exes.then(|| {
+            let cap = if collect_all_exes {
+                256
+            } else {
+                watched_exes_lower.map_or(0, |w| w.len())
+            };
+            HashSet::with_capacity(cap)
+        });
+        let mut matched_conflicts = [false; KNOWN_CONFLICTS.len()];
+        let mut ascii_buf = [0u8; MAX_PATH];
+
+        for_each_running_process(|pid, wide| {
+            let mut lowered_ascii: Option<&str> = None;
+            if let Some(ref mut set) = exes {
+                if collect_all_exes {
+                    if wide.len() <= ascii_buf.len() {
+                        let mut is_ascii = true;
+                        for (dst, &w) in ascii_buf[..wide.len()].iter_mut().zip(wide.iter()) {
+                            if w < 128 {
+                                *dst = (w as u8).to_ascii_lowercase();
+                            } else {
+                                is_ascii = false;
+                                break;
+                            }
+                        }
+                        if is_ascii {
+                            // SAFETY: all bytes are verified ASCII (< 128), hence valid UTF-8.
+                            let lower = unsafe {
+                                std::str::from_utf8_unchecked(&ascii_buf[..wide.len()])
+                            };
+                            lowered_ascii = Some(lower);
+                            if !set.contains(lower) {
+                                set.insert(lower.to_string());
+                            }
+                        } else {
+                            let lower = String::from_utf16_lossy(wide).to_ascii_lowercase();
+                            set.insert(lower);
+                        }
+                    } else {
+                        let lower = String::from_utf16_lossy(wide).to_ascii_lowercase();
+                        set.insert(lower);
+                    }
+                } else if let Some(targets) = watched_exes_lower {
+                    for target in targets {
+                        if !set.contains(target.as_str()) && wide_eq_lower_str(wide, target) {
+                            set.insert(target.clone());
+                        }
+                    }
+                }
+            }
+
+            if check_conflicts && may_match_conflict(wide) {
+                for (idx, conflict) in KNOWN_CONFLICTS.iter().enumerate() {
+                    if matched_conflicts[idx] {
+                        continue;
+                    }
+                    let eq = match lowered_ascii {
+                        Some(lower) => lower == conflict.exe,
+                        None => wide_eq_ascii_lower(wide, conflict.exe),
+                    };
+                    if !eq {
+                        continue;
+                    }
+                    if let Some(vendor) = conflict.only_for_vendor
+                        && let Some(lit) = lit_vendors
+                        && !lit.iter().any(|v| v.eq_ignore_ascii_case(vendor))
+                    {
+                        continue;
+                    }
+                    if let Some(needle) = conflict.path_must_have
+                        && !wide_path_contains_ascii_lower(pid, needle)
+                    {
+                        continue;
+                    }
+                    matched_conflicts[idx] = true;
+                }
+            }
+        });
+
+        let conflicts = check_conflicts.then(|| {
+            let mut found: BTreeMap<&'static str, ConflictingApp> = BTreeMap::new();
+            for (idx, conflict) in KNOWN_CONFLICTS.iter().enumerate() {
+                if !matched_conflicts[idx] {
+                    continue;
+                }
+                let app = found.entry(conflict.name).or_insert_with(|| ConflictingApp {
+                    name: conflict.name.to_string(),
+                    conflicts_with: conflict.conflicts_with.to_string(),
+                    exes: Vec::new(),
+                    is_service: false,
+                });
+                if !app.exes.iter().any(|e| e == conflict.exe) {
+                    app.exes.push(conflict.exe.to_string());
+                }
+                app.is_service |= conflict.is_service;
+            }
+            found.into_values().collect()
+        });
+
+        (exes, conflicts)
+    }
+
+    pub fn close_matching(targets: &[&KnownConflict]) -> CloseConflictResult {
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return CloseConflictResult::default();
+        }
+        let _snap_guard = HandleGuard(snap);
+
+        let mut closed = Vec::new();
+        let mut failed = Vec::new();
+        let mut services = BTreeSet::new();
+
+        let mut entry = ProcessEntry32W::default();
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) };
+        while ok != 0 {
+            let wide = wide_str_slice(&entry.sz_exe_file);
+            if let Some(&conflict) = targets.iter().find(|c| wide_eq_ascii_lower(wide, c.exe)) {
+                let exe_name = String::from_utf16_lossy(wide);
+                if conflict.is_service {
+                    services.insert(exe_name);
+                } else {
+                    match terminate_if_still_matches(entry.th32_process_id, conflict) {
+                        Some(true) => closed.push(exe_name),
+                        Some(false) => failed.push(exe_name),
+                        None => {} // a different process now, or the path rule doesn't match
+                    }
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) };
+        }
+
+        CloseConflictResult {
+            closed,
+            failed,
+            services: services.into_iter().collect(),
+        }
+    }
+
+    /// Opens `pid` once for both checking and terminating, so the identity check and the kill
+    /// apply to the same process even if the PID is reused in between. Returns `None` when the
+    /// process no longer matches `conflict` (skip), otherwise whether it was terminated.
+    fn terminate_if_still_matches(pid: u32, conflict: &KnownConflict) -> Option<bool> {
+        if pid == 0 {
+            return None;
+        }
+        let handle =
+            unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return Some(false);
+        }
+        let _guard = HandleGuard(handle);
+        let Some(path) = image_path_of(handle) else {
+            return Some(false);
+        };
+        let file_name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        if !file_name.eq_ignore_ascii_case(conflict.exe) {
+            return None;
+        }
+        if let Some(needle) = conflict.path_must_have
+            && !contains_ascii_icase(&path, needle)
+        {
+            return None;
+        }
+        Some(unsafe { TerminateProcess(handle, 1) } != 0)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn scan_processes_win32(
+    collect_all_exes: bool,
+    watched_exes_lower: Option<&[String]>,
+    check_conflicts: bool,
+    lit_vendors: Option<&[&str]>,
+) -> (
+    Option<std::collections::HashSet<String>>,
+    Option<Vec<ConflictingApp>>,
+) {
+    win_proc::scan_processes(
+        collect_all_exes,
+        watched_exes_lower,
+        check_conflicts,
+        lit_vendors,
+    )
 }
 
 /// Detects running RGB software that may conflict with Airglow's device control.
@@ -215,8 +740,17 @@ fn path_matches(entry: &KnownConflict, exe_path: Option<&Path>) -> bool {
 /// Pass `lit_vendors = Some(&["logitech", ...])` to suppress peripheral apps whose brand
 /// is not currently lit by Airglow; pass `None` to report every running conflict (diagnostics).
 pub fn detect_conflicting_apps(lit_vendors: Option<&[&str]>) -> Vec<ConflictingApp> {
-    let mut sys = System::new();
-    detect_conflicting_apps_with_system(&mut sys, lit_vendors)
+    #[cfg(windows)]
+    {
+        win_proc::scan_processes(false, None, true, lit_vendors)
+            .1
+            .unwrap_or_default()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut sys = System::new();
+        detect_conflicting_apps_with_system(&mut sys, lit_vendors)
+    }
 }
 
 /// Detects conflicting RGB apps using a persistent caller-owned `sysinfo::System`.
@@ -240,39 +774,63 @@ pub fn detect_conflicting_apps_from_refreshed_system(
     sys: &mut System,
     lit_vendors: Option<&[&str]>,
 ) -> Vec<ConflictingApp> {
-    let need_exe_pids: Vec<sysinfo::Pid> = sys
-        .processes()
-        .iter()
-        .filter_map(|(&pid, proc_info)| {
-            let raw_name = proc_info.name().to_string_lossy();
-            KNOWN_CONFLICTS
-                .iter()
-                .any(|c| c.path_must_have.is_some() && raw_name.eq_ignore_ascii_case(c.exe))
-                .then_some(pid)
-        })
-        .collect();
-    if !need_exe_pids.is_empty() {
+    let mut matched = [false; KNOWN_CONFLICTS.len()];
+    let mut need_exe: Vec<(sysinfo::Pid, usize)> = Vec::new();
+
+    for (&pid, proc_info) in sys.processes() {
+        let raw_name = proc_info.name().to_string_lossy();
+        for (idx, c) in KNOWN_CONFLICTS.iter().enumerate() {
+            if matched[idx] || !raw_name.eq_ignore_ascii_case(c.exe) {
+                continue;
+            }
+            if let Some(vendor) = c.only_for_vendor
+                && let Some(lit) = lit_vendors
+                && !lit.iter().any(|v| v.eq_ignore_ascii_case(vendor))
+            {
+                continue;
+            }
+            if c.path_must_have.is_some() {
+                need_exe.push((pid, idx));
+            } else {
+                matched[idx] = true;
+            }
+        }
+    }
+
+    if !need_exe.is_empty() {
+        let pids: Vec<sysinfo::Pid> = need_exe.iter().map(|&(pid, _)| pid).collect();
         sys.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&need_exe_pids),
+            ProcessesToUpdate::Some(&pids),
             false,
             ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
         );
+        for (pid, idx) in need_exe {
+            if !matched[idx]
+                && let Some(proc_info) = sys.process(pid)
+                && path_matches(&KNOWN_CONFLICTS[idx], proc_info.exe())
+            {
+                matched[idx] = true;
+            }
+        }
     }
-    let running: Vec<(String, Option<PathBuf>)> = sys
-        .processes()
-        .values()
-        .filter_map(|p| {
-            let raw_name = p.name().to_string_lossy();
-            let entry = KNOWN_CONFLICTS
-                .iter()
-                .find(|c| raw_name.eq_ignore_ascii_case(c.exe))?;
-            let exe_path = entry
-                .path_must_have
-                .and_then(|_| p.exe().map(Path::to_path_buf));
-            Some((entry.exe.to_string(), exe_path))
-        })
-        .collect();
-    detect_conflicting_apps_from_list(&running, lit_vendors)
+
+    let mut found: BTreeMap<&'static str, ConflictingApp> = BTreeMap::new();
+    for (idx, entry) in KNOWN_CONFLICTS.iter().enumerate() {
+        if !matched[idx] {
+            continue;
+        }
+        let app = found.entry(entry.name).or_insert_with(|| ConflictingApp {
+            name: entry.name.to_string(),
+            conflicts_with: entry.conflicts_with.to_string(),
+            exes: Vec::new(),
+            is_service: false,
+        });
+        if !app.exes.iter().any(|e| e == entry.exe) {
+            app.exes.push(entry.exe.to_string());
+        }
+        app.is_service |= entry.is_service;
+    }
+    found.into_values().collect()
 }
 
 /// Pure helper for conflict detection over a `(lowercase_exe_name, optional_full_path)` list.
@@ -280,13 +838,10 @@ pub fn detect_conflicting_apps_from_list(
     running: &[(String, Option<PathBuf>)],
     lit_vendors: Option<&[&str]>,
 ) -> Vec<ConflictingApp> {
-    let lit_lower: Option<BTreeSet<String>> = lit_vendors
-        .map(|vs| vs.iter().map(|v| v.to_ascii_lowercase()).collect());
-
     let mut found: BTreeMap<&'static str, ConflictingApp> = BTreeMap::new();
     for entry in KNOWN_CONFLICTS {
-        if let (Some(lit), Some(vendor)) = (&lit_lower, entry.only_for_vendor)
-            && !lit.contains(vendor)
+        if let (Some(lit), Some(vendor)) = (lit_vendors, entry.only_for_vendor)
+            && !lit.iter().any(|v| v.eq_ignore_ascii_case(vendor))
         {
             continue;
         }
@@ -313,51 +868,77 @@ pub fn detect_conflicting_apps_from_list(
 /// Terminates running processes belonging to a known conflicting RGB product or executable name
 /// (user-initiated). Windows services are left untouched and listed in `services`.
 pub fn close_conflicting_process(name: &str) -> Result<CloseConflictResult> {
-    let needle = name.trim().to_ascii_lowercase();
+    let needle = name.trim();
     let targets: Vec<&KnownConflict> = KNOWN_CONFLICTS
         .iter()
-        .filter(|c| c.name.to_ascii_lowercase() == needle || c.exe == needle)
+        .filter(|c| c.name.eq_ignore_ascii_case(needle) || c.exe.eq_ignore_ascii_case(needle))
         .collect();
     if targets.is_empty() {
         bail!("'{name}' isn't a known RGB app");
     }
 
-    let mut sys = System::new();
-    sys.refresh_processes_specifics(
-        ProcessesToUpdate::All,
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-    );
-
-    let mut closed = Vec::new();
-    let mut failed = Vec::new();
-    let mut services = BTreeSet::new();
-
-    for proc_info in sys.processes().values() {
-        let exe_name = proc_info.name().to_string_lossy().to_string();
-        let exe_lower = exe_name.to_ascii_lowercase();
-        let Some(entry) = targets.iter().find(|c| c.exe == exe_lower) else {
-            continue;
-        };
-        if entry.is_service {
-            services.insert(exe_name);
-            continue;
-        }
-        if !path_matches(entry, proc_info.exe()) {
-            continue;
-        }
-        if proc_info.kill() {
-            closed.push(exe_name);
-        } else {
-            failed.push(exe_name);
-        }
+    #[cfg(windows)]
+    {
+        Ok(win_proc::close_matching(&targets))
     }
 
-    Ok(CloseConflictResult {
-        closed,
-        failed,
-        services: services.into_iter().collect(),
-    })
+    #[cfg(not(windows))]
+    {
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing(),
+        );
+        let need_exe: Vec<sysinfo::Pid> = sys
+            .processes()
+            .iter()
+            .filter_map(|(&pid, proc_info)| {
+                let raw = proc_info.name().to_string_lossy();
+                targets
+                    .iter()
+                    .any(|c| !c.is_service && c.path_must_have.is_some() && raw.eq_ignore_ascii_case(c.exe))
+                    .then_some(pid)
+            })
+            .collect();
+        if !need_exe.is_empty() {
+            sys.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&need_exe),
+                false,
+                ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+            );
+        }
+
+        let mut closed = Vec::new();
+        let mut failed = Vec::new();
+        let mut services = BTreeSet::new();
+
+        for proc_info in sys.processes().values() {
+            let raw = proc_info.name().to_string_lossy();
+            let Some(entry) = targets.iter().find(|c| raw.eq_ignore_ascii_case(c.exe)) else {
+                continue;
+            };
+            let exe_name = raw.into_owned();
+            if entry.is_service {
+                services.insert(exe_name);
+                continue;
+            }
+            if !path_matches(entry, proc_info.exe()) {
+                continue;
+            }
+            if proc_info.kill() {
+                closed.push(exe_name);
+            } else {
+                failed.push(exe_name);
+            }
+        }
+
+        Ok(CloseConflictResult {
+            closed,
+            failed,
+            services: services.into_iter().collect(),
+        })
+    }
 }
 
 // ------------------------------------------------------------------ Windows idle & lock detection
@@ -532,7 +1113,7 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 mod win_reg {
-    use super::{AUTOSTART_REG_SUBKEY, to_wide_null};
+    use super::to_wide_null;
     use anyhow::{Result, bail};
 
     type HKey = isize;
@@ -572,11 +1153,71 @@ mod win_reg {
         fn RegCloseKey(h_key: HKey) -> i32;
     }
 
-    pub fn read_run_value(value_name: &str) -> Option<String> {
-        let subkey = to_wide_null(AUTOSTART_REG_SUBKEY);
-        let name = to_wide_null(value_name);
+    /// Compile-time UTF-16 null-terminated encoding of ASCII `AUTOSTART_REG_SUBKEY`.
+    const SUBKEY_WIDE: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'W' as u16, b'i' as u16,
+        b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'\\' as u16, b'C' as u16,
+        b'u' as u16, b'r' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'V' as u16,
+        b'e' as u16, b'r' as u16, b's' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'\\' as u16,
+        b'R' as u16, b'u' as u16, b'n' as u16, 0,
+    ];
+    /// Compile-time UTF-16 null-terminated encoding of `"Airglow"`.
+    const AIRGLOW_VAL_WIDE: &[u16] = &[
+        b'A' as u16, b'i' as u16, b'r' as u16, b'g' as u16, b'l' as u16, b'o' as u16, b'w' as u16,
+        0,
+    ];
+
+    /// Zero-allocation existence check for `HKCU\...\Run\Airglow` (single `RegQueryValueExW`).
+    pub fn has_airglow_run_value() -> bool {
         let mut hkey: HKey = 0;
-        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                SUBKEY_WIDE.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return false;
+        }
+        let mut reg_type: u32 = 0;
+        let mut size_bytes: u32 = 0;
+        let rc_len = unsafe {
+            RegQueryValueExW(
+                hkey,
+                AIRGLOW_VAL_WIDE.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut size_bytes,
+            )
+        };
+        unsafe { RegCloseKey(hkey) };
+        rc_len == ERROR_SUCCESS && size_bytes >= 2
+    }
+
+    pub fn read_run_value(value_name: &str) -> Option<String> {
+        let name_wide;
+        let name_ptr = if value_name == super::AUTOSTART_VALUE_NAME {
+            AIRGLOW_VAL_WIDE.as_ptr()
+        } else {
+            name_wide = to_wide_null(value_name);
+            name_wide.as_ptr()
+        };
+        let mut hkey: HKey = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                SUBKEY_WIDE.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
         if rc != ERROR_SUCCESS {
             return None;
         }
@@ -585,7 +1226,7 @@ mod win_reg {
         let rc_len = unsafe {
             RegQueryValueExW(
                 hkey,
-                name.as_ptr(),
+                name_ptr,
                 std::ptr::null_mut(),
                 &mut reg_type,
                 std::ptr::null_mut(),
@@ -600,7 +1241,7 @@ mod win_reg {
         let rc_val = unsafe {
             RegQueryValueExW(
                 hkey,
-                name.as_ptr(),
+                name_ptr,
                 std::ptr::null_mut(),
                 &mut reg_type,
                 buf.as_mut_ptr() as *mut u8,
@@ -618,14 +1259,19 @@ mod win_reg {
     }
 
     pub fn set_run_value(value_name: &str, command: &str) -> Result<()> {
-        let subkey = to_wide_null(AUTOSTART_REG_SUBKEY);
-        let name = to_wide_null(value_name);
+        let name_wide;
+        let name_ptr = if value_name == super::AUTOSTART_VALUE_NAME {
+            AIRGLOW_VAL_WIDE.as_ptr()
+        } else {
+            name_wide = to_wide_null(value_name);
+            name_wide.as_ptr()
+        };
         let wide_cmd = to_wide_null(command);
         let mut hkey: HKey = 0;
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                subkey.as_ptr(),
+                SUBKEY_WIDE.as_ptr(),
                 0,
                 KEY_SET_VALUE,
                 &mut hkey,
@@ -637,7 +1283,7 @@ mod win_reg {
         let rc_set = unsafe {
             RegSetValueExW(
                 hkey,
-                name.as_ptr(),
+                name_ptr,
                 0,
                 REG_SZ,
                 wide_cmd.as_ptr() as *const u8,
@@ -652,13 +1298,18 @@ mod win_reg {
     }
 
     pub fn delete_run_value(value_name: &str) -> Result<()> {
-        let subkey = to_wide_null(AUTOSTART_REG_SUBKEY);
-        let name = to_wide_null(value_name);
+        let name_wide;
+        let name_ptr = if value_name == super::AUTOSTART_VALUE_NAME {
+            AIRGLOW_VAL_WIDE.as_ptr()
+        } else {
+            name_wide = to_wide_null(value_name);
+            name_wide.as_ptr()
+        };
         let mut hkey: HKey = 0;
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                subkey.as_ptr(),
+                SUBKEY_WIDE.as_ptr(),
                 0,
                 KEY_SET_VALUE,
                 &mut hkey,
@@ -667,7 +1318,7 @@ mod win_reg {
         if rc != ERROR_SUCCESS {
             bail!("Could not open HKCU Run registry key (Win32 error {rc})");
         }
-        let rc_del = unsafe { RegDeleteValueW(hkey, name.as_ptr()) };
+        let rc_del = unsafe { RegDeleteValueW(hkey, name_ptr) };
         unsafe { RegCloseKey(hkey) };
         if rc_del != ERROR_SUCCESS && rc_del != ERROR_FILE_NOT_FOUND {
             bail!("Could not delete autostart registry value (Win32 error {rc_del})");
@@ -690,7 +1341,14 @@ pub fn current_autostart_command() -> Option<String> {
 
 /// Returns `true` when Airglow is registered to start with Windows.
 pub fn is_autostart_enabled() -> bool {
-    current_autostart_command().is_some()
+    #[cfg(windows)]
+    {
+        win_reg::has_airglow_run_value()
+    }
+    #[cfg(not(windows))]
+    {
+        current_autostart_command().is_some()
+    }
 }
 
 /// Enables or disables Start-with-Windows for the current executable (`Airglow.exe`).
@@ -744,26 +1402,39 @@ fn collect_env_secrets() -> Vec<String> {
     list
 }
 
-fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+fn replace_ascii_case_insensitive_in_place(
+    text: &mut String,
+    hay_lower: &mut String,
+    needle: &str,
+    replacement: &str,
+) {
     if needle.is_empty() {
-        return haystack.to_string();
+        return;
     }
-    let hay_lower = haystack.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    if hay_lower.len() != haystack.len() {
+    if hay_lower.len() != text.len() {
         // Fallback for non-ASCII case changes: exact match
-        return haystack.replace(needle, replacement);
+        if text.contains(needle) {
+            *text = text.replace(needle, replacement);
+            *hay_lower = text.to_ascii_lowercase();
+        }
+        return;
     }
-    let mut out = String::with_capacity(haystack.len());
+    let needle_lower = needle.to_ascii_lowercase();
+    let Some(first) = hay_lower.find(&needle_lower) else {
+        return;
+    };
+    let mut out = String::with_capacity(text.len());
     let mut pos = 0;
-    while let Some(found) = hay_lower[pos..].find(&needle_lower) {
-        let abs = pos + found;
-        out.push_str(&haystack[pos..abs]);
+    let mut next_match = Some(first);
+    while let Some(abs) = next_match {
+        out.push_str(&text[pos..abs]);
         out.push_str(replacement);
         pos = abs + needle.len();
+        next_match = hay_lower[pos..].find(&needle_lower).map(|rel| pos + rel);
     }
-    out.push_str(&haystack[pos..]);
-    out
+    out.push_str(&text[pos..]);
+    *text = out;
+    *hay_lower = text.to_ascii_lowercase();
 }
 
 /// Deterministic 64-bit FNV-1a short hex digest (8 hex chars) for anonymizing OpenRGB serials
@@ -823,8 +1494,9 @@ pub fn scrub_diagnostics_with_secrets(text: &str, secrets: &[String]) -> String 
     let mut ordered: Vec<&String> = secrets.iter().filter(|s| s.len() > 2).collect();
     ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
     let mut cleaned = text.to_string();
+    let mut hay_lower = cleaned.to_ascii_lowercase();
     for secret in ordered {
-        cleaned = replace_ascii_case_insensitive(&cleaned, secret, "<redacted>");
+        replace_ascii_case_insensitive_in_place(&mut cleaned, &mut hay_lower, secret, "<redacted>");
     }
     scrub_openrgb_serials(&cleaned)
 }
@@ -885,17 +1557,31 @@ fn write_file_durable(tmp: &Path, dest: &Path, bytes: &[u8], label: &str) -> Res
 pub fn export_diagnostics_report(dir: &Path, summary_json: &Value) -> Result<PathBuf> {
     fs::create_dir_all(dir).context("create diagnostics directory")?;
     let (stamp, created_iso) = local_timestamp_compact();
-    let conflicts = detect_conflicting_apps(None);
-    let report = json!({
-        "format": "airglow-diagnostics",
-        "version": 1,
-        "created": created_iso,
-        "os": std::env::consts::OS,
-        "arch": std::env::consts::ARCH,
-        "autostart_enabled": is_autostart_enabled(),
-        "conflicts": conflicts,
-        "summary": summary_json,
-    });
+    let report = if let Some(cached_conflicts) = summary_json.get("conflicts").filter(|v| v.is_array())
+    {
+        json!({
+            "format": "airglow-diagnostics",
+            "version": 1,
+            "created": created_iso,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "autostart_enabled": is_autostart_enabled(),
+            "conflicts": cached_conflicts,
+            "summary": summary_json,
+        })
+    } else {
+        let conflicts = detect_conflicting_apps(None);
+        json!({
+            "format": "airglow-diagnostics",
+            "version": 1,
+            "created": created_iso,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "autostart_enabled": is_autostart_enabled(),
+            "conflicts": conflicts,
+            "summary": summary_json,
+        })
+    };
     let pretty = serde_json::to_string_pretty(&report)?;
     let scrubbed = scrub_diagnostics_text(&pretty);
     let path = dir.join(format!("airglow-diagnostics-{stamp}.json"));
@@ -1064,30 +1750,48 @@ pub fn export_rig_bundle(cfg: &AppConfig) -> Result<PathBuf> {
 
 /// Exports the full `AppConfig` as a timestamped `airglow-rig-backup-*.json` bundle into `dir`.
 pub fn export_rig_bundle_to_dir(cfg: &AppConfig, dir: &Path) -> Result<PathBuf> {
+    #[derive(Serialize)]
+    struct RigBundleRef<'a> {
+        format: &'static str,
+        version: u32,
+        app_version: &'static str,
+        created: &'a str,
+        config: &'a AppConfig,
+    }
+
     fs::create_dir_all(dir).context("create rig backup directory")?;
     let (stamp, created_iso) = local_timestamp_compact();
-    let bundle = json!({
-        "format": "airglow-rig-bundle",
-        "version": 1,
-        "app_version": env!("CARGO_PKG_VERSION"),
-        "created": created_iso,
-        "config": cfg,
-    });
-    let pretty = serde_json::to_string_pretty(&bundle).context("serialize rig backup")?;
+    let bundle = RigBundleRef {
+        format: "airglow-rig-bundle",
+        version: 1,
+        app_version: env!("CARGO_PKG_VERSION"),
+        created: &created_iso,
+        config: cfg,
+    };
     let path = dir.join(format!("airglow-rig-backup-{stamp}.json"));
     let tmp = path.with_extension("json.tmp");
-    write_file_durable(&tmp, &path, pretty.as_bytes(), "rig backup")?;
+    let file = fs::File::create(&tmp).context("create temp rig backup")?;
+    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+    serde_json::to_writer_pretty(&mut writer, &bundle).context("serialize rig backup")?;
+    let file = writer
+        .into_inner()
+        .map_err(|e| e.into_error())
+        .context("flush temp rig backup")?;
+    file.sync_all().context("sync temp rig backup")?;
+    drop(file);
+    fs::rename(&tmp, &path).context("save rig backup")?;
     Ok(path)
 }
 
 /// Imports an `AppConfig` from either an `airglow-rig-bundle` backup JSON or a raw `config.json`,
 /// normalizing all fields before returning.
 pub fn import_rig_bundle(path: &Path) -> Result<AppConfig> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("read rig backup {}", path.display()))?;
-    let val: Value = serde_json::from_str(&raw).context("parse rig backup JSON")?;
-    let mut cfg: AppConfig = if let Some(inner) = val.get("config") {
-        serde_json::from_value(inner.clone()).context("decode rig backup config payload")?
+    let file =
+        fs::File::open(path).with_context(|| format!("read rig backup {}", path.display()))?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut val: Value = serde_json::from_reader(reader).context("parse rig backup JSON")?;
+    let mut cfg: AppConfig = if let Some(inner) = val.get_mut("config").map(Value::take) {
+        serde_json::from_value(inner).context("decode rig backup config payload")?
     } else {
         serde_json::from_value(val).context("decode raw Airglow config JSON")?
     };
@@ -1362,5 +2066,29 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_process_scanner_finds_current_executable_in_both_modes() {
+        let exe_lower = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+            .expect("current exe filename");
+
+        let (all_exes, conflicts) = scan_processes_win32(true, None, true, None);
+        let all_set = all_exes.expect("all exes collected");
+        assert!(conflicts.is_some());
+        assert!(
+            all_set.contains(&exe_lower),
+            "expected current exe '{exe_lower}' in scanned process set (count={})",
+            all_set.len()
+        );
+
+        let watched = vec![exe_lower.clone(), "nonexistent_airglow_probe_xyz.exe".to_string()];
+        let (matched_exes, _) = scan_processes_win32(false, Some(&watched), false, None);
+        let matched_set = matched_exes.expect("matched exes collected");
+        assert!(matched_set.contains(&exe_lower));
+        assert!(!matched_set.contains("nonexistent_airglow_probe_xyz.exe"));
     }
 }

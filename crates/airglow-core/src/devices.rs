@@ -18,16 +18,136 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// swap lives here and a stock zone comes out right without anyone touching its order.
 const NZXT_WIRE_ORDER: ColorOrder = ColorOrder::Grb;
 
+#[inline]
+fn eq_usize_ascii(s: &str, mut n: usize) -> bool {
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    s.as_bytes() == &buf[pos..]
+}
+
 /// Index of the zone that drives hardware channel `ch` (0-based) of a controller family.
 /// Zones are matched by id (`nzxt-hub/ch3`, `asus-aura/argb2`) so a reordered, disabled or
 /// extended zone list can no longer shift colours onto the wrong header. Configs with no
 /// id for the family at all (hand-built rigs) keep the old positional mapping.
+#[cfg(test)]
 fn zone_for_channel(zone_ids: &[String], prefix: &str, ch: usize) -> Option<usize> {
-    if !zone_ids.iter().any(|id| id.starts_with(prefix)) {
-        return (ch < zone_ids.len() || zone_ids.is_empty()).then_some(ch);
+    let mut any_family = false;
+    let want = ch + 1;
+    for (idx, id) in zone_ids.iter().enumerate() {
+        if let Some(rest) = id.strip_prefix(prefix) {
+            any_family = true;
+            if eq_usize_ascii(rest, want) {
+                return Some(idx);
+            }
+        }
     }
-    let want = format!("{prefix}{}", ch + 1);
-    zone_ids.iter().position(|id| *id == want)
+    if any_family {
+        None
+    } else {
+        (ch < zone_ids.len() || zone_ids.is_empty()).then_some(ch)
+    }
+}
+
+/// Resolves up to 8 hardware channels to zone indices in a single zero-allocation pass.
+fn resolve_family_channels(zone_ids: &[String], prefix: &str, count: usize) -> [Option<usize>; 8] {
+    let mut map = [None; 8];
+    let limit = count.min(8);
+    let mut any_family = false;
+    for (zi, id) in zone_ids.iter().enumerate() {
+        if let Some(rest) = id.strip_prefix(prefix) {
+            any_family = true;
+            if let Ok(ch1) = rest.parse::<usize>()
+                && ch1 >= 1
+                && ch1 <= limit
+                && eq_usize_ascii(rest, ch1)
+                && map[ch1 - 1].is_none()
+            {
+                map[ch1 - 1] = Some(zi);
+            }
+        }
+    }
+    if !any_family {
+        for (ch, slot) in map.iter_mut().take(limit).enumerate() {
+            if ch < zone_ids.len() || zone_ids.is_empty() {
+                *slot = Some(ch);
+            }
+        }
+    }
+    map
+}
+
+/// Composes `NZXT_WIRE_ORDER.reorder(order.reorder(rgb))` into a single `ColorOrder`.
+#[inline]
+const fn compose_nzxt_order(order: ColorOrder) -> ColorOrder {
+    match NZXT_WIRE_ORDER {
+        ColorOrder::Grb => match order {
+            ColorOrder::Rgb => ColorOrder::Grb,
+            ColorOrder::Rbg => ColorOrder::Brg,
+            ColorOrder::Bgr => ColorOrder::Gbr,
+            ColorOrder::Brg => ColorOrder::Rbg,
+            ColorOrder::Gbr => ColorOrder::Bgr,
+            ColorOrder::Grb => ColorOrder::Rgb,
+        },
+        _ => order,
+    }
+}
+
+/// Packs reordered RGB triples into `dst` (must have length >= `colors.len() * 3`)
+/// with the `ColorOrder` branch hoisted outside the LED loop.
+#[inline]
+fn pack_reordered_rgb(colors: &[[u8; 3]], order: ColorOrder, dst: &mut [u8]) {
+    match order {
+        ColorOrder::Rgb => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = r;
+                chunk[1] = g;
+                chunk[2] = b;
+            }
+        }
+        ColorOrder::Rbg => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = r;
+                chunk[1] = b;
+                chunk[2] = g;
+            }
+        }
+        ColorOrder::Bgr => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = b;
+                chunk[1] = g;
+                chunk[2] = r;
+            }
+        }
+        ColorOrder::Brg => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = b;
+                chunk[1] = r;
+                chunk[2] = g;
+            }
+        }
+        ColorOrder::Gbr => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = g;
+                chunk[1] = b;
+                chunk[2] = r;
+            }
+        }
+        ColorOrder::Grb => {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
+                chunk[0] = g;
+                chunk[1] = r;
+                chunk[2] = b;
+            }
+        }
+    }
 }
 
 /// Streams 64-byte HID packets for NZXT HUE 2 direct mode via stack arrays (zero heap allocs).
@@ -38,6 +158,8 @@ fn for_each_nzxt_stream_packet(
     mut emit: impl FnMut(&[u8; 64]) -> bool,
 ) {
     let total = colors.len().min(40);
+    let wire_order = compose_nzxt_order(order);
+    let mask = 1u8 << channel;
     let mut n = 0u8;
     let mut idx = 0usize;
     while idx < total {
@@ -45,15 +167,9 @@ fn for_each_nzxt_stream_packet(
         let mut pkt = [0u8; 64];
         pkt[0] = 0x22;
         pkt[1] = 0x10 | n;
-        pkt[2] = 1 << channel;
+        pkt[2] = mask;
         pkt[3] = 0x00;
-        for (i, &rgb) in colors[idx..idx + count].iter().enumerate() {
-            let reordered = NZXT_WIRE_ORDER.reorder(order.reorder(rgb));
-            let off = 4 + i * 3;
-            pkt[off] = reordered[0];
-            pkt[off + 1] = reordered[1];
-            pkt[off + 2] = reordered[2];
-        }
+        pack_reordered_rgb(&colors[idx..idx + count], wire_order, &mut pkt[4..4 + count * 3]);
         if !emit(&pkt) {
             return;
         }
@@ -62,21 +178,7 @@ fn for_each_nzxt_stream_packet(
     }
     let mut commit = [0u8; 64];
     commit[..16].copy_from_slice(&[
-        0x22,
-        0xA0,
-        1 << channel,
-        0x00,
-        0x01,
-        0x00,
-        0x00,
-        0x28,
-        0x00,
-        0x00,
-        0x80,
-        0x00,
-        0x32,
-        0x00,
-        0x00,
+        0x22, 0xA0, mask, 0x00, 0x01, 0x00, 0x00, 0x28, 0x00, 0x00, 0x80, 0x00, 0x32, 0x00, 0x00,
         0x01,
     ]);
     let _ = emit(&commit);
@@ -105,19 +207,32 @@ pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
     pkt
 }
 
+pub fn nzxt_parse_fans_into(report: &[u8], ports: usize, out: &mut [(u16, u8); 8]) -> usize {
+    let limit = ports.min(8);
+    let mut count = 0usize;
+    for i in 0..limit {
+        let rpm_idx = 24 + i * 2;
+        let duty_idx = 40 + i;
+        if rpm_idx + 1 < report.len() && duty_idx < report.len() {
+            let rpm = u16::from_le_bytes([report[rpm_idx], report[rpm_idx + 1]]);
+            out[count] = (rpm, report[duty_idx]);
+            count += 1;
+        }
+    }
+    count
+}
+
 pub fn nzxt_parse_fans(report: &[u8], ports: usize) -> Vec<(u16, u8)> {
-    (0..ports)
-        .filter_map(|i| {
-            let rpm_idx = 24 + i * 2;
-            let duty_idx = 40 + i;
-            if rpm_idx + 1 < report.len() && duty_idx < report.len() {
-                let rpm = (report[rpm_idx] as u16) | ((report[rpm_idx + 1] as u16) << 8);
-                Some((rpm, report[duty_idx]))
-            } else {
-                None
-            }
-        })
-        .collect()
+    let mut out = Vec::with_capacity(ports.min(8));
+    for i in 0..ports {
+        let rpm_idx = 24 + i * 2;
+        let duty_idx = 40 + i;
+        if rpm_idx + 1 < report.len() && duty_idx < report.len() {
+            let rpm = u16::from_le_bytes([report[rpm_idx], report[rpm_idx + 1]]);
+            out.push((rpm, report[duty_idx]));
+        }
+    }
+    out
 }
 
 /// Streams 65-byte HID packets for ASUS Aura USB direct mode via stack arrays (zero heap allocs).
@@ -138,13 +253,7 @@ fn for_each_aura_direct_packet(
         pkt[2] = apply_flag | channel;
         pkt[3] = sent as u8;
         pkt[4] = count as u8;
-        for (i, &c) in colors[sent..sent + count].iter().enumerate() {
-            let reordered = order.reorder(c);
-            let off = 5 + i * 3;
-            pkt[off] = reordered[0];
-            pkt[off + 1] = reordered[1];
-            pkt[off + 2] = reordered[2];
-        }
+        pack_reordered_rgb(&colors[sent..sent + count], order, &mut pkt[5..5 + count * 3]);
         if !emit(&pkt) {
             return;
         }
@@ -182,7 +291,8 @@ struct OpenHidController {
     family: Family,
     dev: hidapi::HidDevice,
     last_sent: Vec<(Vec<[u8; 3]>, Option<Instant>)>,
-    last_fan_rpms: Vec<(u16, u8)>,
+    last_fan_rpms: [(u16, u8); 8],
+    last_fan_rpm_len: u8,
     consecutive_write_failures: u8,
     last_error: Option<String>,
 }
@@ -212,6 +322,7 @@ fn record_controller_write_outcome(
 }
 
 pub struct HidOutputManager {
+    api: Option<hidapi::HidApi>,
     controllers: Vec<OpenHidController>,
     last_duty: Option<u8>,
     last_scan_had_offline: bool,
@@ -221,11 +332,25 @@ pub struct HidOutputManager {
 impl HidOutputManager {
     pub fn new() -> Self {
         Self {
+            api: None,
             controllers: Vec::new(),
             last_duty: None,
             last_scan_had_offline: false,
             ever_found_controller: false,
         }
+    }
+
+    /// True when at least one active HID controller has controllable/readable fan ports.
+    pub fn has_fan_ports(&self) -> bool {
+        self.controllers.iter().any(|c| {
+            c.last_error.is_none()
+                && matches!(c.family, Family::Nzxt { fan_ports, .. } if fan_ports > 0)
+        })
+    }
+
+    /// True when at least one active HID controller is open.
+    pub fn has_controllers(&self) -> bool {
+        !self.controllers.is_empty()
     }
 
     /// True when at least one HID controller is active and every discovered controller is
@@ -253,9 +378,27 @@ impl HidOutputManager {
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
-        // Controllers may be reopened (USB reset, resume, hot-plug): resend the fan duty to them.
+        // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
+        // fall back to its own curve after sleep/resume or a firmware reset while its handle
+        // stays valid, and a single 64-byte write per scan is cheap.
         self.last_duty = None;
-        let Ok(api) = hidapi::HidApi::new() else {
+        // Reuse persistent HidApi handle across rescans via refresh_devices() to avoid
+        // repeatedly tearing down and re-initializing hidapi global state.
+        let refreshed = match self.api.as_mut() {
+            Some(api) => api.refresh_devices().is_ok(),
+            None => false,
+        };
+        if !refreshed {
+            match hidapi::HidApi::new() {
+                Ok(api) => self.api = Some(api),
+                Err(_) => {
+                    self.api = None;
+                    self.last_scan_had_offline = true;
+                    return Vec::new();
+                }
+            }
+        }
+        let Some(api) = self.api.as_ref() else {
             self.last_scan_had_offline = true;
             return Vec::new();
         };
@@ -317,7 +460,7 @@ impl HidOutputManager {
                 Family::AsusAura => 3,
             };
 
-            match info.open_device(&api) {
+            match info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
                     init_controller(&dev, family);
@@ -334,7 +477,8 @@ impl HidOutputManager {
                         family,
                         dev,
                         last_sent: vec![(Vec::new(), None); channel_slots],
-                        last_fan_rpms: Vec::new(),
+                        last_fan_rpms: [(0, 0); 8],
+                        last_fan_rpm_len: 0,
                         consecutive_write_failures: 0,
                         last_error: None,
                     });
@@ -359,18 +503,19 @@ impl HidOutputManager {
         discovered
     }
 
-    /// Zero-allocation 30 FPS direct HID color writer using per-controller channel slots
-    /// and stack-allocated HID packets.
-    pub fn write_zone_colors(
+    fn write_zone_slices<'a>(
         &mut self,
-        zone_colors: &[Vec<[u8; 3]>],
-        zone_orders: &[ColorOrder],
+        get_colors: impl Fn(usize) -> Option<&'a [[u8; 3]]>,
+        get_order: impl Fn(usize) -> ColorOrder,
         zone_ids: &[String],
     ) {
         if self.controllers.is_empty() {
             return;
         }
         let now = Instant::now();
+        // One map per channel count: hubs in the same rig can expose 0 to 6 RGB channels.
+        let mut nzxt_maps: [Option<[Option<usize>; 8]>; 9] = [None; 9];
+        let mut aura_map: Option<[Option<usize>; 8]> = None;
 
         for ctrl in &mut self.controllers {
             if ctrl.last_error.is_some() {
@@ -382,17 +527,24 @@ impl HidOutputManager {
 
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
-                    for ch in 0..channels {
+                    let count = (channels as usize).min(8);
+                    let map = *nzxt_maps[count].get_or_insert_with(|| {
+                        resolve_family_channels(zone_ids, "nzxt-hub/ch", count)
+                    });
+                    for ch in 0..channels.min(8) {
                         let ch_idx = ch as usize;
-                        let Some(zi) = zone_for_channel(zone_ids, "nzxt-hub/ch", ch_idx) else {
+                        let Some(zi) = map[ch_idx] else {
                             continue;
                         };
-                        let Some(colors) = zone_colors.get(zi) else {
+                        let Some(colors) = get_colors(zi) else {
                             continue;
                         };
-                        let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
+                        if colors.is_empty() {
+                            continue;
+                        }
+                        let order = get_order(zi);
                         if let Some((prev, Some(ts))) = ctrl.last_sent.get(ch_idx)
-                            && prev.as_slice() == colors.as_slice()
+                            && prev.as_slice() == colors
                             && now.duration_since(*ts) < KEEPALIVE_INTERVAL
                         {
                             continue;
@@ -420,16 +572,21 @@ impl HidOutputManager {
                     }
                 }
                 Family::AsusAura => {
-                    for idx in 0..3usize {
-                        let Some(zi) = zone_for_channel(zone_ids, "asus-aura/argb", idx) else {
+                    let map = *aura_map
+                        .get_or_insert_with(|| resolve_family_channels(zone_ids, "asus-aura/argb", 3));
+                    for (idx, mapped) in map.iter().enumerate().take(3) {
+                        let Some(zi) = *mapped else {
                             continue;
                         };
-                        let Some(colors) = zone_colors.get(zi) else {
+                        let Some(colors) = get_colors(zi) else {
                             continue;
                         };
-                        let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
+                        if colors.is_empty() {
+                            continue;
+                        }
+                        let order = get_order(zi);
                         if let Some((prev, Some(ts))) = ctrl.last_sent.get(idx)
-                            && prev.as_slice() == colors.as_slice()
+                            && prev.as_slice() == colors
                             && now.duration_since(*ts) < KEEPALIVE_INTERVAL
                         {
                             continue;
@@ -468,14 +625,45 @@ impl HidOutputManager {
         }
     }
 
+    /// Zero-allocation 30 FPS direct HID color writer using per-controller channel slots
+    /// and stack-allocated HID packets.
+    pub fn write_zone_colors(
+        &mut self,
+        zone_colors: &[Vec<[u8; 3]>],
+        zone_orders: &[ColorOrder],
+        zone_ids: &[String],
+    ) {
+        self.write_zone_slices(
+            |zi| zone_colors.get(zi).map(Vec::as_slice),
+            |zi| zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb),
+            zone_ids,
+        );
+    }
+
+    /// Zero-allocation direct HID color writer reading straight from `ZoneFrame` slices.
+    pub fn write_zone_frames_with_meta(
+        &mut self,
+        frames: &[ZoneFrame],
+        zone_orders: &[ColorOrder],
+        zone_ids: &[String],
+    ) {
+        self.write_zone_slices(
+            |zi| frames.get(zi).map(|f| f.colors.as_slice()),
+            |zi| zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb),
+            zone_ids,
+        );
+    }
+
     pub fn write_zone_frames(&mut self, frames: &[ZoneFrame], zones: &[ZoneConfig]) {
         if self.controllers.is_empty() {
             return;
         }
-        let zone_colors: Vec<Vec<[u8; 3]>> = frames.iter().map(|f| f.colors.clone()).collect();
-        let zone_orders: Vec<ColorOrder> = zones.iter().map(|z| z.color_order).collect();
         let zone_ids: Vec<String> = zones.iter().map(|z| z.id.clone()).collect();
-        self.write_zone_colors(&zone_colors, &zone_orders, &zone_ids);
+        self.write_zone_slices(
+            |zi| frames.get(zi).map(|f| f.colors.as_slice()),
+            |zi| zones.get(zi).map(|z| z.color_order).unwrap_or(ColorOrder::Rgb),
+            &zone_ids,
+        );
     }
 
     /// Last fan duty every hub controller acknowledged, if any.
@@ -497,8 +685,12 @@ impl HidOutputManager {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
                 && fan_ports > 0
             {
-                let duties: Vec<(u8, u8)> = (0..fan_ports).map(|p| (p, duty)).collect();
-                let pkt = nzxt_fan_packet(&duties, fan_ports);
+                let mut duties = [(0u8, 0u8); 8];
+                let count = (fan_ports as usize).min(duties.len());
+                for (p, slot) in duties[..count].iter_mut().enumerate() {
+                    *slot = (p as u8, duty);
+                }
+                let pkt = nzxt_fan_packet(&duties[..count], fan_ports);
                 if let Err(e) = ctrl.dev.write(&pkt) {
                     ctrl.last_error = Some(e.to_string());
                     any_failed = true;
@@ -514,10 +706,22 @@ impl HidOutputManager {
     }
 
     /// Reads pending NZXT fan RPM HID reports into `out` and returns `true` only if `out`
-    /// changed relative to its previous contents.
+    /// changed relative to its previous contents (zero heap allocations when unchanged).
     pub fn poll_fan_rpms_into(&mut self, out: &mut Vec<(String, u16)>) -> bool {
-        let mut next = Vec::with_capacity(out.len().max(5));
+        if !self.has_fan_ports() {
+            if out.is_empty() {
+                return false;
+            }
+            out.clear();
+            return true;
+        }
+        const FAN_LABELS: [&str; 8] = [
+            "Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8",
+        ];
         let mut buf = [0u8; 64];
+        let mut next = [("", 0u16); 16];
+        let mut next_len = 0usize;
+
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
                 && fan_ports > 0
@@ -526,25 +730,46 @@ impl HidOutputManager {
                 for _ in 0..8 {
                     match ctrl.dev.read(&mut buf) {
                         Ok(n) if n >= 45 && buf[0] == 0x67 && buf[1] == 0x02 => {
-                            ctrl.last_fan_rpms = nzxt_parse_fans(&buf[..n], fan_ports as usize);
+                            ctrl.last_fan_rpm_len =
+                                nzxt_parse_fans_into(&buf[..n], fan_ports as usize, &mut ctrl.last_fan_rpms)
+                                    as u8;
                         }
                         Ok(0) | Err(_) => break,
                         Ok(_) => {}
                     }
                 }
-                for (i, &(rpm, _)) in ctrl.last_fan_rpms.iter().enumerate() {
-                    if rpm > 0 {
-                        next.push((format!("Fan {}", i + 1), rpm));
+                let count = (ctrl.last_fan_rpm_len as usize).min(ctrl.last_fan_rpms.len());
+                for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
+                    if rpm > 0 && next_len < next.len() {
+                        next[next_len] = (FAN_LABELS[i], rpm);
+                        next_len += 1;
                     }
                 }
             }
         }
-        if *out != next {
-            *out = next;
-            true
-        } else {
-            false
+
+        let same = out.len() == next_len
+            && out
+                .iter()
+                .zip(next[..next_len].iter())
+                .all(|((cur_name, cur_rpm), &(label, rpm))| cur_name == label && *cur_rpm == rpm);
+        if same {
+            return false;
         }
+
+        out.truncate(next_len);
+        for (i, &(label, rpm)) in next[..next_len].iter().enumerate() {
+            if let Some(slot) = out.get_mut(i) {
+                if slot.0 != label {
+                    slot.0.clear();
+                    slot.0.push_str(label);
+                }
+                slot.1 = rpm;
+            } else {
+                out.push((label.to_string(), rpm));
+            }
+        }
+        true
     }
 
     pub fn poll_fan_rpms(&mut self) -> Vec<(String, u16)> {
@@ -554,25 +779,26 @@ impl HidOutputManager {
     }
 
     pub fn blackout(&mut self) {
+        let dark = [[0u8; 3]; 40];
         for ctrl in &mut self.controllers {
             if ctrl.last_error.is_some() {
                 continue;
             }
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
-                    let dark = vec![[0u8; 3]; 40];
                     for ch in 0..channels {
-                        for pkt in nzxt_stream_packets(&dark, ch, ColorOrder::Grb) {
-                            let _ = ctrl.dev.write(&pkt);
-                        }
+                        for_each_nzxt_stream_packet(&dark, ch, ColorOrder::Grb, |pkt| {
+                            let _ = ctrl.dev.write(pkt);
+                            true
+                        });
                     }
                 }
                 Family::AsusAura => {
-                    let dark = vec![[0u8; 3]; 40];
                     for ch in 0..3 {
-                        for pkt in aura_direct_packets(ch, &dark, ColorOrder::Rgb) {
-                            let _ = ctrl.dev.write(&pkt);
-                        }
+                        for_each_aura_direct_packet(ch, &dark, ColorOrder::Rgb, |pkt| {
+                            let _ = ctrl.dev.write(pkt);
+                            true
+                        });
                     }
                 }
             }

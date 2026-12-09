@@ -6,21 +6,21 @@
 //! synchronized under the Single-Writer Rule.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{
-    Arc,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-use crate::config::{Preset, format_hex_rgb, parse_hex_rgb};
+use crate::config::{Preset, parse_hex_rgb};
 use crate::engine::{EngineCommand, EngineSnapshot};
 
 pub const IPC_PORT: u16 = 17421;
@@ -30,8 +30,27 @@ pub const IPC_TOKEN_FILENAME: &str = "ipc.token";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
+const MAX_WORKER_THREADS: usize = 4;
+const MAX_REQUESTS_PER_CONN: usize = 100;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const KEEP_ALIVE_POLL_SLICE: Duration = Duration::from_millis(250);
 const ENGINE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+const ERR_BUSY_JSON: &str = r#"{"ok":false,"error":"IPC server busy"}"#;
+const ERR_HEADERS_TOO_LARGE_JSON: &str = r#"{"ok":false,"error":"Request headers too large"}"#;
+const ERR_PAYLOAD_TOO_LARGE_JSON: &str = r#"{"ok":false,"error":"Request payload too large"}"#;
+const ERR_FORBIDDEN_HOST_JSON: &str = r#"{"ok":false,"error":"Forbidden Host header"}"#;
+const ERR_FORBIDDEN_ORIGIN_JSON: &str =
+    r#"{"ok":false,"error":"Cross-origin requests are forbidden"}"#;
+const ERR_UNAUTHORIZED_JSON: &str = r#"{"ok":false,"error":"Unauthorized"}"#;
+const ERR_UNSUPPORTED_MEDIA_JSON: &str =
+    r#"{"ok":false,"error":"Content-Type must be application/json"}"#;
+const ERR_METHOD_GET_JSON: &str = r#"{"ok":false,"error":"Method not allowed; use GET"}"#;
+const ERR_METHOD_POST_JSON: &str = r#"{"ok":false,"error":"Method not allowed; use POST"}"#;
+const ERR_ENGINE_UNAVAILABLE_JSON: &str =
+    r#"{"ok":false,"error":"Airglow engine unavailable or timed out"}"#;
+const ERR_SERIALIZE_JSON: &str = r#"{"ok":false,"error":"serialization error"}"#;
 
 /// Lighting mode reported by `GET /status` and controlled by `POST /mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -45,11 +64,15 @@ pub enum IpcLightingMode {
 
 impl IpcLightingMode {
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "normal" => Some(Self::Normal),
-            "gaming" => Some(Self::Gaming),
-            "ambient" => Some(Self::Ambient),
-            _ => None,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("normal") {
+            Some(Self::Normal)
+        } else if t.eq_ignore_ascii_case("gaming") {
+            Some(Self::Gaming)
+        } else if t.eq_ignore_ascii_case("ambient") {
+            Some(Self::Ambient)
+        } else {
+            None
         }
     }
 
@@ -285,8 +308,8 @@ fn is_json_content_type(raw: &str) -> bool {
         .eq_ignore_ascii_case("application/json")
 }
 
-fn is_bearer_authorized(headers: &HashMap<String, String>, expected_token: &str) -> bool {
-    let Some(raw) = headers.get("authorization") else {
+fn is_bearer_header_authorized(raw_header: Option<&str>, expected_token: &str) -> bool {
+    let Some(raw) = raw_header else {
         return false;
     };
     let Some((scheme, provided)) = raw.trim().split_once(char::is_whitespace) else {
@@ -294,6 +317,48 @@ fn is_bearer_authorized(headers: &HashMap<String, String>, expected_token: &str)
     };
     scheme.eq_ignore_ascii_case("bearer")
         && constant_time_eq(provided.trim().as_bytes(), expected_token.as_bytes())
+}
+
+fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
+    let h = haystack.as_bytes();
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if h.len() < needle_lower.len() {
+        return false;
+    }
+    h.windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
+fn header_requests_keep_alive(connection: Option<&str>) -> bool {
+    let Some(raw) = connection else {
+        return false;
+    };
+    let mut wants_keep_alive = false;
+    for token in raw.split(',') {
+        let t = token.trim();
+        if t.eq_ignore_ascii_case("close") {
+            return false;
+        }
+        if t.eq_ignore_ascii_case("keep-alive") {
+            wants_keep_alive = true;
+        }
+    }
+    wants_keep_alive
+}
+
+fn format_hex_rgb_stack(rgb: [u8; 3]) -> [u8; 7] {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    [
+        b'#',
+        HEX[(rgb[0] >> 4) as usize],
+        HEX[(rgb[0] & 0x0f) as usize],
+        HEX[(rgb[1] >> 4) as usize],
+        HEX[(rgb[1] & 0x0f) as usize],
+        HEX[(rgb[2] >> 4) as usize],
+        HEX[(rgb[2] & 0x0f) as usize],
+    ]
 }
 
 struct IpcSecurityConfig {
@@ -421,6 +486,12 @@ impl Drop for ConnSlotGuard {
     }
 }
 
+struct PoolQueue {
+    jobs: VecDeque<(TcpStream, ConnSlotGuard)>,
+    idle_workers: usize,
+    shutdown: bool,
+}
+
 fn accept_loop(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -429,6 +500,17 @@ fn accept_loop(
     cmd_tx: mpsc::Sender<EngineCommand>,
     watch_rx: watch::Receiver<EngineSnapshot>,
 ) {
+    let pool = Arc::new((
+        Mutex::new(PoolQueue {
+            jobs: VecDeque::new(),
+            idle_workers: 0,
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut busy_resp = Vec::new();
+
     for incoming in listener.incoming() {
         if stop.load(Ordering::Acquire) {
             break;
@@ -454,68 +536,435 @@ fn accept_loop(
             active_conns.fetch_sub(1, Ordering::AcqRel);
             let mut busy_stream = stream;
             let _ = busy_stream.set_write_timeout(Some(Duration::from_millis(250)));
-            let body = serde_json::json!({
-                "ok": false,
-                "error": "IPC server busy"
-            })
-            .to_string();
-            let resp = format_http_json_response(503, "Service Unavailable", &body, None);
-            let _ = busy_stream.write_all(&resp);
+            write_http_json_response(
+                &mut busy_resp,
+                503,
+                "Service Unavailable",
+                ERR_BUSY_JSON,
+                None,
+                None,
+                false,
+            );
+            let _ = busy_stream.write_all(&busy_resp);
             continue;
         }
 
         let guard = ConnSlotGuard {
             counter: Arc::clone(&active_conns),
         };
-        let sec = Arc::clone(&security);
-        let tx = cmd_tx.clone();
-        let rx = watch_rx.clone();
-        let spawned = thread::Builder::new()
-            .name("airglow-ipc-conn".to_string())
-            .spawn(move || {
-                let _guard = guard;
-                handle_connection(stream, &sec, &tx, &rx);
-            });
-        if spawned.is_err() {
-            // `guard` is dropped automatically inside the error branch if moved, or never moved
-            // if spawn failed before closure capture is dropped.
+
+        let should_spawn = {
+            let (lock, cv) = &*pool;
+            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+            q.jobs.push_back((stream, guard));
+            let need_worker = q.idle_workers == 0 && workers.len() < MAX_WORKER_THREADS;
+            cv.notify_one();
+            need_worker
+        };
+
+        if should_spawn {
+            let w_pool = Arc::clone(&pool);
+            let w_sec = Arc::clone(&security);
+            let w_tx = cmd_tx.clone();
+            let w_rx = watch_rx.clone();
+            let w_stop = Arc::clone(&stop);
+            if let Ok(handle) = thread::Builder::new()
+                .name("airglow-ipc-worker".to_string())
+                .spawn(move || {
+                    let mut read_buf = Vec::with_capacity(2048);
+                    let mut resp_buf = Vec::with_capacity(1024);
+                    let mut json_buf = Vec::with_capacity(512);
+                    loop {
+                        let job = {
+                            let (lock, cv) = &*w_pool;
+                            let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(item) = q.jobs.pop_front() {
+                                    break Some(item);
+                                }
+                                if q.shutdown {
+                                    break None;
+                                }
+                                q.idle_workers += 1;
+                                q = cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                                q.idle_workers -= 1;
+                            }
+                        };
+                        let Some((stream, _guard)) = job else {
+                            break;
+                        };
+                        handle_connection(
+                            stream,
+                            &w_sec,
+                            &w_tx,
+                            &w_rx,
+                            &w_stop,
+                            &mut read_buf,
+                            &mut resp_buf,
+                            &mut json_buf,
+                        );
+                        if read_buf.capacity() > 16 * 1024 {
+                            read_buf = Vec::with_capacity(2048);
+                        }
+                        if resp_buf.capacity() > 16 * 1024 {
+                            resp_buf = Vec::with_capacity(1024);
+                        }
+                        if json_buf.capacity() > 16 * 1024 {
+                            json_buf = Vec::with_capacity(512);
+                        }
+                    }
+                })
+            {
+                workers.push(handle);
+            }
         }
+    }
+
+    // Signal workers to exit and wait for in-flight requests to finish cleanly.
+    {
+        let (lock, cv) = &*pool;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.shutdown = true;
+        q.jobs.clear();
+        cv.notify_all();
+    }
+    for handle in workers {
+        let _ = handle.join();
     }
 }
 
+#[derive(Default)]
+struct FastHeaders<'a> {
+    host: Option<&'a str>,
+    has_origin: bool,
+    authorization: Option<&'a str>,
+    content_type: Option<&'a str>,
+    content_length: Option<&'a str>,
+    transfer_encoding: Option<&'a str>,
+    expect: Option<&'a str>,
+    connection: Option<&'a str>,
+}
+
+fn parse_fast_head(head: &[u8]) -> Result<(&str, &str, FastHeaders<'_>), HttpParseError> {
+    let head_str = std::str::from_utf8(head)
+        .map_err(|_| HttpParseError::Malformed("HTTP headers must be valid UTF-8".to_string()))?;
+    let mut lines = head_str.lines();
+    let request_line = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HttpParseError::Malformed("Missing HTTP request line".to_string()))?;
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpParseError::Malformed("Missing HTTP method".to_string()))?;
+    let target = parts
+        .next()
+        .ok_or_else(|| HttpParseError::Malformed("Missing HTTP target".to_string()))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpParseError::Malformed("Missing HTTP version".to_string()))?;
+    if !version.starts_with("HTTP/") {
+        return Err(HttpParseError::Malformed(format!(
+            "Unsupported HTTP version \"{version}\""
+        )));
+    }
+
+    let mut headers = FastHeaders::default();
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("host") {
+                headers.host = Some(val);
+            } else if key.eq_ignore_ascii_case("origin") {
+                headers.has_origin = true;
+            } else if key.eq_ignore_ascii_case("authorization") {
+                headers.authorization = Some(val);
+            } else if key.eq_ignore_ascii_case("content-type") {
+                headers.content_type = Some(val);
+            } else if key.eq_ignore_ascii_case("content-length") {
+                headers.content_length = Some(val);
+            } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                headers.transfer_encoding = Some(val);
+            } else if key.eq_ignore_ascii_case("expect") {
+                headers.expect = Some(val);
+            } else if key.eq_ignore_ascii_case("connection") {
+                headers.connection = Some(val);
+            }
+        }
+    }
+
+    Ok((method, normalize_path_slice(target), headers))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
     security: &IpcSecurityConfig,
     cmd_tx: &mpsc::Sender<EngineCommand>,
     watch_rx: &watch::Receiver<EngineSnapshot>,
+    stop: &AtomicBool,
+    read_buf: &mut Vec<u8>,
+    resp_buf: &mut Vec<u8>,
+    json_buf: &mut Vec<u8>,
 ) {
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    read_buf.clear();
 
-    let parsed = parse_http_request_from_stream(&mut stream);
-    let response_bytes = match parsed {
-        Ok(req) => route_request(&req, security, cmd_tx, watch_rx),
-        Err(HttpParseError::Empty) => return,
-        Err(HttpParseError::HeadersTooLarge) => {
-            let body = serde_json::json!({"ok": false, "error": "Request headers too large"})
-                .to_string();
-            format_http_json_response(431, "Request Header Fields Too Large", &body, None)
-        }
-        Err(HttpParseError::PayloadTooLarge) => {
-            let body =
-                serde_json::json!({"ok": false, "error": "Request payload too large"}).to_string();
-            format_http_json_response(413, "Payload Too Large", &body, None)
-        }
-        Err(HttpParseError::Malformed(msg)) => {
-            let body = serde_json::json!({"ok": false, "error": msg}).to_string();
-            format_http_json_response(400, "Bad Request", &body, None)
-        }
-        Err(HttpParseError::Io(_)) => return,
-    };
+    let mut tmp = [0u8; 1024];
+    let mut requests_served = 0usize;
 
-    let _ = stream.write_all(&response_bytes);
-    let _ = stream.flush();
+    loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let is_keep_alive_wait = requests_served > 0;
+        let idle_deadline = if is_keep_alive_wait {
+            let _ = stream.set_read_timeout(Some(KEEP_ALIVE_POLL_SLICE));
+            Some(Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT)
+        } else {
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            None
+        };
+
+        let mut scan_from = 0usize;
+        let header_res: Result<(usize, usize), HttpParseError> = loop {
+            if let Some(pos) = find_header_end_from(read_buf, scan_from) {
+                break Ok(pos);
+            }
+            if read_buf.len() >= MAX_HEADER_BYTES {
+                break Err(HttpParseError::HeadersTooLarge);
+            }
+            scan_from = read_buf.len();
+            match stream.read(&mut tmp) {
+                Ok(0) => {
+                    if read_buf.is_empty() {
+                        break Err(HttpParseError::Empty);
+                    }
+                    break Err(HttpParseError::Malformed(
+                        "Incomplete HTTP request headers".to_string(),
+                    ));
+                }
+                Ok(n) => {
+                    if is_keep_alive_wait && read_buf.is_empty() {
+                        // First bytes of next keep-alive request arrived; switch to normal I/O timeout.
+                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                    }
+                    read_buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e)
+                    if is_keep_alive_wait
+                        && read_buf.is_empty()
+                        && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    if stop.load(Ordering::Acquire)
+                        || idle_deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
+                        break Err(HttpParseError::Empty);
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(HttpParseError::Io(e.to_string())),
+            }
+        };
+
+        let (head_end, body_start) = match header_res {
+            Ok(pair) => pair,
+            Err(HttpParseError::Empty | HttpParseError::Io(_)) => break,
+            Err(HttpParseError::HeadersTooLarge) => {
+                write_http_json_response(
+                    resp_buf,
+                    431,
+                    "Request Header Fields Too Large",
+                    ERR_HEADERS_TOO_LARGE_JSON,
+                    None,
+                    None,
+                    false,
+                );
+                let _ = stream.write_all(resp_buf);
+                let _ = stream.flush();
+                break;
+            }
+            Err(HttpParseError::PayloadTooLarge) => {
+                write_http_json_response(
+                    resp_buf,
+                    413,
+                    "Payload Too Large",
+                    ERR_PAYLOAD_TOO_LARGE_JSON,
+                    None,
+                    None,
+                    false,
+                );
+                let _ = stream.write_all(resp_buf);
+                let _ = stream.flush();
+                break;
+            }
+            Err(HttpParseError::Malformed(msg)) => {
+                write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, false);
+                let _ = stream.write_all(resp_buf);
+                let _ = stream.flush();
+                break;
+            }
+        };
+
+        // Parse request line + known headers; extract framing metadata before reading body.
+        let (is_chunked, content_length, expect_continue, client_keep_alive) = {
+            match parse_fast_head(&read_buf[..head_end]) {
+                Ok((_m, _p, headers)) => {
+                    let chunked = headers
+                        .transfer_encoding
+                        .is_some_and(|v| contains_ascii_icase(v, b"chunked"));
+                    let cl = if chunked {
+                        0usize
+                    } else {
+                        match headers.content_length {
+                            Some(raw) => match raw.trim().parse::<usize>() {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    let msg = format!("Invalid Content-Length \"{raw}\"");
+                                    write_error_response(
+                                        resp_buf,
+                                        json_buf,
+                                        400,
+                                        "Bad Request",
+                                        &msg,
+                                        false,
+                                    );
+                                    let _ = stream.write_all(resp_buf);
+                                    let _ = stream.flush();
+                                    break;
+                                }
+                            },
+                            None => 0,
+                        }
+                    };
+                    if cl > MAX_BODY_BYTES {
+                        write_http_json_response(
+                            resp_buf,
+                            413,
+                            "Payload Too Large",
+                            ERR_PAYLOAD_TOO_LARGE_JSON,
+                            None,
+                            None,
+                            false,
+                        );
+                        let _ = stream.write_all(resp_buf);
+                        let _ = stream.flush();
+                        break;
+                    }
+                    let exp = headers
+                        .expect
+                        .is_some_and(|v| contains_ascii_icase(v, b"100-continue"));
+                    let ka = !chunked && header_requests_keep_alive(headers.connection);
+                    (chunked, cl, exp, ka)
+                }
+                Err(HttpParseError::Malformed(msg)) => {
+                    write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, false);
+                    let _ = stream.write_all(resp_buf);
+                    let _ = stream.flush();
+                    break;
+                }
+                Err(_) => break,
+            }
+        };
+
+        if expect_continue {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        }
+
+        let mut chunked_body: Vec<u8> = Vec::new();
+        let consumed: usize;
+        if is_chunked {
+            match read_chunked_body(&mut stream, &read_buf[body_start..]) {
+                Ok(b) => {
+                    chunked_body = b;
+                    consumed = read_buf.len();
+                }
+                Err(HttpParseError::PayloadTooLarge) => {
+                    write_http_json_response(
+                        resp_buf,
+                        413,
+                        "Payload Too Large",
+                        ERR_PAYLOAD_TOO_LARGE_JSON,
+                        None,
+                        None,
+                        false,
+                    );
+                    let _ = stream.write_all(resp_buf);
+                    let _ = stream.flush();
+                    break;
+                }
+                Err(HttpParseError::Malformed(msg)) => {
+                    write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, false);
+                    let _ = stream.write_all(resp_buf);
+                    let _ = stream.flush();
+                    break;
+                }
+                Err(_) => break,
+            }
+        } else {
+            let body_end = body_start + content_length;
+            if read_buf.len() < body_end {
+                let start = read_buf.len();
+                read_buf.resize(body_end, 0);
+                if stream.read_exact(&mut read_buf[start..body_end]).is_err() {
+                    break;
+                }
+            }
+            consumed = body_end;
+        }
+
+        requests_served += 1;
+        let keep_alive = client_keep_alive
+            && requests_served < MAX_REQUESTS_PER_CONN
+            && !stop.load(Ordering::Acquire);
+
+        let Ok((method, path, headers)) = parse_fast_head(&read_buf[..head_end]) else {
+            break;
+        };
+        let body: &[u8] = if is_chunked {
+            &chunked_body
+        } else {
+            &read_buf[body_start..consumed]
+        };
+
+        route_fast_request(
+            method,
+            path,
+            &headers,
+            body,
+            security,
+            cmd_tx,
+            watch_rx,
+            keep_alive,
+            resp_buf,
+            json_buf,
+        );
+
+        if stream.write_all(resp_buf).is_err() || stream.flush().is_err() {
+            break;
+        }
+
+        if !keep_alive {
+            break;
+        }
+        if consumed < read_buf.len() {
+            read_buf.copy_within(consumed.., 0);
+            read_buf.truncate(read_buf.len() - consumed);
+        } else {
+            read_buf.clear();
+        }
+    }
 }
 
 /// Builds the `GET /status` JSON payload directly from the latest `EngineSnapshot`.
@@ -581,18 +1030,22 @@ pub fn match_preset<'a>(presets: &'a [Preset], query: &str) -> Option<&'a Preset
 }
 
 fn normalize_slug(raw: &str) -> String {
-    let mut out = String::new();
+    let trimmed = raw.trim();
+    let mut out = String::with_capacity(trimmed.len());
     let mut prev_dash = false;
-    for ch in raw.trim().to_ascii_lowercase().chars() {
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() {
-            out.push(ch);
+            out.push(ch.to_ascii_lowercase());
             prev_dash = false;
         } else if !prev_dash && !out.is_empty() {
             out.push('-');
             prev_dash = true;
         }
     }
-    out.trim_matches('-').to_string()
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
 }
 
 pub fn parse_preset_request(body: &[u8]) -> Result<String, String> {
@@ -650,78 +1103,203 @@ pub fn parse_mode_request(body: &[u8]) -> Result<IpcLightingMode, String> {
     })
 }
 
-fn route_request(
-    req: &HttpRequest,
+#[derive(Serialize)]
+struct ErrorBody<'a> {
+    ok: bool,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
+struct PresetAppliedBody<'a> {
+    ok: bool,
+    active_preset: &'a str,
+}
+
+#[derive(Serialize)]
+struct PresetNotFoundBody<'a> {
+    ok: bool,
+    error: &'a str,
+    presets: &'a [String],
+}
+
+#[derive(Serialize)]
+struct PaletteAppliedBody<'a> {
+    ok: bool,
+    mode: IpcLightingMode,
+    primary: &'a str,
+    secondary: &'a str,
+    brightness: f32,
+}
+
+#[derive(Serialize)]
+struct ModeAppliedBody<'a> {
+    ok: bool,
+    mode: IpcLightingMode,
+    active_preset: &'a str,
+}
+
+struct PresetNamesSeq<'a>(&'a [Preset]);
+
+impl Serialize for PresetNamesSeq<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for preset in self.0 {
+            seq.serialize_element(&preset.name)?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct BorrowedStatusBody<'a> {
+    ok: bool,
+    active_preset: &'a str,
+    presets: PresetNamesSeq<'a>,
+    zones: usize,
+    mode: IpcLightingMode,
+}
+
+fn active_preset_display_slice<'a>(active_id: Option<&'a str>, presets: &'a [Preset]) -> &'a str {
+    let Some(id) = active_id else {
+        return "";
+    };
+    presets
+        .iter()
+        .find(|p| p.id == id || p.id.eq_ignore_ascii_case(id))
+        .map(|p| p.name.as_str())
+        .unwrap_or(id)
+}
+
+fn serialize_into_json_buf<'a, T: Serialize>(json_buf: &'a mut Vec<u8>, value: &T) -> &'a str {
+    json_buf.clear();
+    if serde_json::to_writer(&mut *json_buf, value).is_ok()
+        && let Ok(s) = std::str::from_utf8(json_buf)
+    {
+        return s;
+    }
+    ERR_SERIALIZE_JSON
+}
+
+fn write_error_response(
+    resp_buf: &mut Vec<u8>,
+    json_buf: &mut Vec<u8>,
+    status_code: u16,
+    reason: &str,
+    error: &str,
+    keep_alive: bool,
+) {
+    let body = serialize_into_json_buf(
+        json_buf,
+        &ErrorBody {
+            ok: false,
+            error,
+        },
+    );
+    write_http_json_response(resp_buf, status_code, reason, body, None, None, keep_alive);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_fast_request(
+    method: &str,
+    path: &str,
+    headers: &FastHeaders<'_>,
+    body: &[u8],
     security: &IpcSecurityConfig,
     cmd_tx: &mpsc::Sender<EngineCommand>,
     watch_rx: &watch::Receiver<EngineSnapshot>,
-) -> Vec<u8> {
-    if !req
-        .headers
-        .get("host")
+    keep_alive: bool,
+    resp_buf: &mut Vec<u8>,
+    json_buf: &mut Vec<u8>,
+) {
+    if !headers
+        .host
         .is_some_and(|h| is_valid_loopback_host(h, security.bound_port))
     {
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "Forbidden Host header",
-        })
-        .to_string();
-        return format_http_json_response(403, "Forbidden", &body, None);
+        write_http_json_response(
+            resp_buf,
+            403,
+            "Forbidden",
+            ERR_FORBIDDEN_HOST_JSON,
+            None,
+            None,
+            keep_alive,
+        );
+        return;
     }
 
-    if req.headers.contains_key("origin") {
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "Cross-origin requests are forbidden",
-        })
-        .to_string();
-        return format_http_json_response(403, "Forbidden", &body, None);
+    if headers.has_origin {
+        write_http_json_response(
+            resp_buf,
+            403,
+            "Forbidden",
+            ERR_FORBIDDEN_ORIGIN_JSON,
+            None,
+            None,
+            keep_alive,
+        );
+        return;
     }
 
     if let Some(ref expected) = security.auth_token
-        && !is_bearer_authorized(&req.headers, expected)
+        && !is_bearer_header_authorized(headers.authorization, expected)
     {
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "Unauthorized",
-        })
-        .to_string();
-        return format_http_json_response_with_extra(
+        write_http_json_response(
+            resp_buf,
             401,
             "Unauthorized",
-            &body,
+            ERR_UNAUTHORIZED_JSON,
             None,
             Some("WWW-Authenticate: Bearer"),
+            keep_alive,
         );
+        return;
     }
 
-    if req.method == "POST"
-        && !req
-            .headers
-            .get("content-type")
-            .is_some_and(|ct| is_json_content_type(ct))
+    let is_get = method.eq_ignore_ascii_case("GET");
+    let is_post = method.eq_ignore_ascii_case("POST");
+
+    if is_post
+        && !headers
+            .content_type
+            .is_some_and(is_json_content_type)
     {
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "Content-Type must be application/json",
-        })
-        .to_string();
-        return format_http_json_response(415, "Unsupported Media Type", &body, None);
+        write_http_json_response(
+            resp_buf,
+            415,
+            "Unsupported Media Type",
+            ERR_UNSUPPORTED_MEDIA_JSON,
+            None,
+            None,
+            keep_alive,
+        );
+        return;
     }
 
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/status") => {
-            let status = status_from_snapshot(&watch_rx.borrow());
-            let body = serde_json::to_string(&status)
-                .unwrap_or_else(|_| "{\"ok\":false,\"error\":\"serialization error\"}".to_string());
-            format_http_json_response(200, "OK", &body, None)
+    match path {
+        "/status" if is_get => {
+            let snap = watch_rx.borrow();
+            let active_preset = active_preset_display_slice(
+                snap.config.active_preset.as_deref(),
+                &snap.config.presets,
+            );
+            let status_body = BorrowedStatusBody {
+                ok: true,
+                active_preset,
+                presets: PresetNamesSeq(&snap.config.presets),
+                zones: snap.config.zones.len(),
+                mode: snap.ipc_mode,
+            };
+            let json = serialize_into_json_buf(json_buf, &status_body);
+            drop(snap);
+            write_http_json_response(resp_buf, 200, "OK", json, None, None, keep_alive);
         }
-        ("POST", "/preset") => {
-            let name = match parse_preset_request(&req.body) {
+        "/preset" if is_post => {
+            let name = match parse_preset_request(body) {
                 Ok(n) => n,
                 Err(msg) => {
-                    let body = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    return format_http_json_response(400, "Bad Request", &body, None);
+                    write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, keep_alive);
+                    return;
                 }
             };
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -732,35 +1310,65 @@ fn route_request(
                 })
                 .is_err()
             {
-                return engine_unavailable_response();
+                write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                );
+                return;
             }
             match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
                 Ok(IpcCommandReply::PresetApplied { active_preset }) => {
-                    let body = serde_json::json!({
-                        "ok": true,
-                        "active_preset": active_preset,
-                    })
-                    .to_string();
-                    format_http_json_response(200, "OK", &body, None)
+                    let json = serialize_into_json_buf(
+                        json_buf,
+                        &PresetAppliedBody {
+                            ok: true,
+                            active_preset: &active_preset,
+                        },
+                    );
+                    write_http_json_response(resp_buf, 200, "OK", json, None, None, keep_alive);
                 }
                 Ok(IpcCommandReply::PresetNotFound { query, presets }) => {
-                    let body = serde_json::json!({
-                        "ok": false,
-                        "error": format!("Unknown preset \"{query}\""),
-                        "presets": presets,
-                    })
-                    .to_string();
-                    format_http_json_response(404, "Not Found", &body, None)
+                    let err_msg = format!("Unknown preset \"{query}\"");
+                    let json = serialize_into_json_buf(
+                        json_buf,
+                        &PresetNotFoundBody {
+                            ok: false,
+                            error: &err_msg,
+                            presets: &presets,
+                        },
+                    );
+                    write_http_json_response(
+                        resp_buf,
+                        404,
+                        "Not Found",
+                        json,
+                        None,
+                        None,
+                        keep_alive,
+                    );
                 }
-                _ => engine_unavailable_response(),
+                _ => write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                ),
             }
         }
-        ("POST", "/palette") => {
-            let palette = match parse_palette_request(&req.body) {
+        "/palette" if is_post => {
+            let palette = match parse_palette_request(body) {
                 Ok(p) => p,
                 Err(msg) => {
-                    let body = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    return format_http_json_response(400, "Bad Request", &body, None);
+                    write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, keep_alive);
+                    return;
                 }
             };
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -771,7 +1379,16 @@ fn route_request(
                 })
                 .is_err()
             {
-                return engine_unavailable_response();
+                write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                );
+                return;
             }
             match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
                 Ok(IpcCommandReply::PaletteApplied {
@@ -780,25 +1397,37 @@ fn route_request(
                     secondary,
                     brightness,
                 }) => {
-                    let body = serde_json::json!({
-                        "ok": true,
-                        "mode": mode,
-                        "primary": format_hex_rgb(primary),
-                        "secondary": format_hex_rgb(secondary),
-                        "brightness": (brightness as f32) / 100.0,
-                    })
-                    .to_string();
-                    format_http_json_response(200, "OK", &body, None)
+                    let p_hex = format_hex_rgb_stack(primary);
+                    let s_hex = format_hex_rgb_stack(secondary);
+                    let json = serialize_into_json_buf(
+                        json_buf,
+                        &PaletteAppliedBody {
+                            ok: true,
+                            mode,
+                            primary: std::str::from_utf8(&p_hex).unwrap_or("#000000"),
+                            secondary: std::str::from_utf8(&s_hex).unwrap_or("#000000"),
+                            brightness: (brightness as f32) / 100.0,
+                        },
+                    );
+                    write_http_json_response(resp_buf, 200, "OK", json, None, None, keep_alive);
                 }
-                _ => engine_unavailable_response(),
+                _ => write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                ),
             }
         }
-        ("POST", "/mode") => {
-            let mode = match parse_mode_request(&req.body) {
+        "/mode" if is_post => {
+            let mode = match parse_mode_request(body) {
                 Ok(m) => m,
                 Err(msg) => {
-                    let body = serde_json::json!({"ok": false, "error": msg}).to_string();
-                    return format_http_json_response(400, "Bad Request", &body, None);
+                    write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, keep_alive);
+                    return;
                 }
             };
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -809,54 +1438,66 @@ fn route_request(
                 })
                 .is_err()
             {
-                return engine_unavailable_response();
+                write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                );
+                return;
             }
             match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
                 Ok(IpcCommandReply::ModeApplied {
                     mode,
                     active_preset,
                 }) => {
-                    let body = serde_json::json!({
-                        "ok": true,
-                        "mode": mode,
-                        "active_preset": active_preset,
-                    })
-                    .to_string();
-                    format_http_json_response(200, "OK", &body, None)
+                    let json = serialize_into_json_buf(
+                        json_buf,
+                        &ModeAppliedBody {
+                            ok: true,
+                            mode,
+                            active_preset: &active_preset,
+                        },
+                    );
+                    write_http_json_response(resp_buf, 200, "OK", json, None, None, keep_alive);
                 }
-                _ => engine_unavailable_response(),
+                _ => write_http_json_response(
+                    resp_buf,
+                    503,
+                    "Service Unavailable",
+                    ERR_ENGINE_UNAVAILABLE_JSON,
+                    None,
+                    None,
+                    keep_alive,
+                ),
             }
         }
-        (_, "/status") => {
-            let body =
-                serde_json::json!({"ok": false, "error": "Method not allowed; use GET"})
-                    .to_string();
-            format_http_json_response(405, "Method Not Allowed", &body, Some("GET"))
-        }
-        (_, "/preset" | "/palette" | "/mode") => {
-            let body =
-                serde_json::json!({"ok": false, "error": "Method not allowed; use POST"})
-                    .to_string();
-            format_http_json_response(405, "Method Not Allowed", &body, Some("POST"))
-        }
+        "/status" => write_http_json_response(
+            resp_buf,
+            405,
+            "Method Not Allowed",
+            ERR_METHOD_GET_JSON,
+            Some("GET"),
+            None,
+            keep_alive,
+        ),
+        "/preset" | "/palette" | "/mode" => write_http_json_response(
+            resp_buf,
+            405,
+            "Method Not Allowed",
+            ERR_METHOD_POST_JSON,
+            Some("POST"),
+            None,
+            keep_alive,
+        ),
         _ => {
-            let body = serde_json::json!({
-                "ok": false,
-                "error": format!("Unknown endpoint \"{}\"", req.path),
-            })
-            .to_string();
-            format_http_json_response(404, "Not Found", &body, None)
+            let err_msg = format!("Unknown endpoint \"{path}\"");
+            write_error_response(resp_buf, json_buf, 404, "Not Found", &err_msg, keep_alive);
         }
     }
-}
-
-fn engine_unavailable_response() -> Vec<u8> {
-    let body = serde_json::json!({
-        "ok": false,
-        "error": "Airglow engine unavailable or timed out",
-    })
-    .to_string();
-    format_http_json_response(503, "Service Unavailable", &body, None)
 }
 
 pub fn format_http_json_response(
@@ -865,46 +1506,61 @@ pub fn format_http_json_response(
     body_json: &str,
     allow_header: Option<&str>,
 ) -> Vec<u8> {
-    format_http_json_response_with_extra(status_code, reason, body_json, allow_header, None)
+    let mut out = Vec::with_capacity(140 + body_json.len());
+    write_http_json_response(
+        &mut out,
+        status_code,
+        reason,
+        body_json,
+        allow_header,
+        None,
+        false,
+    );
+    out
 }
 
-fn format_http_json_response_with_extra(
+fn write_http_json_response(
+    out: &mut Vec<u8>,
     status_code: u16,
     reason: &str,
     body_json: &str,
     allow_header: Option<&str>,
     extra_header: Option<&str>,
-) -> Vec<u8> {
-    let mut out = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n",
+    keep_alive: bool,
+) {
+    out.clear();
+    let conn_hdr = if keep_alive {
+        "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n"
+    } else {
+        "Connection: close\r\n"
+    };
+    let _ = write!(
+        out,
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n{conn_hdr}",
         body_json.len()
     );
     if let Some(allow) = allow_header {
-        out.push_str("Allow: ");
-        out.push_str(allow);
-        out.push_str("\r\n");
+        out.extend_from_slice(b"Allow: ");
+        out.extend_from_slice(allow.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
     if let Some(extra) = extra_header {
-        out.push_str(extra);
-        out.push_str("\r\n");
+        out.extend_from_slice(extra.as_bytes());
+        out.extend_from_slice(b"\r\n");
     }
-    out.push_str("\r\n");
-    out.push_str(body_json);
-    out.into_bytes()
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(body_json.as_bytes());
 }
 
-fn normalize_path(target: &str) -> String {
+fn normalize_path_slice(target: &str) -> &str {
     let without_query = target.split('?').next().unwrap_or(target);
     let trimmed = without_query.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_string()
-    } else {
-        trimmed.to_string()
-    }
+    if trimmed.is_empty() { "/" } else { trimmed }
 }
 
-fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
-    for i in 0..buf.len() {
+fn find_header_end_from(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+    let from = start.saturating_sub(3);
+    for i in from..buf.len() {
         if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
             return Some((i, i + 4));
         }
@@ -915,63 +1571,20 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn parse_http_request_from_stream(stream: &mut TcpStream) -> Result<HttpRequest, HttpParseError> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 1024];
-
-    let (head_end, body_start) = loop {
-        if let Some(pos) = find_header_end(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_HEADER_BYTES {
-            return Err(HttpParseError::HeadersTooLarge);
-        }
-        let n = stream
-            .read(&mut tmp)
-            .map_err(|e| HttpParseError::Io(e.to_string()))?;
-        if n == 0 {
-            if buf.is_empty() {
-                return Err(HttpParseError::Empty);
-            }
-            return Err(HttpParseError::Malformed(
-                "Incomplete HTTP request headers".to_string(),
-            ));
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let (method, path, headers) = parse_request_head(&buf[..head_end])?;
-
-    if headers
-        .get("expect")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("100-continue"))
-    {
-        let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
-        let _ = stream.flush();
-    }
-
-    let leftover = &buf[body_start..];
-    let body = read_http_body(stream, &headers, leftover)?;
-    Ok(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
-}
-
 /// Parses a complete HTTP/1.1 request from any `Read` source (used by unit tests).
 pub fn parse_http_request<R: Read>(reader: &mut R) -> Result<HttpRequest, HttpParseError> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
+    let mut scan_from = 0usize;
 
     let (head_end, body_start) = loop {
-        if let Some(pos) = find_header_end(&buf) {
+        if let Some(pos) = find_header_end_from(&buf, scan_from) {
             break pos;
         }
         if buf.len() >= MAX_HEADER_BYTES {
             return Err(HttpParseError::HeadersTooLarge);
         }
+        scan_from = buf.len();
         let n = reader
             .read(&mut tmp)
             .map_err(|e| HttpParseError::Io(e.to_string()))?;
@@ -1035,7 +1648,7 @@ fn parse_request_head(head: &[u8]) -> Result<(String, String, HashMap<String, St
         }
     }
 
-    Ok((method, normalize_path(target), headers))
+    Ok((method, normalize_path_slice(target).to_string(), headers))
 }
 
 fn read_http_body<R: Read>(
@@ -1485,5 +2098,69 @@ mod tests {
         assert_eq!(post_thread.join().unwrap(), 200);
 
         drop(ipc);
+    }
+
+    #[test]
+    fn reuses_single_tcp_connection_with_keep_alive_and_shuts_down_promptly() {
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+
+        let ipc = IpcServerHandle::spawn_on("127.0.0.1:0".parse().unwrap(), cmd_tx, watch_rx)
+            .expect("spawn IPC server");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        let req = format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        for _ in 0..3 {
+            stream.write_all(req.as_bytes()).expect("write");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 512];
+            let (head_end, body_start) = loop {
+                if let Some(pos) = find_header_end_from(&buf, 0) {
+                    break pos;
+                }
+                let n = stream.read(&mut chunk).expect("read headers");
+                assert!(n > 0, "keep-alive socket closed unexpectedly");
+                buf.extend_from_slice(&chunk[..n]);
+            };
+            let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "head: {head}");
+            assert!(head.to_ascii_lowercase().contains("connection: keep-alive"));
+            let cl: usize = head
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .expect("Content-Length");
+            while buf.len() < body_start + cl {
+                let n = stream.read(&mut chunk).expect("read body");
+                assert!(n > 0);
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let parsed: IpcStatusResponse =
+                serde_json::from_slice(&buf[body_start..body_start + cl]).expect("valid JSON");
+            assert!(parsed.ok);
+        }
+
+        // Verify shutdown completes rapidly even while a keep-alive client is still connected.
+        let t0 = Instant::now();
+        drop(ipc);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown stalled on idle keep-alive socket: {:?}",
+            t0.elapsed()
+        );
+        drop(stream);
     }
 }

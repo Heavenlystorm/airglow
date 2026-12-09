@@ -2,15 +2,21 @@
 //! the responsive 4-column Bento Overview Tile Workshop + Theater Rig Mode,
 //! Compact Mini-Mode, and Fans view.
 
+use std::borrow::Cow;
+
 use airglow_core::config::{
     OverviewTile, OverviewTileKind, OverviewWorkspace, TempUnit, TileStyle,
 };
 use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind, SceneParams};
 use airglow_core::sensors;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::{Tree, tree};
+use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, renderer};
 use iced::widget::{
-    Space, button, checkbox, column, container, image, row, slider, stack, text, text_input,
+    Column, Row, Space, button, checkbox, column, container, image, row, slider, stack, text,
+    text_input,
 };
-use iced::{Alignment, ContentFit, Element, Length, Padding};
+use iced::{Alignment, ContentFit, Element, Event, Length, Padding, Rectangle, Size, Theme, mouse};
 
 use crate::bento_grid::{BentoGrid, BentoSpec, reading_ranks};
 use crate::canvas_ambient::{AudioVisualizerCanvas, FireflyParticlesCanvas, UiIcon, icon_canvas};
@@ -22,8 +28,8 @@ use crate::canvas_widgets::{
 };
 use crate::motion::{self, MotionLevel};
 use crate::theme::{self, DesignTokens};
-use crate::views_palette;
-use crate::{AddTileTab, AirglowApp, Message};
+use crate::views_palette::{self, ascii_contains_ignore_case};
+use crate::{AddTileTab, AirglowApp, LayerPatch, Message};
 
 pub const CURATED_SWATCHES: [[u8; 3]; 12] = [
     [255, 255, 255],
@@ -180,17 +186,19 @@ fn ui_medium(t: DesignTokens) -> iced::Font {
 const GLASS_TITLE_BAND: f32 = 22.0;
 
 /// Tile title. On glass it steps back (Geist Medium, secondary ink) so the reading leads.
-fn tile_title<'a>(label: String, legacy_size: f32, t: DesignTokens) -> Element<'a, Message> {
+fn tile_title<'a>(
+    label: impl iced::widget::text::IntoFragment<'a>,
+    legacy_size: f32,
+    t: DesignTokens,
+) -> Element<'a, Message> {
     if t.glass {
-        container(
-            text(label)
-                .size(13.5)
-                .font(ui_medium(t))
-                .color(theme::rgb(t.p.ink_2)),
-        )
-        .height(Length::Fixed(GLASS_TITLE_BAND))
-        .align_y(iced::alignment::Vertical::Center)
-        .into()
+        text(label)
+            .size(13.5)
+            .font(ui_medium(t))
+            .color(theme::rgb(t.p.ink_2))
+            .height(Length::Fixed(GLASS_TITLE_BAND))
+            .align_y(iced::alignment::Vertical::Center)
+            .into()
     } else {
         text(label)
             .size(legacy_size)
@@ -201,7 +209,10 @@ fn tile_title<'a>(label: String, legacy_size: f32, t: DesignTokens) -> Element<'
 }
 
 /// Quiet secondary line used on glass where other designs show a badge.
-fn glass_meta<'a>(label: String, t: DesignTokens) -> Element<'a, Message> {
+fn glass_meta<'a>(
+    label: impl iced::widget::text::IntoFragment<'a>,
+    t: DesignTokens,
+) -> Element<'a, Message> {
     text(label)
         .size(12)
         .font(theme::ui_font(t.design))
@@ -404,22 +415,153 @@ fn glass_row_frame(
     }
 }
 
-pub fn pill_toggle<'a>(t: DesignTokens, on: bool, on_press: Message) -> Element<'a, Message> {
-    let knob = container(Space::new().width(16).height(16)).style(theme::toggle_knob_style(t, on));
-    let track_inner = if on {
-        row![Space::new().width(Length::Fill), knob]
-    } else {
-        row![knob, Space::new().width(Length::Fill)]
-    }
-    .align_y(Alignment::Center);
+struct PillToggle {
+    t: DesignTokens,
+    on: bool,
+    on_press: Message,
+}
 
-    button(track_inner)
-        .width(Length::Fixed(42.0))
-        .height(Length::Fixed(22.0))
-        .padding([2, 3])
-        .style(theme::toggle_track_btn(t, on))
-        .on_press(on_press)
-        .into()
+#[derive(Default)]
+struct PillToggleState {
+    is_pressed: bool,
+    /// `(hovered, pressed)` as last drawn, so a change can request a redraw like iced's button.
+    drawn: Option<(bool, bool)>,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for PillToggle {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<PillToggleState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(PillToggleState::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(42.0), Length::Fixed(22.0))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fixed(42.0), Length::Fixed(22.0), Size::ZERO))
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _renderer: &iced::Renderer,
+        _clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<PillToggleState>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                if cursor.is_over(layout.bounds()) {
+                    state.is_pressed = true;
+                    shell.capture_event();
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.is_pressed => {
+                state.is_pressed = false;
+                if cursor.is_over(layout.bounds()) {
+                    shell.publish(self.on_press.clone());
+                }
+                shell.capture_event();
+            }
+            _ => {}
+        }
+        // iced redraws reactively: ask for a frame when hover/press changes.
+        let current = (cursor.is_over(layout.bounds()), state.is_pressed);
+        if let Event::Window(iced::window::Event::RedrawRequested(_)) = event {
+            state.drawn = Some(current);
+        } else if state.drawn.is_some_and(|drawn| drawn != current) {
+            shell.request_redraw();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        _tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+        _renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        if cursor.is_over(layout.bounds()) {
+            mouse::Interaction::Pointer
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<PillToggleState>();
+        let hovered = cursor.is_over(bounds);
+        let status = if state.is_pressed && hovered {
+            button::Status::Pressed
+        } else if hovered {
+            button::Status::Hovered
+        } else {
+            button::Status::Active
+        };
+        let track = theme::toggle_track_btn(self.t, self.on)(theme, status);
+        if let Some(bg) = track.background {
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds,
+                    border: track.border,
+                    shadow: track.shadow,
+                    snap: track.snap,
+                },
+                bg,
+            );
+        }
+        let knob = theme::toggle_knob_style(self.t, self.on)(theme);
+        if let Some(bg) = knob.background {
+            let knob_x = if self.on {
+                bounds.x + bounds.width - 3.0 - 16.0
+            } else {
+                bounds.x + 3.0
+            };
+            let knob_y = bounds.y + (bounds.height - 16.0) * 0.5;
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: knob_x,
+                        y: knob_y,
+                        width: 16.0,
+                        height: 16.0,
+                    },
+                    border: knob.border,
+                    shadow: knob.shadow,
+                    snap: knob.snap,
+                },
+                bg,
+            );
+        }
+    }
+}
+
+pub fn pill_toggle<'a>(t: DesignTokens, on: bool, on_press: Message) -> Element<'a, Message> {
+    Element::new(PillToggle { t, on, on_press })
 }
 
 pub fn view_conflict_banner<'a>(
@@ -649,7 +791,7 @@ fn view_workspace_bar<'a>(
     .spacing(8);
 
     if app.workspace_create_open {
-        let templates = OverviewWorkspace::starter_templates();
+        let templates = OverviewWorkspace::starter_templates_slice();
         let mut tpl_row = row![
             text("Template:")
                 .size(11.5)
@@ -666,10 +808,10 @@ fn view_workspace_bar<'a>(
         .spacing(5)
         .align_y(Alignment::Center);
 
-        for tpl in &templates {
+        for tpl in templates {
             let selected = app.workspace_template_draft.as_deref() == Some(tpl.id.as_str());
             tpl_row = tpl_row.push(
-                button(text(tpl.name.clone()).size(11.5).font(font))
+                button(text(tpl.name.as_str()).size(11.5).font(font))
                     .padding([4, 10])
                     .style(theme::masthead_pill_btn(t, selected))
                     .on_press(Message::WorkspaceTemplateSelected(Some(tpl.id.clone()))),
@@ -1041,7 +1183,7 @@ fn view_add_tile_catalog<'a>(
 
     let body: Element<'a, Message> = match app.add_tile_tab {
         AddTileTab::Controls => {
-            let items = OverviewTileKind::builtin_controls();
+            let items = OverviewTileKind::builtin_controls_slice();
             let mut grid = column![].spacing(8);
             for chunk in items.chunks(3) {
                 let mut r = row![].spacing(8);
@@ -1051,7 +1193,7 @@ fn view_add_tile_catalog<'a>(
                         container(
                             column![
                                 row![
-                                    text(kind.label().to_string())
+                                    text(kind.label())
                                         .size(13)
                                         .font(theme::ui_semibold(t.design))
                                         .color(theme::rgb(p.ink)),
@@ -1105,7 +1247,7 @@ fn view_add_tile_catalog<'a>(
             grid.into()
         }
         AddTileTab::Sensors => {
-            let items = OverviewTileKind::builtin_sensors();
+            let items = OverviewTileKind::builtin_sensors_slice();
             let mut grid = column![].spacing(8);
             for chunk in items.chunks(4) {
                 let mut r = row![].spacing(8);
@@ -1115,7 +1257,7 @@ fn view_add_tile_catalog<'a>(
                         container(
                             column![
                                 row![
-                                    text(kind.label().to_string())
+                                    text(kind.label())
                                         .size(12.5)
                                         .font(theme::ui_semibold(t.design))
                                         .color(theme::rgb(p.ink)),
@@ -1161,27 +1303,29 @@ fn view_add_tile_catalog<'a>(
             grid.into()
         }
         AddTileTab::LiveLhm => {
-            let q = app.sensor_search_query.trim().to_ascii_lowercase();
-            let matches: Vec<&sensors::SensorReading> = app
-                .snapshot
-                .sensors
-                .readings
-                .iter()
-                .filter(|r| {
-                    if q.is_empty() {
-                        true
-                    } else {
-                        let hay = format!(
-                            "{} {} {} {} {}",
-                            r.name, r.hardware, r.sensor_type, r.hw_kind, r.id
-                        )
-                        .to_ascii_lowercase();
-                        q.split_whitespace().all(|tok| hay.contains(tok))
+            let q = app.sensor_search_query.trim();
+            let mut total_matches = 0usize;
+            let mut shown: Vec<&sensors::SensorReading> = Vec::with_capacity(48);
+            for r in app.snapshot.sensors.readings.iter() {
+                let hit = if q.is_empty() {
+                    true
+                } else {
+                    q.split_whitespace().all(|tok| {
+                        ascii_contains_ignore_case(&r.name, tok)
+                            || ascii_contains_ignore_case(&r.hardware, tok)
+                            || ascii_contains_ignore_case(&r.sensor_type, tok)
+                            || ascii_contains_ignore_case(&r.hw_kind, tok)
+                            || ascii_contains_ignore_case(&r.id, tok)
+                    })
+                };
+                if hit {
+                    total_matches += 1;
+                    if shown.len() < 48 {
+                        shown.push(r);
                     }
-                })
-                .collect();
+                }
+            }
 
-            let total_matches = matches.len();
             let search_bar = row![
                 views_palette::watch_text_input(
                     text_input(
@@ -1209,7 +1353,7 @@ fn view_add_tile_catalog<'a>(
             .align_y(Alignment::Center);
 
             let mut list = column![].spacing(6);
-            if matches.is_empty() {
+            if shown.is_empty() {
                 list = list.push(
                     container(
                         text(if lhm_count == 0 {
@@ -1224,15 +1368,10 @@ fn view_add_tile_catalog<'a>(
                     .padding([16, 12]),
                 );
             } else {
-                for chunk in matches.iter().take(48).collect::<Vec<_>>().chunks(2) {
+                for chunk in shown.chunks(2) {
                     let mut r = row![].spacing(8);
-                    for reading in chunk {
+                    for &reading in chunk {
                         let val_str = format_custom_reading(reading.value, &reading.unit);
-                        let kind = OverviewTileKind::CustomSensor {
-                            sensor_id: reading.id.clone(),
-                            label: reading.name.clone(),
-                            unit: reading.unit.clone(),
-                        };
                         r = r.push(
                             container(
                                 row![
@@ -1241,10 +1380,13 @@ fn view_add_tile_catalog<'a>(
                                             .size(12)
                                             .font(theme::ui_semibold(t.design))
                                             .color(theme::rgb(p.ink)),
-                                        text(truncate_str(
-                                            &format!("{} · {}", reading.hardware, reading.sensor_type),
-                                            38
-                                        ))
+                                        text(
+                                            truncate_str(
+                                                &format!("{} · {}", reading.hardware, reading.sensor_type),
+                                                38
+                                            )
+                                            .into_owned()
+                                        )
                                         .size(10.5)
                                         .font(font)
                                         .color(theme::rgb(p.ink_3)),
@@ -1266,7 +1408,7 @@ fn view_add_tile_catalog<'a>(
                                     )
                                     .padding([4, 9])
                                     .style(catalog_add_btn(t))
-                                    .on_press(Message::AddOverviewTile(kind)),
+                                    .on_press(Message::PinLhmSensor(reading.id.clone())),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
@@ -1396,6 +1538,10 @@ fn wrap_tile<'a>(
             .into()
     };
 
+    if t.glass {
+        return styled_card;
+    }
+
     theme::shadow_wrap(
         styled_card,
         t,
@@ -1408,8 +1554,8 @@ fn wrap_tile<'a>(
 }
 
 fn bento_hero_number<'a>(
-    num: &str,
-    unit: &str,
+    num: impl iced::widget::text::IntoFragment<'a>,
+    unit: Cow<'a, str>,
     num_size: f32,
     unit_size: f32,
     num_col: u32,
@@ -1420,7 +1566,7 @@ fn bento_hero_number<'a>(
     let num_font = theme::numeral_light(t.design);
     let unit_font = theme::ui_font(t.design);
     let mut r = row![
-        text(num.to_string())
+        text(num)
             .size(num_size)
             .font(num_font)
             .color(theme::rgb(num_col)),
@@ -1432,7 +1578,7 @@ fn bento_hero_number<'a>(
         let bottom_lift = ((num_size - unit_size) * 0.22).round().max(2.0);
         r = r.push(
             container(
-                text(unit.to_string())
+                text(unit)
                     .size(unit_size)
                     .font(unit_font)
                     .color(theme::rgb(unit_col)),
@@ -1493,7 +1639,7 @@ fn render_lighting_tile<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
 
     let mut header = row![
-        tile_title("Lighting canvas".to_string(), 15.0, t),
+        tile_title("Lighting canvas", 15.0, t),
         Space::new().width(Length::Fill),
     ]
     .spacing(if t.glass { 4 } else { 8 })
@@ -1579,10 +1725,10 @@ fn render_lighting_tile<'a>(
             );
     }
 
-    let active_effect_title = if eff.effect == EffectId::Studio {
-        eff.studio_stack.name.clone()
+    let active_effect_title: &str = if eff.effect == EffectId::Studio {
+        eff.studio_stack.name.as_str()
     } else {
-        eff.effect.label().to_string()
+        eff.effect.label()
     };
 
     let stage = iced::widget::canvas(CaseStageCanvas {
@@ -1628,14 +1774,14 @@ fn render_lighting_tile<'a>(
         .clip(true)
         .style(theme::bento_stage_well_style(t));
 
-    let profile_subtitle = if let Some(rule_id) = &app.snapshot.automation_status.light_winner {
-        format!("Automation · {rule_id}")
+    let profile_subtitle: Cow<'_, str> = if let Some(rule_id) = &app.snapshot.automation_status.light_winner {
+        Cow::Owned(format!("Automation · {rule_id}"))
     } else if let Some(pid) = &app.snapshot.config.active_preset
         && let Some(pr) = app.snapshot.config.presets.iter().find(|pr| &pr.id == pid)
     {
-        format!("{} profile", pr.name)
+        Cow::Owned(format!("{} profile", pr.name))
     } else {
-        "Custom lighting".to_string()
+        Cow::Borrowed("Custom lighting")
     };
 
     let slider_w = if span >= 3 {
@@ -1675,7 +1821,7 @@ fn render_lighting_tile<'a>(
 
     let bottom_bar = row![
         column![
-            text(truncate_str(&active_effect_title, 24))
+            text(truncate_str(active_effect_title, 24))
                 .size(if t.glass { 16.0 } else { 14.0 })
                 .font(if t.glass {
                     ui_medium(t)
@@ -1683,7 +1829,10 @@ fn render_lighting_tile<'a>(
                     theme::ui_semibold(t.design)
                 })
                 .color(theme::rgb(p.ink)),
-            text(truncate_str(&profile_subtitle, 30))
+            text(match profile_subtitle {
+                Cow::Borrowed(s) => truncate_str(s, 30),
+                Cow::Owned(s) => Cow::Owned(truncate_owned(s, 30)),
+            })
                 .size(12)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -1770,7 +1919,7 @@ fn render_profiles_tile<'a>(
     };
 
     let mut header = row![
-        tile_title("Profiles".to_string(), 14.5, t),
+        tile_title("Profiles", 14.5, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -1801,9 +1950,8 @@ fn render_profiles_tile<'a>(
         );
     }
 
-    let mut cards_row = row![]
-        .spacing(if t.glass { 10 } else { 8 })
-        .height(Length::Fill);
+    let mut card_els: Vec<Element<'a, Message>> =
+        Vec::with_capacity(app.snapshot.config.presets.len().min(max_cards));
     for preset in app.snapshot.config.presets.iter().take(max_cards) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
         let (c1, c2) = profile_preview_colors(preset);
@@ -1829,8 +1977,8 @@ fn render_profiles_tile<'a>(
         .height(Length::Fill)
         .clip(true);
 
-        let effect_sub = if active {
-            format!("{} · On", truncate_str(preset.effect.label(), 10))
+        let effect_sub: Cow<'_, str> = if active {
+            Cow::Owned(format!("{} · On", truncate_str(preset.effect.label(), 10)))
         } else {
             truncate_str(preset.effect.label(), 14)
         };
@@ -1874,15 +2022,19 @@ fn render_profiles_tile<'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
-        cards_row = cards_row.push(
+        card_els.push(
             button(card_inner)
                 .padding([8, 8])
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(glass_card_btn(t, active))
-                .on_press(Message::ApplyPreset(preset.id.clone())),
+                .on_press(Message::ApplyPreset(preset.id.clone()))
+                .into(),
         );
     }
+    let cards_row = Row::with_children(card_els)
+        .spacing(if t.glass { 10 } else { 8 })
+        .height(Length::Fill);
 
     let inner = column![header, cards_row]
         .spacing(if t.glass { 12 } else { 10 })
@@ -1906,12 +2058,12 @@ fn render_power_draw_tile<'a>(
 
     let p = t.p;
     let s = &app.snapshot.sensors;
-    let cpu_w_str = shown_opt(app, "cpu_power", s.cpu_power_w)
-        .map(|v| format!("{v:.0}"))
-        .unwrap_or_else(|| "—".to_string());
-    let gpu_w_str = shown_opt(app, "gpu_power", s.gpu_power_w)
-        .map(|v| format!("{v:.0}"))
-        .unwrap_or_else(|| "—".to_string());
+    let cpu_w_str: Cow<'static, str> = shown_opt(app, "cpu_power", s.cpu_power_w)
+        .map(int_cow_f32)
+        .unwrap_or(Cow::Borrowed("—"));
+    let gpu_w_str: Cow<'static, str> = shown_opt(app, "gpu_power", s.gpu_power_w)
+        .map(int_cow_f32)
+        .unwrap_or(Cow::Borrowed("—"));
 
     // Legend keys mirror the colours PowerGraphCanvas picks: Aurora draws CPU in the live
     // accent and GPU in a pale lilac; Firefly-style palettes use their dusk pair.
@@ -1935,48 +2087,25 @@ fn render_power_draw_tile<'a>(
         p.ink_2
     };
 
-    let dashed_gpu_swatch = row![
-        container(Space::new().width(5).height(2.5)).style(move |_| {
-            iced::widget::container::Style {
-                background: Some(iced::Background::Color(theme::rgb(gpu_col))),
-                border: iced::Border {
-                    radius: iced::border::Radius::from(999.0),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }),
-        container(Space::new().width(5).height(2.5)).style(move |_| {
-            iced::widget::container::Style {
-                background: Some(iced::Background::Color(theme::rgb(gpu_col))),
-                border: iced::Border {
-                    radius: iced::border::Radius::from(999.0),
-                    ..Default::default()
-                },
-                ..Default::default()
-            }
-        }),
-    ]
-    .spacing(3)
-    .align_y(Alignment::Center);
+    let dashed_gpu_swatch = dashed_swatch(gpu_col);
 
     let legend_row = if t.glass {
         // Glass: two light readings with a quiet legend key, like the other hero numbers.
-        let reading = |key: Element<'a, Message>, label: &'static str, val: String| {
+        let reading = |key: Element<'a, Message>, label: &'static str, val: Cow<'static, str>| {
             row![
                 key,
                 text(label)
                     .size(12.5)
                     .font(font)
                     .color(theme::rgb(p.ink_3)),
-                bento_hero_number(&val, "W", 28.0, 13.0, p.ink, p.ink_3, t),
+                bento_hero_number(val, Cow::Borrowed("W"), 28.0, 13.0, p.ink, p.ink_3, t),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
         };
         row![
             reading(dash_swatch(cpu_col), "CPU", cpu_w_str),
-            reading(dashed_gpu_swatch.into(), "GPU", gpu_w_str),
+            reading(dashed_gpu_swatch, "GPU", gpu_w_str),
         ]
         .spacing(28)
         .align_y(Alignment::Center)
@@ -2031,7 +2160,7 @@ fn render_power_draw_tile<'a>(
     .height(Length::Fill);
 
     let inner = column![
-        column![tile_title("CPU + GPU power".to_string(), 14.0, t), legend_row,]
+        column![tile_title("CPU + GPU power", 14.0, t), legend_row,]
             .spacing(if t.glass { 2 } else { 4 }),
         chart,
     ]
@@ -2053,53 +2182,65 @@ fn render_fans_tile<'a>(
     let p = t.p;
     let mono = theme::mono_font();
     let full_perf_label = span >= 2 || app.window_size.width >= 1220.0;
-    let mut curve_seg = row![].spacing(2);
-    for (name, short, full) in curve_choices(app) {
+    let choices = curve_choices(app);
+    let mut curve_btns: Vec<Element<'a, Message>> = Vec::with_capacity(choices.len());
+    for &(name, short, full) in choices {
         let active = app.snapshot.effective_curve == name;
         let label = if full_perf_label { full } else { short };
-        curve_seg = curve_seg.push(
-            button(container(text(label).size(11).font(font)).center_x(Length::Fill))
-                .padding([4, 4])
-                .width(Length::Fill)
-                .style(theme::segmented_pill_style(t, active))
-                .on_press(Message::SelectFanCurve(name.to_string())),
+        curve_btns.push(
+            button(
+                text(label)
+                    .size(11)
+                    .font(font)
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
+            )
+            .padding([4, 4])
+            .width(Length::Fill)
+            .style(theme::segmented_pill_style(t, active))
+            .on_press(Message::SelectFanCurveStatic(name))
+            .into(),
         );
     }
+    let curve_seg = Row::with_children(curve_btns).spacing(2);
 
     let fans_word = |n: usize| if n == 1 { "fan" } else { "fans" };
-    let rpm_badge = if !app.snapshot.fan_rpms.is_empty() {
+    let rpm_badge: Cow<'static, str> = if !app.snapshot.fan_rpms.is_empty() {
         let sum: u32 = app.snapshot.fan_rpms.iter().map(|(_, r)| *r as u32).sum();
         let n = app.snapshot.fan_rpms.len();
         let avg = sum / n as u32;
-        format!("{avg} rpm · {n} {}", fans_word(n))
+        Cow::Owned(format!("{avg} rpm · {n} {}", fans_word(n)))
     } else if !app.snapshot.lhm_channels.is_empty() {
-        let rpms: Vec<u16> = app
+        let (sum, count) = app
             .snapshot
             .lhm_channels
             .iter()
             .filter_map(|c| c.rpm)
-            .collect();
-        if rpms.is_empty() {
-            format!("{} channels", app.snapshot.lhm_channels.len())
+            .fold((0u32, 0usize), |(s, c), r| (s + r as u32, c + 1));
+        if count == 0 {
+            Cow::Owned(format!("{} channels", app.snapshot.lhm_channels.len()))
         } else {
-            let avg = rpms.iter().map(|&r| r as u32).sum::<u32>() / rpms.len() as u32;
-            format!("{avg} rpm · {} {}", rpms.len(), fans_word(rpms.len()))
+            let avg = sum / count as u32;
+            Cow::Owned(format!("{avg} rpm · {count} {}", fans_word(count)))
         }
     } else {
-        "Quiet curve".to_string()
+        Cow::Borrowed("Quiet curve")
     };
 
     let mut head = row![
-        tile_title("Case fans".to_string(), 14.5, t),
+        tile_title("Case fans", 14.5, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
 
     // Glass: the curve already shows in the segmented control, so the header carries the
     // fan speed as a quiet line instead of a second coloured badge.
+    let mut rpm_badge_opt = Some(rpm_badge);
     if !app.edit_tiles_mode {
         if t.glass {
-            head = head.push(glass_meta(rpm_badge.clone(), t));
+            if let Some(badge) = rpm_badge_opt.take() {
+                head = head.push(glass_meta(badge, t));
+            }
         } else {
             head = head.push(
                 container(
@@ -2124,8 +2265,8 @@ fn render_fans_tile<'a>(
 
     let duty_shown = shown(app, "fan_duty", app.snapshot.fan_duty as f32);
     let mut stat_row = row![bento_hero_number(
-        &format!("{duty_shown:.0}"),
-        "%",
+        int_cow_f32(duty_shown),
+        Cow::Borrowed("%"),
         num_sz,
         unit_sz,
         p.ink,
@@ -2134,39 +2275,50 @@ fn render_fans_tile<'a>(
     ),]
     .spacing(6)
     .align_y(Alignment::End);
-    if !t.glass {
+    if !t.glass
+        && let Some(badge) = rpm_badge_opt.take()
+    {
         stat_row = stat_row.push(Space::new().width(Length::Fill)).push(
-            text(rpm_badge)
+            text(badge)
                 .size(11.5)
                 .font(mono)
                 .color(theme::rgb(p.ink_2)),
         );
     }
 
-    let curve_pts: Vec<(f32, f32)> = app
-        .snapshot
-        .config
-        .fan_curves
-        .get(&app.snapshot.effective_curve)
-        .map(|pts| pts.iter().map(|pt| (pt.temp as f32, pt.duty as f32)).collect())
-        .unwrap_or_else(|| vec![(30.0, 25.0), (55.0, 45.0), (75.0, 75.0), (90.0, 100.0)]);
+    const DEFAULT_MINI_CURVE: [(f32, f32); 4] = [
+        (30.0, 25.0),
+        (55.0, 45.0),
+        (75.0, 75.0),
+        (90.0, 100.0),
+    ];
+    let inline_curve = match app.snapshot.config.fan_curves.get(&app.snapshot.effective_curve) {
+        Some(pts) => MiniFanCurveCanvas::from_curve_points(
+            pts.as_slice(),
+            app.snapshot.fan_temp,
+            duty_shown,
+            app.anim_t,
+            app.snapshot.config.appearance.spinning_fans,
+            p,
+            t.accent_override,
+            false,
+        ),
+        None => MiniFanCurveCanvas::from_slice(
+            &DEFAULT_MINI_CURVE,
+            app.snapshot.fan_temp,
+            duty_shown,
+            app.anim_t,
+            app.snapshot.config.appearance.spinning_fans,
+            p,
+            t.accent_override,
+            false,
+        ),
+    };
 
     // The curve draws in, then the live operating point lands and rides the duty count-up.
-    let mini_curve = iced::widget::canvas(
-        MiniFanCurveCanvas {
-            points: curve_pts,
-            current_temp: app.snapshot.fan_temp,
-            current_duty: duty_shown,
-            phase: app.anim_t,
-            spinning: app.snapshot.config.appearance.spinning_fans,
-            palette: p,
-            accent_override: t.accent_override,
-            show_halo: false,
-        }
-        .moving(chart_motion(app, rank)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
+    let mini_curve = iced::widget::canvas(inline_curve.moving(chart_motion(app, rank)))
+        .width(Length::Fill)
+        .height(Length::Fill);
 
     let inner = column![
         head,
@@ -2196,7 +2348,7 @@ fn render_hardware_tile<'a>(
     let s = &app.snapshot.sensors;
 
     let mut head = row![
-        tile_title("Hardware & telemetry".to_string(), 14.0, t),
+        tile_title("Hardware & telemetry", 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -2243,7 +2395,7 @@ fn render_hardware_tile<'a>(
         // Three light readings over quiet labels: one ink, no competing colours.
         let stat = |n: usize, label: &'static str| {
             column![
-                text(n.to_string())
+                text(int_cow(n as i32))
                     .size(32)
                     .font(theme::numeral_light(t.design))
                     .color(theme::rgb(p.ink)),
@@ -2289,13 +2441,13 @@ fn render_hardware_tile<'a>(
         stats,
         Space::new().height(Length::Fill),
         row![
-            text(truncate_str(
-                &format!(
+            text(truncate_owned(
+                format!(
                     "{} · {} sensors tracked",
                     app.snapshot.openrgb.message,
                     s.readings.len()
                 ),
-                48
+                48,
             ))
             .size(12)
             .font(font)
@@ -2338,7 +2490,7 @@ fn render_desk_display_tile<'a>(
     let fs = app.focus_timer_secs % 60;
 
     let mut head = row![
-        tile_title("Desk display".to_string(), 14.0, t),
+        tile_title("Desk display", 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -2508,7 +2660,7 @@ fn render_lookbook_tile<'a>(
     }
 
     let mut head = row![
-        tile_title("Lookbook".to_string(), 14.0, t),
+        tile_title("Lookbook", 14.0, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -2548,12 +2700,12 @@ fn render_lookbook_tile<'a>(
 }
 
 struct SensorTileData<'a> {
-    title: String,
-    lead_sub: String,
-    trail_sub: String,
-    right_meta: Option<String>,
-    num: String,
-    unit: String,
+    title: Cow<'a, str>,
+    lead_sub: Cow<'a, str>,
+    trail_sub: Cow<'a, str>,
+    right_meta: Option<Cow<'a, str>>,
+    num: Cow<'a, str>,
+    unit: Cow<'a, str>,
     /// Fill of the gauge or meter for the displayed (counting, gliding) reading.
     fraction: f32,
     /// Fill for the raw reading; the gauge's entrance overshoot is scaled to it.
@@ -2609,33 +2761,42 @@ fn sensor_quick_preview(app: &AirglowApp, kind: &OverviewTileKind) -> String {
     }
 }
 
-fn temp_range_parts(samples: &[f32], unit: TempUnit) -> (String, String) {
-    if samples.is_empty() {
-        return ("Collecting…".to_string(), String::new());
-    }
-    let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+fn temp_range_parts(
+    app: &AirglowApp,
+    slot_idx: usize,
+    samples: &std::sync::Arc<Vec<f32>>,
+    unit: TempUnit,
+) -> (Cow<'static, str>, Cow<'static, str>) {
+    let Some(sum) = app.cached_hist_summary(slot_idx, samples, usize::MAX) else {
+        return (Cow::Borrowed("Collecting…"), Cow::Borrowed(""));
+    };
     let sfx = unit.suffix();
     (
-        format!("{:.0}{sfx}–{:.0}{sfx}", unit.convert(min), unit.convert(max)),
-        " over 10 min".to_string(),
+        Cow::Owned(format!(
+            "{:.0}{sfx}–{:.0}{sfx}",
+            unit.convert(sum.min),
+            unit.convert(sum.max)
+        )),
+        Cow::Borrowed(" over 10 min"),
     )
 }
 
-fn throughput_range_parts(samples: &[f32]) -> (String, String) {
-    if samples.is_empty() {
-        return ("Network Rx".to_string(), String::new());
-    }
-    let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
-    let max = samples.iter().copied().fold(0.0_f32, f32::max);
-    let (min_n, min_u) = split_throughput(Some(min));
-    let (max_n, max_u) = split_throughput(Some(max));
+fn throughput_range_parts(
+    app: &AirglowApp,
+    slot_idx: usize,
+    samples: &std::sync::Arc<Vec<f32>>,
+) -> (Cow<'static, str>, Cow<'static, str>) {
+    let Some(sum) = app.cached_hist_summary(slot_idx, samples, usize::MAX) else {
+        return (Cow::Borrowed("Network Rx"), Cow::Borrowed(""));
+    };
+    let (min_n, min_u) = split_throughput(Some(sum.min));
+    let (max_n, max_u) = split_throughput(Some(sum.max.max(0.0)));
     let range = if min_u == max_u {
         format!("{min_n}–{max_n} {max_u}")
     } else {
         format!("{min_n}{min_u}–{max_n}{max_u}")
     };
-    (range, " over 10 min".to_string())
+    (Cow::Owned(range), Cow::Borrowed(" over 10 min"))
 }
 
 /// Reading, labels and fill for a sensor tile. Readings the engine tracks show their tweened
@@ -2652,24 +2813,24 @@ fn extract_sensor_data<'a>(
     let temp_frac = |v: Option<f32>, lo: f32, span: f32| {
         v.map(|v| ((v - lo) / span).clamp(0.0, 1.0)).unwrap_or(0.0)
     };
-    let power_str = |key: &str, raw: Option<f32>| {
+    let power_str = |key: &str, raw: Option<f32>| -> Cow<'static, str> {
         shown_opt(app, key, raw)
-            .map(|w| format!("{w:.0} W"))
-            .unwrap_or_else(|| "— W".to_string())
+            .map(|w| Cow::Owned(format!("{w:.0} W")))
+            .unwrap_or(Cow::Borrowed("— W"))
     };
 
     match kind {
         OverviewTileKind::CpuTemp => {
             let v = shown_opt(app, "cpu_temp", s.cpu_temp);
             let (num, u) = split_temp(v, unit);
-            let (lead, trail) = temp_range_parts(&app.snapshot.cpu_temp_history, unit);
+            let (lead, trail) = temp_range_parts(app, 0, &app.snapshot.cpu_temp_history, unit);
             SensorTileData {
-                title: "Processor temperature".to_string(),
+                title: Cow::Borrowed("Processor temperature"),
                 lead_sub: lead,
                 trail_sub: trail,
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 25.0, 70.0),
                 target_fraction: temp_frac(s.cpu_temp, 25.0, 70.0),
                 samples: &app.snapshot.cpu_temp_history,
@@ -2683,14 +2844,14 @@ fn extract_sensor_data<'a>(
         OverviewTileKind::GpuTemp => {
             let v = shown_opt(app, "gpu_temp", s.gpu_temp);
             let (num, u) = split_temp(v, unit);
-            let (lead, trail) = temp_range_parts(&app.snapshot.gpu_temp_history, unit);
+            let (lead, trail) = temp_range_parts(app, 1, &app.snapshot.gpu_temp_history, unit);
             SensorTileData {
-                title: "Graphics temperature".to_string(),
+                title: Cow::Borrowed("Graphics temperature"),
                 lead_sub: lead,
                 trail_sub: trail,
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 25.0, 70.0),
                 target_fraction: temp_frac(s.gpu_temp, 25.0, 70.0),
                 samples: &app.snapshot.gpu_temp_history,
@@ -2709,12 +2870,12 @@ fn extract_sensor_data<'a>(
             let v = s.gpu_hotspot.map(|v| v * entry);
             let (num, u) = split_temp(v, unit);
             SensorTileData {
-                title: "Graphics hotspot".to_string(),
-                lead_sub: String::new(),
-                trail_sub: short_hw_name(&s.gpu_name),
+                title: Cow::Borrowed("Graphics hotspot"),
+                lead_sub: Cow::Borrowed(""),
+                trail_sub: Cow::Borrowed(short_hw_str(&s.gpu_name)),
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 30.0, 75.0),
                 target_fraction: temp_frac(s.gpu_hotspot, 30.0, 75.0),
                 samples: &app.snapshot.gpu_hotspot_history,
@@ -2729,12 +2890,12 @@ fn extract_sensor_data<'a>(
             let v = s.liquid_temp.map(|v| v * entry);
             let (num, u) = split_temp(v, unit);
             SensorTileData {
-                title: "Liquid coolant".to_string(),
-                lead_sub: String::new(),
-                trail_sub: "20°C to 60°C".to_string(),
-                right_meta: Some("AIO loop".to_string()),
+                title: Cow::Borrowed("Liquid coolant"),
+                lead_sub: Cow::Borrowed(""),
+                trail_sub: Cow::Borrowed("20°C to 60°C"),
+                right_meta: Some(Cow::Borrowed("AIO loop")),
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 20.0, 40.0),
                 target_fraction: temp_frac(s.liquid_temp, 20.0, 40.0),
                 samples: &app.snapshot.cpu_temp_history,
@@ -2750,12 +2911,12 @@ fn extract_sensor_data<'a>(
             let t_str = sensors::format_temp(shown_opt(app, "cpu_temp", s.cpu_temp), unit);
             let load = shown(app, "cpu_load", s.cpu_load);
             SensorTileData {
-                title: "Processor load".to_string(),
-                lead_sub: String::new(),
-                trail_sub: short_hw_name(&s.cpu_name),
-                right_meta: Some(format!("{w_str} · {t_str}")),
-                num: format!("{load:.0}"),
-                unit: "%".to_string(),
+                title: Cow::Borrowed("Processor load"),
+                lead_sub: Cow::Borrowed(""),
+                trail_sub: Cow::Borrowed(short_hw_str(&s.cpu_name)),
+                right_meta: Some(Cow::Owned(format!("{w_str} · {t_str}"))),
+                num: int_cow_f32(load),
+                unit: Cow::Borrowed("%"),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
                 target_fraction: (s.cpu_load / 100.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.cpu_load_history,
@@ -2775,12 +2936,12 @@ fn extract_sensor_data<'a>(
             let t_str = sensors::format_temp(shown_opt(app, "gpu_temp", s.gpu_temp), unit);
             let load = shown(app, "gpu_load", s.gpu_load);
             SensorTileData {
-                title: "Graphics load".to_string(),
-                lead_sub: String::new(),
-                trail_sub: short_hw_name(&s.gpu_name),
-                right_meta: Some(format!("{w_str} · {t_str}")),
-                num: format!("{load:.0}"),
-                unit: "%".to_string(),
+                title: Cow::Borrowed("Graphics load"),
+                lead_sub: Cow::Borrowed(""),
+                trail_sub: Cow::Borrowed(short_hw_str(&s.gpu_name)),
+                right_meta: Some(Cow::Owned(format!("{w_str} · {t_str}"))),
+                num: int_cow_f32(load),
+                unit: Cow::Borrowed("%"),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
                 target_fraction: (s.gpu_load / 100.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.gpu_load_history,
@@ -2797,24 +2958,24 @@ fn extract_sensor_data<'a>(
         }
         OverviewTileKind::RamUsage => {
             let right_lbl = match (s.ram_used_gb, s.ram_total_gb) {
-                (Some(u), Some(tot)) => format!("{u:.1} / {tot:.1} GB"),
-                _ => format!("peak {:.0}%", s.ram_load),
+                (Some(u), Some(tot)) => Cow::Owned(format!("{u:.1} / {tot:.1} GB")),
+                _ => Cow::Owned(format!("peak {:.0}%", s.ram_load)),
             };
             let (used_lbl, avail_lbl) = match (s.ram_used_gb, s.ram_total_gb) {
                 (Some(u), Some(tot)) => (
-                    format!("Used {u:.1} GB"),
-                    format!("Available {:.1} GB", (tot - u).max(0.0)),
+                    Cow::Owned(format!("Used {u:.1} GB")),
+                    Cow::Owned(format!("Available {:.1} GB", (tot - u).max(0.0))),
                 ),
-                _ => ("Active memory".to_string(), "0% to 100%".to_string()),
+                _ => (Cow::Borrowed("Active memory"), Cow::Borrowed("0% to 100%")),
             };
             let load = shown(app, "ram_load", s.ram_load);
             SensorTileData {
-                title: "Memory in use".to_string(),
+                title: Cow::Borrowed("Memory in use"),
                 lead_sub: used_lbl,
                 trail_sub: avail_lbl,
                 right_meta: Some(right_lbl),
-                num: format!("{load:.0}"),
-                unit: "%".to_string(),
+                num: int_cow_f32(load),
+                unit: Cow::Borrowed("%"),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
                 target_fraction: (s.ram_load / 100.0).clamp(0.0, 1.0),
                 samples: &[],
@@ -2828,14 +2989,14 @@ fn extract_sensor_data<'a>(
         OverviewTileKind::DriveTemp => {
             let v = shown_opt(app, "ssd_temp", s.ssd_temp);
             let (num, u) = split_temp(v, unit);
-            let (lead, trail) = temp_range_parts(&app.snapshot.ssd_temp_history, unit);
+            let (lead, trail) = temp_range_parts(app, 2, &app.snapshot.ssd_temp_history, unit);
             SensorTileData {
-                title: "Drive temperature".to_string(),
+                title: Cow::Borrowed("Drive temperature"),
                 lead_sub: lead,
                 trail_sub: trail,
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 20.0, 55.0),
                 target_fraction: temp_frac(s.ssd_temp, 20.0, 55.0),
                 samples: &app.snapshot.ssd_temp_history,
@@ -2850,24 +3011,24 @@ fn extract_sensor_data<'a>(
             let total_raw = s.total_power_w.unwrap_or(0.0);
             let total_shown = shown_opt(app, "total_power", s.total_power_w);
             let total_w = total_shown.unwrap_or(0.0);
-            let cpu_w = shown_opt(app, "cpu_power", s.cpu_power_w)
-                .map(|v| format!("{v:.0} W"))
-                .unwrap_or_else(|| "—".to_string());
-            let gpu_w = shown_opt(app, "gpu_power", s.gpu_power_w)
-                .map(|v| format!("{v:.0} W"))
-                .unwrap_or_else(|| "—".to_string());
+            let cpu_w: Cow<'static, str> = shown_opt(app, "cpu_power", s.cpu_power_w)
+                .map(|v| Cow::Owned(format!("{v:.0} W")))
+                .unwrap_or(Cow::Borrowed("—"));
+            let gpu_w: Cow<'static, str> = shown_opt(app, "gpu_power", s.gpu_power_w)
+                .map(|v| Cow::Owned(format!("{v:.0} W")))
+                .unwrap_or(Cow::Borrowed("—"));
             SensorTileData {
-                title: "CPU + GPU power".to_string(),
-                lead_sub: format!("CPU {cpu_w}"),
-                trail_sub: format!(" · GPU {gpu_w}"),
-                right_meta: Some(format!(
+                title: Cow::Borrowed("CPU + GPU power"),
+                lead_sub: Cow::Owned(format!("CPU {cpu_w}")),
+                trail_sub: Cow::Owned(format!(" · GPU {gpu_w}")),
+                right_meta: Some(Cow::Owned(format!(
                     "peak {:.0} W",
                     app.snapshot.power_peak_w.max(total_raw)
-                )),
+                ))),
                 num: total_shown
-                    .map(|v| format!("{v:.0}"))
-                    .unwrap_or_else(|| "—".to_string()),
-                unit: "W".to_string(),
+                    .map(int_cow_f32)
+                    .unwrap_or(Cow::Borrowed("—")),
+                unit: Cow::Borrowed("W"),
                 fraction: (total_w / 450.0).clamp(0.0, 1.0),
                 target_fraction: (total_raw / 450.0).clamp(0.0, 1.0),
                 samples: &app.snapshot.cpu_power_history,
@@ -2885,12 +3046,12 @@ fn extract_sensor_data<'a>(
             let cost_raw = (s.total_power_w.unwrap_or(0.0) / 1000.0) * tariff;
             let cost_mo = cost_hr * 8.0 * 30.0;
             SensorTileData {
-                title: "Cost & efficiency".to_string(),
-                lead_sub: format!("€{cost_mo:.1}/mo"),
-                trail_sub: format!(" at €{tariff:.2}/kWh"),
-                right_meta: Some(format!("{total_w:.0} W")),
-                num: format!("€{cost_hr:.3}"),
-                unit: "/hr".to_string(),
+                title: Cow::Borrowed("Cost & efficiency"),
+                lead_sub: Cow::Owned(format!("€{cost_mo:.1}/mo")),
+                trail_sub: Cow::Owned(format!(" at €{tariff:.2}/kWh")),
+                right_meta: Some(Cow::Owned(format!("{total_w:.0} W"))),
+                num: Cow::Owned(format!("€{cost_hr:.3}")),
+                unit: Cow::Borrowed("/hr"),
                 fraction: (cost_hr / 0.30).clamp(0.0, 1.0),
                 target_fraction: (cost_raw / 0.30).clamp(0.0, 1.0),
                 samples: &app.snapshot.cost_history,
@@ -2904,14 +3065,14 @@ fn extract_sensor_data<'a>(
         OverviewTileKind::NetDown => {
             let v = shown_opt(app, "net_down", s.net_down_bps);
             let (num, u) = split_throughput(v);
-            let (lead, trail) = throughput_range_parts(&app.snapshot.net_down_history);
+            let (lead, trail) = throughput_range_parts(app, 3, &app.snapshot.net_down_history);
             SensorTileData {
-                title: "Download".to_string(),
+                title: Cow::Borrowed("Download"),
                 lead_sub: lead,
                 trail_sub: trail,
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: (v.unwrap_or(0.0) / (50.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0),
                 target_fraction: (s.net_down_bps.unwrap_or(0.0) / (50.0 * 1024.0 * 1024.0))
                     .clamp(0.0, 1.0),
@@ -2927,12 +3088,12 @@ fn extract_sensor_data<'a>(
             let v = s.net_up_bps.map(|v| v * entry);
             let (num, u) = split_throughput(v);
             SensorTileData {
-                title: "Upload".to_string(),
-                lead_sub: String::new(),
-                trail_sub: "Network Tx".to_string(),
+                title: Cow::Borrowed("Upload"),
+                lead_sub: Cow::Borrowed(""),
+                trail_sub: Cow::Borrowed("Network Tx"),
                 right_meta: None,
                 num,
-                unit: u.to_string(),
+                unit: Cow::Borrowed(u),
                 fraction: (v.unwrap_or(0.0) / (25.0 * 1024.0 * 1024.0)).clamp(0.0, 1.0),
                 target_fraction: (s.net_up_bps.unwrap_or(0.0) / (25.0 * 1024.0 * 1024.0))
                     .clamp(0.0, 1.0),
@@ -2961,32 +3122,32 @@ fn extract_sensor_data<'a>(
                 let value = r.value * entry;
                 let abs = value.abs();
                 let n = if abs >= 100.0 {
-                    format!("{value:.0}")
+                    int_cow_f32(value)
                 } else if abs >= 10.0 {
-                    format!("{value:.1}")
+                    Cow::Owned(format!("{value:.1}"))
                 } else {
-                    format!("{value:.2}")
+                    Cow::Owned(format!("{value:.2}"))
                 };
                 (
                     n,
                     truncate_str(&r.hardware, 26),
-                    frac_of(r.unit.as_str(), value),
-                    frac_of(r.unit.as_str(), r.value),
+                    frac_of(&r.unit, value),
+                    frac_of(&r.unit, r.value),
                 )
             } else {
-                ("—".to_string(), "Waiting for sensor…".to_string(), 0.0, 0.0)
+                (Cow::Borrowed("—"), Cow::Borrowed("Waiting for sensor…"), 0.0, 0.0)
             };
             SensorTileData {
-                title: if label.trim().is_empty() {
-                    sensor_id.clone()
+                title: Cow::Borrowed(if label.trim().is_empty() {
+                    sensor_id.as_str()
                 } else {
-                    label.clone()
-                },
-                lead_sub: String::new(),
+                    label.as_str()
+                }),
+                lead_sub: Cow::Borrowed(""),
                 trail_sub: sub,
-                right_meta: Some("LHM".to_string()),
+                right_meta: Some(Cow::Borrowed("LHM")),
                 num,
-                unit: unit_str.clone(),
+                unit: Cow::Borrowed(unit_str.as_str()),
                 fraction: frac,
                 target_fraction: target,
                 samples: &[],
@@ -2998,12 +3159,12 @@ fn extract_sensor_data<'a>(
             }
         }
         _ => SensorTileData {
-            title: kind.label().to_string(),
-            lead_sub: String::new(),
-            trail_sub: String::new(),
+            title: Cow::Borrowed(kind.label()),
+            lead_sub: Cow::Borrowed(""),
+            trail_sub: Cow::Borrowed(""),
             right_meta: None,
-            num: "—".to_string(),
-            unit: String::new(),
+            num: Cow::Borrowed("—"),
+            unit: Cow::Borrowed(""),
             fraction: 0.0,
             target_fraction: 0.0,
             samples: &[],
@@ -3017,25 +3178,25 @@ fn extract_sensor_data<'a>(
 }
 
 fn render_sensor_subtitle<'a>(
-    lead: &str,
-    trail: &str,
+    lead: Cow<'a, str>,
+    trail: Cow<'a, str>,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
     let p = t.p;
     if lead.is_empty() {
-        text(truncate_str(trail, 30))
+        text(truncate_cow(trail, 30))
             .size(12.5)
             .font(font)
             .color(theme::rgb(p.ink_3))
             .into()
     } else {
         row![
-            text(lead.to_string())
+            text(lead)
                 .size(12.5)
                 .font(theme::ui_semibold(t.design))
                 .color(theme::rgb(p.ink_2)),
-            text(trail.to_string())
+            text(trail)
                 .size(12.5)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -3069,7 +3230,7 @@ fn render_sensor_tile<'a>(
     let spacious = tile_h >= 200.0;
 
     let title_el = tile_title(
-        truncate_str(&d.title, if span >= 2 { 36 } else { 24 }),
+        truncate_cow(d.title, if span >= 2 { 36 } else { 24 }),
         14.5,
         t,
     );
@@ -3107,7 +3268,7 @@ fn render_sensor_tile<'a>(
 
             let mut left_col = column![
                 title_el,
-                bento_hero_number(&d.num, &d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
+                bento_hero_number(d.num, d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
             ]
             .spacing(if t.glass { 2 } else { 3 })
             .width(Length::FillPortion(6))
@@ -3115,11 +3276,11 @@ fn render_sensor_tile<'a>(
 
             if !d.trail_sub.is_empty() {
                 if t.glass {
-                    left_col = left_col.push(glass_meta(truncate_str(&d.trail_sub, 22), t));
+                    left_col = left_col.push(glass_meta(truncate_cow(d.trail_sub, 22), t));
                 } else {
                     left_col = left_col.push(
                         container(
-                            text(truncate_str(&d.trail_sub, 20))
+                            text(truncate_cow(d.trail_sub, 20))
                                 .size(10.5)
                                 .font(font)
                                 .color(theme::rgb(p.ink_2)),
@@ -3132,10 +3293,10 @@ fn render_sensor_tile<'a>(
 
             left_col = left_col.push(Space::new().height(Length::Fill));
 
-            if let Some(sec) = &d.right_meta {
+            if let Some(sec) = d.right_meta {
                 if t.glass {
                     left_col = left_col.push(
-                        text(sec.clone())
+                        text(sec)
                             .size(12)
                             .font(font)
                             .color(theme::rgb(p.ink_2)),
@@ -3143,7 +3304,7 @@ fn render_sensor_tile<'a>(
                 } else {
                     left_col = left_col.push(
                         container(
-                            text(sec.clone())
+                            text(sec)
                                 .size(11)
                                 .font(mono)
                                 .color(theme::rgb(accent)),
@@ -3153,7 +3314,8 @@ fn render_sensor_tile<'a>(
                     );
                 }
             } else if !d.lead_sub.is_empty() {
-                left_col = left_col.push(render_sensor_subtitle(&d.lead_sub, "", t, font));
+                left_col =
+                    left_col.push(render_sensor_subtitle(d.lead_sub, Cow::Borrowed(""), t, font));
             }
 
             let right_col = container(gauge)
@@ -3179,7 +3341,7 @@ fn render_sensor_tile<'a>(
             let mut top_row = row![
                 column![
                     title_el,
-                    bento_hero_number(&d.num, &d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
+                    bento_hero_number(d.num, d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
                 ]
                 .spacing(2),
                 Space::new().width(Length::Fill),
@@ -3187,19 +3349,22 @@ fn render_sensor_tile<'a>(
             .align_y(Alignment::Start);
 
             if !app.edit_tiles_mode
-                && let Some(rm) = &d.right_meta
+                && let Some(rm) = d.right_meta
             {
                 if t.glass {
                     // Sit the meta on the title's baseline band.
                     top_row = top_row.push(
-                        container(glass_meta(rm.clone(), t))
+                        text(rm)
+                            .size(12)
+                            .font(theme::ui_font(t.design))
+                            .color(theme::rgb(t.p.ink_3))
                             .height(Length::Fixed(GLASS_TITLE_BAND))
                             .align_y(iced::alignment::Vertical::Center),
                     );
                 } else {
                     top_row = top_row.push(
                         container(
-                            text(rm.clone())
+                            text(rm)
                                 .size(11)
                                 .font(mono)
                                 .color(theme::rgb(accent)),
@@ -3222,18 +3387,18 @@ fn render_sensor_tile<'a>(
             .height(Length::Fill);
 
             let footer_left = if d.lead_sub.is_empty() {
-                String::new()
+                Cow::Borrowed("")
             } else {
-                d.lead_sub.clone()
+                truncate_cow(d.lead_sub, 18)
             };
-            let footer_right = d.trail_sub.clone();
+            let footer_right = truncate_cow(d.trail_sub, 20);
             let footer_row = row![
-                text(truncate_str(&footer_left, 18))
+                text(footer_left)
                     .size(if t.glass { 12.0 } else { 11.5 })
                     .font(font)
                     .color(theme::rgb(p.ink_2)),
                 Space::new().width(Length::Fill),
-                text(truncate_str(&footer_right, 20))
+                text(footer_right)
                     .size(if t.glass { 12.0 } else { 11.5 })
                     .font(if t.glass { font } else { mono })
                     .color(theme::rgb(p.ink_3)),
@@ -3288,7 +3453,7 @@ fn render_sensor_tile<'a>(
                 ]
                 .align_y(Alignment::Center),
                 chart,
-                render_sensor_subtitle(&d.lead_sub, &d.trail_sub, t, font),
+                render_sensor_subtitle(d.lead_sub, d.trail_sub, t, font),
             ]
             .spacing(5)
             .height(Length::Fill)
@@ -3305,7 +3470,7 @@ fn render_sensor_tile<'a>(
             let badge_txt = if !d.lead_sub.is_empty() {
                 Some(d.lead_sub.clone())
             } else {
-                d.right_meta.clone()
+                d.right_meta
             };
 
             let mut head_row = row![title_el, Space::new().width(Length::Fill)]
@@ -3316,11 +3481,11 @@ fn render_sensor_tile<'a>(
                 && let Some(badge) = badge_txt
             {
                 if t.glass {
-                    head_row = head_row.push(glass_meta(truncate_str(&badge, 22), t));
+                    head_row = head_row.push(glass_meta(truncate_cow(badge, 22), t));
                 } else {
                     head_row = head_row.push(
                         container(
-                            text(truncate_str(&badge, 18))
+                            text(truncate_cow(badge, 18))
                                 .size(10.5)
                                 .font(mono)
                                 .color(theme::rgb(accent)),
@@ -3333,7 +3498,7 @@ fn render_sensor_tile<'a>(
 
             let top_stack = column![
                 head_row,
-                bento_hero_number(&d.num, &d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
+                bento_hero_number(d.num, d.unit, num_sz, unit_sz, d.value_col, p.ink_3, t),
             ]
             .spacing(if t.glass { 0 } else { 3 });
 
@@ -3361,7 +3526,7 @@ fn render_sensor_tile<'a>(
             } else {
                 column![
                     top_stack,
-                    render_sensor_subtitle(&d.lead_sub, &d.trail_sub, t, font),
+                    render_sensor_subtitle(d.lead_sub, d.trail_sub, t, font),
                     Space::new().height(Length::Fill),
                 ]
                 .spacing(4)
@@ -3433,9 +3598,7 @@ pub fn view_overview<'a>(
     } else {
         let mut children = Vec::with_capacity(ws.tiles.len());
         let mut specs = Vec::with_capacity(ws.tiles.len());
-        let mut heights = Vec::with_capacity(ws.tiles.len());
-
-        for tile in &ws.tiles {
+        let tile_geom = |tile: &OverviewTile| -> (u8, u8, f32) {
             let eff_span = tile.span.clamp(1, cols as u8);
             let eff_rows = if tile.rows == 0 {
                 if tile.tall { 2 } else { 1 }
@@ -3443,16 +3606,34 @@ pub fn view_overview<'a>(
                 tile.rows.clamp(1, 3)
             };
             let tile_h = eff_rows as f32 * row_h + (eff_rows.saturating_sub(1) as f32) * grid_gap;
+            (eff_span, eff_rows, tile_h)
+        };
+
+        for tile in &ws.tiles {
+            let (eff_span, eff_rows, _) = tile_geom(tile);
             specs.push(BentoSpec::new(tile.id.clone(), eff_span, eff_rows));
-            heights.push((eff_span, tile_h));
         }
 
         // Tiles enter, draw their charts and count up in reading order.
-        let ranks = reading_ranks(&specs, cols);
-        for ((tile, &(eff_span, tile_h)), &rank) in ws.tiles.iter().zip(&heights).zip(&ranks) {
-            children.push(view_overview_tile(app, tile, eff_span, tile_h, rank, t, font));
-        }
-        let entrance: Vec<f32> = ranks.iter().map(|&r| app.motion.stagger(r + 1)).collect();
+        // Skip duplicate 2D packing + sorting once the entrance stagger/reveal has settled.
+        let tile_count = ws.tiles.len();
+        let entrance_settled = tile_count == 0
+            || (app.motion.stagger(tile_count) >= 0.999
+                && app.motion.reveal(tile_count) >= 0.999);
+        let entrance: Vec<f32> = if entrance_settled {
+            for (idx, tile) in ws.tiles.iter().enumerate() {
+                let (eff_span, _, tile_h) = tile_geom(tile);
+                children.push(view_overview_tile(app, tile, eff_span, tile_h, idx, t, font));
+            }
+            Vec::new()
+        } else {
+            let ranks = reading_ranks(&specs, cols);
+            for (tile, &rank) in ws.tiles.iter().zip(&ranks) {
+                let (eff_span, _, tile_h) = tile_geom(tile);
+                children.push(view_overview_tile(app, tile, eff_span, tile_h, rank, t, font));
+            }
+            ranks.iter().map(|&r| app.motion.stagger(r + 1)).collect()
+        };
 
         // Hover and resize frames trace the tile's own corner: borderless tiles use the panel
         // radius, the editing frame and the other designs keep 16.
@@ -3503,10 +3684,10 @@ pub fn view_theater_rig<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
     let mono = theme::mono_font();
 
-    let active_effect_title = if eff.effect == EffectId::Studio {
-        eff.studio_stack.name.clone()
+    let active_effect_title: &str = if eff.effect == EffectId::Studio {
+        eff.studio_stack.name.as_str()
     } else {
-        eff.effect.label().to_string()
+        eff.effect.label()
     };
 
     let hud_pill = |label: &'static str, val: String, col: u32| {
@@ -3731,7 +3912,7 @@ pub fn view_theater_rig<'a>(
     }
 
     let mut curve_seg = row![].spacing(2);
-    for (id, lbl, _) in curve_choices(app) {
+    for &(id, lbl, _) in curve_choices(app) {
         let active = app.snapshot.effective_curve == id;
         curve_seg = curve_seg.push(
             button(text(lbl).size(11).font(font))
@@ -3995,10 +4176,10 @@ pub fn view_compact_companion<'a>(
     .height(Length::Fixed(148.0));
     let stage_el = Element::from(stage).map(Message::Stage);
 
-    let active_effect_title = if eff.effect == EffectId::Studio {
-        eff.studio_stack.name.clone()
+    let active_effect_title: &str = if eff.effect == EffectId::Studio {
+        eff.studio_stack.name.as_str()
     } else {
-        eff.effect.label().to_string()
+        eff.effect.label()
     };
 
     let rig_card = container(
@@ -4013,7 +4194,7 @@ pub fn view_compact_companion<'a>(
                     ..Default::default()
                 }),
             row![
-                text(truncate_str(&active_effect_title, 16))
+                text(truncate_str(active_effect_title, 16))
                     .size(if t.glass { 13.0 } else { 12.5 })
                     .font(if t.glass {
                         ui_medium(t)
@@ -4086,7 +4267,7 @@ pub fn view_compact_companion<'a>(
 
     // Quick Fan Curve rail + Sleep timer pill
     let mut curve_seg = row![].spacing(2);
-    for (id, label, _) in curve_choices(app) {
+    for &(id, label, _) in curve_choices(app) {
         let active = app.snapshot.effective_curve == id;
         curve_seg = curve_seg.push(
             button(container(text(label).size(10.5).font(font)).center_x(Length::Fill))
@@ -4206,26 +4387,19 @@ pub fn view_compact_companion<'a>(
 
 /// Crisp 1px opaque surface hairline divider for Studio sections.
 fn studio_hairline<'a>(t: DesignTokens) -> Element<'a, Message> {
-    container(Space::new().width(Length::Fill).height(1))
-        .width(Length::Fill)
-        .style(move |_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(
-                if t.glass {
-                    // A light seam in the glass instead of an opaque grey rule.
-                    theme::glass_fill(0.08)
-                } else if t.design == airglow_core::config::DesignId::Contrast {
-                    theme::rgb(t.p.line)
-                } else {
-                    theme::surface_hairline(
-                        theme::card_surface_mid(t),
-                        t.p.is_light,
-                        if t.p.is_light { 0.14 } else { 0.10 },
-                    )
-                },
-            )),
-            ..Default::default()
-        })
-        .into()
+    let color = if t.glass {
+        // A light seam in the glass instead of an opaque grey rule.
+        theme::glass_fill(0.08)
+    } else if t.design == airglow_core::config::DesignId::Contrast {
+        theme::rgb(t.p.line)
+    } else {
+        theme::surface_hairline(
+            theme::card_surface_mid(t),
+            t.p.is_light,
+            if t.p.is_light { 0.14 } else { 0.10 },
+        )
+    };
+    rule_line(color, true)
 }
 
 /// Tactile pill-badged slider with semantic mono readout chip for Studio controls.
@@ -4509,24 +4683,22 @@ pub fn view_studio<'a>(
     let switcher = container(
         row![
             button(
-                container(
-                    text(format!("Layers ({})", stack_cfg.layers.len()))
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
-                )
-                .center_x(Length::Fill),
+                text(format!("Layers ({})", stack_cfg.layers.len()))
+                    .size(12)
+                    .font(theme::ui_semibold(t.design))
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
             )
             .padding([6, 10])
             .width(Length::Fill)
             .style(theme::segmented_pill_style(t, left_tab == 0))
             .on_press(Message::SetStudioLeftTab(0)),
             button(
-                container(
-                    text(format!("Library ({})", app.snapshot.config.studio_effects.len()))
-                        .size(12)
-                        .font(theme::ui_semibold(t.design)),
-                )
-                .center_x(Length::Fill),
+                text(format!("Library ({})", app.snapshot.config.studio_effects.len()))
+                    .size(12)
+                    .font(theme::ui_semibold(t.design))
+                    .width(Length::Fill)
+                    .align_x(Alignment::Center),
             )
             .padding([6, 10])
             .width(Length::Fill)
@@ -4551,13 +4723,11 @@ pub fn view_studio<'a>(
         .or_else(|| stack_cfg.layers.first().map(|l| l.id));
 
     let left_body: Element<'_, Message> = if left_tab == 0 {
-        let mut layer_cards = column![].spacing(if t.glass { 8 } else { 7 });
         let layer_count = stack_cfg.layers.len();
+        let mut layer_cards_vec: Vec<Element<'_, Message>> = Vec::with_capacity(layer_count);
 
         for (idx, layer) in stack_cfg.layers.iter().enumerate() {
             let selected = effective_selected_id == Some(layer.id);
-            let mut toggled = layer.clone();
-            toggled.enabled = !toggled.enabled;
 
             let meta = if layer.react > 0 {
                 format!(
@@ -4601,7 +4771,7 @@ pub fn view_studio<'a>(
                 )
                 .padding([4, 10])
                 .style(quiet_toggle_btn(t, layer.enabled))
-                .on_press(Message::UpdateSelectedLayer(toggled)),
+                .on_press(Message::ToggleLayerEnabled(layer.id)),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -4656,13 +4826,16 @@ pub fn view_studio<'a>(
                 main_row.into()
             };
 
-            layer_cards = layer_cards.push(
+            layer_cards_vec.push(
                 container(card_inner)
                     .padding(if t.glass { [10, 12] } else { [8, 11] })
                     .width(Length::Fill)
-                    .style(glass_row_frame(t, selected)),
+                    .style(glass_row_frame(t, selected))
+                    .into(),
             );
         }
+        let mut layer_cards =
+            Column::with_children(layer_cards_vec).spacing(if t.glass { 8 } else { 7 });
 
         if stack_cfg.layers.is_empty() {
             layer_cards = layer_cards.push(
@@ -5102,19 +5275,14 @@ pub fn view_studio<'a>(
     let inspector_body: Element<'_, Message> = if let Some(layer) = effective_selected_id
         .and_then(|id| stack_cfg.layers.iter().find(|l| l.id == id))
     {
-        let mut toggled_layer = layer.clone();
-        toggled_layer.enabled = !toggled_layer.enabled;
-
         let mut blend_row = row![].spacing(2);
         for b in BlendMode::ALL {
-            let mut next = layer.clone();
-            next.blend = b;
             blend_row = blend_row.push(
                 button(container(text(b.label()).size(11).font(font)).center_x(Length::Fill))
                     .padding(if stack_colour_picker { [5, 2] } else { [5, 6] })
                     .width(Length::Fill)
                     .style(theme::segmented_pill_style(t, layer.blend == b))
-                    .on_press(Message::UpdateSelectedLayer(next)),
+                    .on_press(Message::PatchStudioLayer(LayerPatch::Blend(b))),
             );
         }
 
@@ -5124,29 +5292,25 @@ pub fn view_studio<'a>(
         });
 
         let mut swatches_primary_a = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().take(6) {
-            let mut next = layer.clone();
-            next.color = *col;
+        for &col in CURATED_SWATCHES.iter().take(6) {
             swatches_primary_a = swatches_primary_a.push(
                 button(Space::new().width(18).height(18))
                     .padding(0)
                     .width(Length::Fixed(22.0))
                     .height(Length::Fixed(22.0))
-                    .style(theme::swatch_btn(*col, layer.color == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
+                    .style(theme::swatch_btn(col, layer.color == col, t))
+                    .on_press(Message::PatchStudioLayer(LayerPatch::Color(col))),
             );
         }
         let mut swatches_primary_b = row![].spacing(6);
-        for col in CURATED_SWATCHES.iter().skip(6).take(6) {
-            let mut next = layer.clone();
-            next.color = *col;
+        for &col in CURATED_SWATCHES.iter().skip(6).take(6) {
             swatches_primary_b = swatches_primary_b.push(
                 button(Space::new().width(18).height(18))
                     .padding(0)
                     .width(Length::Fixed(22.0))
                     .height(Length::Fixed(22.0))
-                    .style(theme::swatch_btn(*col, layer.color == *col, t))
-                    .on_press(Message::UpdateSelectedLayer(next)),
+                    .style(theme::swatch_btn(col, layer.color == col, t))
+                    .on_press(Message::PatchStudioLayer(LayerPatch::Color(col))),
             );
         }
 
@@ -5155,23 +5319,18 @@ pub fn view_studio<'a>(
         let mut swatches_secondary = column![].spacing(6);
         for chunk in CURATED_SWATCHES[..9].chunks(secondary_per_row) {
             let mut r = row![].spacing(6);
-            for col in chunk {
-                let mut next = layer.clone();
-                next.secondary = *col;
+            for &col in chunk {
                 r = r.push(
                     button(Space::new().width(17).height(17))
                         .padding(0)
                         .width(Length::Fixed(21.0))
                         .height(Length::Fixed(21.0))
-                        .style(theme::swatch_btn(*col, layer.secondary == *col, t))
-                        .on_press(Message::UpdateSelectedLayer(next)),
+                        .style(theme::swatch_btn(col, layer.secondary == col, t))
+                        .on_press(Message::PatchStudioLayer(LayerPatch::Secondary(col))),
                 );
             }
             swatches_secondary = swatches_secondary.push(r);
         }
-
-        let mut rev_next = layer.clone();
-        rev_next.reverse = !rev_next.reverse;
 
         let section_header_blend = column![
             row![
@@ -5184,7 +5343,7 @@ pub fn view_studio<'a>(
                 pill_toggle(
                     t,
                     layer.enabled,
-                    Message::UpdateSelectedLayer(toggled_layer),
+                    Message::PatchStudioLayer(LayerPatch::Enabled(!layer.enabled)),
                 ),
             ]
             .spacing(if t.glass { 10 } else { 9 })
@@ -5278,11 +5437,7 @@ pub fn view_studio<'a>(
                 100,
                 layer.opacity as u16,
                 Some(accent_ink),
-                |v| {
-                    let mut n = layer.clone();
-                    n.opacity = v as u8;
-                    Message::UpdateSelectedLayer(n)
-                },
+                |v| Message::PatchStudioLayer(LayerPatch::Opacity(v as u8)),
             ),
             studio_pill_slider(
                 t,
@@ -5292,11 +5447,7 @@ pub fn view_studio<'a>(
                 100,
                 layer.speed as u16,
                 Some(t.data_primary),
-                |v| {
-                    let mut n = layer.clone();
-                    n.speed = v as u8;
-                    Message::UpdateSelectedLayer(n)
-                },
+                |v| Message::PatchStudioLayer(LayerPatch::Speed(v as u8)),
             ),
             studio_pill_slider(
                 t,
@@ -5306,11 +5457,7 @@ pub fn view_studio<'a>(
                 100,
                 layer.scale as u16,
                 Some(p.brass),
-                |v| {
-                    let mut n = layer.clone();
-                    n.scale = v as u8;
-                    Message::UpdateSelectedLayer(n)
-                },
+                |v| Message::PatchStudioLayer(LayerPatch::Scale(v as u8)),
             ),
             studio_pill_slider(
                 t,
@@ -5320,11 +5467,7 @@ pub fn view_studio<'a>(
                 359,
                 layer.angle,
                 Some(t.data_secondary),
-                |v| {
-                    let mut n = layer.clone();
-                    n.angle = v;
-                    Message::UpdateSelectedLayer(n)
-                },
+                |v| Message::PatchStudioLayer(LayerPatch::Angle(v)),
             ),
             studio_pill_slider(
                 t,
@@ -5334,18 +5477,14 @@ pub fn view_studio<'a>(
                 100,
                 layer.react as u16,
                 Some(if p.is_light { p.brass } else { t.pink_rose }),
-                |v| {
-                    let mut n = layer.clone();
-                    n.react = v as u8;
-                    Message::UpdateSelectedLayer(n)
-                },
+                |v| Message::PatchStudioLayer(LayerPatch::React(v as u8)),
             ),
             checkbox(layer.reverse)
                 .label("Reverse direction")
                 .text_size(12.5)
                 .font(font)
                 .style(theme::checkbox_style(t))
-                .on_toggle(move |_| Message::UpdateSelectedLayer(rev_next.clone())),
+                .on_toggle(|v| Message::PatchStudioLayer(LayerPatch::Reverse(v))),
         ]
         .spacing(if t.glass { 14 } else { 9 });
 
@@ -5455,7 +5594,7 @@ fn hero_value_row<'a>(
 pub fn spark_metric_tile<'a>(
     t: DesignTokens,
     font: iced::Font,
-    title: &str,
+    title: &'a str,
     big_num: &str,
     unit_lbl: &str,
     sub: &str,
@@ -5561,79 +5700,309 @@ pub fn labeled_slider<'a>(
     .into()
 }
 
-pub fn color_dot<'a>(rgb_arr: [u8; 3], size: f32) -> Element<'a, Message> {
-    let c = iced::Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
-    container(Space::new().width(size).height(size))
-        .style(move |_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(c)),
-            border: iced::Border {
-                radius: iced::border::Radius::from(999.0),
-                ..Default::default()
-            },
-            shadow: iced::Shadow {
-                color: iced::Color { a: 0.45, ..c },
+struct ColorDot {
+    color: iced::Color,
+    width: f32,
+    height: f32,
+    radius: f32,
+    shadow_alpha: f32,
+    shadow_blur: f32,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for ColorDot {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.width), Length::Fixed(self.height))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(
+            Length::Fixed(self.width),
+            Length::Fixed(self.height),
+            Size::ZERO,
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let shadow = if self.shadow_alpha > 0.0 {
+            iced::Shadow {
+                color: iced::Color {
+                    a: self.shadow_alpha,
+                    ..self.color
+                },
                 offset: iced::Vector::new(0.0, 0.0),
-                blur_radius: 7.0,
+                blur_radius: self.shadow_blur,
+            }
+        } else {
+            iced::Shadow::default()
+        };
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: iced::Border {
+                    radius: iced::border::Radius::from(self.radius),
+                    ..Default::default()
+                },
+                shadow,
+                snap: true,
             },
-            ..Default::default()
-        })
-        .into()
-}
-
-pub fn status_dot<'a>(hex: u32, size: f32) -> Element<'a, Message> {
-    let c = theme::rgb(hex);
-    container(Space::new().width(size).height(size))
-        .style(move |_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(c)),
-            border: iced::Border {
-                radius: iced::border::Radius::from(999.0),
-                ..Default::default()
-            },
-            shadow: iced::Shadow {
-                color: iced::Color { a: 0.55, ..c },
-                offset: iced::Vector::new(0.0, 0.0),
-                blur_radius: 6.0,
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-pub fn dash_swatch<'a>(hex: u32) -> Element<'a, Message> {
-    container(Space::new().width(10).height(3))
-        .style(move |_| iced::widget::container::Style {
-            background: Some(iced::Background::Color(theme::rgb(hex))),
-            border: iced::Border {
-                radius: iced::border::Radius::from(999.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .into()
-}
-
-fn split_temp(temp_c: Option<f32>, unit: TempUnit) -> (String, &'static str) {
-    match temp_c {
-        Some(v) => (format!("{:.0}", unit.convert(v)), unit.suffix()),
-        None => ("—".to_string(), ""),
+            self.color,
+        );
     }
 }
 
-fn split_throughput(bps: Option<f32>) -> (String, &'static str) {
+struct DashedSwatch {
+    color: iced::Color,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for DashedSwatch {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(13.0), Length::Fixed(2.5))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(Length::Fixed(13.0), Length::Fixed(2.5), Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let b = layout.bounds();
+        let border = iced::Border {
+            radius: iced::border::Radius::from(999.0),
+            ..Default::default()
+        };
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle {
+                    x: b.x,
+                    y: b.y,
+                    width: 5.0,
+                    height: b.height,
+                },
+                border,
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            self.color,
+        );
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: Rectangle {
+                    x: b.x + 8.0,
+                    y: b.y,
+                    width: 5.0,
+                    height: b.height,
+                },
+                border,
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            self.color,
+        );
+    }
+}
+
+struct RuleLine {
+    color: iced::Color,
+    horizontal: bool,
+}
+
+impl Widget<Message, Theme, iced::Renderer> for RuleLine {
+    fn size(&self) -> Size<Length> {
+        if self.horizontal {
+            Size::new(Length::Fill, Length::Fixed(1.0))
+        } else {
+            Size::new(Length::Fixed(1.0), Length::Fill)
+        }
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let s = self.size();
+        layout::Node::new(limits.resolve(s.width, s.height, Size::ZERO))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds: layout.bounds(),
+                border: iced::Border::default(),
+                shadow: iced::Shadow::default(),
+                snap: true,
+            },
+            self.color,
+        );
+    }
+}
+
+pub(crate) fn rule_line<'a>(color: iced::Color, horizontal: bool) -> Element<'a, Message> {
+    Element::new(RuleLine { color, horizontal })
+}
+
+pub(crate) fn solid_bar<'a>(
+    color: iced::Color,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Element<'a, Message> {
+    Element::new(ColorDot {
+        color,
+        width,
+        height,
+        radius,
+        shadow_alpha: 0.0,
+        shadow_blur: 0.0,
+    })
+}
+
+fn dashed_swatch<'a>(hex: u32) -> Element<'a, Message> {
+    Element::new(DashedSwatch {
+        color: theme::rgb(hex),
+    })
+}
+
+pub fn color_dot<'a>(rgb_arr: [u8; 3], size: f32) -> Element<'a, Message> {
+    Element::new(ColorDot {
+        color: iced::Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2]),
+        width: size,
+        height: size,
+        radius: 999.0,
+        shadow_alpha: 0.45,
+        shadow_blur: 7.0,
+    })
+}
+
+pub fn status_dot<'a>(hex: u32, size: f32) -> Element<'a, Message> {
+    Element::new(ColorDot {
+        color: theme::rgb(hex),
+        width: size,
+        height: size,
+        radius: 999.0,
+        shadow_alpha: 0.55,
+        shadow_blur: 6.0,
+    })
+}
+
+pub fn dash_swatch<'a>(hex: u32) -> Element<'a, Message> {
+    Element::new(ColorDot {
+        color: theme::rgb(hex),
+        width: 10.0,
+        height: 3.0,
+        radius: 999.0,
+        shadow_alpha: 0.0,
+        shadow_blur: 0.0,
+    })
+}
+
+pub(crate) fn int_cow(n: i32) -> Cow<'static, str> {
+    static TABLE: std::sync::OnceLock<Box<[Box<str>]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..=512)
+            .map(|i| i.to_string().into_boxed_str())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    if (0..=512).contains(&n) {
+        Cow::Borrowed(table[n as usize].as_ref())
+    } else {
+        Cow::Owned(n.to_string())
+    }
+}
+
+#[inline]
+pub(crate) fn int_cow_f32(v: f32) -> Cow<'static, str> {
+    if v.is_finite() {
+        let r = v.round();
+        if (0.0..=512.0).contains(&r) {
+            return int_cow(r as i32);
+        }
+    }
+    Cow::Owned(format!("{v:.0}"))
+}
+
+pub(crate) fn pct_cow(v: u8) -> Cow<'static, str> {
+    static TABLE: std::sync::OnceLock<Box<[Box<str>]>> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        (0..=100)
+            .map(|i| format!("{i}%").into_boxed_str())
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    });
+    if v <= 100 {
+        Cow::Borrowed(table[v as usize].as_ref())
+    } else {
+        Cow::Owned(format!("{v}%"))
+    }
+}
+
+pub(crate) fn truncate_cow<'a>(s: Cow<'a, str>, max_chars: usize) -> Cow<'a, str> {
+    match s {
+        Cow::Borrowed(b) => truncate_str(b, max_chars),
+        Cow::Owned(o) => Cow::Owned(truncate_owned(o, max_chars)),
+    }
+}
+
+fn split_temp(temp_c: Option<f32>, unit: TempUnit) -> (Cow<'static, str>, &'static str) {
+    match temp_c {
+        Some(v) => (int_cow_f32(unit.convert(v)), unit.suffix()),
+        None => (Cow::Borrowed("—"), ""),
+    }
+}
+
+fn split_throughput(bps: Option<f32>) -> (Cow<'static, str>, &'static str) {
     let Some(v) = bps else {
-        return ("—".to_string(), "");
+        return (Cow::Borrowed("—"), "");
     };
     if v >= 1024.0 * 1024.0 {
-        (format!("{:.1}", v / (1024.0 * 1024.0)), "MiB/s")
+        (Cow::Owned(format!("{:.1}", v / (1024.0 * 1024.0))), "MiB/s")
     } else if v >= 1024.0 {
         let kib = v / 1024.0;
         if kib >= 100.0 {
-            (format!("{kib:.0}"), "KiB/s")
+            (int_cow_f32(kib), "KiB/s")
         } else {
-            (format!("{kib:.1}"), "KiB/s")
+            (Cow::Owned(format!("{kib:.1}")), "KiB/s")
         }
     } else {
-        (format!("{v:.0}"), "B/s")
+        (int_cow_f32(v), "B/s")
     }
 }
 
@@ -5654,11 +6023,12 @@ pub fn temp_range_label(samples: &[f32], unit: TempUnit) -> String {
 
 /// Fan curves for quick pickers as `(id, short label, full label)`: the three built-ins, plus
 /// "Tuned" once the fan auto-tune has saved one.
-pub fn curve_choices(app: &AirglowApp) -> Vec<(&'static str, &'static str, &'static str)> {
-    let mut v = vec![
+pub fn curve_choices(app: &AirglowApp) -> &'static [(&'static str, &'static str, &'static str)] {
+    const CURVES: [(&str, &str, &str); 4] = [
         ("silent", "Silent", "Silent"),
         ("balanced", "Balanced", "Balanced"),
         ("performance", "Perf", "Performance"),
+        ("tuned", "Tuned", "Tuned"),
     ];
     if app
         .snapshot
@@ -5666,9 +6036,10 @@ pub fn curve_choices(app: &AirglowApp) -> Vec<(&'static str, &'static str, &'sta
         .fan_curves
         .contains_key(airglow_core::engine::TUNED_CURVE)
     {
-        v.push(("tuned", "Tuned", "Tuned"));
+        &CURVES[..4]
+    } else {
+        &CURVES[..3]
     }
-    v
 }
 
 pub fn cap_first(s: &str) -> String {
@@ -5679,7 +6050,7 @@ pub fn cap_first(s: &str) -> String {
     }
 }
 
-pub fn short_hw_name(raw: &str) -> String {
+pub fn short_hw_str(raw: &str) -> &str {
     let s = raw.trim();
     for prefix in [
         "NVIDIA GeForce ",
@@ -5689,19 +6060,35 @@ pub fn short_hw_name(raw: &str) -> String {
         "AMD ",
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
-            return rest.trim().to_string();
+            return rest.trim();
         }
     }
-    s.to_string()
+    s
 }
 
-pub fn truncate_str(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        s.to_string()
+pub fn short_hw_name(raw: &str) -> String {
+    short_hw_str(raw).to_string()
+}
+
+pub fn truncate_str(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.len() <= max_chars || s.chars().count() <= max_chars {
+        Cow::Borrowed(s)
     } else {
-        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-        format!("{head}…")
+        let mut out = String::with_capacity(max_chars.saturating_mul(2) + 3);
+        out.extend(s.chars().take(max_chars.saturating_sub(1)));
+        out.push('…');
+        Cow::Owned(out)
+    }
+}
+
+pub fn truncate_owned(s: String, max_chars: usize) -> String {
+    if s.len() <= max_chars || s.chars().count() <= max_chars {
+        s
+    } else {
+        let mut out = String::with_capacity(max_chars.saturating_mul(2) + 3);
+        out.extend(s.chars().take(max_chars.saturating_sub(1)));
+        out.push('…');
+        out
     }
 }
 

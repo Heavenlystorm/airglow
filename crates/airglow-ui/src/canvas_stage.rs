@@ -5,9 +5,37 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
+
+/// Fast non-cryptographic 64-bit FNV-1a hasher for per-frame stage cache keys (~6× faster than SipHash).
+struct Fnv1aHasher(u64);
+
+impl Fnv1aHasher {
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for Fnv1aHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type DefaultHasher = Fnv1aHasher;
 
 use airglow_core::config::{DesignPalette, RigStyle, TempUnit, ZoneOverride};
 use airglow_core::effects::EffectId;
@@ -58,15 +86,81 @@ struct CachedStageLabels {
     labels: Vec<ResolvedZoneLabel>,
 }
 
+struct CachedFanSeg {
+    led0: usize,
+    led1: usize,
+    from: Point,
+    to: Point,
+    arc_path: Path,
+}
+
+struct CachedFanRing {
+    center: Point,
+    r: f32,
+    led_indices: Vec<usize>,
+    full_circle: Path,
+    segs: Vec<CachedFanSeg>,
+}
+
+struct CachedStripRun {
+    start_idx: usize,
+    end_idx: usize,
+    from: Point,
+    to: Point,
+    path: Path,
+    offsets: [f32; 8],
+    len: usize,
+}
+
+struct CachedStripChain {
+    start_idx: usize,
+    end_idx: usize,
+    from: Point,
+    to: Point,
+    line_path: Path,
+    pick_count: usize,
+    picks: [usize; 8],
+    offsets: [f32; 8],
+    runs: Vec<CachedStripRun>,
+}
+
+struct CachedZoneTopo {
+    screen_pts: Vec<Point>,
+    screen_aabb: Option<(f32, f32, f32, f32)>,
+    world_center_x: f32,
+    dense: bool,
+    is_matrix: bool,
+    led_r: f32,
+    fan_rings: Vec<CachedFanRing>,
+    strip_chains: Vec<CachedStripChain>,
+}
+
+#[derive(Default)]
+struct CachedStageTopo {
+    key: Option<u64>,
+    zones: Vec<CachedZoneTopo>,
+    airflow_curves: Option<[([Point; 4], Path); 4]>,
+}
+
+type WorldBounds = (f32, f32, f32, f32);
+
 #[derive(Default)]
 pub struct StageDragState {
     dragging: Option<(String, [f32; 2])>,
     hover_pos: Option<Point>,
+    hovered_zone_id: Option<String>,
+    last_hover_redraw_pos: Option<Point>,
     static_cache: canvas::Cache,
     static_key: Cell<u64>,
     board_overlay_cache: canvas::Cache,
     board_overlay_key: Cell<u64>,
+    labels_geom_cache: canvas::Cache,
+    labels_geom_key: Cell<u64>,
+    hover_cache: canvas::Cache,
+    hover_key: Cell<u64>,
     labels_cache: RefCell<CachedStageLabels>,
+    world_bounds_cache: Cell<Option<(u64, WorldBounds)>>,
+    topo_cache: RefCell<CachedStageTopo>,
 }
 
 /// Soft plum-lilac hardware tones (Firefly, and Aurora which shares its lilac family).
@@ -184,14 +278,48 @@ fn stage_world_bounds(frames: &[ZoneFrame], arrange_mode: bool) -> (f32, f32, f3
 
 const TARGET_RIG_ASPECT: f32 = 1.62;
 
-fn viewport(
+fn world_bounds_hash(frames: &[ZoneFrame], arrange_mode: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    arrange_mode.hash(&mut h);
+    frames.len().hash(&mut h);
+    for z in frames {
+        z.enabled.hash(&mut h);
+        (std::sync::Arc::as_ptr(&z.canvas_pos) as usize).hash(&mut h);
+        z.canvas_pos.len().hash(&mut h);
+        (std::sync::Arc::as_ptr(&z.fan_rings) as usize).hash(&mut h);
+        z.fan_rings.len().hash(&mut h);
+        if let Some(first) = z.canvas_pos.first() {
+            first[0].to_bits().hash(&mut h);
+            first[1].to_bits().hash(&mut h);
+        }
+        if let Some(last) = z.canvas_pos.last() {
+            last[0].to_bits().hash(&mut h);
+            last[1].to_bits().hash(&mut h);
+        }
+        let (lx, ly) = z.layout.center();
+        lx.to_bits().hash(&mut h);
+        ly.to_bits().hash(&mut h);
+        if let ZoneLayout::Matrix {
+            rows,
+            cols,
+            angle,
+            length,
+            ..
+        } = &z.layout
+        {
+            (*rows, *cols, angle.to_bits(), length.to_bits()).hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn viewport_from_bounds(
     bounds: Rectangle,
     has_eyebrow: bool,
     show_labels: bool,
-    frames: &[ZoneFrame],
     arrange_mode: bool,
+    wb: (f32, f32, f32, f32),
 ) -> (f32, f32, f32, (f32, f32, f32, f32)) {
-    let wb = stage_world_bounds(frames, arrange_mode);
     let world_w = (wb.2 - wb.0).max(0.5);
     let world_h = (wb.3 - wb.1).max(0.5);
     let pad_top = if has_eyebrow {
@@ -212,6 +340,319 @@ fn viewport(
     let ox = (bounds.width - world_w * scale) * 0.5 - wb.0 * scale;
     let oy = pad_top + (avail_h - world_h * scale) * 0.5 - wb.1 * scale;
     (scale, ox, oy, wb)
+}
+
+#[cfg(test)]
+fn viewport(
+    bounds: Rectangle,
+    has_eyebrow: bool,
+    show_labels: bool,
+    frames: &[ZoneFrame],
+    arrange_mode: bool,
+) -> (f32, f32, f32, (f32, f32, f32, f32)) {
+    let wb = stage_world_bounds(frames, arrange_mode);
+    viewport_from_bounds(bounds, has_eyebrow, show_labels, arrange_mode, wb)
+}
+
+fn cached_viewport(
+    state: &StageDragState,
+    bounds: Rectangle,
+    has_eyebrow: bool,
+    show_labels: bool,
+    frames: &[ZoneFrame],
+    arrange_mode: bool,
+) -> (f32, f32, f32, (f32, f32, f32, f32), u64) {
+    let wb_key = world_bounds_hash(frames, arrange_mode);
+    let wb = match state.world_bounds_cache.get() {
+        Some((k, cached_wb)) if k == wb_key => cached_wb,
+        _ => {
+            let computed = stage_world_bounds(frames, arrange_mode);
+            state.world_bounds_cache.set(Some((wb_key, computed)));
+            computed
+        }
+    };
+    let (scale, ox, oy, wb) =
+        viewport_from_bounds(bounds, has_eyebrow, show_labels, arrange_mode, wb);
+    (scale, ox, oy, wb, wb_key)
+}
+
+fn ensure_stage_topo<'a>(
+    topo_cell: &'a RefCell<CachedStageTopo>,
+    wb_key: u64,
+    frames: &[ZoneFrame],
+    ox: f32,
+    oy: f32,
+    scale: f32,
+) -> std::cell::Ref<'a, CachedStageTopo> {
+    let mut h = DefaultHasher::new();
+    wb_key.hash(&mut h);
+    ((ox * 4.0).round() as i32).hash(&mut h);
+    ((oy * 4.0).round() as i32).hash(&mut h);
+    ((scale * 4.0).round() as i32).hash(&mut h);
+    for z in frames {
+        z.colors.len().hash(&mut h);
+        std::mem::discriminant(&z.layout).hash(&mut h);
+    }
+    let key = h.finish();
+
+    {
+        let borrowed = topo_cell.borrow();
+        if borrowed.key == Some(key) && borrowed.zones.len() == frames.len() {
+            return borrowed;
+        }
+    }
+
+    let base_led_r = (scale * 0.0155).clamp(2.4, 9.2);
+    let mut zones = Vec::with_capacity(frames.len());
+
+    for zone in frames {
+        let is_matrix = matches!(zone.layout, ZoneLayout::Matrix { .. });
+        let led_r = if is_matrix && zone.colors.len() > 24 {
+            (base_led_r * 0.58).clamp(1.5, 5.2)
+        } else {
+            base_led_r
+        };
+
+        let mut screen_pts = Vec::with_capacity(zone.canvas_pos.len());
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut x1 = f32::NEG_INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        let mut sum_wx = 0.0_f32;
+        for pos in zone.canvas_pos.iter() {
+            sum_wx += pos[0];
+            let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
+            x0 = x0.min(pt.x);
+            y0 = y0.min(pt.y);
+            x1 = x1.max(pt.x);
+            y1 = y1.max(pt.y);
+            screen_pts.push(pt);
+        }
+        let world_center_x = if zone.canvas_pos.is_empty() {
+            zone.layout.center().0
+        } else {
+            sum_wx / zone.canvas_pos.len() as f32
+        };
+
+        let mut fan_rings = Vec::with_capacity(zone.fan_rings.len());
+        for &([cx, cy], r_norm) in zone.fan_rings.iter() {
+            let center = Point::new(ox + cx * scale, oy + cy * scale);
+            let r = r_norm * scale;
+            x0 = x0.min(center.x - r);
+            y0 = y0.min(center.y - r);
+            x1 = x1.max(center.x + r);
+            y1 = y1.max(center.y + r);
+
+            let mut on_ring: Vec<(f32, usize)> = if r >= 3.0 {
+                zone.canvas_pos
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(led_idx, pos)| {
+                        let (dx, dy) = (pos[0] - cx, pos[1] - cy);
+                        let d = (dx * dx + dy * dy).sqrt();
+                        ((d - r_norm).abs() <= r_norm * 0.2).then(|| (dy.atan2(dx), led_idx))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            on_ring.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+            let led_indices: Vec<usize> = on_ring.iter().map(|&(_, idx)| idx).collect();
+            let mut segs = Vec::with_capacity(on_ring.len());
+            if on_ring.len() >= 2 {
+                for i in 0..on_ring.len() {
+                    let (a0, led0) = on_ring[i];
+                    let (mut a1, led1) = on_ring[(i + 1) % on_ring.len()];
+                    if a1 <= a0 {
+                        a1 += 2.0 * PI;
+                    }
+                    let arc_path = Path::new(|b| {
+                        b.arc(Arc {
+                            center,
+                            radius: r,
+                            start_angle: iced::Radians(a0),
+                            end_angle: iced::Radians(a1),
+                        });
+                    });
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    segs.push(CachedFanSeg {
+                        led0,
+                        led1,
+                        from: Point::new(center.x + r * c0, center.y + r * s0),
+                        to: Point::new(center.x + r * c1, center.y + r * s1),
+                        arc_path,
+                    });
+                }
+            }
+            let full_circle = Path::circle(center, r.max(1.0));
+            fan_rings.push(CachedFanRing {
+                center,
+                r,
+                led_indices,
+                full_circle,
+                segs,
+            });
+        }
+
+        let screen_aabb = if x0.is_finite() {
+            Some((x0, y0, x1, y1))
+        } else {
+            None
+        };
+
+        let mut gaps: Vec<f32> = if screen_pts.len() >= 2 && !is_matrix {
+            screen_pts.windows(2).map(|w| w[0].distance(w[1])).collect()
+        } else {
+            Vec::new()
+        };
+        let median_pitch = if !gaps.is_empty() {
+            gaps.sort_by(f32::total_cmp);
+            Some(gaps[gaps.len() / 2])
+        } else {
+            None
+        };
+        let dense = !is_matrix && median_pitch.is_some_and(|pitch| pitch < led_r * 3.2);
+
+        let mut strip_chains = Vec::new();
+        if matches!(zone.layout, ZoneLayout::Strip { .. }) && screen_pts.len() >= 2 {
+            const MAX_STOPS: usize = 8;
+            let pitch = median_pitch.unwrap_or(0.5).max(0.5);
+            let max_gap2 = (pitch * 2.6) * (pitch * 2.6);
+            let joined = |i: usize| {
+                let dx = screen_pts[i + 1].x - screen_pts[i].x;
+                let dy = screen_pts[i + 1].y - screen_pts[i].y;
+                dx * dx + dy * dy <= max_gap2
+            };
+            let mut a = 0usize;
+            while a + 1 < screen_pts.len() {
+                if !joined(a) {
+                    a += 1;
+                    continue;
+                }
+                let mut b = a + 1;
+                while b + 1 < screen_pts.len() && joined(b) {
+                    b += 1;
+                }
+                let chain = &screen_pts[a..=b];
+                let n = chain.len();
+                let (from, to) = (chain[0], chain[n - 1]);
+                let line_path = Path::new(|pb| {
+                    pb.move_to(chain[0]);
+                    for &p in &chain[1..] {
+                        pb.line_to(p);
+                    }
+                });
+                let pick_count = MAX_STOPS.min(n);
+                let mut picks = [0usize; 8];
+                let mut offsets = [0.0_f32; 8];
+                let denom = (pick_count - 1).max(1);
+                for j in 0..pick_count {
+                    let local_idx = j * (n - 1) / denom;
+                    picks[j] = a + local_idx;
+                    offsets[j] = project_offset(from, to, chain[local_idx]);
+                }
+
+                let mut runs = Vec::new();
+                let mut i = 0usize;
+                while i + 1 < n {
+                    let end = (i + MAX_STOPS - 1).min(n - 1);
+                    let run = &chain[i..=end];
+                    let (rf, rt) = (run[0], run[run.len() - 1]);
+                    let path = Path::new(|pb| {
+                        pb.move_to(run[0]);
+                        for &p in &run[1..] {
+                            pb.line_to(p);
+                        }
+                    });
+                    let mut run_offsets = [0.0_f32; 8];
+                    for (ri, &pt) in run.iter().enumerate() {
+                        run_offsets[ri] = project_offset(rf, rt, pt);
+                    }
+                    runs.push(CachedStripRun {
+                        start_idx: a + i,
+                        end_idx: a + end,
+                        from: rf,
+                        to: rt,
+                        path,
+                        offsets: run_offsets,
+                        len: run.len(),
+                    });
+                    i = end;
+                }
+
+                strip_chains.push(CachedStripChain {
+                    start_idx: a,
+                    end_idx: b,
+                    from,
+                    to,
+                    line_path,
+                    pick_count,
+                    picks,
+                    offsets,
+                    runs,
+                });
+                a = b;
+            }
+        }
+
+        zones.push(CachedZoneTopo {
+            screen_pts,
+            screen_aabb,
+            world_center_x,
+            dense,
+            is_matrix,
+            led_r,
+            fan_rings,
+            strip_chains,
+        });
+    }
+
+    let stage_w = CANVAS_W * scale;
+    let stage_h = CANVAS_H * scale;
+    let to_pt = |nx: f32, ny: f32| Point::new(ox + nx * stage_w, oy + ny * stage_h);
+    let make_curve = |pts: [Point; 4]| {
+        let path = Path::new(|b| {
+            b.move_to(pts[0]);
+            b.bezier_curve_to(pts[1], pts[2], pts[3]);
+        });
+        (pts, path)
+    };
+    let airflow_curves = Some([
+        make_curve([
+            to_pt(0.08, 0.31),
+            to_pt(0.32, 0.28),
+            to_pt(0.58, 0.22),
+            to_pt(0.92, 0.24),
+        ]),
+        make_curve([
+            to_pt(0.08, 0.50),
+            to_pt(0.34, 0.47),
+            to_pt(0.54, 0.31),
+            to_pt(0.64, 0.06),
+        ]),
+        make_curve([
+            to_pt(0.10, 0.69),
+            to_pt(0.42, 0.68),
+            to_pt(0.72, 0.52),
+            to_pt(0.92, 0.30),
+        ]),
+        make_curve([
+            to_pt(0.42, 0.86),
+            to_pt(0.46, 0.66),
+            to_pt(0.66, 0.48),
+            to_pt(0.88, 0.28),
+        ]),
+    ]);
+
+    {
+        let mut borrowed = topo_cell.borrow_mut();
+        borrowed.key = Some(key);
+        borrowed.zones = zones;
+        borrowed.airflow_curves = airflow_curves;
+    }
+    topo_cell.borrow()
 }
 
 fn rig_scale_factor(scale: f32) -> f32 {
@@ -686,57 +1127,75 @@ fn zone_average_color(zone: &ZoneFrame) -> Color {
     Color::from_rgb8((r / n) as u8, (g / n) as u8, (b / n) as u8)
 }
 
-fn hit_test_zone<'a>(
+fn hit_test_zone_cached<'a>(
     frames: &'a [ZoneFrame],
+    topo: &[CachedZoneTopo],
     arrange_mode: bool,
-    ox: f32,
-    oy: f32,
     scale: f32,
     pos: Point,
 ) -> Option<&'a ZoneFrame> {
     let s_fac = rig_scale_factor(scale);
     let led_hit_r = (18.0 * s_fac).clamp(14.0, 28.0);
+    let led_hit_r2 = led_hit_r * led_hit_r;
+    let ring_pad = 4.0 * s_fac;
+    let mat_pad = 8.0 * s_fac;
+    let aabb_pad = led_hit_r.max(mat_pad) + ring_pad;
     let mut best: Option<(&'a ZoneFrame, f32)> = None;
-    for z in frames {
+
+    for (z, tz) in frames.iter().zip(topo.iter()) {
         if !z.enabled && !arrange_mode {
             continue;
         }
-        // Check LED proximity first
-        for &pt in z.canvas_pos.iter() {
-            let sx = ox + pt[0] * scale;
-            let sy = oy + pt[1] * scale;
-            let d = ((sx - pos.x).powi(2) + (sy - pos.y).powi(2)).sqrt();
-            if d <= led_hit_r && best.is_none_or(|(_, bd)| d < bd) {
+        // Fast screen-space AABB early reject skips >90% of LEDs on mouse move.
+        if let Some((ax0, ay0, ax1, ay1)) = tz.screen_aabb
+            && (pos.x < ax0 - aabb_pad
+                || pos.x > ax1 + aabb_pad
+                || pos.y < ay0 - aabb_pad
+                || pos.y > ay1 + aabb_pad)
+        {
+            continue;
+        }
+        // Check LED proximity using squared distances (at most one sqrt per zone).
+        let mut min_d2 = led_hit_r2 + 1.0;
+        for &pt in &tz.screen_pts {
+            let dx = pt.x - pos.x;
+            let dy = pt.y - pos.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= led_hit_r2 && d2 < min_d2 {
+                min_d2 = d2;
+            }
+        }
+        if min_d2 <= led_hit_r2 {
+            let d = min_d2.sqrt();
+            if best.is_none_or(|(_, bd)| d < bd) {
                 best = Some((z, d));
             }
         }
         // Also check inside fan ring discs
-        for &([cx, cy], r_norm) in z.fan_rings.iter() {
-            let sx = ox + cx * scale;
-            let sy = oy + cy * scale;
-            let r = (r_norm * scale).max(7.0);
-            let d = ((sx - pos.x).powi(2) + (sy - pos.y).powi(2)).sqrt();
-            if d <= r + 4.0 * s_fac {
-                let score = (d * 0.5).min(led_hit_r * 0.9);
+        for ring in &tz.fan_rings {
+            let r = ring.r.max(7.0);
+            let lim = r + ring_pad;
+            let dx = ring.center.x - pos.x;
+            let dy = ring.center.y - pos.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= lim * lim {
+                let score = (d2.sqrt() * 0.5).min(led_hit_r * 0.9);
                 if best.is_none_or(|(_, bd)| score < bd) {
                     best = Some((z, score));
                 }
             }
         }
         // And Matrix keyboard bounding box
-        if matches!(z.layout, ZoneLayout::Matrix { .. })
-            && let Some((bx0, by0, bx1, by1)) = zone_bounds(z)
+        if tz.is_matrix
+            && let Some((rx0, ry0, rx1, ry1)) = tz.screen_aabb
+            && pos.x >= rx0 - mat_pad
+            && pos.x <= rx1 + mat_pad
+            && pos.y >= ry0 - mat_pad
+            && pos.y <= ry1 + mat_pad
         {
-            let pad = 8.0 * s_fac;
-            let rx0 = ox + bx0 * scale - pad;
-            let ry0 = oy + by0 * scale - pad;
-            let rx1 = ox + bx1 * scale + pad;
-            let ry1 = oy + by1 * scale + pad;
-            if pos.x >= rx0 && pos.x <= rx1 && pos.y >= ry0 && pos.y <= ry1 {
-                let score = 12.0;
-                if best.is_none_or(|(_, bd)| score < bd) {
-                    best = Some((z, score));
-                }
+            let score = 12.0;
+            if best.is_none_or(|(_, bd)| score < bd) {
+                best = Some((z, score));
             }
         }
     }
@@ -813,9 +1272,18 @@ fn bloom_profile(x: f32) -> f32 {
 }
 
 /// Perceived "how lit" an LED is: its brightest channel, with a gentle lift for dim colours.
+/// Backed by a 256-entry LUT to avoid calling `powf(0.8)` hundreds of times per frame.
+#[inline]
 fn led_glow_level(rgb: [u8; 3]) -> f32 {
-    let m = rgb[0].max(rgb[1]).max(rgb[2]) as f32 / 255.0;
-    m.powf(0.8)
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    let table = LUT.get_or_init(|| {
+        let mut t = [0.0_f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            *slot = (i as f32 / 255.0).powf(0.8);
+        }
+        t
+    });
+    table[rgb[0].max(rgb[1]).max(rgb[2]) as usize]
 }
 
 fn led_color(rgb: [u8; 3], alpha: f32) -> Color {
@@ -880,164 +1348,170 @@ fn stroke_light_section(
     }
 }
 
-/// Diffused-light rendering for a fan zone: every ring becomes a continuous lit arc that blends
-/// colour from LED to LED, with a faint glow thrown into the fan's diffuser.
-#[allow(clippy::too_many_arguments)]
-fn draw_fan_ring_light(
+/// Diffused-light rendering for a fan zone using precomputed ring topology & arc paths.
+/// Uniform-color rings fast-path to 3 solid full-circle strokes instead of N×3 gradient arcs.
+fn draw_fan_ring_light_cached(
     frame: &mut Frame,
-    zone: &ZoneFrame,
-    ox: f32,
-    oy: f32,
-    scale: f32,
+    rings: &[CachedFanRing],
+    colors: &[[u8; 3]],
     led_r: f32,
     bloom: bool,
 ) {
-    for &([cx, cy], r_norm) in zone.fan_rings.iter() {
-        let center = Point::new(ox + cx * scale, oy + cy * scale);
-        let r = r_norm * scale;
-        if r < 3.0 {
+    for ring in rings {
+        if ring.r < 3.0 || ring.led_indices.len() < 2 {
             continue;
         }
-        // LEDs that sit on this ring, ordered by angle.
-        let mut on_ring: Vec<(f32, [u8; 3])> = zone
-            .canvas_pos
-            .iter()
-            .zip(zone.colors.iter())
-            .filter_map(|(pos, &c)| {
-                let (dx, dy) = (pos[0] - cx, pos[1] - cy);
-                let d = (dx * dx + dy * dy).sqrt();
-                ((d - r_norm).abs() <= r_norm * 0.2).then(|| (dy.atan2(dx), c))
-            })
-            .collect();
-        if on_ring.len() < 2 {
-            continue;
+        let first = colors.get(ring.led_indices[0]).copied().unwrap_or([0, 0, 0]);
+        let mut uniform = true;
+        let (mut sr, mut sg, mut sb) = (0u32, 0u32, 0u32);
+        for &idx in &ring.led_indices {
+            let c = colors.get(idx).copied().unwrap_or([0, 0, 0]);
+            if c != first {
+                uniform = false;
+            }
+            sr += c[0] as u32;
+            sg += c[1] as u32;
+            sb += c[2] as u32;
         }
-        on_ring.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-        // Diffuser glow: the average ring colour lights the fan's face from the inside.
-        let n = on_ring.len() as f32;
-        let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
-        for (_, c) in &on_ring {
-            sr += c[0] as f32;
-            sg += c[1] as f32;
-            sb += c[2] as f32;
-        }
+        let n = ring.led_indices.len() as u32;
         let avg = [(sr / n) as u8, (sg / n) as u8, (sb / n) as u8];
         let k = led_glow_level(avg);
         if k > 0.03 {
             fill_radial_bloom(
                 frame,
-                center,
-                r * if bloom { 1.6 } else { 1.45 },
+                ring.center,
+                ring.r * if bloom { 1.6 } else { 1.45 },
                 led_color(avg, 1.0),
                 if bloom { 0.18 } else { 0.22 } * k,
                 6,
             );
         }
 
-        for i in 0..on_ring.len() {
-            let (a0, c0) = on_ring[i];
-            let (mut a1, c1) = on_ring[(i + 1) % on_ring.len()];
-            if a1 <= a0 {
-                a1 += 2.0 * PI;
+        if uniform {
+            if k >= 0.02 {
+                for (w_mul, a_mul, filament) in light_layers(bloom) {
+                    let shown = if filament {
+                        hot_filament(first, k)
+                    } else {
+                        first
+                    };
+                    frame.stroke(
+                        &ring.full_circle,
+                        Stroke {
+                            style: canvas::Style::Solid(led_color(shown, a_mul * k)),
+                            width: (led_r * w_mul).max(1.0),
+                            line_cap: LineCap::Butt,
+                            line_join: LineJoin::Round,
+                            ..Stroke::default()
+                        },
+                    );
+                }
             }
-            let path = Path::new(|b| {
-                b.arc(Arc {
-                    center,
-                    radius: r,
-                    start_angle: iced::Radians(a0),
-                    end_angle: iced::Radians(a1),
-                });
-            });
-            let from = Point::new(center.x + r * a0.cos(), center.y + r * a0.sin());
-            let to = Point::new(center.x + r * a1.cos(), center.y + r * a1.sin());
-            stroke_light_section(frame, &path, from, to, c0, c1, led_r, bloom);
+            continue;
+        }
+
+        for seg in &ring.segs {
+            let c0 = colors.get(seg.led0).copied().unwrap_or([0, 0, 0]);
+            let c1 = colors.get(seg.led1).copied().unwrap_or([0, 0, 0]);
+            stroke_light_section(frame, &seg.arc_path, seg.from, seg.to, c0, c1, led_r, bloom);
         }
     }
 }
 
-/// Diffused-light rendering for a strip zone: neighbouring LEDs are joined by a glowing tube.
-/// Pairs much further apart than the strip's usual pitch (a wrapped or split strip) stay apart.
-/// Strips are straight, so few strokes cover them: gradients carry up to eight stops (Iced's
-/// limit), which keeps long strips cheap to tessellate every frame.
-fn draw_strip_light(
+/// Diffused-light rendering for a strip zone using precomputed chain paths & offsets.
+/// Zero heap allocations per frame, with a 3-stroke solid fast path for uniform chains.
+fn draw_strip_light_cached(
     frame: &mut Frame,
-    pts: &[Point],
+    chains: &[CachedStripChain],
     colors: &[[u8; 3]],
     led_r: f32,
     bloom: bool,
 ) {
-    const MAX_STOPS: usize = 8;
-    if pts.len() < 2 || colors.len() < pts.len() {
-        return;
-    }
-    let mut gaps: Vec<f32> = pts.windows(2).map(|w| w[0].distance(w[1])).collect();
-    gaps.sort_by(f32::total_cmp);
-    let pitch = gaps[gaps.len() / 2].max(0.5);
-    let joined = |i: usize| pts[i].distance(pts[i + 1]) <= pitch * 2.6;
+    let layers = light_layers(bloom);
+    let mut sampled = [[0u8; 3]; 8];
 
-    // Each maximal chain of joined LEDs: halo and body as one round-capped stroke over the
-    // whole chain (colours sampled into the eight stops), the hot filament in exact runs.
-    let mut a = 0usize;
-    while a + 1 < pts.len() {
-        if !joined(a) {
-            a += 1;
+    for chain in chains {
+        if chain.end_idx >= colors.len() {
             continue;
         }
-        let mut b = a + 1;
-        while b + 1 < pts.len() && joined(b) {
-            b += 1;
+        let chain_colors = &colors[chain.start_idx..=chain.end_idx];
+        let first = chain_colors[0];
+        let mut uniform = true;
+        let mut any_lit = false;
+        for &c in chain_colors {
+            if c != first {
+                uniform = false;
+            }
+            if led_glow_level(c) >= 0.02 {
+                any_lit = true;
+            }
         }
-        let chain = &pts[a..=b];
-        let chain_colors = &colors[a..=b];
-        if chain_colors.iter().any(|&c| led_glow_level(c) >= 0.02) {
-            let (from, to) = (chain[0], chain[chain.len() - 1]);
-            let line = Path::new(|pb| {
-                pb.move_to(chain[0]);
-                for &p in &chain[1..] {
-                    pb.line_to(p);
-                }
-            });
-            let n = chain.len();
-            let picks: Vec<usize> = (0..MAX_STOPS.min(n))
-                .map(|j| j * (n - 1) / (MAX_STOPS.min(n) - 1).max(1))
-                .collect();
-            let offsets: Vec<f32> = picks
-                .iter()
-                .map(|&j| project_offset(from, to, chain[j]))
-                .collect();
-            let sampled: Vec<[u8; 3]> = picks.iter().map(|&j| chain_colors[j]).collect();
-            for (w_mul, a_mul, _) in light_layers(bloom).into_iter().filter(|l| !l.2) {
-                stroke_gradient(
-                    frame, &line, from, to, &offsets, &sampled, a_mul, false, led_r * w_mul,
-                    LineCap::Round,
+        if !any_lit {
+            continue;
+        }
+
+        if uniform {
+            let k = led_glow_level(first);
+            for (w_mul, a_mul, filament) in layers {
+                let shown = if filament {
+                    hot_filament(first, k)
+                } else {
+                    first
+                };
+                frame.stroke(
+                    &chain.line_path,
+                    Stroke {
+                        style: canvas::Style::Solid(led_color(shown, a_mul * k)),
+                        width: (led_r * w_mul).max(1.0),
+                        line_cap: if filament {
+                            LineCap::Butt
+                        } else {
+                            LineCap::Round
+                        },
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    },
                 );
             }
+            continue;
+        }
 
-            let mut i = 0usize;
-            while i + 1 < n {
-                let end = (i + MAX_STOPS - 1).min(n - 1);
-                let run = &chain[i..=end];
-                let run_colors = &chain_colors[i..=end];
-                if run_colors.iter().any(|&c| led_glow_level(c) >= 0.02) {
-                    let (rf, rt) = (run[0], run[run.len() - 1]);
-                    let path = Path::new(|pb| {
-                        pb.move_to(run[0]);
-                        for &p in &run[1..] {
-                            pb.line_to(p);
-                        }
-                    });
-                    let offs: Vec<f32> = run.iter().map(|&p| project_offset(rf, rt, p)).collect();
-                    let (w_mul, a_mul, _) = light_layers(bloom)[2];
-                    stroke_gradient(
-                        frame, &path, rf, rt, &offs, run_colors, a_mul, true, led_r * w_mul,
-                        LineCap::Butt,
-                    );
-                }
-                i = end;
+        for j in 0..chain.pick_count {
+            sampled[j] = colors[chain.picks[j]];
+        }
+        for (w_mul, a_mul, _) in layers.into_iter().filter(|l| !l.2) {
+            stroke_gradient(
+                frame,
+                &chain.line_path,
+                chain.from,
+                chain.to,
+                &chain.offsets[..chain.pick_count],
+                &sampled[..chain.pick_count],
+                a_mul,
+                false,
+                led_r * w_mul,
+                LineCap::Round,
+            );
+        }
+
+        let (fil_w_mul, fil_a_mul, _) = layers[2];
+        for run in &chain.runs {
+            let run_colors = &colors[run.start_idx..=run.end_idx];
+            if run_colors.iter().any(|&c| led_glow_level(c) >= 0.02) {
+                stroke_gradient(
+                    frame,
+                    &run.path,
+                    run.from,
+                    run.to,
+                    &run.offsets[..run.len],
+                    run_colors,
+                    fil_a_mul,
+                    true,
+                    led_r * fil_w_mul,
+                    LineCap::Butt,
+                );
             }
         }
-        a = b;
     }
 }
 
@@ -1122,14 +1596,15 @@ fn draw_pcb_trace_pulse(
     phase: f32,
     s_fac: f32,
 ) {
-    if pts.len() < 2 {
+    let seg_count = pts.len().saturating_sub(1);
+    if seg_count == 0 || seg_count > 8 {
         return;
     }
-    let mut seg_lens = Vec::with_capacity(pts.len() - 1);
+    let mut seg_lens = [0.0_f32; 8];
     let mut total = 0.0f32;
-    for w in pts.windows(2) {
-        let d = ((w[1].x - w[0].x).powi(2) + (w[1].y - w[0].y).powi(2)).sqrt();
-        seg_lens.push(d);
+    for (i, w) in pts.windows(2).enumerate() {
+        let d = (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
+        seg_lens[i] = d;
         total += d;
     }
     if total < 4.0 {
@@ -1138,8 +1613,8 @@ fn draw_pcb_trace_pulse(
     let u = phase.fract();
     let sample_at = |dist_frac: f32| -> Point {
         let mut rem = dist_frac.clamp(0.0, 1.0) * total;
-        for (i, &len) in seg_lens.iter().enumerate() {
-            if rem <= len || i + 1 == seg_lens.len() {
+        for (i, &len) in seg_lens[..seg_count].iter().enumerate() {
+            if rem <= len || i + 1 == seg_count {
                 let f = if len > 0.001 {
                     (rem / len).clamp(0.0, 1.0)
                 } else {
@@ -1178,12 +1653,10 @@ fn draw_pcb_trace_pulse(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_airflow_ribbon(
+fn draw_airflow_ribbon_cached(
     frame: &mut Frame,
-    p0: Point,
-    p1: Point,
-    p2: Point,
-    p3: Point,
+    pts: &[Point; 4],
+    base_curve: &Path,
     tint: Color,
     anim_t: f32,
     speed: f32,
@@ -1191,13 +1664,10 @@ fn draw_airflow_ribbon(
     architectural: bool,
     s_fac: f32,
 ) {
-    let base_curve = Path::new(|b| {
-        b.move_to(p0);
-        b.bezier_curve_to(p1, p2, p3);
-    });
+    let [p0, p1, p2, p3] = *pts;
     if architectural {
         frame.stroke(
-            &base_curve,
+            base_curve,
             Stroke {
                 style: canvas::Style::Solid(Color { a: 0.24, ..tint }),
                 width: (1.0 * s_fac).clamp(0.8, 1.9),
@@ -1211,14 +1681,14 @@ fn draw_airflow_ribbon(
         );
     } else {
         frame.stroke(
-            &base_curve,
+            base_curve,
             Stroke::default()
                 .with_color(Color { a: 0.11, ..tint })
                 .with_width((4.4 * s_fac).clamp(2.8, 8.8))
                 .with_line_cap(LineCap::Round),
         );
         frame.stroke(
-            &base_curve,
+            base_curve,
             Stroke::default()
                 .with_color(Color { a: 0.27, ..tint })
                 .with_width((1.25 * s_fac).clamp(0.9, 2.5))
@@ -1226,42 +1696,57 @@ fn draw_airflow_ribbon(
         );
     }
 
-    // Traveling luminous energy pulses per airflow stream
+    // Traveling luminous energy pulses: evaluate (segs + 1) points once on the stack and
+    // stroke as ONE gradient polyline per pulse (12 strokes instead of 84 Path::lines/frame).
     let pulse_count = if architectural { 2 } else { 3 };
+    let span = if architectural { 0.14 } else { 0.21 };
+    let segs: usize = if architectural { 5 } else { 7 };
+    let width = if architectural {
+        (1.3 * s_fac).clamp(0.9, 2.4)
+    } else {
+        (2.45 * s_fac).clamp(1.3, 4.8)
+    };
+    let mut sample_pts = [Point::ORIGIN; 8];
+
     for k in 0..pulse_count {
         let u = (anim_t * speed + seed + k as f32 / pulse_count as f32).fract();
         let envelope = (u * PI).sin();
         if envelope < 0.05 {
             continue;
         }
-        let span = if architectural { 0.14 } else { 0.21 };
-        let segs = if architectural { 5 } else { 7 };
-        for s in 0..segs {
-            let f0 = s as f32 / segs as f32;
-            let f1 = (s + 1) as f32 / segs as f32;
-            let t0 = (u - span * (1.0 - f0)).clamp(0.0, 1.0);
-            let t1 = (u - span * (1.0 - f1)).clamp(0.0, 1.0);
-            if t1 <= t0 + 0.001 {
-                continue;
+        let t_start = (u - span).clamp(0.0, 1.0);
+        if u > t_start + 0.002 {
+            let dt = (u - t_start) / segs as f32;
+            for (s, slot) in sample_pts[..=segs].iter_mut().enumerate() {
+                *slot = cubic_point(p0, p1, p2, p3, t_start + dt * s as f32);
             }
-            let a_pt = cubic_point(p0, p1, p2, p3, t0);
-            let b_pt = cubic_point(p0, p1, p2, p3, t1);
-            let tail_fade = f1 * f1;
-            let alpha = (0.48 * envelope * tail_fade).clamp(0.0, 0.54);
-            let width = if architectural {
-                (1.3 * s_fac).clamp(0.9, 2.4)
-            } else {
-                ((1.1 + 1.9 * f1) * s_fac).clamp(0.95, 5.4)
-            };
+            let pulse_path = Path::new(|b| {
+                b.move_to(sample_pts[0]);
+                for &pt in &sample_pts[1..=segs] {
+                    b.line_to(pt);
+                }
+            });
+            let peak_a = (0.48 * envelope).clamp(0.0, 0.54);
+            let grad = gradient::Linear::new(sample_pts[0], sample_pts[segs])
+                .add_stop(0.0, Color { a: 0.0, ..tint })
+                .add_stop(0.60, Color { a: peak_a * 0.36, ..tint })
+                .add_stop(1.0, Color { a: peak_a, ..tint });
             frame.stroke(
-                &Path::line(a_pt, b_pt),
-                Stroke::default()
-                    .with_color(Color { a: alpha, ..tint })
-                    .with_width(width)
-                    .with_line_cap(LineCap::Round),
+                &pulse_path,
+                Stroke {
+                    style: canvas::Style::Gradient(Gradient::Linear(grad)),
+                    width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                },
             );
         }
-        let head = cubic_point(p0, p1, p2, p3, u);
+        let head = if u > t_start + 0.002 {
+            sample_pts[segs]
+        } else {
+            cubic_point(p0, p1, p2, p3, u)
+        };
         if !architectural {
             fill_radial_bloom(
                 frame,
@@ -1289,17 +1774,44 @@ fn draw_airflow_ribbon(
     }
 }
 
-fn draw_fan_blades(
+fn stage_fan_unit_blades() -> &'static [[(f32, f32); 5]; 7] {
+    static BLADES: std::sync::OnceLock<[[(f32, f32); 5]; 7]> = std::sync::OnceLock::new();
+    BLADES.get_or_init(|| {
+        let mut out = [[(0.0_f32, 0.0_f32); 5]; 7];
+        for (b_idx, blade) in out.iter_mut().enumerate() {
+            let a0 = (b_idx as f32) * (2.0 * PI / 7.0);
+            let a_tip = a0 + 0.42;
+            let a_back = a0 + 0.12;
+            let (s0, c0) = a0.sin_cos();
+            let (st, ct) = a_tip.sin_cos();
+            let (sl, cl) = (a0 + 0.10).sin_cos();
+            let (sr, cr) = (a_tip + 0.18).sin_cos();
+            let (sb, cb) = a_back.sin_cos();
+            *blade = [
+                (c0 * 0.29, s0 * 0.29),
+                (cl * 0.62, sl * 0.62),
+                (ct * 0.87, st * 0.87),
+                (cr * 0.56, sr * 0.56),
+                (cb * 0.29, sb * 0.29),
+            ];
+        }
+        out
+    })
+}
+
+/// Batched 7-blade fan renderer driven by precomputed `(sin_theta, cos_theta)` —
+/// 2 Paths per fan (fill + leading edge) instead of 14 Paths & 70 trig calls.
+#[allow(clippy::too_many_arguments)]
+fn draw_fan_blades_sc(
     frame: &mut Frame,
     center: Point,
     r: f32,
-    theta: f32,
+    st: f32,
+    ct: f32,
     firefly: bool,
     architectural: bool,
     s_fac: f32,
 ) {
-    let hub_r = r * 0.29;
-    let tip_r = r * 0.87;
     let blade_fill = if architectural {
         Color::from_rgba8(140, 180, 215, 0.08)
     } else if firefly {
@@ -1315,43 +1827,45 @@ fn draw_fan_blades(
         Color::from_rgba8(205, 220, 235, 0.20)
     };
     let edge_w = (0.85 * s_fac).clamp(0.65, 1.75);
-    for b_idx in 0..7 {
-        let a0 = theta + (b_idx as f32) * (2.0 * PI / 7.0);
-        let a_tip = a0 + 0.42;
-        let a_back = a0 + 0.12;
-        let root0 = Point::new(center.x + a0.cos() * hub_r, center.y + a0.sin() * hub_r);
-        let tip = Point::new(
-            center.x + a_tip.cos() * tip_r,
-            center.y + a_tip.sin() * tip_r,
-        );
-        let ctrl_lead = Point::new(
-            center.x + (a0 + 0.10).cos() * (r * 0.62),
-            center.y + (a0 + 0.10).sin() * (r * 0.62),
-        );
-        let ctrl_trail = Point::new(
-            center.x + (a_tip + 0.18).cos() * (r * 0.56),
-            center.y + (a_tip + 0.18).sin() * (r * 0.56),
-        );
-        let root1 = Point::new(
-            center.x + a_back.cos() * hub_r,
-            center.y + a_back.sin() * hub_r,
-        );
-        let blade = Path::new(|pb| {
-            pb.move_to(root0);
-            pb.quadratic_curve_to(ctrl_lead, tip);
-            pb.quadratic_curve_to(ctrl_trail, root1);
+    let unit_blades = stage_fan_unit_blades();
+    let rot = |(ux, uy): (f32, f32)| {
+        Point::new(
+            center.x + (ux * ct - uy * st) * r,
+            center.y + (ux * st + uy * ct) * r,
+        )
+    };
+    let blades_fill = Path::new(|pb| {
+        for blade in unit_blades {
+            pb.move_to(rot(blade[0]));
+            pb.quadratic_curve_to(rot(blade[1]), rot(blade[2]));
+            pb.quadratic_curve_to(rot(blade[3]), rot(blade[4]));
             pb.close();
-        });
-        frame.fill(&blade, blade_fill);
-        let lead = Path::new(|pb| {
-            pb.move_to(root0);
-            pb.quadratic_curve_to(ctrl_lead, tip);
-        });
-        frame.stroke(
-            &lead,
-            Stroke::default().with_color(blade_edge).with_width(edge_w),
-        );
-    }
+        }
+    });
+    frame.fill(&blades_fill, blade_fill);
+    let blades_lead = Path::new(|pb| {
+        for blade in unit_blades {
+            pb.move_to(rot(blade[0]));
+            pb.quadratic_curve_to(rot(blade[1]), rot(blade[2]));
+        }
+    });
+    frame.stroke(
+        &blades_lead,
+        Stroke::default().with_color(blade_edge).with_width(edge_w),
+    );
+}
+
+fn draw_fan_blades(
+    frame: &mut Frame,
+    center: Point,
+    r: f32,
+    theta: f32,
+    firefly: bool,
+    architectural: bool,
+    s_fac: f32,
+) {
+    let (st, ct) = theta.sin_cos();
+    draw_fan_blades_sc(frame, center, r, st, ct, firefly, architectural, s_fac);
 }
 
 fn thermal_color_for_temp(temp_c: f32, firefly: bool) -> Color {
@@ -1670,20 +2184,17 @@ fn draw_board_temp_displays(
     }
 }
 
-fn draw_hover_zone_outline(
+fn draw_hover_zone_outline_aabb(
     frame: &mut Frame,
-    zone: &ZoneFrame,
-    ox: f32,
-    oy: f32,
-    scale: f32,
+    aabb: Option<(f32, f32, f32, f32)>,
     accent: Color,
 ) {
-    if let Some((bx0, by0, bx1, by1)) = zone_bounds(zone) {
+    if let Some((bx0, by0, bx1, by1)) = aabb {
         let pad = 8.0;
-        let rx = ox + bx0 * scale - pad;
-        let ry = oy + by0 * scale - pad;
-        let rw = (bx1 - bx0) * scale + pad * 2.0;
-        let rh = (by1 - by0) * scale + pad * 2.0;
+        let rx = bx0 - pad;
+        let ry = by0 - pad;
+        let rw = (bx1 - bx0) + pad * 2.0;
+        let rh = (by1 - by0) + pad * 2.0;
         let sel_rect = Path::rounded_rectangle(
             Point::new(rx, ry),
             Size::new(rw.max(16.0), rh.max(16.0)),
@@ -1865,9 +2376,15 @@ pub struct FlaredStage<'a> {
 }
 
 impl FlaredStage<'_> {
-    fn draw_flare(&self, renderer: &Renderer, bounds: Rectangle) -> Geometry {
+    fn draw_flare(
+        &self,
+        state: &StageDragState,
+        renderer: &Renderer,
+        bounds: Rectangle,
+    ) -> Geometry {
         let st = &self.stage;
-        let (scale, ox, oy, wb) = viewport(
+        let (scale, ox, oy, wb, _) = cached_viewport(
+            state,
             bounds,
             st.eyebrow.is_some(),
             st.show_labels,
@@ -1981,7 +2498,7 @@ impl canvas::Program<StageMessage> for FlaredStage<'_> {
     ) -> Vec<Geometry> {
         let mut layers = self.stage.draw(state, renderer, theme, bounds, cursor);
         if self.flare.level > 0.001 && self.stage.lights_on {
-            layers.push(self.draw_flare(renderer, bounds));
+            layers.push(self.draw_flare(state, renderer, bounds));
         }
         layers
     }
@@ -2006,27 +2523,29 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<StageMessage>> {
-        let (scale, ox, oy, _wb) = viewport(
-            bounds,
-            self.eyebrow.is_some(),
-            self.show_labels,
-            self.frames,
-            self.arrange_mode,
-        );
-        let pos_in_bounds = cursor.position_in(bounds);
-
         match event {
             Event::Mouse(mouse::Event::CursorLeft) => {
-                if state.hover_pos.take().is_some() {
+                state.hover_pos = None;
+                state.last_hover_redraw_pos = None;
+                if state.hovered_zone_id.take().is_some() {
                     return Some(Action::request_redraw());
                 }
-                return None;
+                None
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                let pos_in_bounds = cursor.position_in(bounds);
                 if self.arrange_mode
                     && let Some((zid, offset)) = &state.dragging
                     && let Some(pos) = pos_in_bounds
                 {
+                    let (scale, ox, oy, _wb, _) = cached_viewport(
+                        state,
+                        bounds,
+                        self.eyebrow.is_some(),
+                        self.show_labels,
+                        self.frames,
+                        self.arrange_mode,
+                    );
                     state.hover_pos = Some(pos);
                     let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
                     let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
@@ -2039,43 +2558,89 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         .and_capture(),
                     );
                 }
-                if pos_in_bounds != state.hover_pos {
-                    state.hover_pos = pos_in_bounds;
+                if pos_in_bounds == state.hover_pos {
+                    return None;
+                }
+                state.hover_pos = pos_in_bounds;
+                let Some(pos) = pos_in_bounds else {
+                    state.last_hover_redraw_pos = None;
+                    if state.hovered_zone_id.take().is_some() {
+                        return Some(Action::request_redraw());
+                    }
+                    return None;
+                };
+                let (scale, ox, oy, _wb, wb_key) = cached_viewport(
+                    state,
+                    bounds,
+                    self.eyebrow.is_some(),
+                    self.show_labels,
+                    self.frames,
+                    self.arrange_mode,
+                );
+                let next_id = {
+                    let topo =
+                        ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+                    hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
+                        .map(|z| z.zone_id.as_str())
+                };
+                if next_id != state.hovered_zone_id.as_deref() {
+                    state.hovered_zone_id = next_id.map(str::to_string);
+                    state.last_hover_redraw_pos = next_id.map(|_| pos);
                     return Some(Action::request_redraw());
                 }
-                return None;
+                if next_id.is_some() {
+                    let moved_enough = state.last_hover_redraw_pos.is_none_or(|prev| {
+                        let dx = pos.x - prev.x;
+                        let dy = pos.y - prev.y;
+                        dx * dx + dy * dy >= 16.0
+                    });
+                    if moved_enough {
+                        state.last_hover_redraw_pos = Some(pos);
+                        return Some(Action::request_redraw());
+                    }
+                }
+                None
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.dragging.take().is_some() {
                     return Some(Action::capture());
                 }
-                return None;
+                None
             }
-            _ => {}
-        }
-
-        let pos = pos_in_bounds?;
-
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event {
-            if let Some(zone) =
-                hit_test_zone(self.frames, self.arrange_mode, ox, oy, scale, pos)
-            {
-                let zid = zone.zone_id.clone();
-                let center = zone_center(zone).unwrap_or([0.5, 0.5]);
-                if self.arrange_mode {
-                    let cx = (pos.x - ox) / scale;
-                    let cy = (pos.y - oy) / scale;
-                    state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy]));
-                }
-                return Some(
-                    Action::publish(StageMessage::SelectZone(Some(zid))).and_capture(),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let pos = cursor.position_in(bounds)?;
+                let (scale, ox, oy, _wb, wb_key) = cached_viewport(
+                    state,
+                    bounds,
+                    self.eyebrow.is_some(),
+                    self.show_labels,
+                    self.frames,
+                    self.arrange_mode,
                 );
+                let hit_zone = {
+                    let topo =
+                        ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+                    hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
+                };
+                if let Some(zone) = hit_zone {
+                    let zid = zone.zone_id.clone();
+                    let center = zone_center(zone).unwrap_or([0.5, 0.5]);
+                    if self.arrange_mode {
+                        let cx = (pos.x - ox) / scale;
+                        let cy = (pos.y - oy) / scale;
+                        state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy]));
+                    }
+                    return Some(
+                        Action::publish(StageMessage::SelectZone(Some(zid))).and_capture(),
+                    );
+                }
+                if self.selected_zone.is_some() {
+                    return Some(Action::publish(StageMessage::SelectZone(None)));
+                }
+                None
             }
-            if self.selected_zone.is_some() {
-                return Some(Action::publish(StageMessage::SelectZone(None)));
-            }
+            _ => None,
         }
-        None
     }
 
     fn draw(
@@ -2090,13 +2655,15 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         let firefly = is_firefly_palette(p);
         let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
-        let (scale, ox, oy, wb) = viewport(
+        let (scale, ox, oy, wb, wb_key) = cached_viewport(
+            state,
             bounds,
             self.eyebrow.is_some(),
             self.show_labels,
             self.frames,
             self.arrange_mode,
         );
+        let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
         let s_fac = rig_scale_factor(scale);
         let stage_w = CANVAS_W * scale;
         let stage_h = CANVAS_H * scale;
@@ -3082,31 +3649,42 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         });
 
         // =========================================================================
-        // LAYER 2 (DYNAMIC PER FRAME): Ambient wash & case bounce light, PCB pulses,
-        // AIO LCD pump temp screen, GPU temp badge, airflow ribbons, spinning blades,
-        // volumetric LEDs, Arrange snap crosshairs, and Hover Zone X-Ray tooltip!
+        // LAYER 2+ (DYNAMIC + SPLIT CACHED OVERLAYS): Ambient wash & bounce light,
+        // PCB pulses, airflow ribbons, spinning blades, volumetric LEDs, plus
+        // independently cached zone callout pills/text, AIO OLED/GPU temp/eyebrow
+        // displays, and Hover Zone X-Ray tooltip!
         // =========================================================================
         let hovered_pos = cursor.position_in(bounds);
-        let hovered_zone = hovered_pos.and_then(|hp| {
+        let hovered_idx = hovered_pos.and_then(|hp| {
             if state.dragging.is_some() {
                 None
             } else {
-                hit_test_zone(self.frames, self.arrange_mode, ox, oy, scale, hp)
+                hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, hp)
+                    .and_then(|hz| {
+                        self.frames
+                            .iter()
+                            .position(|z| std::ptr::eq(z, hz))
+                    })
             }
         });
+        let hovered_zone = hovered_idx.map(|i| &self.frames[i]);
 
-        let dynamic_geom = if !self.animate_lighting {
-            let overlay_key = stage_board_overlay_hash(
+        if !self.animate_lighting {
+            let mut oh = DefaultHasher::new();
+            stage_board_overlay_hash(
                 self,
                 bounds,
                 hovered_zone.map(|hz| hz.zone_id.as_str()),
                 hovered_pos,
-            );
+            )
+            .hash(&mut oh);
+            false.hash(&mut oh);
+            let overlay_key = oh.finish();
             if state.board_overlay_key.get() != overlay_key {
                 state.board_overlay_cache.clear();
                 state.board_overlay_key.set(overlay_key);
             }
-            state.board_overlay_cache.draw(renderer, bounds.size(), |frame| {
+            let overlay_geom = state.board_overlay_cache.draw(renderer, bounds.size(), |frame| {
                 if !self.show_labels {
                     draw_board_temp_displays(
                         frame,
@@ -3125,8 +3703,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         self.ambient_bloom,
                     );
                 }
-                if let (Some(hz), Some(hpos)) = (hovered_zone, hovered_pos) {
-                    draw_hover_zone_outline(frame, hz, ox, oy, scale, accent);
+                if let (Some(h_idx), Some(hpos)) = (hovered_idx, hovered_pos) {
+                    let hz = &self.frames[h_idx];
+                    draw_hover_zone_outline_aabb(frame, topo.zones[h_idx].screen_aabb, accent);
                     draw_hover_zone_tooltip(
                         frame,
                         bounds,
@@ -3139,8 +3718,13 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         accent,
                     );
                 }
-            })
-        } else {
+            });
+            return vec![static_geom, overlay_geom];
+        }
+
+        let mut layers: Vec<Geometry> = Vec::with_capacity(6);
+        layers.push(static_geom);
+
         let mut dynamic_frame = Frame::new(renderer, bounds.size());
         let frame = &mut dynamic_frame;
         let architectural = self.rig_style == RigStyle::Architectural;
@@ -3159,29 +3743,29 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         if self.lights_on && self.ambient_bloom && amb_lum > 0.03 {
             let wash_r = stage_w.max(stage_h) * 0.58;
 
-            // Sample actual left-wing & right-wing active zone colors for authentic directional spill!
+            // Sample actual left-wing & right-wing active zone colors using cached world_center_x
             let mut left_spill = amb;
             let mut right_spill = amb;
             let (mut l_cnt, mut r_cnt) = (0.0_f32, 0.0_f32);
             let (mut lr, mut lg, mut lb) = (0.0_f32, 0.0_f32, 0.0_f32);
             let (mut rr, mut rg, mut rb) = (0.0_f32, 0.0_f32, 0.0_f32);
-            for z in self.frames {
+            for (z, tz) in self.frames.iter().zip(topo.zones.iter()) {
                 if !z.enabled || z.colors.is_empty() {
                     continue;
                 }
-                if let Some([zx, _zy]) = zone_center(z) {
+                let zx = tz.world_center_x;
+                if zx < CANVAS_W * 0.42 {
                     let zc = zone_average_color(z);
-                    if zx < CANVAS_W * 0.42 {
-                        lr += zc.r;
-                        lg += zc.g;
-                        lb += zc.b;
-                        l_cnt += 1.0;
-                    } else if zx > CANVAS_W * 0.62 {
-                        rr += zc.r;
-                        rg += zc.g;
-                        rb += zc.b;
-                        r_cnt += 1.0;
-                    }
+                    lr += zc.r;
+                    lg += zc.g;
+                    lb += zc.b;
+                    l_cnt += 1.0;
+                } else if zx > CANVAS_W * 0.62 {
+                    let zc = zone_average_color(z);
+                    rr += zc.r;
+                    rg += zc.g;
+                    rb += zc.b;
+                    r_cnt += 1.0;
                 }
             }
             if l_cnt > 0.0 {
@@ -3344,8 +3928,11 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
         }
 
-        // 3. Animated Airflow & Thermal Ribbons
-        if self.airflow_lines && !minimal {
+        // 3. Animated Airflow & Thermal Ribbons (pre-built bezier paths + gradient polyline pulses)
+        if self.airflow_lines
+            && !minimal
+            && let Some(curves) = &topo.airflow_curves
+        {
             let peak_temp = match (self.cpu_temp, self.gpu_temp) {
                 (Some(c), Some(g)) => c.max(g),
                 (Some(c), None) => c,
@@ -3359,68 +3946,40 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             } else {
                 mix_color(flow_tint, accent_hi, 0.35)
             };
-            draw_airflow_ribbon(
-                frame,
-                to_pt(0.08, 0.31),
-                to_pt(0.32, 0.28),
-                to_pt(0.58, 0.22),
-                to_pt(0.92, 0.24),
-                flow_tint,
-                self.anim_t,
-                flow_speed,
-                0.05,
-                architectural,
-                s_fac,
-            );
-            draw_airflow_ribbon(
-                frame,
-                to_pt(0.08, 0.50),
-                to_pt(0.34, 0.47),
-                to_pt(0.54, 0.31),
-                to_pt(0.64, 0.06),
-                secondary_ribbon_tint,
-                self.anim_t,
-                flow_speed * 0.94,
-                0.34,
-                architectural,
-                s_fac,
-            );
-            draw_airflow_ribbon(
-                frame,
-                to_pt(0.10, 0.69),
-                to_pt(0.42, 0.68),
-                to_pt(0.72, 0.52),
-                to_pt(0.92, 0.30),
-                flow_tint,
-                self.anim_t,
-                flow_speed * 0.86,
-                0.67,
-                architectural,
-                s_fac,
-            );
-            draw_airflow_ribbon(
-                frame,
-                to_pt(0.42, 0.86),
-                to_pt(0.46, 0.66),
-                to_pt(0.66, 0.48),
-                to_pt(0.88, 0.28),
-                mix_color(flow_tint, secondary_ribbon_tint, 0.45),
-                self.anim_t,
-                flow_speed * 0.78,
-                0.22,
-                architectural,
-                s_fac,
-            );
+            let specs = [
+                (flow_tint, flow_speed, 0.05_f32),
+                (secondary_ribbon_tint, flow_speed * 0.94, 0.34),
+                (flow_tint, flow_speed * 0.86, 0.67),
+                (
+                    mix_color(flow_tint, secondary_ribbon_tint, 0.45),
+                    flow_speed * 0.78,
+                    0.22,
+                ),
+            ];
+            for ((pts, path), (tint, spd, seed)) in curves.iter().zip(specs) {
+                draw_airflow_ribbon_cached(
+                    frame,
+                    pts,
+                    path,
+                    tint,
+                    self.anim_t,
+                    spd,
+                    seed,
+                    architectural,
+                    s_fac,
+                );
+            }
         }
 
-        // 4. Spinning 7-blade fans (dynamic when spinning_fans is true) + selected/override accents
+        // 4. Spinning 7-blade fans (1 shared sin_cos + 2 batched paths/fan) + selected/override accents
         let blade_theta = self.anim_t * (1.2 + (self.fan_duty as f32 / 100.0) * 9.5);
-        for zone in self.frames {
+        let (blade_sin, blade_cos) = blade_theta.sin_cos();
+        for (z_idx, (zone, tz)) in self.frames.iter().zip(topo.zones.iter()).enumerate() {
             if !zone.enabled && !self.arrange_mode {
                 continue;
             }
             let is_selected = self.selected_zone == Some(zone.zone_id.as_str());
-            let is_hovered = hovered_zone.is_some_and(|hz| hz.zone_id == zone.zone_id);
+            let is_hovered = hovered_idx == Some(z_idx);
             let has_override = self.zone_overrides.contains_key(&zone.zone_id);
 
             let ring_accent = if is_selected || is_hovered {
@@ -3434,16 +3993,17 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 None
             };
 
-            for &([cx, cy], r_norm) in zone.fan_rings.iter() {
-                let center = Point::new(ox + cx * scale, oy + cy * scale);
-                let r = (r_norm * scale).max(5.5);
+            for ring in &tz.fan_rings {
+                let center = ring.center;
+                let r = ring.r.max(5.5);
                 let hub_r = r * 0.29;
                 if self.spinning_fans && !minimal {
-                    draw_fan_blades(
+                    draw_fan_blades_sc(
                         frame,
                         center,
                         r,
-                        blade_theta,
+                        blade_sin,
+                        blade_cos,
                         firefly,
                         architectural,
                         s_fac,
@@ -3481,35 +4041,24 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
             if let Some(rc) = ring_accent
                 && matches!(zone.layout, ZoneLayout::Strip { .. })
-                && zone.canvas_pos.len() >= 2
+                && !tz.strip_chains.is_empty()
             {
-                let track = Path::new(|b| {
-                    for (i, pos) in zone.canvas_pos.iter().enumerate() {
-                        let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
-                        if i == 0 {
-                            b.move_to(pt);
-                        } else {
-                            b.line_to(pt);
-                        }
-                    }
-                });
-                frame.stroke(
-                    &track,
-                    Stroke::default()
-                        .with_color(Color { a: 0.45, ..rc })
-                        .with_width((7.5 * s_fac).clamp(4.6, 13.5))
-                        .with_line_cap(LineCap::Round)
-                        .with_line_join(LineJoin::Round),
-                );
+                let stroke = Stroke::default()
+                    .with_color(Color { a: 0.45, ..rc })
+                    .with_width((7.5 * s_fac).clamp(4.6, 13.5))
+                    .with_line_cap(LineCap::Round)
+                    .with_line_join(LineJoin::Round);
+                for chain in &tz.strip_chains {
+                    frame.stroke(&chain.line_path, stroke);
+                }
             }
         }
 
-        // 5. Volumetric 4-Layer LED Bloom & Crisp Hot Cores
-        let base_led_r = (scale * 0.0155).clamp(2.4, 9.2);
+        // 5. Volumetric LED Bloom & Crisp Hot Cores using cached screen-space topology
         let mut active_zones = 0usize;
         let mut total_leds = 0usize;
 
-        for zone in self.frames {
+        for (z_idx, (zone, tz)) in self.frames.iter().zip(topo.zones.iter()).enumerate() {
             if !zone.enabled && !self.arrange_mode {
                 continue;
             }
@@ -3518,103 +4067,190 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 total_leds += zone.colors.len();
             }
             let is_selected = self.selected_zone == Some(zone.zone_id.as_str());
-            let is_hovered = hovered_zone.is_some_and(|hz| hz.zone_id == zone.zone_id);
-            let is_matrix = matches!(zone.layout, ZoneLayout::Matrix { .. });
-            let led_r = if is_matrix && zone.colors.len() > 24 {
-                (base_led_r * 0.58).clamp(1.5, 5.2)
-            } else {
-                base_led_r
-            };
-
+            let is_hovered = hovered_idx == Some(z_idx);
+            let is_matrix = tz.is_matrix;
+            let led_r = tz.led_r;
+            let dense = tz.dense;
             let lit = self.lights_on && zone.enabled;
-            // Dense strips and rings read as one continuous light: no separate beads.
-            let dense = !is_matrix && {
-                let mut gaps: Vec<f32> = zone
-                    .canvas_pos
-                    .windows(2)
-                    .map(|w| {
-                        let (dx, dy) = (w[1][0] - w[0][0], w[1][1] - w[0][1]);
-                        (dx * dx + dy * dy).sqrt() * scale
-                    })
-                    .collect();
-                gaps.sort_by(f32::total_cmp);
-                gaps.get(gaps.len() / 2)
-                    .is_some_and(|&pitch| pitch < led_r * 3.2)
-            };
-            // Diffused light first (tubes along strips, lit arcs around fan rings), then each
-            // LED as a soft glow and a bright bead on top.
+
+            // Diffused light first (cached tubes along strips, cached arcs around fan rings)
             if lit {
                 match zone.layout {
-                    ZoneLayout::Fans { .. } => draw_fan_ring_light(
+                    ZoneLayout::Fans { .. } => draw_fan_ring_light_cached(
                         frame,
-                        zone,
-                        ox,
-                        oy,
-                        scale,
+                        &tz.fan_rings,
+                        &zone.colors,
                         led_r,
                         self.ambient_bloom,
                     ),
-                    ZoneLayout::Strip { .. } => {
-                        let pts: Vec<Point> = zone
-                            .canvas_pos
-                            .iter()
-                            .map(|pos| Point::new(ox + pos[0] * scale, oy + pos[1] * scale))
-                            .collect();
-                        draw_strip_light(frame, &pts, &zone.colors, led_r, self.ambient_bloom);
-                    }
+                    ZoneLayout::Strip { .. } => draw_strip_light_cached(
+                        frame,
+                        &tz.strip_chains,
+                        &zone.colors,
+                        led_r,
+                        self.ambient_bloom,
+                    ),
                     ZoneLayout::Matrix { .. } => {}
                 }
             }
 
-            for (pos, rgb_arr) in zone.canvas_pos.iter().zip(zone.colors.iter()) {
-                let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
-                let c = if lit {
-                    Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2])
-                } else if firefly {
+            let count = tz.screen_pts.len().min(zone.colors.len());
+            if !lit {
+                // Dormant unlit LEDs/keys: batch the whole zone into ONE Path fill!
+                let off_col = if firefly {
                     Color::from_rgb8(42, 36, 54)
                 } else {
                     Color::from_rgb8(27, 30, 35)
                 };
+                if count > 0 {
+                    let s = led_r * 1.9;
+                    let half = s * 0.5;
+                    let off_path = Path::new(|b| {
+                        if is_matrix {
+                            if led_r <= 2.5 {
+                                for &pt in &tz.screen_pts[..count] {
+                                    b.rectangle(Point::new(pt.x - half, pt.y - half), Size::new(s, s));
+                                }
+                            } else {
+                                let rad = iced::border::Radius::from(1.2);
+                                for &pt in &tz.screen_pts[..count] {
+                                    b.rounded_rectangle(
+                                        Point::new(pt.x - half, pt.y - half),
+                                        Size::new(s, s),
+                                        rad,
+                                    );
+                                }
+                            }
+                        } else {
+                            for &pt in &tz.screen_pts[..count] {
+                                b.circle(pt, led_r);
+                            }
+                        }
+                    });
+                    frame.fill(&off_path, off_col);
+                }
+            } else if is_matrix && count > 0 {
+                // Uniform-color matrix fast path (e.g. Solid/Breathing/Cycle on 84-key K2 HE):
+                // 4 batched Paths total instead of 420+ individual paths!
+                let first = zone.colors[0];
+                let uniform = zone.colors[..count].iter().all(|&c| c == first);
+                let s = led_r * 1.9;
+                let half = s * 0.5;
+                let spread = if self.ambient_bloom { 2.6 } else { 1.9 };
+                let bloom_peak = if self.ambient_bloom { 0.30 } else { 0.22 };
 
-                let k = led_glow_level(*rgb_arr);
-                let lum =
-                    (rgb_arr[0] as f32 + rgb_arr[1] as f32 + rgb_arr[2] as f32) / (3.0 * 255.0);
-                if lit && k > 0.02 {
-                    if is_matrix {
-                        let spread = if self.ambient_bloom { 2.6 } else { 1.9 };
-                        fill_radial_bloom(
-                            frame,
-                            pt,
-                            led_r * spread,
-                            c,
-                            if self.ambient_bloom { 0.30 } else { 0.22 } * k,
-                            3,
+                if uniform {
+                    let c = Color::from_rgb8(first[0], first[1], first[2]);
+                    let k = led_glow_level(first);
+                    let lum = (first[0] as f32 + first[1] as f32 + first[2] as f32) / (3.0 * 255.0);
+                    if k > 0.02 {
+                        let outer_bloom = Path::new(|b| {
+                            let r = led_r * spread * 0.92;
+                            for &pt in &tz.screen_pts[..count] {
+                                b.circle(pt, r);
+                            }
+                        });
+                        frame.fill(
+                            &outer_bloom,
+                            Color {
+                                a: bloom_peak * 0.38 * k,
+                                ..c
+                            },
                         );
-                    } else if !dense {
-                        // Sparse LEDs get their own soft bell glow. Dense strips and rings skip
-                        // it: their tube halo already is one continuous wash, and dozens of
-                        // stacked per-LED glows were most of the canvas's per-frame cost.
+                        let inner_bloom = Path::new(|b| {
+                            let r = led_r * spread * 0.52;
+                            for &pt in &tz.screen_pts[..count] {
+                                b.circle(pt, r);
+                            }
+                        });
+                        frame.fill(
+                            &inner_bloom,
+                            Color {
+                                a: bloom_peak * 0.55 * k,
+                                ..c
+                            },
+                        );
+                    }
+                    let caps = Path::new(|b| {
+                        if led_r <= 2.5 {
+                            for &pt in &tz.screen_pts[..count] {
+                                b.rectangle(Point::new(pt.x - half, pt.y - half), Size::new(s, s));
+                            }
+                        } else {
+                            let rad = iced::border::Radius::from(1.2);
+                            for &pt in &tz.screen_pts[..count] {
+                                b.rounded_rectangle(
+                                    Point::new(pt.x - half, pt.y - half),
+                                    Size::new(s, s),
+                                    rad,
+                                );
+                            }
+                        }
+                    });
+                    frame.fill(&caps, c);
+                    if lum > 0.12 {
+                        let hot = mix_color(c, Color::WHITE, 0.36 * lum);
+                        let dots = Path::new(|b| {
+                            let r = led_r * 0.55;
+                            for &pt in &tz.screen_pts[..count] {
+                                b.circle(pt, r);
+                            }
+                        });
+                        frame.fill(&dots, hot);
+                    }
+                } else {
+                    // Per-key varying colors: 1 soft glow circle per key instead of 3-ring bloom,
+                    // and fast quad fill_rectangle when keycaps are tiny (led_r <= 2.5).
+                    let single_bloom_r = led_r * spread * 0.78;
+                    let single_bloom_a = if self.ambient_bloom { 0.24 } else { 0.18 };
+                    let key_rad = iced::border::Radius::from(1.2);
+                    for (&pt, &rgb_arr) in tz.screen_pts[..count].iter().zip(&zone.colors[..count]) {
+                        let c = Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
+                        let k = led_glow_level(rgb_arr);
+                        let lum =
+                            (rgb_arr[0] as f32 + rgb_arr[1] as f32 + rgb_arr[2] as f32) / (3.0 * 255.0);
+                        if k > 0.02 {
+                            frame.fill(
+                                &Path::circle(pt, single_bloom_r),
+                                Color {
+                                    a: single_bloom_a * k,
+                                    ..c
+                                },
+                            );
+                        }
+                        if led_r <= 2.5 {
+                            frame.fill_rectangle(
+                                Point::new(pt.x - half, pt.y - half),
+                                Size::new(s, s),
+                                c,
+                            );
+                        } else {
+                            let key_led = Path::rounded_rectangle(
+                                Point::new(pt.x - half, pt.y - half),
+                                Size::new(s, s),
+                                key_rad,
+                            );
+                            frame.fill(&key_led, c);
+                        }
+                        if lum > 0.12 {
+                            let hot = mix_color(c, Color::WHITE, 0.36 * lum);
+                            frame.fill(&Path::circle(pt, led_r * 0.55), hot);
+                        }
+                    }
+                }
+            } else {
+                // Lit strips / fan rings / sparse zones
+                for (&pt, &rgb_arr) in tz.screen_pts[..count].iter().zip(&zone.colors[..count]) {
+                    let k = led_glow_level(rgb_arr);
+                    if k <= 0.02 {
+                        continue;
+                    }
+                    let c = Color::from_rgb8(rgb_arr[0], rgb_arr[1], rgb_arr[2]);
+                    if !dense {
                         let spread = if self.ambient_bloom { 5.0 } else { 3.8 };
                         let peak = if self.ambient_bloom { 0.26 } else { 0.28 };
                         fill_radial_bloom(frame, pt, led_r * spread, c, peak * k, 4);
                     }
-                }
-
-                if is_matrix {
-                    let s = led_r * 1.9;
-                    let key_led = Path::rounded_rectangle(
-                        Point::new(pt.x - s * 0.5, pt.y - s * 0.5),
-                        Size::new(s, s),
-                        iced::border::Radius::from(1.2),
-                    );
-                    frame.fill(&key_led, c);
-                    if lit && lum > 0.12 {
-                        let hot = mix_color(c, Color::WHITE, 0.36 * lum);
-                        frame.fill(&Path::circle(pt, led_r * 0.55), hot);
-                    }
-                } else if lit {
-                    // Sparse LEDs keep a bright bead; dense ones let the tube carry the colour
-                    // and only add a soft hot spot. Dark LEDs simply stay dark.
                     if k > 0.06 {
                         let hot = mix_color(c, Color::WHITE, 0.50 * k);
                         if dense {
@@ -3623,7 +4259,6 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                                 Color { a: 0.55 * k, ..hot },
                             );
                         } else {
-                            // Dim LEDs fade their bead in so they never read as dark holes.
                             let bead_a = (k * 2.4).min(1.0);
                             frame.fill(&Path::circle(pt, led_r * 0.82), Color { a: bead_a, ..c });
                             if k > 0.10 {
@@ -3631,20 +4266,18 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             }
                         }
                     }
-                } else {
-                    frame.fill(&Path::circle(pt, led_r), c);
                 }
             }
 
-            // Selected or Hovered zone outline
+            // Selected or Hovered zone outline (uses cached screen AABB!)
             if is_selected
-                && let Some((bx0, by0, bx1, by1)) = zone_bounds(zone)
+                && let Some((bx0, by0, bx1, by1)) = tz.screen_aabb
             {
                 let pad = 8.0;
-                let rx = ox + bx0 * scale - pad;
-                let ry = oy + by0 * scale - pad;
-                let rw = (bx1 - bx0) * scale + pad * 2.0;
-                let rh = (by1 - by0) * scale + pad * 2.0;
+                let rx = bx0 - pad;
+                let ry = by0 - pad;
+                let rw = (bx1 - bx0) + pad * 2.0;
+                let rh = (by1 - by0) + pad * 2.0;
                 let sel_rect = Path::rounded_rectangle(
                     Point::new(rx, ry),
                     Size::new(rw.max(16.0), rh.max(16.0)),
@@ -3668,8 +4301,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     },
                 );
             } else if is_hovered {
-                // Hover Zone X-Ray crisp accent highlight outline
-                draw_hover_zone_outline(frame, zone, ox, oy, scale, accent);
+                draw_hover_zone_outline_aabb(frame, tz.screen_aabb, accent);
             }
 
             if self.arrange_mode
@@ -3686,9 +4318,12 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
         }
 
+        layers.push(dynamic_frame.into_geometry());
+
         // 5a. De-duplicated, Zero-Overlap Zone Callout Pills + Crisp 1px Leader Lines
-        // Cached in `state.labels_cache` so animated frames don't re-run grouping, String
-        // formatting, or the 42-pass overlap solver; live RGB swatch dots refresh cheaply.
+        // Leader lines, pill bodies, glass gradients, and `lbl.tag` text are cached in
+        // `state.labels_geom_cache` (ZERO per-frame String clones or cosmic-text shaping!);
+        // ONLY the tiny 2.5px live RGB swatch dot per pill refreshes dynamically.
         if self.show_labels || self.arrange_mode || self.selected_zone.is_some() {
             let hovered_id = hovered_zone.map(|hz| hz.zone_id.as_str());
             let labels_key = stage_labels_hash(
@@ -3723,226 +4358,337 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
             let resolved_labels = &cached.labels;
 
-            // Draw all 1px leader lines & anchor pips first so callout pills sit cleanly above them
-            for lbl in resolved_labels {
-                let r = lbl.rect;
-                let attach_x = lbl.anchor.x.clamp(r.x + 5.0, r.x + r.width - 5.0);
-                let attach_y = lbl.anchor.y.clamp(r.y, r.y + r.height);
-                let dx = lbl.anchor.x - attach_x;
-                let dy = lbl.anchor.y - attach_y;
-                let dist = dx.hypot(dy);
-
-                if dist > 4.5 {
-                    let leader_col = if lbl.is_selected || lbl.is_hovered || lbl.has_override {
-                        Color {
-                            a: 0.76,
-                            ..accent_hi
-                        }
-                    } else if firefly {
-                        Color::from_rgba8(204, 192, 224, 0.44)
-                    } else {
-                        rgba(p.ink_3, 0.46)
-                    };
-
-                    let attach_pt = Point::new(attach_x, attach_y);
-                    let path = if dx.abs() > 14.0 && dy.abs() > 8.0 {
-                        let mid = Point::new(attach_x + dx * 0.45, attach_y);
-                        Path::new(|b| {
-                            b.move_to(attach_pt);
-                            b.line_to(mid);
-                            b.line_to(lbl.anchor);
-                        })
-                    } else {
-                        Path::line(attach_pt, lbl.anchor)
-                    };
-                    frame.stroke(
-                        &path,
-                        Stroke::default()
-                            .with_color(leader_col)
-                            .with_width(1.0)
-                            .with_line_cap(LineCap::Round)
-                            .with_line_join(LineJoin::Round),
-                    );
-                    frame.fill(
-                        &Path::circle(lbl.anchor, 2.0),
-                        Color {
-                            a: (leader_col.a * 1.25).min(0.90),
-                            ..leader_col
-                        },
-                    );
-                }
+            let mut lg_hasher = DefaultHasher::new();
+            labels_key.hash(&mut lg_hasher);
+            p.ground.hash(&mut lg_hasher);
+            p.raised.hash(&mut lg_hasher);
+            p.ink_3.hash(&mut lg_hasher);
+            p.brass.hash(&mut lg_hasher);
+            p.brass_hi.hash(&mut lg_hasher);
+            p.square_corners.hash(&mut lg_hasher);
+            p.radius_panel.to_bits().hash(&mut lg_hasher);
+            self.accent_override.hash(&mut lg_hasher);
+            let lg_key = lg_hasher.finish();
+            if state.labels_geom_key.get() != lg_key {
+                state.labels_geom_cache.clear();
+                state.labels_geom_key.set(lg_key);
             }
 
-            // Draw frosted hardware callout pills
-            for lbl in resolved_labels {
-                let r = lbl.rect;
-                let pill_rad = iced::border::Radius::from(if p.square_corners { 1.5 } else { 5.5 });
-                let highlighted = lbl.is_selected || lbl.is_hovered || lbl.has_override;
+            let labels_geom = state
+                .labels_geom_cache
+                .draw(renderer, bounds.size(), |frame| {
+                    // Draw all 1px leader lines & anchor pips first so callout pills sit cleanly above them
+                    for lbl in resolved_labels {
+                        let r = lbl.rect;
+                        let attach_x = lbl.anchor.x.clamp(r.x + 5.0, r.x + r.width - 5.0);
+                        let attach_y = lbl.anchor.y.clamp(r.y, r.y + r.height);
+                        let dx = lbl.anchor.x - attach_x;
+                        let dy = lbl.anchor.y - attach_y;
+                        let dist = dx.hypot(dy);
 
-                if glass {
-                    glass_stage_pill(
-                        frame,
-                        r.position(),
-                        r.size(),
-                        r.height * 0.5,
-                        if highlighted {
-                            Color { a: 0.78, ..accent }
-                        } else {
-                            glass_light(0.16)
-                        },
-                    );
-                    if lbl.is_selected {
-                        frame.fill(
-                            &Path::rounded_rectangle(
+                        if dist > 4.5 {
+                            let leader_col =
+                                if lbl.is_selected || lbl.is_hovered || lbl.has_override {
+                                    Color {
+                                        a: 0.76,
+                                        ..accent_hi
+                                    }
+                                } else if firefly {
+                                    Color::from_rgba8(204, 192, 224, 0.44)
+                                } else {
+                                    rgba(p.ink_3, 0.46)
+                                };
+
+                            let attach_pt = Point::new(attach_x, attach_y);
+                            let path = if dx.abs() > 14.0 && dy.abs() > 8.0 {
+                                let mid = Point::new(attach_x + dx * 0.45, attach_y);
+                                Path::new(|b| {
+                                    b.move_to(attach_pt);
+                                    b.line_to(mid);
+                                    b.line_to(lbl.anchor);
+                                })
+                            } else {
+                                Path::line(attach_pt, lbl.anchor)
+                            };
+                            frame.stroke(
+                                &path,
+                                Stroke::default()
+                                    .with_color(leader_col)
+                                    .with_width(1.0)
+                                    .with_line_cap(LineCap::Round)
+                                    .with_line_join(LineJoin::Round),
+                            );
+                            frame.fill(
+                                &Path::circle(lbl.anchor, 2.0),
+                                Color {
+                                    a: (leader_col.a * 1.25).min(0.90),
+                                    ..leader_col
+                                },
+                            );
+                        }
+                    }
+
+                    // Draw frosted hardware callout pills & static text
+                    for lbl in resolved_labels {
+                        let r = lbl.rect;
+                        let pill_rad =
+                            iced::border::Radius::from(if p.square_corners { 1.5 } else { 5.5 });
+                        let highlighted = lbl.is_selected || lbl.is_hovered || lbl.has_override;
+
+                        if glass {
+                            glass_stage_pill(
+                                frame,
                                 r.position(),
                                 r.size(),
-                                iced::border::Radius::from(r.height * 0.5),
-                            ),
-                            Color { a: 0.16, ..accent },
+                                r.height * 0.5,
+                                if highlighted {
+                                    Color { a: 0.78, ..accent }
+                                } else {
+                                    glass_light(0.16)
+                                },
+                            );
+                            if lbl.is_selected {
+                                frame.fill(
+                                    &Path::rounded_rectangle(
+                                        r.position(),
+                                        r.size(),
+                                        iced::border::Radius::from(r.height * 0.5),
+                                    ),
+                                    Color { a: 0.16, ..accent },
+                                );
+                            }
+                        } else {
+                            frame.fill(
+                                &Path::rounded_rectangle(
+                                    Point::new(r.x, r.y + 1.5),
+                                    r.size(),
+                                    pill_rad,
+                                ),
+                                Color::from_rgba(0.01, 0.01, 0.03, 0.48),
+                            );
+
+                            let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
+                            let pill_bg = if lbl.is_selected {
+                                if firefly {
+                                    Color::from_rgba8(54, 42, 74, 0.95)
+                                } else {
+                                    rgba(p.raised, 0.95)
+                                }
+                            } else if firefly {
+                                Color::from_rgba8(24, 19, 38, 0.88)
+                            } else {
+                                Color::from_rgba8(14, 17, 23, 0.88)
+                            };
+                            frame.fill(&pill_path, pill_bg);
+                            frame.stroke(
+                                &pill_path,
+                                Stroke::default()
+                                    .with_color(if highlighted {
+                                        Color { a: 0.78, ..accent }
+                                    } else {
+                                        Color::from_rgba(1.0, 1.0, 1.0, 0.14)
+                                    })
+                                    .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
+                            );
+                        }
+
+                        frame.fill_text(canvas::Text {
+                            content: lbl.tag.clone(),
+                            position: Point::new(r.x + 14.5, r.y + r.height * 0.5),
+                            color: if highlighted {
+                                accent_hi
+                            } else if firefly {
+                                Color::from_rgb8(232, 226, 240)
+                            } else {
+                                Color::from_rgb8(216, 222, 230)
+                            },
+                            size: iced::Pixels(10.2),
+                            align_y: iced::alignment::Vertical::Center,
+                            ..canvas::Text::default()
+                        });
+                    }
+                });
+            layers.push(labels_geom);
+
+            // Live 2.5px RGB swatch dots drawn cheaply above the cached pill bodies
+            if !resolved_labels.is_empty() {
+                let mut dots_frame = Frame::new(renderer, bounds.size());
+                for lbl in resolved_labels {
+                    let r = lbl.rect;
+                    let dot_c = if lbl.any_enabled {
+                        label_live_swatch_color(lbl, self.frames, self.lights_on)
+                    } else {
+                        rgb(p.ink_3)
+                    };
+                    dots_frame.fill(
+                        &Path::circle(Point::new(r.x + 8.0, r.y + r.height * 0.5), 2.5),
+                        dot_c,
+                    );
+                }
+                layers.push(dots_frame.into_geometry());
+            }
+        }
+
+        // 5b + 8a (CACHED ~1 Hz): Living Mode AIO LCD Pump Screen, GPU Temp Micro-Badge, and
+        // static Overview eyebrow text (`label` + `"{active_zones} zones · {total_leds} LEDs"`).
+        let show_board_temps = self.rig_style == RigStyle::Living && !self.show_labels;
+        if show_board_temps || self.eyebrow.is_some() {
+            let mut oh = DefaultHasher::new();
+            stage_board_overlay_hash(self, bounds, None, None).hash(&mut oh);
+            true.hash(&mut oh);
+            show_board_temps.hash(&mut oh);
+            self.eyebrow.hash(&mut oh);
+            active_zones.hash(&mut oh);
+            total_leds.hash(&mut oh);
+            ((aio_c.x * 2.0).round() as i32).hash(&mut oh);
+            ((aio_c.y * 2.0).round() as i32).hash(&mut oh);
+            ((aio_r * 2.0).round() as i32).hash(&mut oh);
+            let overlay_key = oh.finish();
+            if state.board_overlay_key.get() != overlay_key {
+                state.board_overlay_cache.clear();
+                state.board_overlay_key.set(overlay_key);
+            }
+            let overlay_geom = state
+                .board_overlay_cache
+                .draw(renderer, bounds.size(), |frame| {
+                    if show_board_temps {
+                        draw_board_temp_displays(
+                            frame,
+                            p,
+                            firefly,
+                            accent,
+                            aio_c,
+                            aio_r,
+                            gpu_tl,
+                            gpu_w,
+                            gpu_h,
+                            s_fac,
+                            self.temp_unit,
+                            self.cpu_temp,
+                            self.gpu_temp,
+                            self.ambient_bloom,
                         );
                     }
-                } else {
-                    // Subtle grounded pill drop shadow
-                    frame.fill(
-                        &Path::rounded_rectangle(
-                            Point::new(r.x, r.y + 1.5),
-                            r.size(),
-                            pill_rad,
-                        ),
-                        Color::from_rgba(0.01, 0.01, 0.03, 0.48),
-                    );
-
-                    let pill_path = Path::rounded_rectangle(r.position(), r.size(), pill_rad);
-                    let pill_bg = if lbl.is_selected {
-                        if firefly {
-                            Color::from_rgba8(54, 42, 74, 0.95)
-                        } else {
-                            rgba(p.raised, 0.95)
-                        }
-                    } else if firefly {
-                        Color::from_rgba8(24, 19, 38, 0.88)
-                    } else {
-                        Color::from_rgba8(14, 17, 23, 0.88)
-                    };
-                    frame.fill(&pill_path, pill_bg);
-                    frame.stroke(
-                        &pill_path,
-                        Stroke::default()
-                            .with_color(if highlighted {
-                                Color { a: 0.78, ..accent }
+                    if let Some(label) = self.eyebrow {
+                        frame.fill_text(canvas::Text {
+                            content: label.to_string(),
+                            position: Point::new(26.0, 9.0),
+                            color: if firefly {
+                                Color::from_rgb8(236, 226, 238)
                             } else {
-                                Color::from_rgba(1.0, 1.0, 1.0, 0.14)
-                            })
-                            .with_width(if lbl.is_selected { 1.15 } else { 0.9 }),
-                    );
-                }
+                                Color::from_rgb8(225, 228, 232)
+                            },
+                            size: iced::Pixels(10.5),
+                            ..canvas::Text::default()
+                        });
 
-                // Live zone RGB pip + crisp label text
-                let dot_c = if lbl.any_enabled {
-                    label_live_swatch_color(lbl, self.frames, self.lights_on)
-                } else {
-                    rgb(p.ink_3)
-                };
-                frame.fill(
-                    &Path::circle(Point::new(r.x + 8.0, r.y + r.height * 0.5), 2.5),
-                    dot_c,
-                );
-                frame.fill_text(canvas::Text {
-                    content: lbl.tag.clone(),
-                    position: Point::new(r.x + 14.5, r.y + r.height * 0.5),
-                    color: if highlighted {
-                        accent_hi
-                    } else if firefly {
-                        Color::from_rgb8(232, 226, 240)
-                    } else {
-                        Color::from_rgb8(216, 222, 230)
-                    },
-                    size: iced::Pixels(10.2),
-                    align_y: iced::alignment::Vertical::Center,
-                    ..canvas::Text::default()
+                        let meta = format!(
+                            "{} zone{} · {} LEDs",
+                            active_zones,
+                            if active_zones == 1 { "" } else { "s" },
+                            total_leds
+                        );
+                        let meta_w = meta.len() as f32 * 5.8;
+                        frame.fill_text(canvas::Text {
+                            content: meta,
+                            position: Point::new((bounds.width - meta_w - 14.0).max(120.0), 9.0),
+                            color: if firefly {
+                                Color::from_rgb8(186, 174, 198)
+                            } else {
+                                Color::from_rgb8(167, 175, 183)
+                            },
+                            size: iced::Pixels(10.5),
+                            ..canvas::Text::default()
+                        });
+                    }
                 });
-            }
+            layers.push(overlay_geom);
         }
 
-        // 5b. Living Mode AIO LCD Pump Screen & GPU Temp Micro-Badge (drawn ABOVE ribbons & hoses;
-        // suppressed when `show_labels == true` on Lighting tab so zone labels stay 100% uncluttered!)
-        if self.rig_style == RigStyle::Living && !self.show_labels {
-            draw_board_temp_displays(
-                frame,
-                p,
-                firefly,
-                accent,
-                aio_c,
-                aio_r,
-                gpu_tl,
-                gpu_w,
-                gpu_h,
-                s_fac,
-                self.temp_unit,
-                self.cpu_temp,
-                self.gpu_temp,
-                self.ambient_bloom,
-            );
-        }
+        // 6 + 8b. Tiny top dynamic HUD: Arrange Mode snap crosshairs & live eyebrow ambient dot
+        let has_arrange_drag = self.arrange_mode && state.dragging.is_some();
+        if has_arrange_drag || self.eyebrow.is_some() {
+            let mut hud_frame = Frame::new(renderer, bounds.size());
+            if self.arrange_mode
+                && let Some((drag_id, _)) = &state.dragging
+                && let Some(dragged) = self.frames.iter().find(|z| &z.zone_id == drag_id)
+                && let Some(dc) = zone_center(dragged)
+            {
+                let d_pt = Point::new(ox + dc[0] * scale, oy + dc[1] * scale);
+                let guide_col = Color { a: 0.62, ..accent_hi };
+                for other in self.frames {
+                    if &other.zone_id == drag_id {
+                        continue;
+                    }
+                    let Some(oc) = zone_center(other) else {
+                        continue;
+                    };
+                    let o_pt = Point::new(ox + oc[0] * scale, oy + oc[1] * scale);
 
-        // 6. Arrange Mode Snap Crosshairs (within 0.03 canvas units of another zone's X or Y center)
-        if self.arrange_mode
-            && let Some((drag_id, _)) = &state.dragging
-            && let Some(dragged) = self.frames.iter().find(|z| &z.zone_id == drag_id)
-            && let Some(dc) = zone_center(dragged)
-        {
-            let d_pt = Point::new(ox + dc[0] * scale, oy + dc[1] * scale);
-            let guide_col = Color { a: 0.62, ..accent_hi };
-            for other in self.frames {
-                if &other.zone_id == drag_id {
-                    continue;
+                    if (dc[0] - oc[0]).abs() <= 0.03 {
+                        let gx = o_pt.x;
+                        hud_frame.stroke(
+                            &Path::line(
+                                Point::new(gx, ch_y + 4.0),
+                                Point::new(gx, ch_y + ch_h - 4.0),
+                            ),
+                            Stroke {
+                                style: canvas::Style::Solid(guide_col),
+                                width: 1.0,
+                                line_dash: LineDash {
+                                    segments: &[4.0, 4.0],
+                                    offset: 0,
+                                },
+                                ..Stroke::default()
+                            },
+                        );
+                        for pt in [Point::new(gx, d_pt.y), o_pt] {
+                            hud_frame.fill(&Path::circle(pt, 3.0), accent_hi);
+                        }
+                    }
+
+                    if (dc[1] - oc[1]).abs() <= 0.03 {
+                        let gy = o_pt.y;
+                        hud_frame.stroke(
+                            &Path::line(
+                                Point::new(ch_x + 4.0, gy),
+                                Point::new(ch_x + ch_w - 4.0, gy),
+                            ),
+                            Stroke {
+                                style: canvas::Style::Solid(guide_col),
+                                width: 1.0,
+                                line_dash: LineDash {
+                                    segments: &[4.0, 4.0],
+                                    offset: 0,
+                                },
+                                ..Stroke::default()
+                            },
+                        );
+                        for pt in [Point::new(d_pt.x, gy), o_pt] {
+                            hud_frame.fill(&Path::circle(pt, 3.0), accent_hi);
+                        }
+                    }
                 }
-                let Some(oc) = zone_center(other) else {
-                    continue;
+            }
+
+            if self.eyebrow.is_some() {
+                let dot_pt = Point::new(16.0, 15.0);
+                let dot_col = if self.lights_on && amb_lum > 0.14 {
+                    mix_color(amb, Color::WHITE, 0.25)
+                } else if firefly {
+                    Color::from_rgb8(165, 222, 206)
+                } else {
+                    accent_hi
                 };
-                let o_pt = Point::new(ox + oc[0] * scale, oy + oc[1] * scale);
-
-                if (dc[0] - oc[0]).abs() <= 0.03 {
-                    let gx = o_pt.x;
-                    frame.stroke(
-                        &Path::line(Point::new(gx, ch_y + 4.0), Point::new(gx, ch_y + ch_h - 4.0)),
-                        Stroke {
-                            style: canvas::Style::Solid(guide_col),
-                            width: 1.0,
-                            line_dash: LineDash {
-                                segments: &[4.0, 4.0],
-                                offset: 0,
-                            },
-                            ..Stroke::default()
-                        },
-                    );
-                    for pt in [Point::new(gx, d_pt.y), o_pt] {
-                        frame.fill(&Path::circle(pt, 3.0), accent_hi);
-                    }
+                if self.lights_on && self.ambient_bloom {
+                    fill_radial_bloom(&mut hud_frame, dot_pt, 7.5, dot_col, 0.42, 3);
                 }
-
-                if (dc[1] - oc[1]).abs() <= 0.03 {
-                    let gy = o_pt.y;
-                    frame.stroke(
-                        &Path::line(Point::new(ch_x + 4.0, gy), Point::new(ch_x + ch_w - 4.0, gy)),
-                        Stroke {
-                            style: canvas::Style::Solid(guide_col),
-                            width: 1.0,
-                            line_dash: LineDash {
-                                segments: &[4.0, 4.0],
-                                offset: 0,
-                            },
-                            ..Stroke::default()
-                        },
-                    );
-                    for pt in [Point::new(d_pt.x, gy), o_pt] {
-                        frame.fill(&Path::circle(pt, 3.0), accent_hi);
-                    }
-                }
+                hud_frame.fill(&Path::circle(dot_pt, 3.0), dot_col);
             }
+            layers.push(hud_frame.into_geometry());
         }
 
-        // 7. Hover Zone X-Ray Frosted-Plum Tooltip Pill ("Front F420 RGB · 48 LEDs · Aurora")
+        // 7 (CACHED). Hover Zone X-Ray Tooltip Pill ("Front F420 RGB · 48 LEDs · Aurora")
         if let (Some(hz), Some(hpos)) = (hovered_zone, hovered_pos) {
             let eff_label = self
                 .zone_overrides
@@ -3954,68 +4700,45 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             } else {
                 rgb(p.ink_3)
             };
-            draw_hover_zone_tooltip(
-                frame,
-                bounds,
-                hz,
-                hpos,
-                Some(eff_label),
-                swatch_col,
-                p,
-                firefly,
-                accent,
-            );
-        }
-
-        // 8. Optional Overview "Living rig" top glass eyebrow caption
-        if let Some(label) = self.eyebrow {
-            let dot_pt = Point::new(16.0, 15.0);
-            let dot_col = if self.lights_on && amb_lum > 0.14 {
-                mix_color(amb, Color::WHITE, 0.25)
-            } else if firefly {
-                Color::from_rgb8(165, 222, 206)
-            } else {
-                accent_hi
-            };
-            if self.lights_on && self.ambient_bloom {
-                fill_radial_bloom(frame, dot_pt, 7.5, dot_col, 0.42, 3);
+            let mut hh = DefaultHasher::new();
+            ((bounds.width * 2.0).round() as i32).hash(&mut hh);
+            ((bounds.height * 2.0).round() as i32).hash(&mut hh);
+            hz.zone_id.hash(&mut hh);
+            hz.zone_name.hash(&mut hh);
+            hz.colors.len().hash(&mut hh);
+            eff_label.hash(&mut hh);
+            ((hpos.x / 4.0).round() as i32).hash(&mut hh);
+            ((hpos.y / 4.0).round() as i32).hash(&mut hh);
+            ((swatch_col.r * 32.0).round() as u8).hash(&mut hh);
+            ((swatch_col.g * 32.0).round() as u8).hash(&mut hh);
+            ((swatch_col.b * 32.0).round() as u8).hash(&mut hh);
+            p.ground.hash(&mut hh);
+            p.raised.hash(&mut hh);
+            p.ink.hash(&mut hh);
+            p.brass.hash(&mut hh);
+            self.accent_override.hash(&mut hh);
+            let h_key = hh.finish();
+            if state.hover_key.get() != h_key {
+                state.hover_cache.clear();
+                state.hover_key.set(h_key);
             }
-            frame.fill(&Path::circle(dot_pt, 3.0), dot_col);
-            frame.fill_text(canvas::Text {
-                content: label.to_string(),
-                position: Point::new(26.0, 9.0),
-                color: if firefly {
-                    Color::from_rgb8(236, 226, 238)
-                } else {
-                    Color::from_rgb8(225, 228, 232)
-                },
-                size: iced::Pixels(10.5),
-                ..canvas::Text::default()
+            let hover_geom = state.hover_cache.draw(renderer, bounds.size(), |frame| {
+                draw_hover_zone_tooltip(
+                    frame,
+                    bounds,
+                    hz,
+                    hpos,
+                    Some(eff_label),
+                    swatch_col,
+                    p,
+                    firefly,
+                    accent,
+                );
             });
-
-            let meta = format!(
-                "{} zone{} · {} LEDs",
-                active_zones,
-                if active_zones == 1 { "" } else { "s" },
-                total_leds
-            );
-            let meta_w = meta.len() as f32 * 5.8;
-            frame.fill_text(canvas::Text {
-                content: meta,
-                position: Point::new((bounds.width - meta_w - 14.0).max(120.0), 9.0),
-                color: if firefly {
-                    Color::from_rgb8(186, 174, 198)
-                } else {
-                    Color::from_rgb8(167, 175, 183)
-                },
-                size: iced::Pixels(10.5),
-                ..canvas::Text::default()
-            });
+            layers.push(hover_geom);
         }
-        dynamic_frame.into_geometry()
-        };
 
-        vec![static_geom, dynamic_geom]
+        layers
     }
 
     fn mouse_interaction(
@@ -4031,14 +4754,18 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             if self.arrange_mode {
                 return mouse::Interaction::Grab;
             }
-            let (scale, ox, oy, _wb) = viewport(
+            let (scale, ox, oy, _wb, wb_key) = cached_viewport(
+                state,
                 bounds,
                 self.eyebrow.is_some(),
                 self.show_labels,
                 self.frames,
                 self.arrange_mode,
             );
-            if hit_test_zone(self.frames, self.arrange_mode, ox, oy, scale, pos).is_some() {
+            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+            if hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
+                .is_some()
+            {
                 return mouse::Interaction::Pointer;
             }
         }
