@@ -378,6 +378,10 @@ impl HidOutputManager {
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
+        // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
+        // fall back to its own curve after sleep/resume or a firmware reset while its handle
+        // stays valid, and a single 64-byte write per scan is cheap.
+        self.last_duty = None;
         // Reuse persistent HidApi handle across rescans via refresh_devices() to avoid
         // repeatedly tearing down and re-initializing hidapi global state.
         let refreshed = match self.api.as_mut() {
@@ -408,7 +412,6 @@ impl HidOutputManager {
 
         let mut discovered = Vec::new();
         let mut any_offline = false;
-        let mut any_newly_opened = false;
 
         for info in api.device_list() {
             let vid = info.vendor_id();
@@ -459,7 +462,6 @@ impl HidOutputManager {
 
             match info.open_device(api) {
                 Ok(dev) => {
-                    any_newly_opened = true;
                     let _ = dev.set_blocking_mode(false);
                     init_controller(&dev, family);
                     discovered.push(DiscoveredDevice {
@@ -494,10 +496,6 @@ impl HidOutputManager {
             }
         }
 
-        // Only resend fan duty when a controller was newly opened/reopened (USB reset, hot-plug).
-        if any_newly_opened {
-            self.last_duty = None;
-        }
         if !self.controllers.is_empty() || any_offline {
             self.ever_found_controller = true;
         }

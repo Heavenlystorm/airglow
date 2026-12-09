@@ -727,11 +727,14 @@ struct BackgroundHandles {
     wakeup: Arc<tokio::sync::Notify>,
 }
 
-struct EngineWatchSub(tokio::sync::watch::Receiver<EngineSnapshot>);
+/// Engine snapshot watcher. The second field is the minimum gap in ms between deliveries, so
+/// engine updates never redraw faster than the UI fps cap.
+struct EngineWatchSub(tokio::sync::watch::Receiver<EngineSnapshot>, u64);
 
 impl Hash for EngineWatchSub {
     fn hash<H: Hasher>(&self, state: &mut H) {
         0u8.hash(state);
+        self.1.hash(state);
     }
 }
 
@@ -784,6 +787,7 @@ fn engine_watch_stream(
     sub: &EngineWatchSub,
 ) -> iced::futures::stream::BoxStream<'static, Message> {
     let mut rx = sub.0.clone();
+    let min_gap = Duration::from_millis(sub.1);
     Box::pin(iced::stream::channel(4, async move |mut tx| {
         loop {
             match rx.changed().await {
@@ -791,6 +795,8 @@ fn engine_watch_stream(
                     if tx.send(Message::EngineUpdated).await.is_err() {
                         break;
                     }
+                    // Updates that arrive meanwhile coalesce in the watch channel.
+                    tokio::time::sleep(min_gap).await;
                 }
                 Err(_) => {
                     let _ = tx.send(Message::EngineDisconnected).await;
@@ -1916,10 +1922,16 @@ impl AirglowApp {
             || self.tray_retry_at.is_some()
             || (window_active && self.has_desk_display_tile());
 
-        // Only run the push EngineWatchSub when no unified frame ticker is draining `engine.rx`,
-        // preventing Eco 15 FPS mode from being woken at the 30 Hz engine publish cadence.
-        let engine_sub = if frame_ms.is_none() {
-            Subscription::run_with(EngineWatchSub(self.engine.subscribe()), engine_watch_stream)
+        // The frame ticker drains `engine.rx` on every tick. When it runs at the fps cap that is
+        // enough; when it is slower (e.g. 200 ms for spinning fans on Overview) or off, the push
+        // watcher delivers engine updates too, paced to the cap so Eco mode stays at 15 FPS.
+        // With no window open (tray only) a slower pace is plenty.
+        let engine_sub = if frame_ms.is_none_or(|ms| ms > cap_ms) {
+            let gap_ms = if self.main_window.is_some() { cap_ms } else { 100 };
+            Subscription::run_with(
+                EngineWatchSub(self.engine.subscribe(), gap_ms),
+                engine_watch_stream,
+            )
         } else {
             Subscription::none()
         };
