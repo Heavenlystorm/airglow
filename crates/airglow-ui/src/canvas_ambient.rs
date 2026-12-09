@@ -233,12 +233,16 @@ fn pack_scanline_srgb_bayer(
 
     let [d0, d1, d2, d3] = BAYER_DITHER_U16[y & 3];
     for (px16, ((ir, ig), ib)) in row
-        .chunks_exact_mut(16)
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
         .zip(
             idx_r
-                .chunks_exact(4)
-                .zip(idx_g.chunks_exact(4))
-                .zip(idx_b.chunks_exact(4)),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(idx_g.as_chunks::<4>().0.iter())
+                .zip(idx_b.as_chunks::<4>().0.iter()),
         )
     {
         px16[0] = ((srgb_lut[(ir[0] as usize).min(8192)] + d0) >> 8) as u8;
@@ -406,7 +410,7 @@ fn fill_aurora_rgba(
     let mut row_g = [0.0f32; W];
     let mut row_b = [0.0f32; W];
 
-    for (y, row) in pixels.chunks_exact_mut(W * 4).enumerate() {
+    for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
         let v = y as f32 * inv_h;
         let base_y = mix_lin(tbl.top, tbl.bot, v);
         let br = base_y[0];
@@ -500,7 +504,7 @@ fn fill_nebula_backdrop(
     let mut row_g = [0.0f32; W];
     let mut row_b = [0.0f32; W];
 
-    for (y, row) in pixels.chunks_exact_mut(W * 4).enumerate() {
+    for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
         let v = y as f32 * inv_h;
         let v_term = 0.72 * v;
 

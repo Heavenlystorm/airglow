@@ -106,42 +106,42 @@ const fn compose_nzxt_order(order: ColorOrder) -> ColorOrder {
 fn pack_reordered_rgb(colors: &[[u8; 3]], order: ColorOrder, dst: &mut [u8]) {
     match order {
         ColorOrder::Rgb => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = r;
                 chunk[1] = g;
                 chunk[2] = b;
             }
         }
         ColorOrder::Rbg => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = r;
                 chunk[1] = b;
                 chunk[2] = g;
             }
         }
         ColorOrder::Bgr => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = b;
                 chunk[1] = g;
                 chunk[2] = r;
             }
         }
         ColorOrder::Brg => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = b;
                 chunk[1] = r;
                 chunk[2] = g;
             }
         }
         ColorOrder::Gbr => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = g;
                 chunk[1] = b;
                 chunk[2] = r;
             }
         }
         ColorOrder::Grb => {
-            for (chunk, &[r, g, b]) in dst.chunks_exact_mut(3).zip(colors.iter()) {
+            for (chunk, &[r, g, b]) in dst.as_chunks_mut::<3>().0.iter_mut().zip(colors.iter()) {
                 chunk[0] = g;
                 chunk[1] = r;
                 chunk[2] = b;
