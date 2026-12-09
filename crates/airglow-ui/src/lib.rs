@@ -107,21 +107,6 @@ struct HistSummarySlot {
     summary: Option<HistSummary>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PaletteCacheKey {
-    query: String,
-    config_ptr: usize,
-    scene_on: bool,
-    scene_effect: EffectId,
-    active_curve: String,
-    tab: Tab,
-    compact_window: bool,
-    theater_rig: bool,
-    edit_tiles_mode: bool,
-    arrange_mode: bool,
-    cooling_recording: bool,
-}
-
 const MAX_UNDO_DEPTH: usize = 30;
 const STUDIO_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(300);
 const TOAST_DURATION_SECS: f32 = 3.5;
@@ -600,9 +585,7 @@ pub enum Message {
     LookNameDraftChanged(String),
     SaveLook,
     ApplyLook(String),
-    ApplyLookIdx(usize),
     DeleteLook(String),
-    DeleteLookIdx(usize),
 
     // Lighting & per-zone overrides
     TogglePower,
@@ -626,7 +609,6 @@ pub enum Message {
 
     // Profiles & trial mode
     ApplyPreset(String),
-    ApplyPresetIdx(usize),
     TryPreset(String),
     KeepTrial,
     RevertTrial,
@@ -673,7 +655,6 @@ pub enum Message {
     SelectTempSource(TempSource),
     SetFanHysteresis(f32),
     SetFanChannelMode(String, FanChannelMode),
-    SetFanChannelModeIdx(usize, FanChannelMode),
     ToggleCoolingRecording,
     ExportCoolingCsv,
 
@@ -700,13 +681,9 @@ pub enum Message {
 
     // Devices & zone setup editor
     ToggleZone(String),
-    ToggleZoneIdx(usize),
     CycleZoneColorOrder(String),
-    CycleZoneColorOrderIdx(usize),
-    IdentifyZoneIdx(usize),
     ToggleExpandZone(String),
-    ToggleExpandZoneIdx(usize),
-    PinLhmSensor(usize),
+    PinLhmSensor(String),
     UpdateZone(ZoneConfig),
     RescanHardware,
 
@@ -1025,8 +1002,6 @@ pub struct AirglowApp {
     cached_tokens: DesignTokens,
     last_persisted_window_state: WindowState,
     last_frame_now: Instant,
-    palette_cache_key: Option<PaletteCacheKey>,
-    palette_cache: Vec<views_palette::PaletteItem>,
     hist_stats_cache: [HistSummarySlot; 4],
 }
 
@@ -1418,13 +1393,8 @@ impl AirglowApp {
             cached_tokens,
             last_persisted_window_state,
             last_frame_now: boot_now,
-            palette_cache_key: None,
-            palette_cache: Vec::new(),
             hist_stats_cache: [HistSummarySlot::default(); 4],
         };
-        if app.palette_open {
-            app.sync_palette_cache();
-        }
 
         let startup_task = if start_in_background {
             app.sync_ui_live_preview();
@@ -1640,8 +1610,6 @@ impl AirglowApp {
             cached_tokens,
             last_persisted_window_state,
             last_frame_now: Instant::now(),
-            palette_cache_key: None,
-            palette_cache: Vec::new(),
             hist_stats_cache: [HistSummarySlot::default(); 4],
         }
     }
@@ -1784,15 +1752,11 @@ impl AirglowApp {
             return;
         }
         let design = self.snapshot.config.settings.design;
-        // Aurora's sky glows in the live accent; quantize coarsely while crossfading
-        // (1-2 rebuilds instead of 10-15) and snap to step 12 once settled.
+        // Aurora's sky glows in the live accent; quantize in steps of 12 so a crossfade
+        // rebuilds the small texture a handful of times. One step size throughout: a coarser
+        // step while animating made the whole sky jump when the crossfade settled.
         let accent = if design == DesignId::Aurora {
-            let step: u8 = if self.uses_live_accent() && self.live_accent.animating() {
-                32
-            } else {
-                12
-            };
-            self.effective_accent().map(|c| c.map(|v| (v / step) * step))
+            self.effective_accent().map(|c| c.map(|v| (v / 12) * 12))
         } else {
             self.snapshot.config.appearance.accent_override
         };
@@ -1834,53 +1798,6 @@ impl AirglowApp {
             self.cached_tokens = DesignTokens::for_appearance(tok_key.0, tok_key.1, tok_key.2);
         }
         self.sync_hist_stats();
-        if self.palette_open {
-            self.sync_palette_cache();
-        }
-    }
-
-    fn current_palette_cache_key(&self) -> PaletteCacheKey {
-        PaletteCacheKey {
-            query: self.palette_query.clone(),
-            config_ptr: Arc::as_ptr(&self.snapshot.config) as usize,
-            scene_on: self.snapshot.effective_scene.on,
-            scene_effect: self.snapshot.effective_scene.effect,
-            active_curve: self.snapshot.effective_curve.clone(),
-            tab: self.tab,
-            compact_window: self.compact_window,
-            theater_rig: self.theater_rig,
-            edit_tiles_mode: self.edit_tiles_mode,
-            arrange_mode: self.arrange_mode,
-            cooling_recording: self.snapshot.cooling_recording,
-        }
-    }
-
-    fn sync_palette_cache(&mut self) {
-        let key = self.current_palette_cache_key();
-        if self.palette_cache_key.as_ref() != Some(&key) {
-            self.palette_cache = filtered_palette_items(self);
-            self.palette_cache_key = Some(key);
-        }
-    }
-
-    pub(crate) fn cached_palette_items(&self) -> Option<&[views_palette::PaletteItem]> {
-        let cached_key = self.palette_cache_key.as_ref()?;
-        if cached_key.query == self.palette_query
-            && cached_key.config_ptr == Arc::as_ptr(&self.snapshot.config) as usize
-            && cached_key.scene_on == self.snapshot.effective_scene.on
-            && cached_key.scene_effect == self.snapshot.effective_scene.effect
-            && cached_key.active_curve == self.snapshot.effective_curve
-            && cached_key.tab == self.tab
-            && cached_key.compact_window == self.compact_window
-            && cached_key.theater_rig == self.theater_rig
-            && cached_key.edit_tiles_mode == self.edit_tiles_mode
-            && cached_key.arrange_mode == self.arrange_mode
-            && cached_key.cooling_recording == self.snapshot.cooling_recording
-        {
-            Some(&self.palette_cache)
-        } else {
-            None
-        }
     }
 
     fn sync_hist_stats(&mut self) {
@@ -3399,8 +3316,7 @@ impl AirglowApp {
                 if !self.palette_open {
                     return Task::none();
                 }
-                self.sync_palette_cache();
-                let len = self.palette_cache.len();
+                let len = filtered_palette_items(self).len();
                 if len > 0 {
                     let cur = self.palette_selected.min(len - 1) as i32;
                     self.palette_selected = (cur + delta).rem_euclid(len as i32) as usize;
@@ -3415,12 +3331,8 @@ impl AirglowApp {
                 }
             }
             Message::PaletteExecuteSelected => {
-                self.sync_palette_cache();
-                if let Some(item) = self
-                    .palette_cache
-                    .get(self.palette_selected)
-                    .or_else(|| self.palette_cache.first())
-                {
+                let items = filtered_palette_items(self);
+                if let Some(item) = items.get(self.palette_selected).or_else(|| items.first()) {
                     let msg = item.message.clone();
                     self.palette_open = false;
                     self.palette_query.clear();
@@ -3431,8 +3343,8 @@ impl AirglowApp {
                 Task::none()
             }
             Message::PaletteExecuteIndex(idx) => {
-                self.sync_palette_cache();
-                if let Some(item) = self.palette_cache.get(idx) {
+                let items = filtered_palette_items(self);
+                if let Some(item) = items.get(idx) {
                     let msg = item.message.clone();
                     self.palette_open = false;
                     self.palette_query.clear();
@@ -3656,33 +3568,9 @@ impl AirglowApp {
                 }
                 Task::none()
             }
-            Message::ApplyLookIdx(idx) => {
-                if let Some(id) = self
-                    .snapshot
-                    .config
-                    .saved_looks
-                    .get(idx)
-                    .map(|l| l.id.clone())
-                {
-                    return self.update_inner(Message::ApplyLook(id));
-                }
-                Task::none()
-            }
             Message::DeleteLook(id) => {
                 if self.send_engine(EngineCommand::DeleteLook(id)) {
                     self.show_toast("Removed saved look", self.current_accent_hex());
-                }
-                Task::none()
-            }
-            Message::DeleteLookIdx(idx) => {
-                if let Some(id) = self
-                    .snapshot
-                    .config
-                    .saved_looks
-                    .get(idx)
-                    .map(|l| l.id.clone())
-                {
-                    return self.update_inner(Message::DeleteLook(id));
                 }
                 Task::none()
             }
@@ -3935,12 +3823,6 @@ impl AirglowApp {
                     && let Some(name) = preset_name
                 {
                     self.show_toast(format!("Applied profile \"{name}\""), self.current_accent_hex());
-                }
-                Task::none()
-            }
-            Message::ApplyPresetIdx(idx) => {
-                if let Some(id) = self.snapshot.config.presets.get(idx).map(|p| p.id.clone()) {
-                    return self.update_inner(Message::ApplyPreset(id));
                 }
                 Task::none()
             }
@@ -4291,12 +4173,6 @@ impl AirglowApp {
                 self.send_engine(EngineCommand::SetFanChannelMode { channel_id, mode });
                 Task::none()
             }
-            Message::SetFanChannelModeIdx(idx, mode) => {
-                if let Some(channel_id) = self.snapshot.lhm_channels.get(idx).map(|c| c.id.clone()) {
-                    self.send_engine(EngineCommand::SetFanChannelMode { channel_id, mode });
-                }
-                Task::none()
-            }
             Message::ToggleCoolingRecording => {
                 if self.snapshot.cooling_recording {
                     if self.send_engine(EngineCommand::StopCoolingRecording) {
@@ -4531,26 +4407,8 @@ impl AirglowApp {
                 self.send_engine(EngineCommand::ToggleZone(zid));
                 Task::none()
             }
-            Message::ToggleZoneIdx(idx) => {
-                if let Some(zid) = self.snapshot.config.zones.get(idx).map(|z| z.id.clone()) {
-                    self.send_engine(EngineCommand::ToggleZone(zid));
-                }
-                Task::none()
-            }
             Message::CycleZoneColorOrder(zid) => {
                 self.send_engine(EngineCommand::CycleZoneColorOrder(zid));
-                Task::none()
-            }
-            Message::CycleZoneColorOrderIdx(idx) => {
-                if let Some(zid) = self.snapshot.config.zones.get(idx).map(|z| z.id.clone()) {
-                    self.send_engine(EngineCommand::CycleZoneColorOrder(zid));
-                }
-                Task::none()
-            }
-            Message::IdentifyZoneIdx(idx) => {
-                if let Some(zid) = self.snapshot.config.zones.get(idx).map(|z| z.id.clone()) {
-                    self.send_engine(EngineCommand::IdentifyZone(zid));
-                }
                 Task::none()
             }
             Message::ToggleExpandZone(zid) => {
@@ -4561,14 +4419,8 @@ impl AirglowApp {
                 }
                 Task::none()
             }
-            Message::ToggleExpandZoneIdx(idx) => {
-                if let Some(zid) = self.snapshot.config.zones.get(idx).map(|z| z.id.clone()) {
-                    return self.update_inner(Message::ToggleExpandZone(zid));
-                }
-                Task::none()
-            }
-            Message::PinLhmSensor(idx) => {
-                if let Some(r) = self.snapshot.sensors.readings.get(idx) {
+            Message::PinLhmSensor(sensor_id) => {
+                if let Some(r) = self.snapshot.sensors.readings.iter().find(|r| r.id == sensor_id) {
                     let kind = OverviewTileKind::CustomSensor {
                         sensor_id: r.id.clone(),
                         label: r.name.clone(),

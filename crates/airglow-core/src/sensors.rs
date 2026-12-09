@@ -225,11 +225,12 @@ impl LhmKeepAliveClient {
 
     fn record_failure(&mut self) {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        // Short cap: fan curves read these temperatures, so after LHM restarts the feed should
+        // come back within a few seconds. The backoff only spares a hung LHM repeated 3 s reads.
         let delay = match self.consecutive_failures {
             1 => Duration::from_millis(1500),
-            2 => Duration::from_secs(4),
-            3 => Duration::from_secs(8),
-            _ => Duration::from_secs(15),
+            2 => Duration::from_secs(3),
+            _ => Duration::from_secs(5),
         };
         self.next_retry_at = Some(Instant::now() + delay);
     }

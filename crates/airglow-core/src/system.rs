@@ -483,13 +483,18 @@ mod win_proc {
             return None;
         }
         let _guard = HandleGuard(handle);
+        image_path_of(handle).map(PathBuf::from)
+    }
+
+    /// Full image path of an open process handle (needs `PROCESS_QUERY_LIMITED_INFORMATION`).
+    fn image_path_of(handle: *mut c_void) -> Option<String> {
         let mut buf = [0u16; 1024];
         let mut size = buf.len() as u32;
         let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) };
         if ok == 0 || size == 0 {
             return None;
         }
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
     }
 
     fn wide_path_contains_ascii_lower(pid: u32, needle_lower: &str) -> bool {
@@ -666,19 +671,10 @@ mod win_proc {
                 if conflict.is_service {
                     services.insert(exe_name);
                 } else {
-                    let path_ok = match conflict.path_must_have {
-                        None => true,
-                        Some(needle) => {
-                            wide_path_contains_ascii_lower(entry.th32_process_id, needle)
-                        }
-                    };
-                    if path_ok {
-                        let killed = terminate_pid(entry.th32_process_id);
-                        if killed {
-                            closed.push(exe_name);
-                        } else {
-                            failed.push(exe_name);
-                        }
+                    match terminate_if_still_matches(entry.th32_process_id, conflict) {
+                        Some(true) => closed.push(exe_name),
+                        Some(false) => failed.push(exe_name),
+                        None => {} // a different process now, or the path rule doesn't match
                     }
                 }
             }
@@ -692,18 +688,32 @@ mod win_proc {
         }
     }
 
-    fn terminate_pid(pid: u32) -> bool {
+    /// Opens `pid` once for both checking and terminating, so the identity check and the kill
+    /// apply to the same process even if the PID is reused in between. Returns `None` when the
+    /// process no longer matches `conflict` (skip), otherwise whether it was terminated.
+    fn terminate_if_still_matches(pid: u32, conflict: &KnownConflict) -> Option<bool> {
         if pid == 0 {
-            return false;
+            return None;
         }
-        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        if !handle.is_null() {
-            let _guard = HandleGuard(handle);
-            if unsafe { TerminateProcess(handle, 1) } != 0 {
-                return true;
-            }
+        let handle =
+            unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return Some(false);
         }
-        false
+        let _guard = HandleGuard(handle);
+        let Some(path) = image_path_of(handle) else {
+            return Some(false);
+        };
+        let file_name = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        if !file_name.eq_ignore_ascii_case(conflict.exe) {
+            return None;
+        }
+        if let Some(needle) = conflict.path_must_have
+            && !contains_ascii_icase(&path, needle)
+        {
+            return None;
+        }
+        Some(unsafe { TerminateProcess(handle, 1) } != 0)
     }
 }
 

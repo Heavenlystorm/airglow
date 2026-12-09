@@ -1473,10 +1473,9 @@ pub fn view_lighting<'a>(
     // -----------------------------------------------------------------------
     // Understated 2-column compact Quick Profiles pill grid (symmetrical outer frames)
     let mut presets_grid = column![].spacing(8);
-    for (chunk_idx, chunk) in app.snapshot.config.presets.chunks(2).enumerate() {
+    for chunk in app.snapshot.config.presets.chunks(2) {
         let mut r = row![].spacing(8);
-        for (in_chunk, preset) in chunk.iter().enumerate() {
-            let p_idx = chunk_idx * 2 + in_chunk;
+        for preset in chunk {
             let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
             let can_delete = app.snapshot.config.presets.len() > 1
                 && !matches!(
@@ -1562,7 +1561,7 @@ pub fn view_lighting<'a>(
                         accent,
                         pulse,
                     ))
-                    .on_press(Message::ApplyPresetIdx(p_idx));
+                    .on_press(Message::ApplyPreset(preset.id.clone()));
                 r = r.push(if pop > 0.0 {
                     shift(btn, Vector::ZERO, 1.0 + 0.03 * pop)
                 } else {
@@ -1575,7 +1574,7 @@ pub fn view_lighting<'a>(
                 .padding(0)
                 .width(Length::Fill)
                 .style(theme::btn_frameless(t))
-                .on_press(Message::ApplyPresetIdx(p_idx));
+                .on_press(Message::ApplyPreset(preset.id.clone()));
 
             let card_body: Element<'_, Message> = if can_delete {
                 row![

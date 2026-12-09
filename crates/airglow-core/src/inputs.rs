@@ -11,8 +11,6 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-#[cfg(target_arch = "x86_64")]
-
 /// Horizontal resolution of the downsampled screen ambience grid.
 pub const SCREEN_W: usize = 48;
 /// Vertical resolution of the downsampled screen ambience grid.

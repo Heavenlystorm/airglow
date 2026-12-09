@@ -1632,7 +1632,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     // Saved Looks (dynamic; bitmask pre-filter skips formatting non-matches!)
     let look_base_mask = ascii_char_mask("Look: rig");
     let q_mask = pq.mask;
-    for (idx, look) in app.snapshot.config.saved_looks.iter().enumerate() {
+    for look in &app.snapshot.config.saved_looks {
         if !empty_query {
             let mask = look_base_mask
                 | ascii_char_mask(&look.name)
@@ -1659,13 +1659,13 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             "Look",
             UiIcon::Customize,
             Some(swatch),
-            || Message::ApplyLookIdx(idx),
+            || Message::ApplyLook(look.id.clone()),
         );
     }
 
     // Profiles (dynamic; bitmask pre-filter skips formatting non-matches!)
     let profile_base_mask = ascii_char_mask("Profile: brightness 0123456789");
-    for (idx, preset) in app.snapshot.config.presets.iter().enumerate() {
+    for preset in &app.snapshot.config.presets {
         if !empty_query {
             let mask = profile_base_mask
                 | ascii_char_mask(&preset.name)
@@ -1693,7 +1693,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             "Profile",
             UiIcon::Sparkle,
             Some(crate::views::scene_dot_color(preset.effect, &preset.params)),
-            || Message::ApplyPresetIdx(idx),
+            || Message::ApplyPreset(preset.id.clone()),
         );
     }
 
@@ -2029,14 +2029,8 @@ pub fn view_command_palette<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let med = medium(t);
-    let mut owned_items = Vec::new();
-    let cached_items = app.cached_palette_items();
-    let count = if let Some(cached) = cached_items {
-        cached.len()
-    } else {
-        owned_items = filtered_palette_items(app);
-        owned_items.len()
-    };
+    let owned_items = filtered_palette_items(app);
+    let count = owned_items.len();
     let sel_idx = if count == 0 {
         0
     } else {
@@ -2176,28 +2170,15 @@ pub fn view_command_palette<'a>(
         };
 
         let mut rows: Vec<Element<'a, Message>> = Vec::with_capacity(count);
-        if let Some(cached) = cached_items {
-            for (idx, item) in cached.iter().enumerate() {
-                rows.push(build_row(
-                    idx,
-                    Cow::Borrowed(item.title.as_ref()),
-                    Cow::Borrowed(item.subtitle.as_ref()),
-                    item.category,
-                    item.icon,
-                    item.swatch,
-                ));
-            }
-        } else {
-            for (idx, item) in owned_items.into_iter().enumerate() {
-                rows.push(build_row(
-                    idx,
-                    item.title,
-                    item.subtitle,
-                    item.category,
-                    item.icon,
-                    item.swatch,
-                ));
-            }
+        for (idx, item) in owned_items.into_iter().enumerate() {
+            rows.push(build_row(
+                idx,
+                item.title,
+                item.subtitle,
+                item.category,
+                item.icon,
+                item.swatch,
+            ));
         }
         iced::widget::Column::with_children(rows).spacing(ROW_GAP)
     };

@@ -1942,8 +1942,6 @@ fn run_engine_inner(
                 let mut last_openrgb_cfg_gen = 0u64;
                 let mut last_rescan_gen = 0u64;
                 let mut did_initial_scan = false;
-                let mut openrgb_ever_connected = false;
-                let mut openrgb_fail_streak: u32 = 0;
                 let initial_scan_at = Instant::now() + Duration::from_millis(120);
                 let mut next_hid_scan = initial_scan_at;
                 let mut next_openrgb_scan = initial_scan_at;
@@ -2025,7 +2023,6 @@ fn run_engine_inner(
                     let force_rescan = rescan_gen != last_rescan_gen;
                     if force_rescan {
                         last_rescan_gen = rescan_gen;
-                        openrgb_fail_streak = 0;
                     }
                     let do_hid_scan = force_rescan || now >= next_hid_scan;
                     let do_openrgb_scan =
@@ -2066,30 +2063,19 @@ fn run_engine_inner(
                                 controllers: Vec::new(),
                             }
                         };
-                        if next_orgb.connected {
-                            openrgb_ever_connected = true;
-                            openrgb_fail_streak = 0;
-                        } else if cur_orgb_en && !no_hardware {
-                            openrgb_fail_streak = openrgb_fail_streak.saturating_add(1);
-                        } else {
-                            openrgb_fail_streak = 0;
-                        }
                         if next_orgb != openrgb_status || !did_initial_scan {
                             openrgb_status = next_orgb;
                             routes_dirty = true;
                             scan_dirty = true;
                         }
+                        // Keep retrying every 10 s while OpenRGB is enabled but not reachable: it
+                        // often starts a minute or two after Airglow at login, and a refused
+                        // local connect costs nothing.
                         let orgb_interval = if no_hardware || !cur_orgb_en || openrgb_status.connected
                         {
                             HW_RESCAN_HEALTHY_INTERVAL
-                        } else if openrgb_ever_connected {
-                            HW_RESCAN_RETRY_INTERVAL
                         } else {
-                            match openrgb_fail_streak {
-                                0 | 1 => HW_RESCAN_RETRY_INTERVAL,
-                                2 => Duration::from_secs(30),
-                                _ => HW_RESCAN_HEALTHY_INTERVAL,
-                            }
+                            HW_RESCAN_RETRY_INTERVAL
                         };
                         next_openrgb_scan = Instant::now() + orgb_interval;
                     }

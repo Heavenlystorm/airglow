@@ -424,6 +424,8 @@ struct PillToggle {
 #[derive(Default)]
 struct PillToggleState {
     is_pressed: bool,
+    /// `(hovered, pressed)` as last drawn, so a change can request a redraw like iced's button.
+    drawn: Option<(bool, bool)>,
 }
 
 impl Widget<Message, Theme, iced::Renderer> for PillToggle {
@@ -477,6 +479,13 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
                 }
             }
             _ => {}
+        }
+        // iced redraws reactively: ask for a frame when hover/press changes.
+        let current = (cursor.is_over(layout.bounds()), state.is_pressed);
+        if let Event::Window(iced::window::Event::RedrawRequested(_)) = event {
+            state.drawn = Some(current);
+        } else if state.drawn.is_some_and(|drawn| drawn != current) {
+            shell.request_redraw();
         }
     }
 
@@ -1298,8 +1307,8 @@ fn view_add_tile_catalog<'a>(
         AddTileTab::LiveLhm => {
             let q = app.sensor_search_query.trim();
             let mut total_matches = 0usize;
-            let mut shown: Vec<(usize, &sensors::SensorReading)> = Vec::with_capacity(48);
-            for (orig_idx, r) in app.snapshot.sensors.readings.iter().enumerate() {
+            let mut shown: Vec<&sensors::SensorReading> = Vec::with_capacity(48);
+            for r in app.snapshot.sensors.readings.iter() {
                 let hit = if q.is_empty() {
                     true
                 } else {
@@ -1314,7 +1323,7 @@ fn view_add_tile_catalog<'a>(
                 if hit {
                     total_matches += 1;
                     if shown.len() < 48 {
-                        shown.push((orig_idx, r));
+                        shown.push(r);
                     }
                 }
             }
@@ -1363,7 +1372,7 @@ fn view_add_tile_catalog<'a>(
             } else {
                 for chunk in shown.chunks(2) {
                     let mut r = row![].spacing(8);
-                    for &(orig_idx, reading) in chunk {
+                    for &reading in chunk {
                         let val_str = format_custom_reading(reading.value, &reading.unit);
                         r = r.push(
                             container(
@@ -1401,7 +1410,7 @@ fn view_add_tile_catalog<'a>(
                                     )
                                     .padding([4, 9])
                                     .style(catalog_add_btn(t))
-                                    .on_press(Message::PinLhmSensor(orig_idx)),
+                                    .on_press(Message::PinLhmSensor(reading.id.clone())),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
@@ -1945,7 +1954,7 @@ fn render_profiles_tile<'a>(
 
     let mut card_els: Vec<Element<'a, Message>> =
         Vec::with_capacity(app.snapshot.config.presets.len().min(max_cards));
-    for (p_idx, preset) in app.snapshot.config.presets.iter().take(max_cards).enumerate() {
+    for preset in app.snapshot.config.presets.iter().take(max_cards) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
         let (c1, c2) = profile_preview_colors(preset);
 
@@ -2021,7 +2030,7 @@ fn render_profiles_tile<'a>(
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(glass_card_btn(t, active))
-                .on_press(Message::ApplyPresetIdx(p_idx))
+                .on_press(Message::ApplyPreset(preset.id.clone()))
                 .into(),
         );
     }

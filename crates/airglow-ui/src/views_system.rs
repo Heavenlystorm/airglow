@@ -977,12 +977,12 @@ pub fn view_fans<'a>(
                     button(text("Curve").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, is_curve))
-                        .on_press(Message::SetFanChannelModeIdx(ch_idx, FanChannelMode::Curve)),
+                        .on_press(Message::SetFanChannelMode(ch.id.clone(), FanChannelMode::Curve)),
                     button(text("Steady").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, steady_duty.is_some()))
-                        .on_press(Message::SetFanChannelModeIdx(
-                            ch_idx,
+                        .on_press(Message::SetFanChannelMode(
+                            ch.id.clone(),
                             FanChannelMode::Steady {
                                 duty: steady_duty.unwrap_or(default_steady),
                             },
@@ -990,7 +990,7 @@ pub fn view_fans<'a>(
                     button(text("Auto").size(11).font(font))
                         .padding([4, 10])
                         .style(theme::segmented_pill_style(t, is_auto))
-                        .on_press(Message::SetFanChannelModeIdx(ch_idx, FanChannelMode::Auto)),
+                        .on_press(Message::SetFanChannelMode(ch.id.clone(), FanChannelMode::Auto)),
                 ]
                 .spacing(2),
             )
@@ -1102,6 +1102,7 @@ pub fn view_fans<'a>(
             };
 
             if let Some(duty) = steady_duty {
+                let channel_id = ch.id.clone();
                 let mut duty_row = row![].spacing(8).align_y(Alignment::Center);
                 if t.glass {
                     // Line the slider up under the reading row.
@@ -1117,8 +1118,8 @@ pub fn view_fans<'a>(
                         )
                         .push(
                             slider(20.0..=100.0, duty as f32, move |v| {
-                                Message::SetFanChannelModeIdx(
-                                    ch_idx,
+                                Message::SetFanChannelMode(
+                                    channel_id.clone(),
                                     FanChannelMode::Steady {
                                         duty: v.round().clamp(20.0, 100.0) as u8,
                                     },
@@ -2919,6 +2920,8 @@ struct GlassSensorList<'a> {
 #[derive(Default)]
 struct GlassSensorListState {
     pressed_row: Option<usize>,
+    /// `(hovered pin row, pressed row)` as last drawn, so a change can request a redraw.
+    drawn: Option<(Option<usize>, Option<usize>)>,
 }
 
 const SENSOR_ROW_H: f32 = 54.0;
@@ -3015,6 +3018,13 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
                 }
             }
             _ => {}
+        }
+        // iced redraws reactively: ask for a frame when the hovered or pressed pin changes.
+        let current = (self.hovered_pin_row(bounds, cursor), state.pressed_row);
+        if let iced::Event::Window(iced::window::Event::RedrawRequested(_)) = event {
+            state.drawn = Some(current);
+        } else if state.drawn.is_some_and(|drawn| drawn != current) {
+            shell.request_redraw();
         }
     }
 
@@ -3593,10 +3603,11 @@ pub fn view_devices<'a>(
         let expanded = app.expanded_zone.as_deref() == Some(&z.id);
         let led_count = z.layout.total_leds();
 
+        let zone_id = z.id.clone();
         let mut zone_check = checkbox(z.enabled)
             .label(truncate_str(&z.name, 26))
             .style(theme::checkbox_style(t))
-            .on_toggle(move |_| Message::ToggleZoneIdx(z_idx));
+            .on_toggle(move |_| Message::ToggleZone(zone_id.clone()));
         if t.glass {
             zone_check = zone_check.text_size(13.5).spacing(10);
         }
@@ -3645,7 +3656,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 9])
             .style(quiet_btn(t, false))
-            .on_press(Message::CycleZoneColorOrderIdx(z_idx)),
+            .on_press(Message::CycleZoneColorOrder(z.id.clone())),
             button(
                 text(if flashing { "Blinking…" } else { "Identify" })
                     .size(11)
@@ -3653,7 +3664,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 10])
             .style(quiet_btn(t, flashing))
-            .on_press(Message::IdentifyZoneIdx(z_idx)),
+            .on_press(Message::IdentifyZone(z.id.clone())),
             button(
                 text(if expanded { "Close" } else { "Setup" })
                     .size(11)
@@ -3661,7 +3672,7 @@ pub fn view_devices<'a>(
             )
             .padding([4, 10])
             .style(quiet_btn(t, expanded))
-            .on_press(Message::ToggleExpandZoneIdx(z_idx)),
+            .on_press(Message::ToggleExpandZone(z.id.clone())),
         ]
         .spacing(if t.glass { 8 } else { 6 })
         .align_y(Alignment::Center);
@@ -3763,7 +3774,7 @@ pub fn view_devices<'a>(
         let mut glass_rows: Vec<GlassSensorRowData<'a>> =
             Vec::with_capacity(if s.readings.is_empty() { 8 } else { 60 });
         if !s.readings.is_empty() {
-            for (orig_idx, reading) in s.readings.iter().enumerate() {
+            for reading in s.readings.iter() {
                 if !q.is_empty() && !sensor_matches_query(reading, q) {
                     continue;
                 }
@@ -3790,7 +3801,7 @@ pub fn view_devices<'a>(
                     unit: reading.unit.as_ref(),
                     frac,
                     accent: bar_accent,
-                    on_pin: Message::PinLhmSensor(orig_idx),
+                    on_pin: Message::PinLhmSensor(reading.id.clone()),
                 });
             }
         } else {
@@ -3897,7 +3908,7 @@ pub fn view_devices<'a>(
             Vec::with_capacity(if s.readings.is_empty() { 8 } else { 60 });
 
         if !s.readings.is_empty() {
-            for (orig_idx, reading) in s.readings.iter().enumerate() {
+            for reading in s.readings.iter() {
                 if !q.is_empty() && !sensor_matches_query(reading, q) {
                     continue;
                 }
@@ -3954,7 +3965,7 @@ pub fn view_devices<'a>(
                             button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
                                 .padding([4, 9])
                                 .style(theme::btn_secondary(t, false))
-                                .on_press(Message::PinLhmSensor(orig_idx)),
+                                .on_press(Message::PinLhmSensor(reading.id.clone())),
                         ]
                         .spacing(8)
                         .align_y(Alignment::Center),
@@ -4963,10 +4974,9 @@ fn view_settings_appearance<'a>(
 
     let mut looks_rows: Vec<Element<'a, Message>> =
         Vec::with_capacity(app.snapshot.config.saved_looks.len().div_ceil(2));
-    for (chunk_idx, chunk) in app.snapshot.config.saved_looks.chunks(2).enumerate() {
+    for chunk in app.snapshot.config.saved_looks.chunks(2) {
         let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(2);
-        for (in_chunk, look) in chunk.iter().enumerate() {
-            let look_idx = chunk_idx * 2 + in_chunk;
+        for look in chunk {
             let is_active = settings.design == look.design
                 && appr.accent_override == look.accent_override
                 && appr.rig_style == look.rig_style;
@@ -5009,7 +5019,7 @@ fn view_settings_appearance<'a>(
             .padding([7, 10])
             .width(Length::Fill)
             .style(theme::card_button(t, is_active))
-            .on_press(Message::ApplyLookIdx(look_idx));
+            .on_press(Message::ApplyLook(look.id.clone()));
 
             if is_builtin {
                 r_items.push(card_btn.into());
@@ -5020,7 +5030,7 @@ fn view_settings_appearance<'a>(
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 11.0))
                             .padding([7, 7])
                             .style(theme::btn_secondary(t, false))
-                            .on_press(Message::DeleteLookIdx(look_idx)),
+                            .on_press(Message::DeleteLook(look.id.clone())),
                     ]
                     .spacing(4)
                     .width(Length::Fill)
