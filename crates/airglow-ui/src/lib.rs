@@ -1814,7 +1814,7 @@ impl AirglowApp {
             &self.snapshot.ssd_temp_history,
             &self.snapshot.net_down_history,
         ];
-        for (slot, hist) in self.hist_stats_cache.iter_mut().zip(histories.into_iter()) {
+        for (slot, hist) in self.hist_stats_cache.iter_mut().zip(histories) {
             let ptr = Arc::as_ptr(hist) as usize;
             let len = hist.len();
             if slot.ptr != ptr || slot.len != len || slot.max_samples != max_samples {

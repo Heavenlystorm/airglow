@@ -469,14 +469,12 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
                     shell.capture_event();
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.is_pressed {
-                    state.is_pressed = false;
-                    if cursor.is_over(layout.bounds()) {
-                        shell.publish(self.on_press.clone());
-                    }
-                    shell.capture_event();
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.is_pressed => {
+                state.is_pressed = false;
+                if cursor.is_over(layout.bounds()) {
+                    shell.publish(self.on_press.clone());
                 }
+                shell.capture_event();
             }
             _ => {}
         }
