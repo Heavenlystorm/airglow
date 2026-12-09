@@ -73,16 +73,12 @@ fn same_shape(a: &[ZoneFrame], b: &[ZoneFrame]) -> bool {
 }
 
 #[inline(always)]
-fn fmadd<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
-    if FMA {
-        a.mul_add(b, c)
-    } else {
-        a * b + c
-    }
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    a * b + c
 }
 
 #[inline(always)]
-fn step_glide_slice<const FMA: bool>(
+fn step_glide_slice(
     dst_bytes: &mut [u8],
     tgt_bytes: &[u8],
     from_slice: &[f32],
@@ -95,26 +91,14 @@ fn step_glide_slice<const FMA: bool>(
         .zip(from_slice.iter())
         .zip(now_slice.iter_mut())
     {
-        let v = fmadd::<FMA>(tc as f32 - fr, e, fr);
+        let v = fmadd(tc as f32 - fr, e, fr);
         *cur = v;
         *dc = (v + 0.5) as u8;
     }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn step_glide_all_avx2(
-    display: &mut [ZoneFrame],
-    target: &[ZoneFrame],
-    from: &[f32],
-    now_rgb: &mut [f32],
-    e: f32,
-) {
-    step_glide_all_inner::<true>(display, target, from, now_rgb, e);
-}
-
 #[inline(always)]
-fn step_glide_all_inner<const FMA: bool>(
+fn step_glide_all(
     display: &mut [ZoneFrame],
     target: &[ZoneFrame],
     from: &[f32],
@@ -128,7 +112,7 @@ fn step_glide_all_inner<const FMA: bool>(
         let ch_len = len * 3;
         let end = offset + ch_len;
         if end <= total {
-            step_glide_slice::<FMA>(
+            step_glide_slice(
                 dz.colors[..len].as_flattened_mut(),
                 tz.colors[..len].as_flattened(),
                 &from[offset..end],
@@ -140,25 +124,6 @@ fn step_glide_all_inner<const FMA: bool>(
         }
         offset = end;
     }
-}
-
-#[inline]
-fn step_glide_all(
-    display: &mut [ZoneFrame],
-    target: &[ZoneFrame],
-    from: &[f32],
-    now_rgb: &mut [f32],
-    e: f32,
-) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: Runtime feature check confirmed AVX2 + FMA support on this CPU.
-        unsafe {
-            step_glide_all_avx2(display, target, from, now_rgb, e);
-        }
-        return;
-    }
-    step_glide_all_inner::<false>(display, target, from, now_rgb, e);
 }
 
 impl StageSmoother {
@@ -260,8 +225,7 @@ impl StageSmoother {
         }
         // Ease-out-ish (smoothstep) keeps the arrival soft without overshoot.
         // Because `from` and `tgt` are in `[0, 255]` and `e` is in `[0, 1]`, `v` is strictly
-        // bounded within `[0, 255]` without per-channel clamping, enabling flat SIMD vectorization
-        // (and 8-wide AVX2+FMA when supported by the CPU).
+        // bounded within `[0, 255]` without per-channel clamping, so the loop needs no per-channel clamping.
         let e = t * t * (3.0 - 2.0 * t);
         step_glide_all(&mut self.display, &self.target, &self.from, &mut self.now_rgb, e);
         self.now_rgb_synced = true;

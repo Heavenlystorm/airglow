@@ -65,12 +65,8 @@ fn linear_to_srgb_u16_lut() -> &'static [u16; 8193] {
 }
 
 #[inline(always)]
-fn fmadd<const FMA: bool>(a: f32, b: f32, c: f32) -> f32 {
-    if FMA {
-        a.mul_add(b, c)
-    } else {
-        a * b + c
-    }
+fn fmadd(a: f32, b: f32, c: f32) -> f32 {
+    a * b + c
 }
 
 /// Branchless, `.round()`-free linear-to-sRGB conversion with Bayer ordered dithering.
@@ -213,7 +209,7 @@ fn nebula_geometry_tables() -> &'static NebulaGeometryTables {
 /// using SIMD-vectorizable `f32 -> u32` LUT index conversion followed by 4-pixel unrolled packing.
 #[allow(clippy::manual_clamp)]
 #[inline(always)]
-fn pack_scanline_srgb_bayer<const FMA: bool>(
+fn pack_scanline_srgb_bayer(
     row: &mut [u8],
     row_r: &[f32; BACKDROP_W as usize],
     row_g: &[f32; BACKDROP_W as usize],
@@ -226,13 +222,13 @@ fn pack_scanline_srgb_bayer<const FMA: bool>(
     let mut idx_g = [0u32; W];
     let mut idx_b = [0u32; W];
     for (dst, &v) in idx_r.iter_mut().zip(row_r.iter()) {
-        *dst = fmadd::<FMA>(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
     }
     for (dst, &v) in idx_g.iter_mut().zip(row_g.iter()) {
-        *dst = fmadd::<FMA>(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
     }
     for (dst, &v) in idx_b.iter_mut().zip(row_b.iter()) {
-        *dst = fmadd::<FMA>(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
+        *dst = fmadd(v, 8192.0, 0.5).max(0.0).min(8192.0) as u32;
     }
 
     let [d0, d1, d2, d3] = BAYER_DITHER_U16[y & 3];
@@ -390,7 +386,7 @@ fn hue_shift(c: Color, degrees: f32) -> Color {
 /// cool glacier glow and a deep indigo floor. Frosted panels sit on top, so this is what the
 /// "glass" appears to blur.
 #[inline(always)]
-fn fill_aurora_rgba_inner<const FMA: bool>(
+fn fill_aurora_rgba(
     pixels: &mut [u8],
     tbl: &AuroraTables,
     cols: &[[f32; 3]; 4],
@@ -433,39 +429,28 @@ fn fill_aurora_rgba_inner<const FMA: bool>(
             .zip(row_b.iter_mut())
             .zip(ex0.iter().zip(ex1.iter()).zip(ex2.iter()).zip(ex3.iter()))
         {
-            let r = fmadd::<FMA>(
+            let r = fmadd(
                 c3r,
                 wx3,
-                fmadd::<FMA>(c2r, wx2, fmadd::<FMA>(c1r, wx1, fmadd::<FMA>(c0r, wx0, br))),
+                fmadd(c2r, wx2, fmadd(c1r, wx1, fmadd(c0r, wx0, br))),
             );
-            let g = fmadd::<FMA>(
+            let g = fmadd(
                 c3g,
                 wx3,
-                fmadd::<FMA>(c2g, wx2, fmadd::<FMA>(c1g, wx1, fmadd::<FMA>(c0g, wx0, bg))),
+                fmadd(c2g, wx2, fmadd(c1g, wx1, fmadd(c0g, wx0, bg))),
             );
-            let b = fmadd::<FMA>(
+            let b = fmadd(
                 c3b,
                 wx3,
-                fmadd::<FMA>(c2b, wx2, fmadd::<FMA>(c1b, wx1, fmadd::<FMA>(c0b, wx0, bb))),
+                fmadd(c2b, wx2, fmadd(c1b, wx1, fmadd(c0b, wx0, bb))),
             );
-            *rr = r / fmadd::<FMA>(r, 0.6, 1.0);
-            *gg = g / fmadd::<FMA>(g, 0.6, 1.0);
-            *bb_out = b / fmadd::<FMA>(b, 0.6, 1.0);
+            *rr = r / fmadd(r, 0.6, 1.0);
+            *gg = g / fmadd(g, 0.6, 1.0);
+            *bb_out = b / fmadd(b, 0.6, 1.0);
         }
 
-        pack_scanline_srgb_bayer::<FMA>(row, &row_r, &row_g, &row_b, y, srgb_lut);
+        pack_scanline_srgb_bayer(row, &row_r, &row_g, &row_b, y, srgb_lut);
     }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fill_aurora_rgba_avx2(
-    pixels: &mut [u8],
-    tbl: &AuroraTables,
-    cols: &[[f32; 3]; 4],
-    srgb_lut: &[u16; 8193],
-) {
-    fill_aurora_rgba_inner::<true>(pixels, tbl, cols, srgb_lut);
 }
 
 fn build_aurora_rgba(accent: Color) -> Vec<u8> {
@@ -480,20 +465,12 @@ fn build_aurora_rgba(accent: Color) -> Vec<u8> {
         tbl.col3,
     ];
     let srgb_lut = linear_to_srgb_u16_lut();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: Runtime check confirmed AVX2 + FMA support on this CPU.
-        unsafe {
-            fill_aurora_rgba_avx2(&mut pixels, tbl, &cols, srgb_lut);
-        }
-        return pixels;
-    }
-    fill_aurora_rgba_inner::<false>(&mut pixels, tbl, &cols, srgb_lut);
+    fill_aurora_rgba(&mut pixels, tbl, &cols, srgb_lut);
     pixels
 }
 
 #[inline(always)]
-fn fill_nebula_backdrop_inner<const FMA: bool>(
+fn fill_nebula_backdrop(
     pixels: &mut [u8],
     g_top: [f32; 3],
     g_mid: [f32; 3],
@@ -527,8 +504,7 @@ fn fill_nebula_backdrop_inner<const FMA: bool>(
         let v = y as f32 * inv_h;
         let v_term = 0.72 * v;
 
-        // 1. Branchless piecewise-linear diagonal base gradient (split once per scanline,
-        // loop-carried-dep-free via `x_f32` so LLVM emits 8-wide AVX2+FMA).
+        // 1. Branchless piecewise-linear diagonal base gradient (split once per scanline).
         let x_split = if v_term > 0.52 {
             0usize
         } else if v_term + 0.28 <= 0.52 {
@@ -547,9 +523,9 @@ fn fill_nebula_backdrop_inner<const FMA: bool>(
         if x_split > 0 {
             let t0 = v_term * INV_052;
             let (r0, g0, b0) = (
-                fmadd::<FMA>(dg0[0], t0, g_top[0]),
-                fmadd::<FMA>(dg0[1], t0, g_top[1]),
-                fmadd::<FMA>(dg0[2], t0, g_top[2]),
+                fmadd(dg0[0], t0, g_top[0]),
+                fmadd(dg0[1], t0, g_top[1]),
+                fmadd(dg0[2], t0, g_top[2]),
             );
             for (((rr, gg), bb), &xf) in row_r[..x_split]
                 .iter_mut()
@@ -557,17 +533,17 @@ fn fill_nebula_backdrop_inner<const FMA: bool>(
                 .zip(row_b[..x_split].iter_mut())
                 .zip(neb_geo.x_f32[..x_split].iter())
             {
-                *rr = fmadd::<FMA>(step_r0, xf, r0);
-                *gg = fmadd::<FMA>(step_g0, xf, g0);
-                *bb = fmadd::<FMA>(step_b0, xf, b0);
+                *rr = fmadd(step_r0, xf, r0);
+                *gg = fmadd(step_g0, xf, g0);
+                *bb = fmadd(step_b0, xf, b0);
             }
         }
         if x_split < W {
             let t1 = (0.28 * (x_split as f32 * inv_w) + v_term - 0.52) * INV_048;
             let (r1, g1, b1) = (
-                fmadd::<FMA>(dg1[0], t1, g_mid[0]),
-                fmadd::<FMA>(dg1[1], t1, g_mid[1]),
-                fmadd::<FMA>(dg1[2], t1, g_mid[2]),
+                fmadd(dg1[0], t1, g_mid[0]),
+                fmadd(dg1[1], t1, g_mid[1]),
+                fmadd(dg1[2], t1, g_mid[2]),
             );
             for (((rr, gg), bb), &xf) in row_r[x_split..]
                 .iter_mut()
@@ -575,9 +551,9 @@ fn fill_nebula_backdrop_inner<const FMA: bool>(
                 .zip(row_b[x_split..].iter_mut())
                 .zip(neb_geo.x_f32[..(W - x_split)].iter())
             {
-                *rr = fmadd::<FMA>(step_r1, xf, r1);
-                *gg = fmadd::<FMA>(step_g1, xf, g1);
-                *bb = fmadd::<FMA>(step_b1, xf, b1);
+                *rr = fmadd(step_r1, xf, r1);
+                *gg = fmadd(step_g1, xf, g1);
+                *bb = fmadd(step_b1, xf, b1);
             }
         }
 
@@ -607,32 +583,18 @@ fn fill_nebula_backdrop_inner<const FMA: bool>(
                 .zip(fs_slice.iter())
             {
                 let w = bell2 * alpha;
-                let col_r = fmadd::<FMA>(d0, f_sqrt, in0);
-                let col_g = fmadd::<FMA>(d1, f_sqrt, in1);
-                let col_b = fmadd::<FMA>(d2, f_sqrt, in2);
-                *r = fmadd::<FMA>(col_r - *r, w, *r);
-                *g = fmadd::<FMA>(col_g - *g, w, *g);
-                *b = fmadd::<FMA>(col_b - *b, w, *b);
+                let col_r = fmadd(d0, f_sqrt, in0);
+                let col_g = fmadd(d1, f_sqrt, in1);
+                let col_b = fmadd(d2, f_sqrt, in2);
+                *r = fmadd(col_r - *r, w, *r);
+                *g = fmadd(col_g - *g, w, *g);
+                *b = fmadd(col_b - *b, w, *b);
             }
         }
 
         // 3. Vectorized LUT index conversion + 4-pixel unrolled sRGB + Bayer dither packing.
-        pack_scanline_srgb_bayer::<FMA>(row, &row_r, &row_g, &row_b, y, srgb_lut);
+        pack_scanline_srgb_bayer(row, &row_r, &row_g, &row_b, y, srgb_lut);
     }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2,fma")]
-unsafe fn fill_nebula_backdrop_avx2(
-    pixels: &mut [u8],
-    g_top: [f32; 3],
-    g_mid: [f32; 3],
-    g_bot: [f32; 3],
-    nebulae: &[NebulaColor; 3],
-    neb_geo: &NebulaGeometryTables,
-    srgb_lut: &[u16; 8193],
-) {
-    fill_nebula_backdrop_inner::<true>(pixels, g_top, g_mid, g_bot, nebulae, neb_geo, srgb_lut);
 }
 
 pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -> Vec<u8> {
@@ -836,15 +798,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
 
     let srgb_lut = linear_to_srgb_u16_lut();
     let neb_geo = nebula_geometry_tables();
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-        // SAFETY: Runtime check confirmed AVX2 + FMA support on this CPU.
-        unsafe {
-            fill_nebula_backdrop_avx2(&mut pixels, g_top, g_mid, g_bot, &nebulae, neb_geo, srgb_lut);
-        }
-        return pixels;
-    }
-    fill_nebula_backdrop_inner::<false>(&mut pixels, g_top, g_mid, g_bot, &nebulae, neb_geo, srgb_lut);
+    fill_nebula_backdrop(&mut pixels, g_top, g_mid, g_bot, &nebulae, neb_geo, srgb_lut);
     pixels
 }
 

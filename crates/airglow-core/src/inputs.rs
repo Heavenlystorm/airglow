@@ -12,7 +12,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(target_arch = "x86_64")]
-use crate::journeys::has_avx2_fma;
 
 /// Horizontal resolution of the downsampled screen ambience grid.
 pub const SCREEN_W: usize = 48;
@@ -698,28 +697,7 @@ impl SpectrumProcessor {
     /// and return the updated [`AudioFrame`].
     pub fn process_mono(&mut self, samples: &[f32], now_secs: f32) -> AudioFrame {
         let mut mags = [0.0f32; FFT_SIZE / 2 + 1];
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            unsafe {
-                avx2_dsp::compute_real_fft_mags_avx2(
-                    samples,
-                    real_fft_plan(),
-                    self.min_bin,
-                    self.max_bin,
-                    &mut mags,
-                );
-            }
-        } else {
-            compute_real_fft_mags_scalar(
-                samples,
-                real_fft_plan(),
-                self.min_bin,
-                self.max_bin,
-                &mut mags,
-            );
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        compute_real_fft_mags_scalar(
+        compute_real_fft_mags(
             samples,
             real_fft_plan(),
             self.min_bin,
@@ -1148,22 +1126,12 @@ fn build_log_band_bins(
 #[inline]
 fn smooth_screen_grid(dst: &mut [f32], src: &[f32], alpha: f32) {
     debug_assert_eq!(dst.len(), src.len());
-    #[cfg(target_arch = "x86_64")]
-    if dst.len() >= 8 && has_avx2_fma() {
-        unsafe { avx2_dsp::smooth_screen_grid_avx2(dst, src, alpha) };
-        return;
-    }
-    smooth_screen_grid_scalar(dst, src, alpha);
-}
-
-#[inline]
-fn smooth_screen_grid_scalar(dst: &mut [f32], src: &[f32], alpha: f32) {
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d += (s - *d) * alpha;
     }
 }
 
-fn compute_real_fft_mags_scalar(
+fn compute_real_fft_mags(
     samples: &[f32],
     plan: &RealFftPlan,
     min_b: usize,
@@ -1271,298 +1239,6 @@ fn fft_radix2_precomputed(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw_im: 
         }
         offset += half;
         len <<= 1;
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx2_dsp {
-    use super::*;
-    use std::arch::x86_64::*;
-
-    #[target_feature(enable = "avx2,fma")]
-    pub(super) fn smooth_screen_grid_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
-        let n = dst.len().min(src.len());
-        let chunks = n & !7;
-        let av = _mm256_set1_ps(alpha);
-        let d_ptr = dst.as_mut_ptr();
-        let s_ptr = src.as_ptr();
-        for i in (0..chunks).step_by(8) {
-            unsafe {
-                let d = _mm256_loadu_ps(d_ptr.add(i));
-                let s = _mm256_loadu_ps(s_ptr.add(i));
-                _mm256_storeu_ps(d_ptr.add(i), _mm256_fmadd_ps(_mm256_sub_ps(s, d), av, d));
-            }
-        }
-        for i in chunks..n {
-            dst[i] += (src[i] - dst[i]) * alpha;
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    pub(super) fn compute_real_fft_mags_avx2(
-        samples: &[f32],
-        plan: &RealFftPlan,
-        min_b: usize,
-        max_b: usize,
-        mags: &mut [f32; FFT_SIZE / 2 + 1],
-    ) {
-        let mut re = [0.0f32; REAL_FFT_HALF];
-        let mut im = [0.0f32; REAL_FFT_HALF];
-        let take = samples.len().min(FFT_SIZE);
-
-        // 8-wide branchless finite-sanitize + Hann window + even/odd deinterleave into bit-reversed slots.
-        let exp_mask = _mm256_set1_epi32(0x7F80_0000_u32 as i32);
-        let chunks16 = take & !15;
-        let s_ptr = samples.as_ptr();
-        let w_ptr = plan.window.as_ptr();
-        let mut even_tmp = [0.0f32; 8];
-        let mut odd_tmp = [0.0f32; 8];
-        for base in (0..chunks16).step_by(16) {
-            let (a, b) = unsafe {
-                let s0 = _mm256_loadu_ps(s_ptr.add(base));
-                let s1 = _mm256_loadu_ps(s_ptr.add(base + 8));
-                let w0 = _mm256_loadu_ps(w_ptr.add(base));
-                let w1 = _mm256_loadu_ps(w_ptr.add(base + 8));
-                let nf0 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(s0), exp_mask), exp_mask);
-                let nf1 = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(s1), exp_mask), exp_mask);
-                let a = _mm256_mul_ps(_mm256_andnot_ps(_mm256_castsi256_ps(nf0), s0), w0);
-                let b = _mm256_mul_ps(_mm256_andnot_ps(_mm256_castsi256_ps(nf1), s1), w1);
-                (a, b)
-            };
-            let ev_shuf = _mm256_shuffle_ps::<0x88>(a, b);
-            let od_shuf = _mm256_shuffle_ps::<0xDD>(a, b);
-            let ev = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(ev_shuf)));
-            let od = _mm256_castsi256_ps(_mm256_permute4x64_epi64::<0xD8>(_mm256_castps_si256(od_shuf)));
-            unsafe {
-                _mm256_storeu_ps(even_tmp.as_mut_ptr(), ev);
-                _mm256_storeu_ps(odd_tmp.as_mut_ptr(), od);
-            }
-            let k_base = base >> 1;
-            for j in 0..8 {
-                let rev = plan.bitrev[k_base + j] as usize;
-                re[rev] = even_tmp[j];
-                im[rev] = odd_tmp[j];
-            }
-        }
-        let pairs = take / 2;
-        for k in (chunks16 >> 1)..pairs {
-            let s0 = samples[2 * k];
-            let s1 = samples[2 * k + 1];
-            let w0 = if s0.is_finite() { s0 * plan.window[2 * k] } else { 0.0 };
-            let w1 = if s1.is_finite() { s1 * plan.window[2 * k + 1] } else { 0.0 };
-            let rev = plan.bitrev[k] as usize;
-            re[rev] = w0;
-            im[rev] = w1;
-        }
-        if take % 2 == 1 {
-            let s0 = samples[take - 1];
-            let w0 = if s0.is_finite() { s0 * plan.window[take - 1] } else { 0.0 };
-            let rev = plan.bitrev[pairs] as usize;
-            re[rev] = w0;
-        }
-
-        fft_radix2_512_avx2(&mut re, &mut im, &plan.stage_tw_re, &plan.stage_tw_im);
-
-        if min_b == 0 {
-            mags[0] = (re[0] + im[0]).abs();
-        }
-        if max_b >= REAL_FFT_HALF {
-            mags[REAL_FFT_HALF] = (re[0] - im[0]).abs();
-        }
-        let quarter = REAL_FFT_HALF / 2;
-        if quarter >= min_b && quarter <= max_b {
-            mags[quarter] = (re[quarter] * re[quarter] + im[quarter] * im[quarter]).sqrt();
-        }
-
-        // 8-wide AVX2+FMA real-FFT unpack & magnitude for k = 1..249 (31 exact 8-bin chunks).
-        let half_v = _mm256_set1_ps(0.5);
-        let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
-        let re_ptr = re.as_ptr();
-        let im_ptr = im.as_ptr();
-        let tw_re_ptr = plan.unpack_tw_re.as_ptr();
-        let tw_im_ptr = plan.unpack_tw_im.as_ptr();
-        let mags_ptr = mags.as_mut_ptr();
-
-        let vec_end = 1 + ((quarter - 1) & !7); // 249
-        for k in (1..vec_end).step_by(8) {
-            let m_base = REAL_FFT_HALF - k - 7; // mirror(k+7)..=mirror(k)
-            let need_lo = (k + 7) >= min_b && k <= max_b;
-            let need_hi = (m_base + 7) >= min_b && m_base <= max_b;
-            if !need_lo && !need_hi {
-                continue;
-            }
-            let (z_re, z_im, m_re_raw, m_im_raw, wr, wi) = unsafe {
-                (
-                    _mm256_loadu_ps(re_ptr.add(k)),
-                    _mm256_loadu_ps(im_ptr.add(k)),
-                    _mm256_loadu_ps(re_ptr.add(m_base)),
-                    _mm256_loadu_ps(im_ptr.add(m_base)),
-                    _mm256_loadu_ps(tw_re_ptr.add(k)),
-                    _mm256_loadu_ps(tw_im_ptr.add(k)),
-                )
-            };
-            let m_re = _mm256_permutevar8x32_ps(m_re_raw, rev_idx);
-            let m_im = _mm256_permutevar8x32_ps(m_im_raw, rev_idx);
-            let e_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_re, m_re));
-            let e_im = _mm256_mul_ps(half_v, _mm256_sub_ps(z_im, m_im));
-            let o_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_im, m_im));
-            let o_im = _mm256_mul_ps(half_v, _mm256_sub_ps(m_re, z_re));
-            let t_re = _mm256_fmsub_ps(o_re, wr, _mm256_mul_ps(o_im, wi));
-            let t_im = _mm256_fmadd_ps(o_re, wi, _mm256_mul_ps(o_im, wr));
-
-            if need_lo {
-                let x_re = _mm256_add_ps(e_re, t_re);
-                let x_im = _mm256_add_ps(e_im, t_im);
-                let mag_lo = _mm256_sqrt_ps(_mm256_fmadd_ps(x_re, x_re, _mm256_mul_ps(x_im, x_im)));
-                unsafe { _mm256_storeu_ps(mags_ptr.add(k), mag_lo) };
-            }
-            if need_hi {
-                let h_re = _mm256_sub_ps(e_re, t_re);
-                let h_im = _mm256_sub_ps(t_im, e_im);
-                let mag_hi = _mm256_sqrt_ps(_mm256_fmadd_ps(h_re, h_re, _mm256_mul_ps(h_im, h_im)));
-                let mag_hi_rev = _mm256_permutevar8x32_ps(mag_hi, rev_idx);
-                unsafe { _mm256_storeu_ps(mags_ptr.add(m_base), mag_hi_rev) };
-            }
-        }
-
-        for k in vec_end..quarter {
-            let mirror = REAL_FFT_HALF - k;
-            let need_lo = k >= min_b && k <= max_b;
-            let need_hi = mirror >= min_b && mirror <= max_b;
-            if !need_lo && !need_hi {
-                continue;
-            }
-            let z_re = re[k];
-            let z_im = im[k];
-            let m_re = re[mirror];
-            let m_im = im[mirror];
-            let e_re = 0.5 * (z_re + m_re);
-            let e_im = 0.5 * (z_im - m_im);
-            let o_re = 0.5 * (z_im + m_im);
-            let o_im = 0.5 * (m_re - z_re);
-            let wr = plan.unpack_tw_re[k];
-            let wi = plan.unpack_tw_im[k];
-            let t_re = o_re * wr - o_im * wi;
-            let t_im = o_re * wi + o_im * wr;
-            if need_lo {
-                let x_re = e_re + t_re;
-                let x_im = e_im + t_im;
-                mags[k] = (x_re * x_re + x_im * x_im).sqrt();
-            }
-            if need_hi {
-                let x_re = e_re - t_re;
-                let x_im = t_im - e_im;
-                mags[mirror] = (x_re * x_re + x_im * x_im).sqrt();
-            }
-        }
-    }
-
-    #[target_feature(enable = "avx2,fma")]
-    fn fft_radix2_512_avx2(
-        re: &mut [f32; REAL_FFT_HALF],
-        im: &mut [f32; REAL_FFT_HALF],
-        tw_re: &[f32; REAL_FFT_HALF - 1],
-        tw_im: &[f32; REAL_FFT_HALF - 1],
-    ) {
-        let re_ptr = re.as_mut_ptr();
-        let im_ptr = im.as_mut_ptr();
-
-        // Stage 1: len = 2, half = 1 (twiddle = (1, 0), zero multiplies).
-        for i in (0..REAL_FFT_HALF).step_by(8) {
-            unsafe {
-                let r = _mm256_loadu_ps(re_ptr.add(i));
-                let m = _mm256_loadu_ps(im_ptr.add(i));
-                let r_as = _mm256_addsub_ps(_mm256_moveldup_ps(r), _mm256_movehdup_ps(r));
-                let m_as = _mm256_addsub_ps(_mm256_moveldup_ps(m), _mm256_movehdup_ps(m));
-                _mm256_storeu_ps(re_ptr.add(i), _mm256_shuffle_ps::<0xB1>(r_as, r_as));
-                _mm256_storeu_ps(im_ptr.add(i), _mm256_shuffle_ps::<0xB1>(m_as, m_as));
-            }
-        }
-
-        // Stage 2: len = 4, half = 2 (twiddles = (1, 0) and (0, -1), zero multiplies).
-        let neg_zero = _mm256_set1_ps(-0.0);
-        let pm = _mm256_setr_ps(0.0, 0.0, -0.0, -0.0, 0.0, 0.0, -0.0, -0.0);
-        for i in (0..REAL_FFT_HALF).step_by(8) {
-            unsafe {
-                let r = _mm256_loadu_ps(re_ptr.add(i));
-                let m = _mm256_loadu_ps(im_ptr.add(i));
-                let u_r = _mm256_shuffle_ps::<0x44>(r, r);
-                let u_i = _mm256_shuffle_ps::<0x44>(m, m);
-                let v_r = _mm256_shuffle_ps::<0xEE>(r, r);
-                let v_i = _mm256_shuffle_ps::<0xEE>(m, m);
-                let t_r = _mm256_blend_ps::<0xAA>(v_r, v_i);
-                let t_i = _mm256_blend_ps::<0xAA>(v_i, _mm256_xor_ps(v_r, neg_zero));
-                _mm256_storeu_ps(re_ptr.add(i), _mm256_add_ps(u_r, _mm256_xor_ps(t_r, pm)));
-                _mm256_storeu_ps(im_ptr.add(i), _mm256_add_ps(u_i, _mm256_xor_ps(t_i, pm)));
-            }
-        }
-
-        // Stage 3: len = 8, half = 4 (4-wide SSE+FMA with hoisted twiddles at offset 3).
-        let wr4 = unsafe { _mm_loadu_ps(tw_re.as_ptr().add(3)) };
-        let wi4 = unsafe { _mm_loadu_ps(tw_im.as_ptr().add(3)) };
-        for start in (0..REAL_FFT_HALF).step_by(8) {
-            unsafe {
-                let u_r = _mm_loadu_ps(re_ptr.add(start));
-                let u_i = _mm_loadu_ps(im_ptr.add(start));
-                let v_r = _mm_loadu_ps(re_ptr.add(start + 4));
-                let v_i = _mm_loadu_ps(im_ptr.add(start + 4));
-                let t_r = _mm_fmsub_ps(v_r, wr4, _mm_mul_ps(v_i, wi4));
-                let t_i = _mm_fmadd_ps(v_r, wi4, _mm_mul_ps(v_i, wr4));
-                _mm_storeu_ps(re_ptr.add(start), _mm_add_ps(u_r, t_r));
-                _mm_storeu_ps(im_ptr.add(start), _mm_add_ps(u_i, t_i));
-                _mm_storeu_ps(re_ptr.add(start + 4), _mm_sub_ps(u_r, t_r));
-                _mm_storeu_ps(im_ptr.add(start + 4), _mm_sub_ps(u_i, t_i));
-            }
-        }
-
-        // Stage 4: len = 16, half = 8 (8-wide AVX2+FMA with hoisted twiddles at offset 7).
-        let wr8 = unsafe { _mm256_loadu_ps(tw_re.as_ptr().add(7)) };
-        let wi8 = unsafe { _mm256_loadu_ps(tw_im.as_ptr().add(7)) };
-        for start in (0..REAL_FFT_HALF).step_by(16) {
-            unsafe {
-                let u_r = _mm256_loadu_ps(re_ptr.add(start));
-                let u_i = _mm256_loadu_ps(im_ptr.add(start));
-                let v_r = _mm256_loadu_ps(re_ptr.add(start + 8));
-                let v_i = _mm256_loadu_ps(im_ptr.add(start + 8));
-                let t_r = _mm256_fmsub_ps(v_r, wr8, _mm256_mul_ps(v_i, wi8));
-                let t_i = _mm256_fmadd_ps(v_r, wi8, _mm256_mul_ps(v_i, wr8));
-                _mm256_storeu_ps(re_ptr.add(start), _mm256_add_ps(u_r, t_r));
-                _mm256_storeu_ps(im_ptr.add(start), _mm256_add_ps(u_i, t_i));
-                _mm256_storeu_ps(re_ptr.add(start + 8), _mm256_sub_ps(u_r, t_r));
-                _mm256_storeu_ps(im_ptr.add(start + 8), _mm256_sub_ps(u_i, t_i));
-            }
-        }
-
-        // Stages 5..9: len = 32, 64, 128, 256, 512 (half = 16..=256), 8-wide AVX2+FMA.
-        let mut offset = 15usize;
-        let mut len = 32usize;
-        while len <= REAL_FFT_HALF {
-            let half = len >> 1;
-            let stage_re_ptr = unsafe { tw_re.as_ptr().add(offset) };
-            let stage_im_ptr = unsafe { tw_im.as_ptr().add(offset) };
-            for start in (0..REAL_FFT_HALF).step_by(len) {
-                for k in (0..half).step_by(8) {
-                    let u_idx = start + k;
-                    let v_idx = u_idx + half;
-                    unsafe {
-                        let w_r = _mm256_loadu_ps(stage_re_ptr.add(k));
-                        let w_i = _mm256_loadu_ps(stage_im_ptr.add(k));
-                        let v_r = _mm256_loadu_ps(re_ptr.add(v_idx));
-                        let v_i = _mm256_loadu_ps(im_ptr.add(v_idx));
-                        let t_r = _mm256_fmsub_ps(v_r, w_r, _mm256_mul_ps(v_i, w_i));
-                        let t_i = _mm256_fmadd_ps(v_r, w_i, _mm256_mul_ps(v_i, w_r));
-                        let u_r = _mm256_loadu_ps(re_ptr.add(u_idx));
-                        let u_i = _mm256_loadu_ps(im_ptr.add(u_idx));
-                        _mm256_storeu_ps(re_ptr.add(u_idx), _mm256_add_ps(u_r, t_r));
-                        _mm256_storeu_ps(im_ptr.add(u_idx), _mm256_add_ps(u_i, t_i));
-                        _mm256_storeu_ps(re_ptr.add(v_idx), _mm256_sub_ps(u_r, t_r));
-                        _mm256_storeu_ps(im_ptr.add(v_idx), _mm256_sub_ps(u_i, t_i));
-                    }
-                }
-            }
-            offset += half;
-            len <<= 1;
-        }
     }
 }
 
@@ -2963,24 +2639,17 @@ mod tests {
         assert!((ctx.audio_band(1.0) - on_beat_0.bands[AUDIO_BANDS - 1]).abs() < 1e-6);
     }
 
-    #[cfg(target_arch = "x86_64")]
+    /// The packed real FFT must match a plain DFT of the same Hann-windowed block, including
+    /// odd-length blocks and non-finite samples (treated as silence).
     #[test]
-    fn avx2_fft_and_screen_smooth_match_scalar() {
-        if !has_avx2_fma() {
-            return;
-        }
+    fn real_fft_matches_naive_dft() {
         let plan = real_fft_plan();
-
-        // 1) Multi-tone + short-block + non-finite sample parity across full FFT spectrum.
-        let full_signal: Vec<f32> = (0..FFT_SIZE)
-            .map(|i| {
-                if i == 17 {
-                    f32::NAN
-                } else if i == 311 {
-                    f32::INFINITY
-                } else if i == 777 {
-                    f32::NEG_INFINITY
-                } else {
+        let full: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| match i {
+                17 => f32::NAN,
+                311 => f32::INFINITY,
+                777 => f32::NEG_INFINITY,
+                _ => {
                     let t = i as f32 / 48_000.0;
                     0.55 * (2.0 * PI * 95.0 * t).sin()
                         + 0.30 * (2.0 * PI * 1_120.0 * t).cos()
@@ -2988,54 +2657,28 @@ mod tests {
                 }
             })
             .collect();
-        let short_odd_signal: Vec<f32> = full_signal[..517].to_vec();
-
-        for sig in [&full_signal[..], &short_odd_signal[..]] {
-            let mut s_mags = [0.0f32; FFT_SIZE / 2 + 1];
-            let mut v_mags = [0.0f32; FFT_SIZE / 2 + 1];
-            compute_real_fft_mags_scalar(sig, plan, 0, FFT_SIZE / 2, &mut s_mags);
-            unsafe {
-                avx2_dsp::compute_real_fft_mags_avx2(sig, plan, 0, FFT_SIZE / 2, &mut v_mags);
-            }
-            for (bin, (&s, &v)) in s_mags.iter().zip(v_mags.iter()).enumerate() {
+        for sig in [&full[..], &full[..517]] {
+            let mut mags = [0.0f32; FFT_SIZE / 2 + 1];
+            compute_real_fft_mags(sig, plan, 0, FFT_SIZE / 2, &mut mags);
+            let x: Vec<f64> = (0..FFT_SIZE)
+                .map(|i| match sig.get(i) {
+                    Some(&s) if s.is_finite() => s as f64 * plan.window[i] as f64,
+                    _ => 0.0,
+                })
+                .collect();
+            for (k, &got) in mags.iter().enumerate() {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (n, &v) in x.iter().enumerate() {
+                    let ang = -2.0 * std::f64::consts::PI * (k * n) as f64 / FFT_SIZE as f64;
+                    re += v * ang.cos();
+                    im += v * ang.sin();
+                }
+                let want = (re * re + im * im).sqrt();
                 assert!(
-                    (s - v).abs() < 1e-3,
-                    "len={} bin={bin}: scalar={s} avx2={v}",
+                    (got as f64 - want).abs() < 2e-3 * want.max(1.0),
+                    "len={} bin={k}: fft={got} dft={want}",
                     sig.len()
                 );
-            }
-
-            // Full SpectrumProcessor band/bass/level/beat parity
-            let mut p_s = SpectrumProcessor::new(48_000);
-            let mut p_v = SpectrumProcessor::new(48_000);
-            let mut sm = [0.0f32; FFT_SIZE / 2 + 1];
-            let mut vm = [0.0f32; FFT_SIZE / 2 + 1];
-            compute_real_fft_mags_scalar(sig, plan, p_s.min_bin, p_s.max_bin, &mut sm);
-            unsafe {
-                avx2_dsp::compute_real_fft_mags_avx2(sig, plan, p_v.min_bin, p_v.max_bin, &mut vm);
-            }
-            let fs = p_s.accumulate_bands(&sm, 1.0);
-            let fv = p_v.accumulate_bands(&vm, 1.0);
-            for (b, (&sb, &vb)) in fs.bands.iter().zip(fv.bands.iter()).enumerate() {
-                assert!(
-                    (sb - vb).abs() < 1e-4,
-                    "band {b}: scalar={sb} avx2={vb}"
-                );
-            }
-            assert!((fs.bass - fv.bass).abs() < 1e-4);
-            assert!((fs.level - fv.level).abs() < 1e-4);
-            assert_eq!(fs.beat, fv.beat);
-        }
-
-        // 2) Screen smoothing AVX2 vs scalar parity (exact 48x27x3 = 3888 floats + odd tail).
-        for len in [SCREEN_W * SCREEN_H * 3, 131] {
-            let src: Vec<f32> = (0..len).map(|i| ((i * 37) % 256) as f32 / 255.0).collect();
-            let mut dst_s: Vec<f32> = (0..len).map(|i| ((i * 19) % 256) as f32 / 255.0).collect();
-            let mut dst_v = dst_s.clone();
-            smooth_screen_grid_scalar(&mut dst_s, &src, SCREEN_SMOOTH);
-            unsafe { avx2_dsp::smooth_screen_grid_avx2(&mut dst_v, &src, SCREEN_SMOOTH) };
-            for (i, (&s, &v)) in dst_s.iter().zip(dst_v.iter()).enumerate() {
-                assert!((s - v).abs() < 1e-6, "screen smooth idx={i}: scalar={s} avx2={v}");
             }
         }
     }

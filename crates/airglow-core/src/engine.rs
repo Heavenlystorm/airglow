@@ -3175,8 +3175,8 @@ fn run_engine_inner(
                         if (cx - ox).abs() > f32::EPSILON || (cy - oy).abs() > f32::EPSILON {
                             z.layout.set_center(cx, cy);
                             if !zones_dirty && idx < cached_geoms.len() {
-                                cached_geoms[idx] =
-                                    cached_geoms[idx].translated(cx - ox, cy - oy);
+                                // Rebuild just this zone so a dragged layout matches a fresh load exactly.
+                                cached_geoms[idx] = ZoneGeometry::from_layout(z);
                                 zone_layout_moved = true;
                             } else {
                                 zones_dirty = true;
