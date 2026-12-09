@@ -332,7 +332,9 @@ fn shared_http_client() -> Result<&'static reqwest::Client> {
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(format!("Airglow/{}", current_version()))
-                .pool_idle_timeout(Duration::from_secs(30))
+                // Each check/download runs on its own short-lived runtime. Pooled connections
+                // would belong to a runtime that is already gone, so don't keep any.
+                .pool_max_idle_per_host(0)
                 .build()
                 .map_err(|e| e.to_string())
         })

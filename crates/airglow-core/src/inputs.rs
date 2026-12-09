@@ -2228,8 +2228,15 @@ mod win_audio {
 
         // Prefer event-driven WASAPI loopback to avoid 100 Hz polling during silence;
         // fall back cleanly to standard loopback polling if the driver rejects EVENTCALLBACK.
+        // Once a driver accepts EVENTCALLBACK but rejects SetEventHandle, the client can't be
+        // re-initialised; remember that and use polling from the next attempt on.
+        static EVENT_MODE_FAILED: AtomicBool = AtomicBool::new(false);
         let mut event_guard: Option<WinHandleGuard> = None;
-        let raw_ev = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
+        let raw_ev = if EVENT_MODE_FAILED.load(Ordering::Relaxed) {
+            null_mut()
+        } else {
+            unsafe { CreateEventW(null_mut(), 0, 0, null()) }
+        };
         let hr = if !raw_ev.is_null() {
             let hr_ev = unsafe {
                 ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
@@ -2254,6 +2261,7 @@ mod win_audio {
                     hr_ev
                 } else {
                     unsafe { CloseHandle(raw_ev) };
+                    EVENT_MODE_FAILED.store(true, Ordering::Relaxed);
                     hr_set
                 }
             } else {
