@@ -539,7 +539,8 @@ impl LhmPostClient {
             );
         }
 
-        let deadline = Instant::now() + HTTP_TIMEOUT;
+        // Same reply budget as the sensor poll: a busy LHM can take a few seconds to answer.
+        let deadline = Instant::now() + crate::sensors::LHM_READ_DEADLINE;
         self.resp_buf.clear();
         let mut tmp = [0u8; 2048];
         let mut scan_from = 0usize;
@@ -921,12 +922,10 @@ impl LhmFanController {
 
     /// Immediately pushes every currently driven channel to at least `duty` (e.g. shutdown failsafe).
     pub fn failsafe(&mut self, lhm_url: &str, auth_header: Option<&str>, duty: u8) -> usize {
+        // Safety path: try every channel on its own, even after another one failed, so one
+        // slow or dropped reply can't leave the remaining fans at a low manual duty.
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
-        let mut host_down_err: Option<String> = None;
         let updated = self.failsafe_with(duty, |sid, val| {
-            if let Some(ref msg) = host_down_err {
-                bail!("{msg}");
-            }
             let val_buf;
             let val_str = match val {
                 Some(d) => {
@@ -937,11 +936,7 @@ impl LhmFanController {
             };
             match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) => Err(e),
-                PostOutcome::Transport(e) => {
-                    host_down_err = Some(e.to_string());
-                    Err(e)
-                }
+                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
             }
         });
         self.http = http;
@@ -949,20 +944,13 @@ impl LhmFanController {
     }
 
     /// Hands every channel Airglow drove back to its own control (`value=null`).
+    /// Like [`Self::failsafe`], every channel gets its own attempt.
     pub fn release_all(&mut self, lhm_url: &str, auth_header: Option<&str>) {
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
-        let mut host_down_err: Option<String> = None;
         self.release_all_with(|sid| {
-            if let Some(ref msg) = host_down_err {
-                bail!("{msg}");
-            }
             match http.post_sensor_set(lhm_url, auth_header, sid, "null") {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) => Err(e),
-                PostOutcome::Transport(e) => {
-                    host_down_err = Some(e.to_string());
-                    Err(e)
-                }
+                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
             }
         });
         self.http = http;
@@ -1376,5 +1364,65 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert!(captured[0].contains("value=35"), "first req: {}", captured[0]);
         assert!(captured[1].contains("value=65"), "drop failsafe req: {}", captured[1]);
+    }
+
+    #[test]
+    fn failsafe_tries_every_channel_after_one_fails() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = Arc::clone(&requests);
+
+        // Three channel writes, then the failsafe pass. The first failsafe request is dropped
+        // without a reply; the others are answered.
+        thread::spawn(move || {
+            for n in 0..6 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let line = match stream.read(&mut buf) {
+                    Ok(k) => String::from_utf8_lossy(&buf[..k])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(_) => String::new(),
+                };
+                req_log.lock().unwrap().push(line);
+                if n == 3 {
+                    continue; // drop the connection: the client sees a transport error
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        for ch in 0..3 {
+            targets.insert(format!("/lpc/nct6701d/0/control/{ch}"), 30);
+        }
+        let mut ctrl = LhmFanController::new();
+        ctrl.apply(&url, None, &targets);
+        assert!(ctrl.errors().is_empty(), "setup writes failed: {:?}", ctrl.errors());
+        let updated = ctrl.failsafe(&url, None, 70);
+
+        let captured = requests.lock().unwrap().clone();
+        assert_eq!(captured.len(), 6, "every channel got a failsafe write: {captured:?}");
+        for ch in 0..3 {
+            let want = format!("control%2F{ch}&value=70");
+            assert!(
+                captured[3..].iter().any(|l| l.contains(&want)),
+                "channel {ch} missing from failsafe pass: {captured:?}"
+            );
+        }
+        assert_eq!(updated, 2, "the dropped channel is not counted as updated");
     }
 }

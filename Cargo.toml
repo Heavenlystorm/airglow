@@ -13,7 +13,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1.0"
 hidapi = "2.6"
-iced = { version = "0.14", default-features = false, features = ["wgpu", "crisp", "web-colors", "canvas", "tokio", "image-without-codecs", "advanced"] }
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "crisp", "web-colors", "canvas", "tokio", "image-without-codecs", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 muda = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

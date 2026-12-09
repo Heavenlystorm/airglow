@@ -441,6 +441,34 @@ impl Motion {
         }
     }
 
+    /// Sets `key` to `value` at once, with no glide. Used for readouts that are not on screen or
+    /// while the window is unfocused, so they never show a stale number and never start a tween.
+    pub fn snap(&mut self, key: &'static str, value: f32, now: Instant) {
+        if !value.is_finite() {
+            return;
+        }
+        self.advance_stamp(now);
+        let settled = Tween::new(value, value, now, 0.0);
+        if let Some(idx) = known_slot(key) {
+            self.slots[idx] = Some(settled);
+        } else if let Some((_, tw)) = self.extra_tweens.iter_mut().find(|(k, _)| *k == key) {
+            *tw = settled;
+        } else {
+            self.extra_tweens.push((key, settled));
+        }
+    }
+
+    /// Glides `key` to `value` when `animate` is set (see [`Self::track_with_epsilon`]),
+    /// otherwise snaps it (see [`Self::snap`]).
+    #[inline]
+    pub fn feed(&mut self, key: &'static str, value: f32, epsilon: f32, animate: bool, now: Instant) {
+        if animate {
+            self.track_with_epsilon(key, value, epsilon, now);
+        } else {
+            self.snap(key, value, now);
+        }
+    }
+
     /// Feeds the latest raw value for `key` with an explicit change threshold `epsilon`.
     /// Updates smaller than `epsilon` do not restart the tween.
     #[inline]
@@ -755,6 +783,27 @@ mod tests {
         m.track("cpu", 70.0, Instant::now());
         let v = m.value("cpu", 70.0);
         assert!((50.0..=70.0).contains(&v));
+    }
+
+    #[test]
+    fn snapped_readouts_show_the_new_value_without_a_tween() {
+        let mut m = Motion::new(MotionPref::Full);
+        let now = Instant::now();
+        m.track_with_epsilon("cpu_temp", 50.0, 0.4, now);
+        m.track_with_epsilon("custom", 1.0, 0.01, now);
+        // A readout fed while hidden or unfocused lands at once and keeps nothing busy.
+        m.feed("cpu_temp", 63.0, 0.4, false, now);
+        m.feed("custom", 9.0, 0.01, false, now);
+        m.feed("never_tracked", 4.0, 0.01, false, now);
+        assert_eq!(m.value("cpu_temp", 0.0), 63.0);
+        assert_eq!(m.value("custom", 0.0), 9.0);
+        assert_eq!(m.value("never_tracked", 0.0), 4.0);
+        assert!(m.slots.iter().flatten().all(|tw| tw.done.get()));
+        assert!(m.extra_tweens.iter().all(|(_, tw)| tw.done.get()));
+        // Gliding again starts from the snapped value, not the stale one.
+        m.feed("cpu_temp", 70.0, 0.4, true, now);
+        let v = m.value("cpu_temp", 70.0);
+        assert!((63.0..=70.0).contains(&v), "glide starts at the snapped value: {v}");
     }
 
     #[test]

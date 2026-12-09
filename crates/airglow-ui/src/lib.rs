@@ -2336,42 +2336,42 @@ impl AirglowApp {
         if !Arc::ptr_eq(&prev_cpu_hist, &self.snapshot.cpu_temp_history) {
             self.motion.sample_arrived(now);
         }
-        // Only track metrics visible in the current UI with display-precision deadbands
-        // so sub-digit sensor noise never triggers 60 FPS tween bursts on static tabs.
-        if self.window_active_for_animation() {
-            let s = Arc::clone(&self.snapshot.sensors);
+        // Every readout always gets the latest value. Only readouts on screen in a focused
+        // window glide (with display-precision deadbands); the rest snap, so the rail, the
+        // compact companion and an unfocused window never show stale numbers.
+        {
+            let active = self.window_active_for_animation();
             let track_overview = self.tab == Tab::Overview || self.theater_rig;
             let track_sidebar = !shell::rail_mode(self) && !self.compact_window && !self.theater_rig;
+            let glide = active && (track_overview || track_sidebar);
+            let glide_overview = active && track_overview;
+            let s = Arc::clone(&self.snapshot.sensors);
             let m = &mut self.motion;
-            if track_overview || track_sidebar {
-                if let Some(v) = s.cpu_temp {
-                    m.track_with_epsilon("cpu_temp", v, 0.4, now);
-                }
-                if let Some(v) = s.gpu_temp {
-                    m.track_with_epsilon("gpu_temp", v, 0.4, now);
-                }
-                m.track_with_epsilon("cpu_load", s.cpu_load, 0.5, now);
-                m.track_with_epsilon("gpu_load", s.gpu_load, 0.5, now);
-                m.track_with_epsilon("ram_load", s.ram_load, 0.5, now);
-                if let Some(v) = s.total_power_w {
-                    m.track_with_epsilon("total_power", v, 0.5, now);
-                }
-                m.track_with_epsilon("fan_duty", self.snapshot.fan_duty as f32, 0.5, now);
+            if let Some(v) = s.cpu_temp {
+                m.feed("cpu_temp", v, 0.4, glide, now);
             }
-            if track_overview {
-                if let Some(v) = s.ssd_temp {
-                    m.track_with_epsilon("ssd_temp", v, 0.4, now);
-                }
-                if let Some(v) = s.cpu_power_w {
-                    m.track_with_epsilon("cpu_power", v, 0.5, now);
-                }
-                if let Some(v) = s.gpu_power_w {
-                    m.track_with_epsilon("gpu_power", v, 0.5, now);
-                }
-                if let Some(v) = s.net_down_bps {
-                    let eps = (v.abs() * 0.02).max(131_072.0);
-                    m.track_with_epsilon("net_down", v, eps, now);
-                }
+            if let Some(v) = s.gpu_temp {
+                m.feed("gpu_temp", v, 0.4, glide, now);
+            }
+            m.feed("cpu_load", s.cpu_load, 0.5, glide, now);
+            m.feed("gpu_load", s.gpu_load, 0.5, glide, now);
+            m.feed("ram_load", s.ram_load, 0.5, glide, now);
+            if let Some(v) = s.total_power_w {
+                m.feed("total_power", v, 0.5, glide, now);
+            }
+            m.feed("fan_duty", self.snapshot.fan_duty as f32, 0.5, glide, now);
+            if let Some(v) = s.ssd_temp {
+                m.feed("ssd_temp", v, 0.4, glide_overview, now);
+            }
+            if let Some(v) = s.cpu_power_w {
+                m.feed("cpu_power", v, 0.5, glide_overview, now);
+            }
+            if let Some(v) = s.gpu_power_w {
+                m.feed("gpu_power", v, 0.5, glide_overview, now);
+            }
+            if let Some(v) = s.net_down_bps {
+                let eps = (v.abs() * 0.02).max(131_072.0);
+                m.feed("net_down", v, eps, glide_overview, now);
             }
         }
         if self.snapshot.config.appearance.motion != prev_motion_pref {

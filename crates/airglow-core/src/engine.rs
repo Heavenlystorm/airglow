@@ -3819,15 +3819,16 @@ fn run_engine_inner(
                     cvar.notify_one();
                 }
             }
-            if dirty_save && !autosave_suppressed && trial.is_none() {
+            // Finish any background write first; if it failed, or a change is still unsaved,
+            // write the current config synchronously before exiting.
+            let background_ok = config_writer.flush().is_ok();
+            if (dirty_save || !background_ok) && !autosave_suppressed && trial.is_none() {
                 let _ = save_config_sync_with_notice(
                     &mut config_writer,
                     &config,
                     &mut last_notice,
                     &mut activity_log,
                 );
-            } else {
-                let _ = config_writer.flush();
             }
             if let Some(worker) = hw_worker {
                 let _ = worker.join();
@@ -4808,9 +4809,14 @@ fn run_engine_inner(
             if completed > last_checked_save_gen {
                 last_checked_save_gen = completed;
                 if let Some(err_msg) = err {
+                    // The newest write failed (file locked by AV or a sync client, disk full):
+                    // keep the change dirty so the loop retries it, like the old blocking save.
+                    dirty_save = true;
                     let msg = format!("Could not save settings: {err_msg}");
-                    last_notice = Some(msg.clone());
-                    push_activity(&mut activity_log, "error", msg);
+                    if last_notice.as_deref() != Some(msg.as_str()) {
+                        last_notice = Some(msg.clone());
+                        push_activity(&mut activity_log, "error", msg);
+                    }
                 }
             }
         }
@@ -4820,7 +4826,8 @@ fn run_engine_inner(
             && now.duration_since(last_save) >= Duration::from_millis(600)
         {
             // Keep fsync/rename off the 30 FPS render loop via the coalescing ConfigWriter.
-            last_submitted_save_gen = config_writer.submit(Arc::clone(&config_arc));
+            // Snapshot `config` itself: `config_arc` only refreshes on some change paths.
+            last_submitted_save_gen = config_writer.submit_cloned(&config);
             dirty_save = false;
             last_save = now;
         }

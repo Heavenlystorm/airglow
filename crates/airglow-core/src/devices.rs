@@ -515,7 +515,8 @@ impl HidOutputManager {
             return;
         }
         let now = Instant::now();
-        let mut nzxt_map: Option<[Option<usize>; 8]> = None;
+        // One map per channel count: hubs in the same rig can expose 0 to 6 RGB channels.
+        let mut nzxt_maps: [Option<[Option<usize>; 8]>; 9] = [None; 9];
         let mut aura_map: Option<[Option<usize>; 8]> = None;
 
         for ctrl in &mut self.controllers {
@@ -528,8 +529,9 @@ impl HidOutputManager {
 
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
-                    let map = *nzxt_map.get_or_insert_with(|| {
-                        resolve_family_channels(zone_ids, "nzxt-hub/ch", channels as usize)
+                    let count = (channels as usize).min(8);
+                    let map = *nzxt_maps[count].get_or_insert_with(|| {
+                        resolve_family_channels(zone_ids, "nzxt-hub/ch", count)
                     });
                     for ch in 0..channels.min(8) {
                         let ch_idx = ch as usize;
