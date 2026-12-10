@@ -498,7 +498,7 @@ pub enum Message {
     DevSnapshotTaken(window::Screenshot),
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
-    WindowMoved(Point),
+    WindowMoved,
     CloseRequested(window::Id),
     SelectTab(Tab),
     SetPulseSpan(PulseSpan),
@@ -2123,6 +2123,18 @@ impl AirglowApp {
         {
             self.is_maximized = st.maximized;
         }
+        if let Some(pos) = take_pending_window_pos()
+            && self.main_window.is_some()
+            && !self.compact_window
+            && !self.is_fullscreen
+            && !self.is_maximized
+            && !self.window_minimized
+            // A minimized window reports -32000.
+            && pos.x > -10000.0
+            && pos.y > -10000.0
+        {
+            self.window_pos = Some(pos);
+        }
         let next = WindowState {
             width: self.saved_window_size_phys.map(|(w, _)| w),
             height: self.saved_window_size_phys.map(|(_, h)| h),
@@ -2737,6 +2749,8 @@ impl AirglowApp {
             Message::WindowClosed(id) => {
                 if self.main_window == Some(id) {
                     platform::invalidate_cached_main_window();
+                    // Closing already flushed; drop anything left so the next window starts clean.
+                    take_pending_window_pos();
                     self.main_window = None;
                     self.window_focused = false;
                     self.window_minimized = false;
@@ -2787,7 +2801,7 @@ impl AirglowApp {
                 }
                 Task::none()
             }
-            Message::WindowMoved(pos) => {
+            Message::WindowMoved => {
                 if let Some(st) = platform::query_main_window_state() {
                     self.window_minimized = st.minimized;
                     self.motion.focused = self.window_focused && !self.window_minimized;
@@ -2797,19 +2811,11 @@ impl AirglowApp {
                         && self.is_maximized != st.maximized
                     {
                         self.is_maximized = st.maximized;
-                        self.window_state_dirty_at = Some(Instant::now());
                     }
                 }
-                if !self.compact_window
-                    && !self.is_fullscreen
-                    && !self.is_maximized
-                    && !self.window_minimized
-                    && pos.x > -10000.0
-                    && pos.y > -10000.0
-                {
-                    self.window_pos = Some(pos);
-                    self.window_state_dirty_at = Some(Instant::now());
-                }
+                // The position itself waits in PENDING_WINDOW_POS until the debounced flush, which
+                // also re-opens the gate so the next move sends one more message.
+                self.window_state_dirty_at = Some(Instant::now());
                 Task::none()
             }
             Message::CloseRequested(id) => {
@@ -5397,6 +5403,30 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for MotionS
     }
 }
 
+/// Latest main-window position from `window::Event::Moved` that the app has not read yet.
+///
+/// Windows sends a move event for every mouse step while the title bar is dragged. Each message
+/// makes iced rebuild and present a frame, and the drag loop runs on the same thread, so it
+/// waited for every present and the window trailed the cursor. Moves are parked here instead:
+/// only the first one after a flush becomes a message (to start the save debounce), and
+/// `flush_window_state` takes the newest position.
+static PENDING_WINDOW_POS: Mutex<Option<Point>> = Mutex::new(None);
+
+/// Parks a move and says whether it is the first since the last flush.
+fn park_window_pos(pos: Point) -> bool {
+    let mut pending = PENDING_WINDOW_POS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pending.replace(pos).is_none()
+}
+
+fn take_pending_window_pos() -> Option<Point> {
+    PENDING_WINDOW_POS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+}
+
 fn handle_iced_event(
     ev: Event,
     status: iced::event::Status,
@@ -5406,7 +5436,9 @@ fn handle_iced_event(
         Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(win)),
         Event::Window(window::Event::Closed) => Some(Message::WindowClosed(win)),
         Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(win, size)),
-        Event::Window(window::Event::Moved(pos)) => Some(Message::WindowMoved(pos)),
+        Event::Window(window::Event::Moved(pos)) => {
+            park_window_pos(pos).then_some(Message::WindowMoved)
+        }
         Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
         Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
