@@ -61,11 +61,11 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 2.9.0
+## What's new in 2.9.1
 
-2.9.0 has no new features. In the tray Airglow now uses about half the memory of 2.8.0 (21 MiB instead of 42 MiB on my PC) and less than half the Windows handles, and the exe is 3 MB smaller. Effects look exactly as before, and Eco mode now keeps every tab at 15 FPS.
+2.9.1 fixes one thing: the window no longer trails behind the mouse when you drag it quickly. Airglow used to redraw itself for every mouse step of a drag, and Windows waited for each redraw before moving the window. Now it only notes the position and saves it after you let go.
 
-[Release notes for 2.9.0](docs/RELEASE_NOTES_v2.9.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 2.9.1](docs/RELEASE_NOTES_v2.9.1.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +74,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.9.0](docs/RELEASE_NOTES_v2.9.0.md) | About half the memory in the tray, Eco mode keeps every tab at 15 FPS |
 | [2.8.0](docs/RELEASE_NOTES_v2.8.0.md) | Fan auto-tune on the Fans page |
 | [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience moved to its own thread; a config with one bad setting is repaired instead of reset |
 | [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Softer, diffused LEDs on the lighting canvas, smoother animation, more fan and config safety checks |
