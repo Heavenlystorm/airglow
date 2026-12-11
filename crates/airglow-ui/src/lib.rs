@@ -479,6 +479,8 @@ pub enum Message {
     EngineUpdated,
     EngineDisconnected,
     DismissCorruptConfigBanner,
+    /// Hide (`true`) or show again (`false`) the "other RGB software" warning for one app.
+    SetConflictWarningHidden(String, bool),
     QuitApp,
     PollBackground(PollBackgroundData),
     AnimTick,
@@ -2428,6 +2430,21 @@ impl AirglowApp {
             Message::DismissCorruptConfigBanner => {
                 self.corrupt_config_banner_dismissed = true;
                 self.send_engine(EngineCommand::ClearNotice);
+                Task::none()
+            }
+            Message::SetConflictWarningHidden(name, hidden) => {
+                Arc::make_mut(&mut self.snapshot.config).set_conflict_warning_hidden(&name, hidden);
+                if self.send_engine(EngineCommand::SetConflictWarningHidden {
+                    name: name.clone(),
+                    hidden,
+                }) {
+                    let msg = if hidden {
+                        format!("{name} warning hidden. Settings > General can bring it back.")
+                    } else {
+                        format!("{name} warning will show again.")
+                    };
+                    self.show_toast(msg, self.current_accent_hex());
+                }
                 Task::none()
             }
             Message::QuitApp => self.shutdown_and_exit(),

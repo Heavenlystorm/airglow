@@ -61,11 +61,11 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 2.9.2
+## What's new in 2.9.3
 
-2.9.2 sends far fewer updates to OpenRGB when your lights move slowly. Frames where no LED changed by more than two colour steps now wait up to a quarter of a second, while bigger changes still go out right away. On my PC, with a slow gradient on the graphics card and keyboard, OpenRGB and the Windows kernel went from about 47% of one CPU thread to about 17%.
+2.9.3 adds a Dismiss button to the warning about other RGB software, like Logitech G HUB. Airglow remembers it per app, so a dismissed app stays quiet after restarts while a new one still gets a warning. Settings > General lists the apps you dismissed, with a Show again button for each.
 
-[Release notes for 2.9.2](docs/RELEASE_NOTES_v2.9.2.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 2.9.3](docs/RELEASE_NOTES_v2.9.3.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +74,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.9.2](docs/RELEASE_NOTES_v2.9.2.md) | Far fewer OpenRGB updates when lights move slowly |
 | [2.9.1](docs/RELEASE_NOTES_v2.9.1.md) | The window no longer trails behind the mouse when you drag it |
 | [2.9.0](docs/RELEASE_NOTES_v2.9.0.md) | About half the memory in the tray, Eco mode keeps every tab at 15 FPS |
 | [2.8.0](docs/RELEASE_NOTES_v2.8.0.md) | Fan auto-tune on the Fans page |
