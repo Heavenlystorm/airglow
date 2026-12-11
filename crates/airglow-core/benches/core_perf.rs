@@ -1162,7 +1162,8 @@ fn main() {
         let mut frame_flip = colors_120.clone();
         let mut tick_byte = 0u8;
         runner.bench("openrgb/push_colors_loopback_changed_2ctrl", "openrgb", 120, || {
-            tick_byte = tick_byte.wrapping_add(1);
+            // Step by more than the creep threshold so every iteration is a real send.
+            tick_byte = tick_byte.wrapping_add(37);
             frame_flip[0][0] = tick_byte;
             client.push_colors(black_box(&frame_flip), ColorOrder::Rgb);
         });
