@@ -569,9 +569,14 @@ pub fn view_conflict_banner<'a>(
     t: DesignTokens,
     font: iced::Font,
 ) -> Option<Element<'a, Message>> {
-    if app.snapshot.conflicts.is_empty() {
-        return None;
-    }
+    let config = &app.snapshot.config;
+    let mut visible = app
+        .snapshot
+        .conflicts
+        .iter()
+        .filter(|c| !config.is_conflict_warning_hidden(&c.name))
+        .peekable();
+    visible.peek()?;
     let p = t.p;
 
     let mut items = column![
@@ -582,7 +587,7 @@ pub fn view_conflict_banner<'a>(
     ]
     .spacing(6);
 
-    for app_c in app.snapshot.conflicts.iter() {
+    for app_c in visible {
         let mut r = row![
             text(format!(
                 "{} is running — can fight Airglow over {}.",
@@ -611,6 +616,12 @@ pub fn view_conflict_banner<'a>(
                     .on_press(Message::CloseConflictingApp(app_c.name.clone())),
             );
         }
+        r = r.push(
+            button(text("Dismiss").size(11).font(font))
+                .padding([5, 11])
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::SetConflictWarningHidden(app_c.name.clone(), true)),
+        );
         items = items.push(r);
     }
 

@@ -6491,13 +6491,49 @@ fn view_settings_general<'a>(
     .style(theme::panel_style(t));
 
     let gap = t.sp(if t.glass { 16 } else { 14 });
-    column![
+    let mut page = column![
         settings_heading(t, "General", "Units, energy price, startup and the tray."),
         row![units_card, windows_card].spacing(gap),
         workspaces_summary,
     ]
-    .spacing(gap)
-    .into()
+    .spacing(gap);
+
+    let hidden = &app.snapshot.config.hidden_conflict_warnings;
+    if !hidden.is_empty() {
+        let mut list = column![].spacing(list_gap(t, 8));
+        for (i, name) in hidden.iter().enumerate() {
+            let line = row![
+                text(name.as_str())
+                    .size(13)
+                    .font(row_name_font(t))
+                    .width(Length::Fill),
+                button(text("Show again").size(11.5).font(font))
+                    .padding([5, 12])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::SetConflictWarningHidden(name.clone(), false)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            list = list_push(t, list, i, line);
+        }
+        let hidden_card = container(
+            column![
+                card_header(t, UiIcon::Settings, p.warm, "Hidden RGB software warnings"),
+                text("Airglow won't warn when these apps are running.")
+                    .size(if t.glass { 12.0 } else { 11.5 })
+                    .font(font)
+                    .color(theme::rgb(p.ink_3)),
+                list,
+            ]
+            .spacing(if t.glass { 8 } else { 10 }),
+        )
+        .padding(gpad(t, 18, 20))
+        .width(Length::Fill)
+        .style(theme::rich_instrument_card_style(t, card_tint(t, p.warm), false));
+        page = page.push(hidden_card);
+    }
+
+    page.into()
 }
 
 fn view_settings_lighting_cooling<'a>(

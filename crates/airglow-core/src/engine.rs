@@ -262,6 +262,8 @@ pub enum EngineCommand {
     SetUpdateChannel(UpdateChannel),
     SetAutoCheckUpdates(bool),
     SetFullscreenFillWidth(bool),
+    /// Hide (`true`) or show again (`false`) the conflict warning for one app name.
+    SetConflictWarningHidden { name: String, hidden: bool },
     SetUiScalePct(u16),
     AddOverviewTile(OverviewTileKind),
     RemoveOverviewTile(String),
@@ -3534,6 +3536,11 @@ fn run_engine_inner(
                 EngineCommand::SetFullscreenFillWidth(fill) => {
                     if config.fullscreen_fill_width != fill {
                         config.fullscreen_fill_width = fill;
+                        dirty_save = true;
+                    }
+                }
+                EngineCommand::SetConflictWarningHidden { name, hidden } => {
+                    if config.set_conflict_warning_hidden(&name, hidden) {
                         dirty_save = true;
                     }
                 }

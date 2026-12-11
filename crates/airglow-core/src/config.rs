@@ -1930,9 +1930,51 @@ pub struct AppConfig {
     pub fullscreen_fill_width: bool,
     #[serde(default)]
     pub window_state: WindowState,
+    /// Names of other RGB apps (as in `ConflictingApp::name`) whose "can fight Airglow"
+    /// warning the user dismissed. Matched case-insensitively.
+    #[serde(default)]
+    pub hidden_conflict_warnings: Vec<String>,
+}
+
+/// Trims names and drops empty and case-insensitive duplicate entries, keeping first order.
+pub fn normalize_hidden_conflict_warnings(names: &mut Vec<String>) {
+    let mut kept: Vec<String> = Vec::with_capacity(names.len());
+    for name in names.drain(..) {
+        let name = name.trim();
+        if name.is_empty() || kept.iter().any(|k| k.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        kept.push(name.to_string());
+    }
+    *names = kept;
 }
 
 impl AppConfig {
+    /// Whether the user dismissed the conflict warning for this app name.
+    pub fn is_conflict_warning_hidden(&self, name: &str) -> bool {
+        self.hidden_conflict_warnings
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Hides or shows again the conflict warning for one app. Returns whether the list changed.
+    pub fn set_conflict_warning_hidden(&mut self, name: &str, hidden: bool) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let before = self.hidden_conflict_warnings.len();
+        if hidden {
+            if !self.is_conflict_warning_hidden(name) {
+                self.hidden_conflict_warnings.push(name.to_string());
+            }
+        } else {
+            self.hidden_conflict_warnings
+                .retain(|n| !n.eq_ignore_ascii_case(name));
+        }
+        self.hidden_conflict_warnings.len() != before
+    }
+
     /// Normalizes config invariants: valid appearance bounds, fan safety floor, zone LED bounds,
     /// hysteresis range, at least one Overview workspace, valid tile spans/IDs, and a valid
     /// `active_workspace_id`.
@@ -1976,6 +2018,7 @@ impl AppConfig {
             zone.layout.normalize();
         }
         self.window_state.normalize_in_place();
+        normalize_hidden_conflict_warnings(&mut self.hidden_conflict_warnings);
 
         if self.overview_workspaces.is_empty() {
             self.overview_workspaces = default_overview_workspaces();
@@ -2453,6 +2496,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             fullscreen_fill_width: false,
             window_state: WindowState::default(),
+            hidden_conflict_warnings: Vec::new(),
         }
     }
 }
@@ -3643,6 +3687,41 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn conflict_warnings_hide_per_app_case_insensitively() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.is_conflict_warning_hidden("Logitech G HUB"));
+        assert!(cfg.set_conflict_warning_hidden("Logitech G HUB", true));
+        assert!(!cfg.set_conflict_warning_hidden("logitech g hub", true));
+        assert!(cfg.is_conflict_warning_hidden("LOGITECH G HUB"));
+        assert!(!cfg.is_conflict_warning_hidden("Corsair iCUE"));
+        assert!(!cfg.set_conflict_warning_hidden("  ", true));
+        assert!(cfg.set_conflict_warning_hidden("logitech g hub", false));
+        assert!(cfg.hidden_conflict_warnings.is_empty());
+        assert!(!cfg.set_conflict_warning_hidden("Logitech G HUB", false));
+    }
+
+    #[test]
+    fn hidden_conflict_warnings_default_and_normalize() {
+        let json = serde_json::to_value(AppConfig::default()).unwrap();
+        let mut obj = json.as_object().unwrap().clone();
+        obj.remove("hidden_conflict_warnings");
+        let mut cfg: AppConfig = serde_json::from_value(obj.into()).unwrap();
+        assert!(cfg.hidden_conflict_warnings.is_empty());
+
+        cfg.hidden_conflict_warnings = vec![
+            " Logitech G HUB ".into(),
+            "".into(),
+            "logitech g hub".into(),
+            "Corsair iCUE".into(),
+        ];
+        cfg.normalize();
+        assert_eq!(
+            cfg.hidden_conflict_warnings,
+            vec!["Logitech G HUB".to_string(), "Corsair iCUE".to_string()]
+        );
+    }
 
     #[test]
     fn normalize_repairs_missing_or_empty_fan_curves() {
