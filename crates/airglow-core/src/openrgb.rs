@@ -15,6 +15,72 @@ const PKT_SET_CLIENT_NAME: u32 = 50;
 const PKT_UPDATE_LEDS: u32 = 1050;
 const PKT_SET_CUSTOM_MODE: u32 = 1100;
 
+/// Largest per-channel step (out of 255) that counts as an invisible "creep" change.
+const CREEP_MAX_STEP: u8 = 2;
+/// LEDs whose brightest channel is below this always send: 1-step changes near black show.
+const CREEP_DIM_PEAK: u8 = 24;
+/// A controller whose LEDs only crept is updated at most this often. If an effect stops right
+/// after a held-back frame, the LEDs stay at most `CREEP_MAX_STEP` off until the engine's
+/// 5 s hardware keepalive pushes the final frame again.
+const CREEP_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrameChange {
+    None,
+    Creep,
+    Visible,
+}
+
+/// Compares a frame with the one last sent to a controller. Slow effects (a speed-14
+/// gradient moves about 0.1 step per LED per frame) differ by a single step on some LED
+/// almost every tick; those frames are `Creep`, anything larger or on a dim LED is `Visible`.
+fn classify_change(prev: &[[u8; 3]], next: &[[u8; 3]]) -> FrameChange {
+    if prev.len() != next.len() {
+        return FrameChange::Visible;
+    }
+    let mut crept = false;
+    for (a, b) in prev.iter().zip(next) {
+        if a == b {
+            continue;
+        }
+        let step = (0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0);
+        let peak = a.iter().chain(b).copied().max().unwrap_or(0);
+        if step > CREEP_MAX_STEP || peak < CREEP_DIM_PEAK {
+            return FrameChange::Visible;
+        }
+        crept = true;
+    }
+    if crept {
+        FrameChange::Creep
+    } else {
+        FrameChange::None
+    }
+}
+
+/// Whether a controller needs this frame: always on keepalive or first send, never when
+/// unchanged, immediately for visible changes, and creep changes once `CREEP_INTERVAL` passed.
+fn should_send(
+    prev: Option<&[[u8; 3]]>,
+    last_send_at: Option<Instant>,
+    next: &[[u8; 3]],
+    now: Instant,
+    force: bool,
+) -> bool {
+    if force {
+        return true;
+    }
+    let Some(prev) = prev else {
+        return true;
+    };
+    match classify_change(prev, next) {
+        FrameChange::None => false,
+        FrameChange::Visible => true,
+        FrameChange::Creep => {
+            last_send_at.is_none_or(|at| now.duration_since(at) >= CREEP_INTERVAL)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRgbControllerInfo {
     pub index: u32,
@@ -150,6 +216,7 @@ pub struct OpenRgbClient {
     controllers: Vec<OpenRgbControllerInfo>,
     controller_slugs: Vec<String>,
     last_sent: Vec<Vec<[u8; 3]>>,
+    last_send_at: Vec<Option<Instant>>,
     last_keepalive: Instant,
     payload_buf: Vec<u8>,
     pkt_buf: Vec<u8>,
@@ -164,6 +231,7 @@ impl OpenRgbClient {
             controllers: Vec::new(),
             controller_slugs: Vec::new(),
             last_sent: Vec::new(),
+            last_send_at: Vec::new(),
             last_keepalive: Instant::now(),
             payload_buf: Vec::with_capacity(2048),
             pkt_buf: Vec::with_capacity(4096),
@@ -184,6 +252,7 @@ impl OpenRgbClient {
         self.controllers.clear();
         self.controller_slugs.clear();
         self.last_sent.clear();
+        self.last_send_at.clear();
     }
 
     pub fn ensure_connected(&mut self, host: &str, port: u16) -> OpenRgbStatus {
@@ -309,6 +378,7 @@ impl OpenRgbClient {
         self.controller_slugs = controllers.iter().map(|c| slugify(&c.name)).collect();
         self.controllers = controllers.clone();
         self.last_sent = vec![Vec::new(); controllers.len()];
+        self.last_send_at = vec![None; controllers.len()];
         self.stream = Some(stream);
 
         OpenRgbStatus {
@@ -350,11 +420,13 @@ impl OpenRgbClient {
                 }
             }
             if self.scratch_rgb.is_empty()
-                || (!force
-                    && self
-                        .last_sent
-                        .get(*ctrl_slot)
-                        .is_some_and(|prev| prev.as_slice() == self.scratch_rgb.as_slice()))
+                || !should_send(
+                    self.last_sent.get(*ctrl_slot).map(Vec::as_slice),
+                    self.last_send_at.get(*ctrl_slot).copied().flatten(),
+                    &self.scratch_rgb,
+                    now,
+                    force,
+                )
             {
                 continue;
             }
@@ -367,6 +439,9 @@ impl OpenRgbClient {
             if let Some(slot) = self.last_sent.get_mut(*ctrl_slot) {
                 slot.clear();
                 slot.extend_from_slice(&self.scratch_rgb);
+            }
+            if let Some(at) = self.last_send_at.get_mut(*ctrl_slot) {
+                *at = Some(now);
             }
         }
 
@@ -409,7 +484,13 @@ impl OpenRgbClient {
                 continue;
             };
             if colors.is_empty()
-                || (!force && self.last_sent.get(i).is_some_and(|prev| prev == colors))
+                || !should_send(
+                    self.last_sent.get(i).map(Vec::as_slice),
+                    self.last_send_at.get(i).copied().flatten(),
+                    colors,
+                    now,
+                    force,
+                )
             {
                 continue;
             }
@@ -435,6 +516,9 @@ impl OpenRgbClient {
                         slot.clear();
                         slot.extend_from_slice(colors);
                     }
+                    if let Some(at) = self.last_send_at.get_mut(i) {
+                        *at = Some(now);
+                    }
                 }
             }
         }
@@ -452,13 +536,21 @@ impl OpenRgbClient {
         }
         let now = Instant::now();
         let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
-        let any_needed = force
-            || self
-                .controllers
-                .iter()
-                .enumerate()
-                .any(|(i, _)| self.last_sent.get(i).is_none_or(|prev| prev.as_slice() != colors));
-        if !any_needed {
+        let mut dirty_slots = [usize::MAX; 32];
+        let mut dirty_count = 0usize;
+        for i in 0..self.controllers.len().min(dirty_slots.len()) {
+            if should_send(
+                self.last_sent.get(i).map(Vec::as_slice),
+                self.last_send_at.get(i).copied().flatten(),
+                colors,
+                now,
+                force,
+            ) {
+                dirty_slots[dirty_count] = i;
+                dirty_count += 1;
+            }
+        }
+        if dirty_count == 0 {
             return;
         }
 
@@ -466,18 +558,9 @@ impl OpenRgbClient {
         // then batch all dirty controllers' framed packets into one TCP write_all syscall.
         encode_update_leds_into(colors, order, &mut self.payload_buf);
         self.pkt_buf.clear();
-
-        let mut dirty_slots = [usize::MAX; 32];
-        let mut dirty_count = 0usize;
-        for (i, ctrl) in self.controllers.iter().enumerate() {
-            if !force && self.last_sent.get(i).is_some_and(|prev| prev.as_slice() == colors) {
-                continue;
-            }
-            append_packet_frame(ctrl.index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
-            if dirty_count < dirty_slots.len() {
-                dirty_slots[dirty_count] = i;
-                dirty_count += 1;
-            }
+        for &i in &dirty_slots[..dirty_count] {
+            let ctrl_index = self.controllers[i].index;
+            append_packet_frame(ctrl_index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
         }
 
         let mut any_failed = false;
@@ -491,6 +574,9 @@ impl OpenRgbClient {
                     if let Some(slot) = self.last_sent.get_mut(i) {
                         slot.clear();
                         slot.extend_from_slice(colors);
+                    }
+                    if let Some(at) = self.last_send_at.get_mut(i) {
+                        *at = Some(now);
                     }
                 }
             }
@@ -580,6 +666,95 @@ mod tests {
         assert_eq!(u16::from_le_bytes([body[4], body[5]]), 1);
         // GRB -> [20, 10, 30, 0]
         assert_eq!(&body[6..10], &[20, 10, 30, 0]);
+    }
+
+    #[test]
+    fn classifies_frame_changes_as_none_creep_or_visible() {
+        let bright = [[200, 120, 60], [90, 180, 140]];
+        assert_eq!(classify_change(&bright, &bright), FrameChange::None);
+        assert_eq!(
+            classify_change(&bright, &[[201, 119, 60], [90, 182, 140]]),
+            FrameChange::Creep
+        );
+        assert_eq!(
+            classify_change(&bright, &[[203, 120, 60], [90, 180, 140]]),
+            FrameChange::Visible
+        );
+        // Near black a single step is visible, so dim LEDs never creep.
+        assert_eq!(
+            classify_change(&[[10, 4, 0]], &[[11, 4, 0]]),
+            FrameChange::Visible
+        );
+        // A dark channel next to a bright one is fine to hold back.
+        assert_eq!(
+            classify_change(&[[255, 0, 166]], &[[255, 1, 166]]),
+            FrameChange::Creep
+        );
+        assert_eq!(classify_change(&[], &bright), FrameChange::Visible);
+    }
+
+    #[test]
+    fn creep_changes_wait_for_the_interval_but_visible_ones_do_not() {
+        let t0 = Instant::now();
+        let prev = [[200u8, 120, 60]];
+        let creep = [[201u8, 120, 60]];
+        let visible = [[210u8, 120, 60]];
+        let soon = t0 + Duration::from_millis(100);
+        let later = t0 + CREEP_INTERVAL;
+
+        assert!(!should_send(Some(&prev), Some(t0), &prev, soon, false));
+        assert!(!should_send(Some(&prev), Some(t0), &creep, soon, false));
+        assert!(should_send(Some(&prev), Some(t0), &creep, later, false));
+        assert!(should_send(Some(&prev), Some(t0), &visible, soon, false));
+        // Keepalive resends even an unchanged frame; a first frame always goes out.
+        assert!(should_send(Some(&prev), Some(t0), &prev, soon, true));
+        assert!(should_send(None, None, &prev, soon, false));
+        assert!(should_send(Some(&prev), None, &creep, soon, false));
+    }
+
+    #[test]
+    fn slow_drift_sends_about_four_times_a_second_and_stays_within_two_steps() {
+        // 89 LEDs drifting ~0.1 step per 30 fps frame, like a speed-14 gradient.
+        let truth = |frame: u32| -> Vec<[u8; 3]> {
+            (0..89u32)
+                .map(|i| {
+                    let f = frame as f32;
+                    [
+                        (150.0 + i as f32 * 0.7 + 0.1 * f).round() as u8,
+                        (60.0 + i as f32 * 0.5 + 0.09 * f).round() as u8,
+                        (180.0 - 0.03 * f).round() as u8,
+                    ]
+                })
+                .collect()
+        };
+        let t0 = Instant::now();
+        let mut last: Vec<[u8; 3]> = Vec::new();
+        let mut last_at = None;
+        let mut sends = 0;
+        let mut naive_sends = 0;
+        let mut prev_truth: Vec<[u8; 3]> = Vec::new();
+        for frame in 0..90u32 {
+            let now = t0 + Duration::from_millis(33 * frame as u64);
+            let colors = truth(frame);
+            if colors != prev_truth {
+                naive_sends += 1;
+            }
+            if should_send(Some(&last), last_at, &colors, now, false) {
+                sends += 1;
+                last.clone_from(&colors);
+                last_at = Some(now);
+            }
+            let lag = last
+                .iter()
+                .zip(&colors)
+                .flat_map(|(a, b)| (0..3).map(move |c| a[c].abs_diff(b[c])))
+                .max()
+                .unwrap_or(0);
+            assert!(lag <= CREEP_MAX_STEP, "frame {frame}: LEDs lag by {lag} steps");
+            prev_truth = colors;
+        }
+        assert!(naive_sends >= 80, "drift should change most frames ({naive_sends})");
+        assert!((10..=14).contains(&sends), "3 s of drift took {sends} sends");
     }
 
     #[test]
