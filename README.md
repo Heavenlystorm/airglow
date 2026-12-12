@@ -61,11 +61,11 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 2.9.4
+## What's new in 2.9.5
 
-2.9.4 fixes opening Airglow from the system tray so only one window opens. Left-clicking the tray icon now opens or focuses Airglow directly instead of also popping up the tray menu, right-clicking opens the menu, and rapid clicks or double-clicks while the window is starting no longer spawn extra windows.
+2.9.5 stops a small window from flashing up when you open Airglow from the tray while it was last maximized. The window now opens maximized right away instead of showing at its normal size first.
 
-[Release notes for 2.9.4](docs/RELEASE_NOTES_v2.9.4.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 2.9.5](docs/RELEASE_NOTES_v2.9.5.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +74,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.9.4](docs/RELEASE_NOTES_v2.9.4.md) | Only one window opens from the tray |
 | [2.9.3](docs/RELEASE_NOTES_v2.9.3.md) | Dismiss button per app on the other RGB software warning |
 | [2.9.2](docs/RELEASE_NOTES_v2.9.2.md) | Far fewer OpenRGB updates when lights move slowly |
 | [2.9.1](docs/RELEASE_NOTES_v2.9.1.md) | The window no longer trails behind the mouse when you drag it |

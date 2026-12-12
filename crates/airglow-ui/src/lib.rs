@@ -2131,7 +2131,12 @@ impl AirglowApp {
             }
             WindowOpenDecision::WaitForPending => Task::none(),
             WindowOpenDecision::OpenNew => {
-                let (id, task) = open_main_window(compact, size, position);
+                let maximized = self.start_maximized && !compact && !self.start_fullscreen;
+                if maximized {
+                    // The first resize reports the maximized size; don't save it as the restore size.
+                    self.is_maximized = true;
+                }
+                let (id, task) = open_main_window(maximized, size, position);
                 self.pending_window = Some((id, self.last_frame_now));
                 task
             }
@@ -6034,15 +6039,17 @@ fn decide_window_opened(
     WindowOpenedDecision::Accept
 }
 
+/// `maximized` creates the window already maximized. Maximizing after it opens showed the
+/// restored window for a moment first, which looked like a second window flashing up.
 fn open_main_window(
-    compact: bool,
+    maximized: bool,
     size: Size,
     position: window::Position,
 ) -> (window::Id, Task<Message>) {
     let icon = brand::cached_app_window_icon();
-    let _ = compact;
     let (id, task) = window::open(window::Settings {
         size,
+        maximized,
         position,
         min_size: Some(Size::new(390.0, 370.0)),
         icon,
