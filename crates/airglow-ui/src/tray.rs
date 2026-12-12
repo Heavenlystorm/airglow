@@ -17,8 +17,12 @@ const TRAY_STATUS_THROTTLE: Duration = Duration::from_secs(1);
 const TRAY_TOOLTIP_CADENCE: Duration = Duration::from_secs(5);
 const TRAY_TOOLTIP_TEMP_DEADBAND: f32 = 2.0;
 const TRAY_TOOLTIP_DUTY_DEADBAND: u8 = 3;
+/// Coalesces Windows double-click bursts (`Click(Up)` -> `DoubleClick` -> `Click(Up)`)
+/// on the tray icon into a single open wakeup.
+const TRAY_OPEN_COALESCE_WINDOW: Duration = Duration::from_millis(350);
 
 static TRAY_EVENTS: Mutex<Vec<TrayIconEvent>> = Mutex::new(Vec::new());
+static LAST_TRAY_OPEN_EVENT: Mutex<Option<Instant>> = Mutex::new(None);
 static MENU_EVENTS: Mutex<Vec<MenuEvent>> = Mutex::new(Vec::new());
 static EVENT_HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -29,8 +33,19 @@ fn is_open_tray_event(ev: &TrayIconEvent) -> bool {
             button: tray_icon::MouseButton::Left,
             button_state: tray_icon::MouseButtonState::Up,
             ..
-        } | TrayIconEvent::DoubleClick { .. }
+        } | TrayIconEvent::DoubleClick {
+            button: tray_icon::MouseButton::Left,
+            ..
+        }
     )
+}
+
+fn should_accept_tray_open_event(last: &mut Option<Instant>, now: Instant) -> bool {
+    if last.is_some_and(|prev| now.saturating_duration_since(prev) < TRAY_OPEN_COALESCE_WINDOW) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -53,6 +68,13 @@ pub fn install_event_handlers(on_event: Arc<dyn Fn() + Send + Sync>) {
     let on_tray = Arc::clone(&on_event);
     TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
         if is_open_tray_event(&ev) {
+            let accept = LAST_TRAY_OPEN_EVENT
+                .lock()
+                .map(|mut last| should_accept_tray_open_event(&mut last, Instant::now()))
+                .unwrap_or(true);
+            if !accept {
+                return;
+            }
             if let Ok(mut queue) = TRAY_EVENTS.lock() {
                 queue.push(ev);
             }
@@ -318,6 +340,7 @@ impl TrayController {
         let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("Airglow")
             .with_icon(icon)
             .build()
@@ -657,5 +680,76 @@ mod tests {
         assert_eq!(first.menu_ids[0], MenuId::new("test-menu-item"));
         let second = drain_pending_events();
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn open_tray_event_only_matches_left_click_up_and_left_double_click() {
+        let id = tray_icon::TrayIconId::new("airglow");
+        let pos = tray_icon::dpi::PhysicalPosition::new(0.0, 0.0);
+        let rect = tray_icon::Rect {
+            position: pos,
+            size: tray_icon::dpi::PhysicalSize::new(16, 16),
+        };
+        assert!(is_open_tray_event(&TrayIconEvent::Click {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Up,
+        }));
+        assert!(!is_open_tray_event(&TrayIconEvent::Click {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Left,
+            button_state: tray_icon::MouseButtonState::Down,
+        }));
+        assert!(!is_open_tray_event(&TrayIconEvent::Click {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Right,
+            button_state: tray_icon::MouseButtonState::Up,
+        }));
+        assert!(is_open_tray_event(&TrayIconEvent::DoubleClick {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Left,
+        }));
+        assert!(!is_open_tray_event(&TrayIconEvent::DoubleClick {
+            id: id.clone(),
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Right,
+        }));
+        assert!(!is_open_tray_event(&TrayIconEvent::DoubleClick {
+            id,
+            position: pos,
+            rect,
+            button: tray_icon::MouseButton::Middle,
+        }));
+    }
+
+    #[test]
+    fn tray_open_coalesces_double_click_burst_within_window() {
+        let mut last = None;
+        let t0 = Instant::now();
+        // First click-up opens immediately.
+        assert!(should_accept_tray_open_event(&mut last, t0));
+        // DoubleClick + second click-up from the same double-click are coalesced.
+        assert!(!should_accept_tray_open_event(
+            &mut last,
+            t0 + Duration::from_millis(100)
+        ));
+        assert!(!should_accept_tray_open_event(
+            &mut last,
+            t0 + Duration::from_millis(160)
+        ));
+        // A fresh click after the burst window is accepted again.
+        assert!(should_accept_tray_open_event(
+            &mut last,
+            t0 + TRAY_OPEN_COALESCE_WINDOW
+        ));
     }
 }

@@ -110,6 +110,9 @@ struct HistSummarySlot {
 const MAX_UNDO_DEPTH: usize = 30;
 const STUDIO_UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(300);
 const TOAST_DURATION_SECS: f32 = 3.5;
+/// Self-heal timeout in case Iced/winit ever drops an in-flight `window::open` task
+/// without delivering `Message::WindowOpened`.
+const PENDING_WINDOW_TIMEOUT: Duration = Duration::from_secs(5);
 const FIREFLY_MOTH_PNG: &[u8] = include_bytes!("../assets/firefly.png");
 const FIREFLY_DUSK_PNG: &[u8] = include_bytes!("../assets/firefly-dusk.png");
 
@@ -888,6 +891,10 @@ pub struct AirglowApp {
     pub tray: Option<TrayController>,
     bg_handles: Arc<BackgroundHandles>,
     pub main_window: Option<window::Id>,
+    /// Window currently being created asynchronously via `window::open`. Tracks the ID
+    /// synchronously so rapid open requests (e.g. tray double-click while DX12 initializes)
+    /// never spawn duplicate Airglow windows.
+    pending_window: Option<(window::Id, Instant)>,
     window_focused: bool,
     window_minimized: bool,
     is_maximized: bool,
@@ -1303,6 +1310,7 @@ impl AirglowApp {
             tray,
             bg_handles,
             main_window: None,
+            pending_window: None,
             window_focused: false,
             window_minimized: false,
             is_maximized: ws.maximized,
@@ -1408,7 +1416,7 @@ impl AirglowApp {
             app.sync_ui_live_preview();
             Task::none()
         } else {
-            open_main_window(compact_window, initial_window_size, initial_position)
+            app.spawn_main_window(compact_window, initial_window_size, initial_position)
         };
         (app, startup_task)
     }
@@ -1520,6 +1528,7 @@ impl AirglowApp {
             tray: None,
             bg_handles,
             main_window: Some(window::Id::unique()),
+            pending_window: None,
             window_focused: true,
             window_minimized: false,
             is_maximized: false,
@@ -1755,8 +1764,8 @@ impl AirglowApp {
     }
 
     fn sync_backdrop(&mut self) {
-        // Defer backdrop synthesis while running tray-only with no open window.
-        if self.main_window.is_none() && !self.backdrop_ready {
+        // Defer backdrop synthesis while running tray-only with no open or opening window.
+        if self.main_window.is_none() && self.pending_window.is_none() && !self.backdrop_ready {
             return;
         }
         let design = self.snapshot.config.settings.design;
@@ -2106,13 +2115,45 @@ impl AirglowApp {
         }
     }
 
-    fn open_or_restore_main_window(&mut self) -> Task<Message> {
-        if let Some(id) = self.main_window {
-            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+    fn spawn_main_window(
+        &mut self,
+        compact: bool,
+        size: Size,
+        position: window::Position,
+    ) -> Task<Message> {
+        match decide_main_window_open(
+            self.main_window,
+            &mut self.pending_window,
+            self.last_frame_now,
+        ) {
+            WindowOpenDecision::RestoreExisting(id) => {
+                Task::batch([window::minimize(id, false), window::gain_focus(id)])
+            }
+            WindowOpenDecision::WaitForPending => Task::none(),
+            WindowOpenDecision::OpenNew => {
+                let (id, task) = open_main_window(compact, size, position);
+                self.pending_window = Some((id, self.last_frame_now));
+                task
+            }
         }
-        let sz = self.current_restore_size();
-        let pos = self.current_window_position();
-        open_main_window(self.compact_window, sz, pos)
+    }
+
+    fn open_or_restore_main_window(&mut self) -> Task<Message> {
+        match decide_main_window_open(
+            self.main_window,
+            &mut self.pending_window,
+            self.last_frame_now,
+        ) {
+            WindowOpenDecision::RestoreExisting(id) => {
+                Task::batch([window::minimize(id, false), window::gain_focus(id)])
+            }
+            WindowOpenDecision::WaitForPending => Task::none(),
+            WindowOpenDecision::OpenNew => {
+                let sz = self.current_restore_size();
+                let pos = self.current_window_position();
+                self.spawn_main_window(self.compact_window, sz, pos)
+            }
+        }
     }
 
     fn flush_window_state(&mut self) {
@@ -2559,40 +2600,54 @@ impl AirglowApp {
                         TrayAction::ToggleCompactMode => {
                             self.text_input_focused = false;
                             self.text_input_click_guard = false;
-                            if let Some(id) = self.main_window {
-                                self.compact_window = !self.compact_window;
-                                self.palette_open = false;
-                                let next_scale = self.effective_scale_factor();
-                                self.applied_scale = next_scale;
-                                let target = if self.compact_window {
-                                    Size::new(430.0, 404.0)
-                                } else {
-                                    self.current_restore_size()
-                                };
-                                self.window_size = target;
-                                self.titlebar_applied = false;
-                                self.sync_window_titlebar();
-                                if self.compact_window {
-                                    tasks.push(window::maximize(id, false));
-                                    tasks.push(window::resize(id, target));
-                                    tasks.push(window::gain_focus(id));
-                                } else {
-                                    tasks.push(window::resize(id, target));
-                                    if self.is_maximized {
-                                        tasks.push(window::maximize(id, true));
+                            match decide_main_window_open(
+                                self.main_window,
+                                &mut self.pending_window,
+                                self.last_frame_now,
+                            ) {
+                                WindowOpenDecision::RestoreExisting(id) => {
+                                    self.compact_window = !self.compact_window;
+                                    self.palette_open = false;
+                                    let next_scale = self.effective_scale_factor();
+                                    self.applied_scale = next_scale;
+                                    let target = if self.compact_window {
+                                        Size::new(430.0, 404.0)
+                                    } else {
+                                        self.current_restore_size()
+                                    };
+                                    self.window_size = target;
+                                    self.titlebar_applied = false;
+                                    self.sync_window_titlebar();
+                                    if self.compact_window {
+                                        tasks.push(window::maximize(id, false));
+                                        tasks.push(window::resize(id, target));
+                                        tasks.push(window::gain_focus(id));
+                                    } else {
+                                        tasks.push(window::resize(id, target));
+                                        if self.is_maximized {
+                                            tasks.push(window::maximize(id, true));
+                                        }
+                                        tasks.push(window::gain_focus(id));
                                     }
-                                    tasks.push(window::gain_focus(id));
                                 }
-                            } else if !compact_opened_window {
-                                self.compact_window = true;
-                                self.applied_scale = 1.0;
-                                compact_opened_window = true;
-                                open_requested = false;
-                                tasks.push(open_main_window(
-                                    true,
-                                    Size::new(430.0, 404.0),
-                                    window::Position::Default,
-                                ));
+                                WindowOpenDecision::WaitForPending => {
+                                    // A window is already opening; avoid spawning a second window.
+                                    compact_opened_window = true;
+                                    open_requested = false;
+                                }
+                                WindowOpenDecision::OpenNew if !compact_opened_window => {
+                                    self.compact_window = true;
+                                    self.applied_scale = 1.0;
+                                    self.window_size = Size::new(430.0, 404.0);
+                                    compact_opened_window = true;
+                                    open_requested = false;
+                                    tasks.push(self.spawn_main_window(
+                                        true,
+                                        Size::new(430.0, 404.0),
+                                        window::Position::Default,
+                                    ));
+                                }
+                                WindowOpenDecision::OpenNew => {}
                             }
                         }
                         TrayAction::ToggleLights => {
@@ -2638,6 +2693,19 @@ impl AirglowApp {
                 Task::none()
             }
             Message::WindowOpened(id) => {
+                match decide_window_opened(self.main_window, &mut self.pending_window, id) {
+                    WindowOpenedDecision::Accept => {}
+                    WindowOpenedDecision::CloseDuplicateAndFocus(existing) => {
+                        return Task::batch([
+                            window::close(id),
+                            window::minimize(existing, false),
+                            window::gain_focus(existing),
+                        ]);
+                    }
+                    WindowOpenedDecision::CloseStale => {
+                        return window::close(id);
+                    }
+                }
                 self.main_window = Some(id);
                 self.window_focused = true;
                 self.window_minimized = false;
@@ -2764,6 +2832,9 @@ impl AirglowApp {
                 iced::exit()
             }
             Message::WindowClosed(id) => {
+                if self.pending_window.is_some_and(|(pid, _)| pid == id) {
+                    self.pending_window = None;
+                }
                 if self.main_window == Some(id) {
                     platform::invalidate_cached_main_window();
                     // Closing already flushed; drop anything left so the next window starts clean.
@@ -2777,7 +2848,10 @@ impl AirglowApp {
                 Task::none()
             }
             Message::WindowResized(id, size) => {
-                if self.main_window == Some(id) || self.main_window.is_none() {
+                if self.main_window == Some(id)
+                    || self.pending_window.is_some_and(|(pid, _)| pid == id)
+                    || (self.main_window.is_none() && self.pending_window.is_none())
+                {
                     let win_state = platform::query_main_window_state();
                     if let Some(st) = win_state {
                         self.window_minimized = st.minimized;
@@ -2836,6 +2910,13 @@ impl AirglowApp {
                 Task::none()
             }
             Message::CloseRequested(id) => {
+                let is_tracked_main = self.main_window == Some(id)
+                    || self.pending_window.is_some_and(|(pid, _)| pid == id);
+                if !is_tracked_main
+                    && (self.main_window.is_some() || self.pending_window.is_some())
+                {
+                    return window::close(id);
+                }
                 self.flush_window_state();
                 self.start_maximized = self.is_maximized;
                 if self.snapshot.config.settings.minimize_to_tray_on_close {
@@ -2844,19 +2925,29 @@ impl AirglowApp {
                     }
                     if self.tray.is_some() {
                         if self.main_window == Some(id) {
+                            platform::invalidate_cached_main_window();
+                            take_pending_window_pos();
                             self.main_window = None;
                             self.window_focused = false;
                             self.window_minimized = false;
                             self.motion.focused = false;
                         }
+                        if self.pending_window.is_some_and(|(pid, _)| pid == id) {
+                            self.pending_window = None;
+                        }
                         return window::close(id);
                     }
                 }
                 if self.main_window == Some(id) {
+                    platform::invalidate_cached_main_window();
+                    take_pending_window_pos();
                     self.main_window = None;
                     self.window_focused = false;
                     self.window_minimized = false;
                     self.motion.focused = false;
+                }
+                if self.pending_window.is_some_and(|(pid, _)| pid == id) {
+                    self.pending_window = None;
                 }
                 self.shutdown_and_exit()
             }
@@ -5888,10 +5979,69 @@ fn parse_hhmm(raw: &str) -> Option<(u8, u8)> {
     }
 }
 
-fn open_main_window(compact: bool, size: Size, position: window::Position) -> Task<Message> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOpenDecision {
+    RestoreExisting(window::Id),
+    WaitForPending,
+    OpenNew,
+}
+
+fn decide_main_window_open(
+    main_window: Option<window::Id>,
+    pending_window: &mut Option<(window::Id, Instant)>,
+    now: Instant,
+) -> WindowOpenDecision {
+    if let Some(id) = main_window {
+        *pending_window = None;
+        return WindowOpenDecision::RestoreExisting(id);
+    }
+    if let Some((_, started_at)) = *pending_window {
+        if now.saturating_duration_since(started_at) < PENDING_WINDOW_TIMEOUT {
+            return WindowOpenDecision::WaitForPending;
+        }
+        *pending_window = None;
+    }
+    WindowOpenDecision::OpenNew
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowOpenedDecision {
+    Accept,
+    CloseDuplicateAndFocus(window::Id),
+    CloseStale,
+}
+
+fn decide_window_opened(
+    main_window: Option<window::Id>,
+    pending_window: &mut Option<(window::Id, Instant)>,
+    opened_id: window::Id,
+) -> WindowOpenedDecision {
+    if let Some(existing) = main_window
+        && existing != opened_id
+    {
+        if pending_window.is_some_and(|(pid, _)| pid == opened_id) {
+            *pending_window = None;
+        }
+        return WindowOpenedDecision::CloseDuplicateAndFocus(existing);
+    }
+    if let Some((expected, _)) = *pending_window {
+        if expected == opened_id {
+            *pending_window = None;
+        } else {
+            return WindowOpenedDecision::CloseStale;
+        }
+    }
+    WindowOpenedDecision::Accept
+}
+
+fn open_main_window(
+    compact: bool,
+    size: Size,
+    position: window::Position,
+) -> (window::Id, Task<Message>) {
     let icon = brand::cached_app_window_icon();
     let _ = compact;
-    let (_id, task) = window::open(window::Settings {
+    let (id, task) = window::open(window::Settings {
         size,
         position,
         min_size: Some(Size::new(390.0, 370.0)),
@@ -5899,7 +6049,7 @@ fn open_main_window(compact: bool, size: Size, position: window::Position) -> Ta
         exit_on_close_request: false,
         ..window::Settings::default()
     });
-    task.map(Message::WindowOpened)
+    (id, task.map(Message::WindowOpened))
 }
 
 #[cfg(test)]
@@ -6109,5 +6259,68 @@ mod tests {
 
         // Unrelated live actions leave focus state untouched.
         assert_eq!(text_input_focus_transition(&Message::TogglePower), None);
+    }
+
+    #[test]
+    fn main_window_open_deduplicates_in_flight_and_duplicate_windows() {
+        use super::{
+            PENDING_WINDOW_TIMEOUT, WindowOpenDecision, WindowOpenedDecision,
+            decide_main_window_open, decide_window_opened,
+        };
+        use iced::window;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let id1 = window::Id::unique();
+        let id2 = window::Id::unique();
+        let mut pending = None;
+
+        // Closed with nothing in flight -> open one window.
+        assert_eq!(
+            decide_main_window_open(None, &mut pending, t0),
+            WindowOpenDecision::OpenNew
+        );
+        pending = Some((id1, t0));
+
+        // Second tray click / double-click / menu open while window 1 is still opening -> wait.
+        assert_eq!(
+            decide_main_window_open(None, &mut pending, t0 + Duration::from_millis(120)),
+            WindowOpenDecision::WaitForPending
+        );
+        assert_eq!(pending, Some((id1, t0)));
+
+        // Normal WindowOpened(id1) completes the pending open.
+        assert_eq!(
+            decide_window_opened(None, &mut pending, id1),
+            WindowOpenedDecision::Accept
+        );
+        assert_eq!(pending, None);
+
+        // Further open requests restore/focus the existing window instead of opening another.
+        assert_eq!(
+            decide_main_window_open(Some(id1), &mut pending, t0 + Duration::from_millis(200)),
+            WindowOpenDecision::RestoreExisting(id1)
+        );
+
+        // If an unexpected second WindowOpened arrives while id1 is open, close it and focus id1.
+        assert_eq!(
+            decide_window_opened(Some(id1), &mut pending, id2),
+            WindowOpenedDecision::CloseDuplicateAndFocus(id1)
+        );
+
+        // If a pending open somehow stalls past the timeout, self-heal and allow a fresh open;
+        // if the stale first open finishes afterwards, close the stale window.
+        let mut stalled = Some((id1, t0));
+        assert_eq!(
+            decide_main_window_open(None, &mut stalled, t0 + PENDING_WINDOW_TIMEOUT),
+            WindowOpenDecision::OpenNew
+        );
+        assert_eq!(stalled, None);
+        stalled = Some((id2, t0 + PENDING_WINDOW_TIMEOUT));
+        assert_eq!(
+            decide_window_opened(None, &mut stalled, id1),
+            WindowOpenedDecision::CloseStale
+        );
+        assert_eq!(stalled, Some((id2, t0 + PENDING_WINDOW_TIMEOUT)));
     }
 }
