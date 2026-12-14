@@ -28,14 +28,21 @@ use crate::config::{CurvePoint, MIN_FAN_DUTY};
 pub const SWEEP_STEPS: [u8; 9] = [100, 80, 60, 50, 40, 35, 30, 25, 20];
 /// Duties of the thermal stage, high to low (the measured floor is appended when lower).
 pub const THERMAL_STEPS: [u8; 5] = [100, 80, 65, 50, 40];
-/// Temperature (CPU, GPU or GPU hotspot) at which a run stops: 5 °C before the 90 °C override.
-pub const ABORT_TEMP_C: f32 = 85.0;
+/// Core CPU/GPU temperature (°C) at which a run stops: 3 °C below the 95 °C core emergency override.
+pub const ABORT_TEMP_C: f32 = 92.0;
+/// GPU hotspot temperature (°C) at which a run stops: 5 °C below the 108 °C hotspot override.
+pub const ABORT_HOTSPOT_TEMP_C: f32 = 103.0;
+/// Coolant temperature (°C) at which a run stops: 5 °C below the 55 °C liquid override.
+pub const ABORT_LIQUID_TEMP_C: f32 = 50.0;
 /// A step of +10 % fan speed must lower the load temperature by at least this much to count.
 pub const KNEE_GAIN_C: f32 = 1.0;
 /// Speed a fan is parked at once its stall and restart points are known.
 const PARK_DUTY: u8 = 60;
 /// Idle measurement before anything changes.
 const BASELINE: Duration = Duration::from_secs(10);
+/// Ignore RPM samples taken immediately after a duty change so in-flight polls from the previous
+/// duty cannot contaminate the new step's settling window.
+const SWEEP_SAMPLE_DELAY: Duration = Duration::from_secs(2);
 const SWEEP_MIN_SETTLE: Duration = Duration::from_secs(5);
 const SWEEP_MAX_SETTLE: Duration = Duration::from_secs(14);
 /// RPM counts as settled when the last readings are within this fraction of their mean.
@@ -210,9 +217,12 @@ pub struct FanTune {
     chans: Vec<Chan>,
     untested: usize,
     idle_temps: Vec<f32>,
-    idle_load: Vec<f32>,
+    idle_power_samples: Vec<f32>,
+    idle_pct_samples: Vec<f32>,
     idle_temp: Option<f32>,
-    /// Idle and reference (under load) values of the load meter (power, else utilisation).
+    idle_power: Option<f32>,
+    idle_pct: Option<f32>,
+    /// Idle and reference (under load) values of the active load meter (power or utilisation).
     idle_level: Option<f32>,
     ref_level: Option<f32>,
     uses_power: bool,
@@ -249,6 +259,73 @@ fn round_up_5(v: u8) -> u8 {
     (v.div_ceil(5) * 5).min(100)
 }
 
+/// Checks per-component thermal abort limits on a full sensor snapshot.
+/// Returns `Some((measured_temp, limit_temp, component_label))` when a component exceeds its limit.
+pub fn check_thermal_abort(
+    sensors: &crate::sensors::SensorSnapshot,
+) -> Option<(f32, f32, &'static str)> {
+    if let Some(t) = sensors.cpu_temp
+        && t >= ABORT_TEMP_C
+    {
+        return Some((t, ABORT_TEMP_C, "CPU"));
+    }
+    if let Some(t) = sensors.gpu_temp
+        && t >= ABORT_TEMP_C
+    {
+        return Some((t, ABORT_TEMP_C, "GPU"));
+    }
+    if let Some(t) = sensors.gpu_hotspot
+        && t >= ABORT_HOTSPOT_TEMP_C
+    {
+        return Some((t, ABORT_HOTSPOT_TEMP_C, "GPU hotspot"));
+    }
+    if let Some(t) = sensors.liquid_temp
+        && t >= ABORT_LIQUID_TEMP_C
+    {
+        return Some((t, ABORT_LIQUID_TEMP_C, "Coolant"));
+    }
+    None
+}
+
+/// Pre-flight check before starting an auto-tune run.
+pub fn can_start(
+    fan_temp: Option<f32>,
+    tested_count: usize,
+    untested_count: usize,
+) -> Result<(), &'static str> {
+    if tested_count == 0 && untested_count == 0 {
+        return Err(
+            "No curve-controlled fan channels found. Set at least one fan to Curve mode first.",
+        );
+    }
+    if fan_temp.is_none() {
+        return Err(
+            "The selected temperature sensor is unavailable. Choose an active sensor before auto-tuning.",
+        );
+    }
+    Ok(())
+}
+
+/// Computes the minimum RPM across all expected fans on a multi-channel hub (e.g. NZXT RGB & Fan
+/// Controller) for stall detection.
+///
+/// Any expected fan reporting `0 RPM` — or omitted from `live_rpms` when stopped — counts as `0`
+/// so a single stalled fan on the hub is always caught instead of filtered out.
+pub fn hub_min_rpm(expected_fans: &[String], live_rpms: &[(String, u16)]) -> Option<u16> {
+    if expected_fans.is_empty() {
+        return live_rpms.iter().map(|(_, rpm)| *rpm).min();
+    }
+    expected_fans
+        .iter()
+        .map(|name| {
+            live_rpms
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(0, |(_, rpm)| *rpm)
+        })
+        .min()
+}
+
 impl FanTune {
     /// Starts a run. `tested` are the curve-controlled channels that report RPM; `untested`
     /// counts the curve-controlled ones that do not (they join the thermal stage only).
@@ -275,8 +352,11 @@ impl FanTune {
             chans,
             untested,
             idle_temps: Vec::new(),
-            idle_load: Vec::new(),
+            idle_power_samples: Vec::new(),
+            idle_pct_samples: Vec::new(),
             idle_temp: None,
+            idle_power: None,
+            idle_pct: None,
             idle_level: None,
             ref_level: None,
             uses_power: true,
@@ -380,6 +460,31 @@ impl FanTune {
 
     /// Advances the run. Returns `true` when the status changed (new readings or a new step).
     pub fn tick(&mut self, inp: &TuneInputs, now: Instant) -> bool {
+        let abort = inp
+            .hottest
+            .filter(|&t| t >= ABORT_TEMP_C)
+            .map(|t| (t, ABORT_TEMP_C, None));
+        self.tick_inner(inp, abort, now)
+    }
+
+    /// Advances the run using per-component thermal abort limits from the full [`SensorSnapshot`]
+    /// (92 °C CPU/GPU core, 103 °C GPU hotspot, 50 °C coolant) instead of a flat single ceiling.
+    pub fn tick_with_sensors(
+        &mut self,
+        inp: &TuneInputs,
+        sensors: &crate::sensors::SensorSnapshot,
+        now: Instant,
+    ) -> bool {
+        let abort = check_thermal_abort(sensors).map(|(t, lim, lbl)| (t, lim, Some(lbl)));
+        self.tick_inner(inp, abort, now)
+    }
+
+    fn tick_inner(
+        &mut self,
+        inp: &TuneInputs,
+        abort: Option<(f32, f32, Option<&'static str>)>,
+        now: Instant,
+    ) -> bool {
         self.now = now;
         if !self.is_running() {
             return false;
@@ -388,25 +493,41 @@ impl FanTune {
             self.stop("Sensor readings stopped. Fans are back on their normal settings.".into());
             return true;
         }
-        if let Some(t) = inp.hottest
-            && t >= ABORT_TEMP_C
-        {
-            self.stop(format!(
-                "Stopped at {t:.0} °C (limit {ABORT_TEMP_C:.0} °C). Fans are back on their normal settings."
-            ));
+        if let Some((t, limit, label)) = abort {
+            let msg = match label {
+                Some(comp) => format!(
+                    "Stopped: {comp} reached {t:.0} °C (limit {limit:.0} °C). Fans are back on their normal settings."
+                ),
+                None => format!(
+                    "Stopped at {t:.0} °C (limit {limit:.0} °C). Fans are back on their normal settings."
+                ),
+            };
+            self.stop(msg);
             self.finish_partial_if_possible();
             return true;
         }
         if !inp.fresh {
             return false;
         }
+        if inp.fan_temp.is_none() {
+            self.stop(
+                "The selected temperature sensor is unavailable. Fans are back on their normal settings."
+                    .into(),
+            );
+            self.finish_partial_if_possible();
+            return true;
+        }
         self.last_temp = inp.fan_temp;
         self.last_power = inp.power_w;
         self.last_load_pct = inp.load_pct;
+        let accept_rpm_samples = !matches!(self.phase, Phase::Sweep { .. })
+            || now.duration_since(self.step_started) >= SWEEP_SAMPLE_DELAY;
         for (id, rpm) in &inp.rpms {
             if let Some(c) = self.chans.iter_mut().find(|c| &c.res.id == id) {
                 c.last_rpm = *rpm;
-                if let Some(r) = rpm {
+                if accept_rpm_samples
+                    && let Some(r) = rpm
+                {
                     c.readings.push(*r);
                 }
             }
@@ -435,20 +556,27 @@ impl FanTune {
             self.idle_temps.push(t);
         }
         if let Some(p) = inp.power_w {
-            self.idle_load.push(p);
+            self.idle_power_samples.push(p);
+        }
+        if let Some(pct) = inp.load_pct {
+            self.idle_pct_samples.push(pct);
         }
         if now.duration_since(self.phase_started) < BASELINE {
             return;
         }
         self.idle_temp = mean(&self.idle_temps);
-        if self.idle_load.len() >= 3 {
-            self.uses_power = true;
-            self.idle_level = median(&self.idle_load);
+        self.idle_power = (self.idle_power_samples.len() >= 3)
+            .then(|| median(&self.idle_power_samples))
+            .flatten();
+        self.idle_pct = median(&self.idle_pct_samples);
+        self.uses_power = self.idle_power.is_some();
+        self.idle_level = if self.uses_power {
+            self.idle_power
         } else {
-            self.uses_power = false;
-            self.idle_level = inp.load_pct;
-        }
-        self.idle_load.clear();
+            self.idle_pct
+        };
+        self.idle_power_samples.clear();
+        self.idle_pct_samples.clear();
         if self.chans.is_empty() {
             // Nothing reports RPM: no stall test is possible, so keep a conservative floor.
             self.floor = 30;
@@ -571,25 +699,69 @@ impl FanTune {
         self.phase = Phase::WaitLoad { since: now };
         self.phase_started = now;
         self.load_edge = None;
-        self.idle_load.clear();
+        self.window.clear();
     }
 
-    fn load_threshold_start(&self) -> Option<f32> {
-        let idle = self.idle_level?;
-        Some(idle + if self.uses_power { LOAD_DELTA_W } else { LOAD_DELTA_PCT })
+    fn power_threshold_start(&self) -> Option<f32> {
+        let idle_p = self.idle_power?;
+        // Desktops (idle >= 35 W) require +40 W; low-TDP laptops/APUs scale down to +15 W.
+        let delta = if idle_p < 35.0 {
+            idle_p.clamp(15.0, LOAD_DELTA_W)
+        } else {
+            LOAD_DELTA_W
+        };
+        Some(idle_p + delta)
+    }
+
+    fn pct_threshold_start(&self) -> Option<f32> {
+        let idle_pct = self.idle_pct?;
+        if idle_pct < 65.0 {
+            Some((idle_pct + LOAD_DELTA_PCT).min(85.0))
+        } else {
+            Some((idle_pct + 15.0).min(95.0))
+        }
     }
 
     fn tick_wait_load(&mut self, since: Instant, inp: &TuneInputs, now: Instant) {
-        let level = self.load_value(inp);
-        let loaded = match (level, self.load_threshold_start()) {
-            (Some(l), Some(th)) => l >= th,
+        let power_loaded = match (inp.power_w, self.power_threshold_start()) {
+            (Some(p), Some(th)) => p >= th,
             _ => false,
         };
-        if loaded {
-            let edge = *self.load_edge.get_or_insert(now);
-            if let Some(l) = level {
-                self.window.push((now, l, None));
+        let pct_loaded = match (inp.load_pct, self.pct_threshold_start()) {
+            (Some(pct), Some(th)) => {
+                if self.idle_power.is_some() {
+                    // When power telemetry is available, require sustained heavy utilisation
+                    // (>= 70 %) so desktops don't false-trigger on background spikes while
+                    // ultra-low-TDP laptops/APUs still advance cleanly.
+                    pct >= th.max(70.0)
+                } else {
+                    pct >= th
+                }
             }
+            _ => false,
+        };
+
+        let candidate = if power_loaded {
+            inp.power_w.map(|v| (true, v))
+        } else if pct_loaded {
+            inp.load_pct.map(|v| (false, v))
+        } else {
+            None
+        };
+
+        if let Some((use_pwr, level)) = candidate {
+            if self.load_edge.is_some() && self.uses_power != use_pwr {
+                self.load_edge = None;
+                self.window.clear();
+            }
+            self.uses_power = use_pwr;
+            self.idle_level = if use_pwr {
+                self.idle_power
+            } else {
+                self.idle_pct
+            };
+            let edge = *self.load_edge.get_or_insert(now);
+            self.window.push((now, level, None));
             if now.duration_since(edge) >= LOAD_CONFIRM {
                 self.ref_level = (!self.window.is_empty())
                     .then(|| self.window.iter().map(|w| w.1).sum::<f32>() / self.window.len() as f32);
@@ -794,16 +966,22 @@ impl FanTune {
         let (step, steps, detail) = match self.phase {
             Phase::Baseline => (0, 1, "Measuring idle temperature and power".to_string()),
             Phase::Sweep { idx } => {
-                let restarting = self
-                    .chans
-                    .iter()
-                    .filter(|c| matches!(c.state, ChanState::Restarting(_)))
-                    .count();
-                let d = SWEEP_STEPS.get(idx).copied().unwrap_or(MIN_FAN_DUTY);
-                let text = if restarting > 0 {
-                    format!("Sweeping fan speed ({d} %) — checking where a stopped fan starts again")
-                } else {
-                    format!("Sweeping fan speed: {d} %, waiting for RPM to settle")
+                let restart_duty = self.chans.iter().find_map(|c| match c.state {
+                    ChanState::Restarting(d) => Some(d),
+                    _ => None,
+                });
+                let sweep_duty = SWEEP_STEPS.get(idx).copied();
+                let d = sweep_duty.or(restart_duty).unwrap_or(MIN_FAN_DUTY);
+                let text = match (sweep_duty, restart_duty) {
+                    (None, Some(rd)) => {
+                        format!("Checking restart speed ({rd} %) for stopped fan")
+                    }
+                    (Some(_), Some(_)) => {
+                        format!("Sweeping fan speed ({d} %) — checking where a stopped fan starts again")
+                    }
+                    _ => {
+                        format!("Sweeping fan speed: {d} %, waiting for RPM to settle")
+                    }
                 };
                 (idx.min(SWEEP_STEPS.len() - 1), SWEEP_STEPS.len(), text)
             }
@@ -831,7 +1009,12 @@ impl FanTune {
             Phase::Stopped => (0, 0, "Stopped".to_string()),
         };
         let duty = match self.phase {
-            Phase::Sweep { idx } => SWEEP_STEPS.get(idx).copied(),
+            Phase::Sweep { idx } => SWEEP_STEPS.get(idx).copied().or_else(|| {
+                self.chans.iter().find_map(|c| match c.state {
+                    ChanState::Restarting(d) => Some(d),
+                    _ => None,
+                })
+            }),
             Phase::Thermal { idx } | Phase::Paused { idx, .. } => self.thermal_steps.get(idx).copied(),
             _ => None,
         };
@@ -1098,8 +1281,8 @@ mod tests {
     #[test]
     fn stops_at_the_temperature_limit_and_keeps_a_partial_result() {
         let mut r = rig();
-        r.base_load_temp = 76.0;
-        r.knee = 100; // every step down costs 3 °C: the run will reach 85 °C
+        r.base_load_temp = 83.0;
+        r.knee = 100; // every step down costs 3 °C: the run will reach 92 °C
         r.stall = 20;
         let t0 = Instant::now();
         let mut tune = FanTune::start(chan(), 0, t0);
@@ -1110,7 +1293,7 @@ mod tests {
         });
         assert_eq!(tune.stage(), FanTuneStage::Stopped);
         let st = tune.status();
-        assert!(st.error.as_deref().is_some_and(|e| e.contains("85")), "{:?}", st.error);
+        assert!(st.error.as_deref().is_some_and(|e| e.contains("92")), "{:?}", st.error);
         let res = tune.result().expect("partial result after two or more steps");
         assert!(res.partial.is_some());
         assert_eq!(res.knee, 100, "no step down was worth it, and one step of margin is kept");
@@ -1229,5 +1412,210 @@ mod tests {
         assert_eq!(tune.stage(), FanTuneStage::Thermal);
         assert_eq!(tune.duties().all_curve, Some(100));
         assert_eq!(tune.thermal_steps.last(), Some(&30));
+    }
+
+    #[test]
+    fn tick_with_sensors_allows_normal_gpu_hotspot_and_aborts_on_per_component_limits() {
+        use crate::sensors::SensorSnapshot;
+
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(Vec::new(), 1, t0);
+        let inp = TuneInputs {
+            fresh: true,
+            sensors_ok: true,
+            fan_temp: Some(88.0),
+            hottest: Some(98.0),
+            power_w: Some(180.0),
+            load_pct: Some(90.0),
+            rpms: Vec::new(),
+        };
+
+        // 89 °C CPU + 98 °C GPU hotspot + 42 °C coolant is normal under load and must NOT abort.
+        let normal_snap = SensorSnapshot {
+            cpu_temp: Some(89.0),
+            gpu_temp: Some(78.0),
+            gpu_hotspot: Some(98.0),
+            liquid_temp: Some(42.0),
+            ..Default::default()
+        };
+        tune.tick_with_sensors(&inp, &normal_snap, t0);
+        assert_eq!(tune.stage(), FanTuneStage::Baseline);
+
+        // 103 °C GPU hotspot DOES abort with component label.
+        let hotspot_snap = SensorSnapshot {
+            cpu_temp: Some(75.0),
+            gpu_temp: Some(82.0),
+            gpu_hotspot: Some(103.5),
+            ..Default::default()
+        };
+        tune.tick_with_sensors(&inp, &hotspot_snap, t0 + Duration::from_secs(1));
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert!(
+            tune.status()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("GPU hotspot") && e.contains("103")),
+            "error: {:?}",
+            tune.status().error
+        );
+
+        // 50 °C coolant aborts even when CPU/GPU are cool.
+        let mut tune2 = FanTune::start(Vec::new(), 1, t0);
+        let coolant_snap = SensorSnapshot {
+            cpu_temp: Some(62.0),
+            liquid_temp: Some(50.2),
+            ..Default::default()
+        };
+        tune2.tick_with_sensors(&inp, &coolant_snap, t0);
+        assert_eq!(tune2.stage(), FanTuneStage::Stopped);
+        assert!(
+            tune2
+                .status()
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Coolant") && e.contains("50")),
+            "error: {:?}",
+            tune2.status().error
+        );
+    }
+
+    #[test]
+    fn adaptive_load_detection_handles_low_tdp_laptops_and_baseline_utilization_spikes() {
+        let t0 = Instant::now();
+        // Scenario 1: 15 W ultrabook (idle 8 W, load 24 W => +16 W swing, well under 40 W desktop threshold)
+        let mut laptop = FanTune::start(Vec::new(), 1, t0);
+        let mut now = t0;
+        for _ in 0..11 {
+            laptop.tick(
+                &TuneInputs {
+                    fresh: true,
+                    sensors_ok: true,
+                    fan_temp: Some(42.0),
+                    hottest: Some(42.0),
+                    power_w: Some(8.0),
+                    load_pct: Some(6.0),
+                    rpms: Vec::new(),
+                },
+                now,
+            );
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(laptop.stage(), FanTuneStage::WaitLoad);
+        for _ in 0..12 {
+            laptop.tick(
+                &TuneInputs {
+                    fresh: true,
+                    sensors_ok: true,
+                    fan_temp: Some(68.0),
+                    hottest: Some(68.0),
+                    power_w: Some(24.0),
+                    load_pct: Some(85.0),
+                    rpms: Vec::new(),
+                },
+                now,
+            );
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(laptop.stage(), FanTuneStage::Thermal);
+
+        // Scenario 2: No power sensor + a single 88 % utilization spike on the final baseline tick.
+        // Median baseline must stay near 8 % instead of latching 88 % (which made threshold 118 %).
+        let mut no_pwr = FanTune::start(Vec::new(), 1, t0);
+        now = t0;
+        for s in 0..11 {
+            let pct = if s == 10 { 88.0 } else { 8.0 };
+            no_pwr.tick(
+                &TuneInputs {
+                    fresh: true,
+                    sensors_ok: true,
+                    fan_temp: Some(40.0),
+                    hottest: Some(40.0),
+                    power_w: None,
+                    load_pct: Some(pct),
+                    rpms: Vec::new(),
+                },
+                now,
+            );
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(no_pwr.stage(), FanTuneStage::WaitLoad);
+        for _ in 0..12 {
+            no_pwr.tick(
+                &TuneInputs {
+                    fresh: true,
+                    sensors_ok: true,
+                    fan_temp: Some(65.0),
+                    hottest: Some(65.0),
+                    power_w: None,
+                    load_pct: Some(75.0),
+                    rpms: Vec::new(),
+                },
+                now,
+            );
+            now += Duration::from_secs(1);
+        }
+        assert_eq!(no_pwr.stage(), FanTuneStage::Thermal);
+    }
+
+    #[test]
+    fn missing_fan_temp_aborts_and_hub_min_rpm_detects_stalled_fans() {
+        assert!(can_start(None, 1, 0).is_err());
+        assert!(can_start(Some(45.0), 0, 0).is_err());
+        assert!(can_start(Some(45.0), 1, 0).is_ok());
+
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(chan(), 0, t0);
+        tune.tick(
+            &TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: None,
+                hottest: Some(45.0),
+                ..TuneInputs::default()
+            },
+            t0,
+        );
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert!(tune
+            .status()
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("temperature sensor")));
+
+        let expected = vec!["Fan 1".to_string(), "Fan 2".to_string(), "Fan 3".to_string()];
+        // All spinning: returns the minimum non-zero RPM.
+        assert_eq!(
+            hub_min_rpm(
+                &expected,
+                &[
+                    ("Fan 1".into(), 1200),
+                    ("Fan 2".into(), 950),
+                    ("Fan 3".into(), 1100),
+                ]
+            ),
+            Some(950)
+        );
+        // One fan stalls and explicitly reports 0 RPM -> must report Some(0), NOT 1100!
+        assert_eq!(
+            hub_min_rpm(
+                &expected,
+                &[
+                    ("Fan 1".into(), 1200),
+                    ("Fan 2".into(), 0),
+                    ("Fan 3".into(), 1100),
+                ]
+            ),
+            Some(0)
+        );
+        // One fan stalls and is omitted from the hub list -> must also report Some(0)!
+        assert_eq!(
+            hub_min_rpm(
+                &expected,
+                &[("Fan 1".into(), 1200), ("Fan 3".into(), 1100)]
+            ),
+            Some(0)
+        );
+        // All fans stalled -> Some(0), not None.
+        assert_eq!(hub_min_rpm(&expected, &[]), Some(0));
     }
 }

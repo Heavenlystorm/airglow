@@ -1,6 +1,8 @@
 //! Windows platform integration: single-instance mutex + show wake-up event,
-//! system-wide global hotkeys (`Ctrl+Alt+Shift+L / P / A`), and native JSON file picker
-//! via Win32 `comdlg32` (`GetOpenFileNameW`) with zero extra crate dependencies.
+//! system-wide global hotkeys (`Ctrl+Alt+Shift+L / P / A`), Win32 monitor work-area & DPI
+//! queries, power/session broadcast listener (`WM_POWERBROADCAST` / `WM_ENDSESSION`), native
+//! fatal error dialogs, and STA-COM owned JSON file picker via Win32 `comdlg32`
+//! (`GetOpenFileNameW`) with zero extra crate dependencies.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MainWindowWin32State {
@@ -15,38 +17,268 @@ pub enum GlobalHotkeyAction {
     OpenWindow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerSessionEvent {
+    Suspend,
+    Resume,
+    Shutdown,
+}
+
 pub enum SingleInstanceResult {
     Primary(SingleInstanceGuard),
     AlreadyRunning,
 }
 
+/// Connected display work area (`rcWork`, excluding taskbar/docked bars) in physical pixels
+/// along with its effective Windows DPI scale factor (`dpi / 96.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MonitorWorkArea {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub scale_factor: f32,
+    pub is_primary: bool,
+}
+
+impl MonitorWorkArea {
+    #[inline]
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    #[inline]
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+
+    #[inline]
+    pub fn safe_scale(&self) -> f32 {
+        if self.scale_factor.is_finite() && self.scale_factor >= 0.5 {
+            self.scale_factor.clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub fn logical_width(&self) -> f32 {
+        self.width() as f32 / self.safe_scale()
+    }
+
+    #[inline]
+    pub fn logical_height(&self) -> f32 {
+        self.height() as f32 / self.safe_scale()
+    }
+}
+
+/// Minimum inner window size matching `open_main_window`.
+pub const MIN_WINDOW_LOGICAL_W: f32 = 390.0;
+pub const MIN_WINDOW_LOGICAL_H: f32 = 370.0;
+/// Allowance in OS-logical pixels for the Win32 decorated titlebar + borders so a fresh or
+/// restored window never slips underneath the taskbar or clips off the monitor edge.
+const FRAME_MARGIN_LOGICAL_W: f32 = 28.0;
+const FRAME_MARGIN_LOGICAL_H: f32 = 56.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MutexAcquireOutcome {
+    Primary,
+    AlreadyRunning,
+    FailedAllowPrimary,
+}
+
+pub(crate) const WIN_ERROR_ACCESS_DENIED: u32 = 5;
+pub(crate) const WIN_ERROR_ALREADY_EXISTS: u32 = 183;
+
+/// Pure classifier for `CreateMutexW` results: treats `ERROR_ACCESS_DENIED` (e.g. existing
+/// elevated/Admin instance owns the named mutex) as `AlreadyRunning` instead of spawning a
+/// duplicate unelevated instance.
+pub(crate) fn classify_mutex_acquire(mutex_handle: isize, last_error: u32) -> MutexAcquireOutcome {
+    if mutex_handle == 0 {
+        if last_error == WIN_ERROR_ACCESS_DENIED {
+            MutexAcquireOutcome::AlreadyRunning
+        } else {
+            MutexAcquireOutcome::FailedAllowPrimary
+        }
+    } else if last_error == WIN_ERROR_ALREADY_EXISTS {
+        MutexAcquireOutcome::AlreadyRunning
+    } else {
+        MutexAcquireOutcome::Primary
+    }
+}
+
+pub fn primary_monitor(monitors: &[MonitorWorkArea]) -> Option<&MonitorWorkArea> {
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+}
+
+/// Clamps an OS-logical inner window size so the outer decorated window stays inside `monitor`'s
+/// usable work area (`rcWork`), preventing 1080p @ 125%–150% DPI and 1366×768 overflow.
+pub fn clamp_window_size_to_work_area(
+    desired_logical: (f32, f32),
+    monitor: Option<&MonitorWorkArea>,
+) -> (f32, f32) {
+    let w = if desired_logical.0.is_finite() {
+        desired_logical.0
+    } else {
+        1440.0
+    };
+    let h = if desired_logical.1.is_finite() {
+        desired_logical.1
+    } else {
+        900.0
+    };
+    if let Some(m) = monitor
+        && m.width() > 0
+        && m.height() > 0
+    {
+        let max_w = (m.logical_width() - FRAME_MARGIN_LOGICAL_W).max(MIN_WINDOW_LOGICAL_W);
+        let max_h = (m.logical_height() - FRAME_MARGIN_LOGICAL_H).max(MIN_WINDOW_LOGICAL_H);
+        (
+            w.clamp(MIN_WINDOW_LOGICAL_W, max_w),
+            h.clamp(MIN_WINDOW_LOGICAL_H, max_h),
+        )
+    } else {
+        (
+            w.clamp(MIN_WINDOW_LOGICAL_W, 3840.0),
+            h.clamp(MIN_WINDOW_LOGICAL_H, 2160.0),
+        )
+    }
+}
+
+/// Returns the OS-logical horizontal titlebar overlap inside `monitor`'s work area if the
+/// window at physical `(px, py)` with physical width `pw` has a grabbable titlebar strip there.
+fn titlebar_overlap_logical(px: f32, py: f32, pw: f32, monitor: &MonitorWorkArea) -> Option<f32> {
+    let scale = monitor.safe_scale();
+    let min_visible_w = (120.0 * scale).min((monitor.width() as f32) * 0.5).max(40.0);
+    let overlap_x = (px + pw).min(monitor.right as f32) - px.max(monitor.left as f32);
+    let titlebar_top_ok = py >= (monitor.top as f32 - 12.0 * scale);
+    let titlebar_bot_ok = py + 28.0 * scale <= monitor.bottom as f32;
+    if overlap_x >= min_visible_w && titlebar_top_ok && titlebar_bot_ok {
+        Some(overlap_x / scale)
+    } else {
+        None
+    }
+}
+
+fn centered_logical_pos_on_monitor(
+    size_logical: (f32, f32),
+    monitor: &MonitorWorkArea,
+    position_dpi: f32,
+) -> (f32, f32) {
+    let m_scale = monitor.safe_scale();
+    let outer_pw = (size_logical.0 + FRAME_MARGIN_LOGICAL_W * 0.5) * m_scale;
+    let outer_ph = (size_logical.1 + FRAME_MARGIN_LOGICAL_H * 0.75) * m_scale;
+    let px = monitor.left as f32 + ((monitor.width() as f32 - outer_pw).max(0.0)) * 0.5;
+    let py = monitor.top as f32 + ((monitor.height() as f32 - outer_ph).max(0.0)) * 0.5;
+    let safe_dpi = position_dpi.clamp(0.5, 4.0);
+    (px / safe_dpi, py / safe_dpi)
+}
+
+/// Resolves safe initial/restored window geometry against currently connected monitors.
+///
+/// - `saved_pos_logical` is in primary-monitor OS-logical pixels (`physical_px / primary_dpi`),
+///   matching `window::Position::Specific`. `desired_size_logical` is in target OS-logical pixels.
+/// - Returns `(clamped_size_logical, resolved_pos_logical, target_os_dpi)`.
+/// - If a saved position lies off-screen (e.g. a secondary monitor was disconnected or
+///   rearranged), the window is recentered cleanly inside the primary monitor's work area.
+/// - Fresh launches (`saved_pos_logical == None`) clamp to and center inside the primary
+///   monitor's work area so the window never overflows off-screen or behind the taskbar.
+pub fn resolve_window_rect(
+    saved_pos_logical: Option<(f32, f32)>,
+    desired_size_logical: (f32, f32),
+    monitors: &[MonitorWorkArea],
+) -> ((f32, f32), Option<(f32, f32)>, f32) {
+    let primary = primary_monitor(monitors);
+    let Some(primary_mon) = primary else {
+        let clamped = clamp_window_size_to_work_area(desired_size_logical, None);
+        return (clamped, saved_pos_logical, 1.0);
+    };
+    let primary_dpi = primary_mon.safe_scale();
+
+    if let Some((lx, ly)) = saved_pos_logical
+        && lx.is_finite()
+        && ly.is_finite()
+    {
+        // `iced_winit` converts `Position::Specific(pt)` via `winit::dpi::LogicalPosition`,
+        // which multiplies by the initial window's OS DPI (primary monitor).
+        let px = lx * primary_dpi;
+        let py = ly * primary_dpi;
+        // Pick the monitor with the largest visible logical titlebar overlap so a window near the
+        // right edge of a left-hand secondary monitor stays owned by that secondary monitor.
+        let best_mon = monitors
+            .iter()
+            .filter_map(|m| {
+                let approx_pw = desired_size_logical.0.max(MIN_WINDOW_LOGICAL_W) * m.safe_scale();
+                titlebar_overlap_logical(px, py, approx_pw, m).map(|ov| (m, ov))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(m, _)| m);
+        if let Some(mon) = best_mon {
+            let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(mon));
+            let min_ly = mon.top as f32 / primary_dpi;
+            let safe_ly = ly.max(min_ly);
+            return (clamped_size, Some((lx, safe_ly)), mon.safe_scale());
+        }
+
+        // Saved position is off-screen (monitor disconnected/rearranged) -> recenter on primary.
+        let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(primary_mon));
+        let centered = centered_logical_pos_on_monitor(clamped_size, primary_mon, primary_dpi);
+        return (clamped_size, Some(centered), primary_dpi);
+    }
+
+    let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(primary_mon));
+    let centered = centered_logical_pos_on_monitor(clamped_size, primary_mon, primary_dpi);
+    (clamped_size, Some(centered), primary_dpi)
+}
+
 #[cfg(windows)]
 mod imp {
-    use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
-    use std::sync::Arc;
+    use super::{
+        GlobalHotkeyAction, MainWindowWin32State, MonitorWorkArea, MutexAcquireOutcome,
+        PowerSessionEvent, SingleInstanceResult, classify_mutex_acquire,
+    };
     use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
     use std::sync::mpsc::{self, Receiver};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static CACHED_MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
     type Handle = isize;
 
-    const ERROR_ALREADY_EXISTS: u32 = 183;
     const WAIT_OBJECT_0: u32 = 0;
     const INFINITE: u32 = 0xFFFF_FFFF;
     const ASFW_ANY: u32 = 0xFFFF_FFFF;
     const UOI_NAME: i32 = 2;
     const GW_OWNER: u32 = 4;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    const MONITORINFOF_PRIMARY: u32 = 0x0000_0001;
+    const MDT_EFFECTIVE_DPI: i32 = 0;
+    const LOGPIXELSX: i32 = 88;
 
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
     const MOD_SHIFT: u32 = 0x0004;
     const MOD_NOREPEAT: u32 = 0x4000;
 
-    const WM_HOTKEY: u32 = 0x0312;
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_CLOSE: u32 = 0x0010;
+    const WM_QUERYENDSESSION: u32 = 0x0011;
     const WM_QUIT: u32 = 0x0012;
+    const WM_ENDSESSION: u32 = 0x0016;
+    const WM_NCCREATE: u32 = 0x0081;
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const WM_HOTKEY: u32 = 0x0312;
+
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+
+    const GWLP_USERDATA: i32 = -21;
 
     const HK_TOGGLE_LIGHTS: i32 = 1;
     const HK_CYCLE_PROFILE: i32 = 2;
@@ -59,6 +291,28 @@ mod imp {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const S_OK: i32 = 0;
+    const S_FALSE: i32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+
+    #[cfg(not(test))]
+    const MB_OK: u32 = 0x0000_0000;
+    #[cfg(not(test))]
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    #[cfg(not(test))]
+    const MB_SETFOREGROUND: u32 = 0x0001_0000;
+    #[cfg(not(test))]
+    const MB_TOPMOST: u32 = 0x0004_0000;
+
+    #[repr(C)]
+    pub(super) struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut core::ffi::c_void,
+        b_inherit_handle: i32,
+    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -67,6 +321,36 @@ mod imp {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: Rect,
+        rc_work: Rect,
+        dw_flags: u32,
+    }
+
+    #[repr(C)]
+    pub(super) struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<unsafe extern "system" fn(isize, u32, usize, isize) -> isize>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: isize,
+    }
+
+    #[repr(C)]
+    struct CreateStructW {
+        lp_create_params: *mut core::ffi::c_void,
     }
 
     #[repr(C)]
@@ -108,6 +392,9 @@ mod imp {
         flags_ex: u32,
     }
 
+    type GetDpiForMonitorFn = unsafe extern "system" fn(isize, i32, *mut u32, *mut u32) -> i32;
+    type GetDpiForWindowFn = unsafe extern "system" fn(isize) -> u32;
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn CreateMutexW(
@@ -121,6 +408,11 @@ mod imp {
             b_initial_state: i32,
             lp_name: *const u16,
         ) -> Handle;
+        fn OpenEventW(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            lp_name: *const u16,
+        ) -> Handle;
         fn SetEvent(h_event: Handle) -> i32;
         fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: u32) -> u32;
         fn WaitForMultipleObjects(
@@ -130,9 +422,13 @@ mod imp {
             dw_milliseconds: u32,
         ) -> u32;
         fn CloseHandle(h_object: Handle) -> i32;
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
         fn GetLastError() -> u32;
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const core::ffi::c_void;
     }
 
     #[link(name = "user32")]
@@ -141,6 +437,16 @@ mod imp {
             lp_enum_func: unsafe extern "system" fn(isize, isize) -> i32,
             l_param: isize,
         ) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: isize,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(isize, isize, *mut Rect, isize) -> i32,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(h_monitor: isize, lpmi: *mut MonitorInfo) -> i32;
+        fn GetDC(h_wnd: isize) -> isize;
+        fn ReleaseDC(h_wnd: isize, h_dc: isize) -> i32;
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> isize;
         fn GetWindowThreadProcessId(h_wnd: isize, lpdw_process_id: *mut u32) -> u32;
         fn IsWindow(h_wnd: isize) -> i32;
         fn IsWindowVisible(h_wnd: isize) -> i32;
@@ -164,12 +470,41 @@ mod imp {
             w_msg_filter_min: u32,
             w_msg_filter_max: u32,
         ) -> i32;
+        fn TranslateMessage(lp_msg: *const Msg) -> i32;
+        fn DispatchMessageW(lp_msg: *const Msg) -> isize;
         fn PostThreadMessageW(
             id_thread: u32,
             msg: u32,
             w_param: usize,
             l_param: isize,
         ) -> i32;
+        fn PostMessageW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> i32;
+        fn PostQuitMessage(n_exit_code: i32);
+        fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: isize,
+            h_menu: isize,
+            h_instance: isize,
+            lp_param: *mut core::ffi::c_void,
+        ) -> isize;
+        fn DestroyWindow(h_wnd: isize) -> i32;
+        fn DefWindowProcW(h_wnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn SetWindowLongPtrW(h_wnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        #[cfg(target_pointer_width = "64")]
+        fn GetWindowLongPtrW(h_wnd: isize, n_index: i32) -> isize;
+        #[cfg(target_pointer_width = "32")]
+        fn SetWindowLongW(h_wnd: isize, n_index: i32, dw_new_long: i32) -> i32;
+        #[cfg(target_pointer_width = "32")]
+        fn GetWindowLongW(h_wnd: isize, n_index: i32) -> i32;
         fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
         fn GetThreadDesktop(dw_thread_id: u32) -> Handle;
         fn GetUserObjectInformationW(
@@ -179,11 +514,212 @@ mod imp {
             n_length: u32,
             lpn_length_needed: *mut u32,
         ) -> i32;
+        #[cfg(not(test))]
+        fn MessageBoxW(
+            h_wnd: isize,
+            lp_text: *const u16,
+            lp_caption: *const u16,
+            u_type: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn GetDeviceCaps(hdc: isize, index: i32) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_coinit: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut core::ffi::c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(lp_ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn set_window_userdata(hwnd: isize, data: isize) {
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    unsafe fn get_window_userdata(hwnd: isize) -> isize {
+        unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn set_window_userdata(hwnd: isize, data: isize) {
+        unsafe {
+            SetWindowLongW(hwnd, GWLP_USERDATA, data as i32);
+        }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    unsafe fn get_window_userdata(hwnd: isize) -> isize {
+        unsafe { GetWindowLongW(hwnd, GWLP_USERDATA) as isize }
+    }
+
+    fn get_dpi_for_monitor_fn() -> Option<GetDpiForMonitorFn> {
+        static FN: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let dll = to_wide_null("shcore.dll");
+            let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+            if hmod == 0 {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(hmod, c"GetDpiForMonitor".as_ptr().cast::<u8>()) };
+            if proc.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*const core::ffi::c_void, GetDpiForMonitorFn>(proc) })
+            }
+        })
+    }
+
+    fn get_dpi_for_window_fn() -> Option<GetDpiForWindowFn> {
+        static FN: OnceLock<Option<GetDpiForWindowFn>> = OnceLock::new();
+        *FN.get_or_init(|| {
+            let dll = to_wide_null("user32.dll");
+            let hmod = unsafe { GetModuleHandleW(dll.as_ptr()) };
+            if hmod == 0 {
+                return None;
+            }
+            let proc = unsafe { GetProcAddress(hmod, c"GetDpiForWindow".as_ptr().cast::<u8>()) };
+            if proc.is_null() {
+                None
+            } else {
+                Some(unsafe { std::mem::transmute::<*const core::ffi::c_void, GetDpiForWindowFn>(proc) })
+            }
+        })
+    }
+
+    fn system_dpi_scale() -> f32 {
+        let dc = unsafe { GetDC(0) };
+        if dc == 0 {
+            return 1.0;
+        }
+        let dpi = unsafe { GetDeviceCaps(dc, LOGPIXELSX) };
+        unsafe {
+            ReleaseDC(0, dc);
+        }
+        if dpi >= 48 {
+            (dpi as f32 / 96.0).clamp(0.5, 4.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Enumerates all connected displays with their usable work areas (`rcWork`, excluding
+    /// taskbar) in physical pixels and per-monitor DPI scale factors.
+    pub fn query_monitors() -> Vec<MonitorWorkArea> {
+        struct EnumMonitorsCtx {
+            monitors: Vec<MonitorWorkArea>,
+            dpi_fn: Option<GetDpiForMonitorFn>,
+            fallback_scale: f32,
+        }
+
+        unsafe extern "system" fn enum_monitor_cb(
+            hmonitor: isize,
+            _hdc: isize,
+            _rect: *mut Rect,
+            lparam: isize,
+        ) -> i32 {
+            if lparam == 0 {
+                return 0;
+            }
+            let ctx = unsafe { &mut *(lparam as *mut EnumMonitorsCtx) };
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmonitor, &mut mi) } == 0 {
+                return 1;
+            }
+            let scale = if let Some(f) = ctx.dpi_fn {
+                let mut dpi_x: u32 = 0;
+                let mut dpi_y: u32 = 0;
+                if unsafe { f(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == S_OK
+                    && dpi_x >= 48
+                {
+                    (dpi_x as f32 / 96.0).clamp(0.5, 4.0)
+                } else {
+                    ctx.fallback_scale
+                }
+            } else {
+                ctx.fallback_scale
+            };
+            ctx.monitors.push(MonitorWorkArea {
+                left: mi.rc_work.left,
+                top: mi.rc_work.top,
+                right: mi.rc_work.right,
+                bottom: mi.rc_work.bottom,
+                scale_factor: scale,
+                is_primary: (mi.dw_flags & MONITORINFOF_PRIMARY) != 0,
+            });
+            1
+        }
+
+        let mut ctx = EnumMonitorsCtx {
+            monitors: Vec::new(),
+            dpi_fn: get_dpi_for_monitor_fn(),
+            fallback_scale: system_dpi_scale(),
+        };
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                0,
+                std::ptr::null(),
+                enum_monitor_cb,
+                (&mut ctx as *mut EnumMonitorsCtx) as isize,
+            );
+        }
+        ctx.monitors
+    }
+
+    /// Returns `true` when Windows Explorer's taskbar window (`Shell_TrayWnd`) is present,
+    /// guarding `--background` launches at early Windows logon against missing tray icons.
+    pub fn is_shell_taskbar_ready() -> bool {
+        let cls = to_wide_null("Shell_TrayWnd");
+        unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) != 0 }
+    }
+
+    /// Shows a native Win32 modal error dialog (no-op in unit tests and headless snapshot runs).
+    pub fn show_fatal_error_dialog(title: &str, body: &str) {
+        #[cfg(test)]
+        {
+            let _ = (title, body);
+        }
+        #[cfg(not(test))]
+        {
+            if std::env::var_os("AIRGLOW_NO_ERROR_DIALOG").is_some()
+                || std::env::var_os("AIRGLOW_DEV_SNAPSHOT").is_some()
+            {
+                return;
+            }
+            let title_w = to_wide_null(title);
+            let body_w = to_wide_null(body);
+            unsafe {
+                let _ = MessageBoxW(
+                    0,
+                    body_w.as_ptr(),
+                    title_w.as_ptr(),
+                    MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+                );
+            }
+        }
     }
 
     pub(super) fn to_wide_null(s: &str) -> Vec<u16> {
@@ -385,6 +921,119 @@ mod imp {
         }
     }
 
+    /// Returns the active visible top-level Airglow `HWND` (or `0` when closed to tray).
+    pub fn main_window_hwnd() -> isize {
+        let our_pid = unsafe { GetCurrentProcessId() };
+        let cached = CACHED_MAIN_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+            let mut pid: u32 = 0;
+            let valid = unsafe {
+                IsWindow(cached) != 0
+                    && IsWindowVisible(cached) != 0
+                    && GetWindow(cached, GW_OWNER) == 0
+                    && {
+                        GetWindowThreadProcessId(cached, &mut pid);
+                        pid == our_pid
+                    }
+            };
+            if valid {
+                return cached;
+            }
+        }
+        let _ = query_main_window_state();
+        CACHED_MAIN_HWND.load(Ordering::Relaxed)
+    }
+
+    /// Returns the OS DPI scale factor (`dpi / 96.0`) for Airglow's visible main window.
+    pub fn query_main_window_dpi_scale() -> Option<f32> {
+        let hwnd = main_window_hwnd();
+        if hwnd == 0 {
+            return None;
+        }
+        let dpi = get_dpi_for_window_fn().map(|f| unsafe { f(hwnd) }).unwrap_or(0);
+        if dpi >= 48 {
+            Some((dpi as f32 / 96.0).clamp(0.5, 4.0))
+        } else {
+            Some(system_dpi_scale())
+        }
+    }
+
+    struct OwnedSecurityDescriptor(*mut core::ffi::c_void);
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = LocalFree(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Creates the named single-instance wake event with an explicit DACL + Medium integrity
+    /// label so an unelevated `Airglow.exe` launch can `OpenEventW(EVENT_MODIFY_STATE)` and
+    /// `SetEvent` to wake an already-running elevated (Admin) instance.
+    pub(super) fn create_cross_uac_event(event_name: &[u16]) -> Handle {
+        // SYSTEM / Built-in Administrators / Owner get full access; Interactive and Authenticated
+        // Users in the same session get SYNCHRONIZE | EVENT_MODIFY_STATE (0x00100002).
+        // `S:(ML;;NW;;;ME)` lowers the Mandatory Integrity Label from High -> Medium so Medium
+        // integrity processes are not blocked by No-Write-Up when signaling an elevated instance.
+        const SDDL_WITH_LABEL: &str =
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)(A;;0x00100002;;;AU)S:(ML;;NW;;;ME)";
+        const SDDL_DACL_ONLY: &str =
+            "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)(A;;0x00100002;;;AU)";
+
+        for sddl in [SDDL_WITH_LABEL, SDDL_DACL_ONLY] {
+            let sddl_w = to_wide_null(sddl);
+            let mut sd: *mut core::ffi::c_void = std::ptr::null_mut();
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok != 0 && !sd.is_null() {
+                let _sd_guard = OwnedSecurityDescriptor(sd);
+                let mut sa = SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: sd,
+                    b_inherit_handle: 0,
+                };
+                let ev = unsafe {
+                    CreateEventW(
+                        (&mut sa as *mut SecurityAttributes).cast(),
+                        0,
+                        0,
+                        event_name.as_ptr(),
+                    )
+                };
+                if ev != 0 {
+                    return ev;
+                }
+            }
+        }
+        unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn open_event_modify_state_for_test(name: *const u16) -> Handle {
+        unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name) }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn signal_and_wait_for_test(created: Handle, opened: Handle) -> bool {
+        let ok = unsafe { SetEvent(opened) != 0 };
+        let waited = unsafe { WaitForSingleObject(created, 200) == WAIT_OBJECT_0 };
+        unsafe {
+            CloseHandle(opened);
+            CloseHandle(created);
+        }
+        ok && waited
+    }
+
     pub struct SingleInstanceGuard {
         mutex: Handle,
         show_event: Handle,
@@ -416,38 +1065,49 @@ mod imp {
             let event_name = to_wide_null(&event_str);
 
             let mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
-            if mutex == 0 {
-                // If mutex creation unexpectedly failed, allow app to launch cleanly.
-                return SingleInstanceResult::Primary(Self {
-                    mutex: 0,
-                    show_event: 0,
-                    stop_event: 0,
-                    show_requested: Arc::new(AtomicBool::new(false)),
-                    watcher_started: false,
-                    watcher: None,
-                });
-            }
-            let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
-            let show_event =
-                unsafe { CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr()) };
-
-            if already_exists {
-                if signal_existing_to_show && show_event != 0 {
-                    unsafe {
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        SetEvent(show_event);
+            let last_err = unsafe { GetLastError() };
+            match classify_mutex_acquire(mutex, last_err) {
+                MutexAcquireOutcome::FailedAllowPrimary => {
+                    // Unexpected non-permission failure: allow app to launch cleanly.
+                    return SingleInstanceResult::Primary(Self {
+                        mutex: 0,
+                        show_event: 0,
+                        stop_event: 0,
+                        show_requested: Arc::new(AtomicBool::new(false)),
+                        watcher_started: false,
+                        watcher: None,
+                    });
+                }
+                MutexAcquireOutcome::AlreadyRunning => {
+                    if signal_existing_to_show {
+                        // Prefer `OpenEventW(EVENT_MODIFY_STATE)` first so unelevated launches can
+                        // signal an elevated instance's cross-UAC wake event without needing
+                        // `EVENT_ALL_ACCESS`.
+                        let mut ev =
+                            unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
+                        if ev == 0 && mutex != 0 {
+                            ev = unsafe {
+                                CreateEventW(std::ptr::null_mut(), 0, 0, event_name.as_ptr())
+                            };
+                        }
+                        if ev != 0 {
+                            unsafe {
+                                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                                let _ = SetEvent(ev);
+                                CloseHandle(ev);
+                            }
+                        }
                     }
-                }
-                if show_event != 0 {
-                    unsafe {
-                        CloseHandle(show_event);
+                    if mutex != 0 {
+                        unsafe {
+                            CloseHandle(mutex);
+                        }
                     }
+                    return SingleInstanceResult::AlreadyRunning;
                 }
-                unsafe {
-                    CloseHandle(mutex);
-                }
-                return SingleInstanceResult::AlreadyRunning;
+                MutexAcquireOutcome::Primary => {}
             }
+            let show_event = create_cross_uac_event(&event_name);
 
             SingleInstanceResult::Primary(Self {
                 mutex,
@@ -651,7 +1311,286 @@ mod imp {
         }
     }
 
+    struct PowerWindowContext {
+        tx: mpsc::Sender<PowerSessionEvent>,
+        on_event: Arc<dyn Fn() + Send + Sync>,
+        ack: Arc<(Mutex<u64>, Condvar)>,
+        stop: Arc<AtomicBool>,
+        last_resume: Mutex<Option<Instant>>,
+    }
+
+    unsafe extern "system" fn power_session_wndproc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        match msg {
+            WM_NCCREATE => {
+                if l_param != 0 {
+                    let cs = unsafe { &*(l_param as *const CreateStructW) };
+                    unsafe {
+                        set_window_userdata(hwnd, cs.lp_create_params as isize);
+                    }
+                }
+                return 1;
+            }
+            WM_QUERYENDSESSION => return 1,
+            WM_ENDSESSION => {
+                if w_param != 0 {
+                    let ptr = unsafe { get_window_userdata(hwnd) } as *const PowerWindowContext;
+                    if !ptr.is_null() {
+                        let ctx = unsafe { &*ptr };
+                        let start_gen = ctx.ack.0.lock().map(|g| *g).unwrap_or(0);
+                        let _ = ctx.tx.send(PowerSessionEvent::Shutdown);
+                        (ctx.on_event)();
+                        // Briefly wait for the app/engine to release fans to BIOS Auto and
+                        // black out LEDs before returning from WM_ENDSESSION.
+                        if let Ok(mut guard) = ctx.ack.0.lock() {
+                            let deadline = Instant::now() + Duration::from_millis(850);
+                            while *guard == start_gen && !ctx.stop.load(Ordering::Acquire) {
+                                let rem = deadline.saturating_duration_since(Instant::now());
+                                if rem.is_zero() {
+                                    break;
+                                }
+                                match ctx.ack.1.wait_timeout(guard, rem) {
+                                    Ok((g, _)) => guard = g,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                    }
+                }
+                return 0;
+            }
+            WM_POWERBROADCAST => {
+                let ptr = unsafe { get_window_userdata(hwnd) } as *const PowerWindowContext;
+                if !ptr.is_null() {
+                    let ctx = unsafe { &*ptr };
+                    match w_param {
+                        PBT_APMSUSPEND => {
+                            let start_gen = ctx.ack.0.lock().map(|g| *g).unwrap_or(0);
+                            let _ = ctx.tx.send(PowerSessionEvent::Suspend);
+                            (ctx.on_event)();
+                            if let Ok(mut guard) = ctx.ack.0.lock() {
+                                let deadline = Instant::now() + Duration::from_millis(300);
+                                while *guard == start_gen && !ctx.stop.load(Ordering::Acquire) {
+                                    let rem = deadline.saturating_duration_since(Instant::now());
+                                    if rem.is_zero() {
+                                        break;
+                                    }
+                                    match ctx.ack.1.wait_timeout(guard, rem) {
+                                        Ok((g, _)) => guard = g,
+                                        Err(_) => break,
+                                    }
+                                }
+                            }
+                        }
+                        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND => {
+                            let now = Instant::now();
+                            let dedup = ctx
+                                .last_resume
+                                .lock()
+                                .map(|mut last| {
+                                    let dup = last.is_some_and(|t| {
+                                        now.saturating_duration_since(t) < Duration::from_millis(750)
+                                    });
+                                    if !dup {
+                                        *last = Some(now);
+                                    }
+                                    dup
+                                })
+                                .unwrap_or(false);
+                            if !dedup {
+                                let _ = ctx.tx.send(PowerSessionEvent::Resume);
+                                (ctx.on_event)();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return 1;
+            }
+            WM_CLOSE => {
+                unsafe {
+                    DestroyWindow(hwnd);
+                }
+                return 0;
+            }
+            WM_DESTROY => {
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                return 0;
+            }
+            _ => {}
+        }
+        unsafe { DefWindowProcW(hwnd, msg, w_param, l_param) }
+    }
+
+    /// Lightweight hidden top-level Win32 message window running on its own thread so
+    /// `WM_POWERBROADCAST` (sleep/resume) and `WM_ENDSESSION` (shutdown/logoff) are delivered
+    /// reliably even when Airglow's main window is closed to the system tray.
+    pub struct PowerSessionMonitor {
+        rx: Receiver<PowerSessionEvent>,
+        hwnd: Arc<AtomicIsize>,
+        ack: Arc<(Mutex<u64>, Condvar)>,
+        stop: Arc<AtomicBool>,
+        join: Option<JoinHandle<()>>,
+    }
+
+    impl PowerSessionMonitor {
+        pub fn start_with_wakeup(on_event: Arc<dyn Fn() + Send + Sync>) -> Self {
+            let (tx, rx) = mpsc::channel();
+            let hwnd_cell = Arc::new(AtomicIsize::new(0));
+            let ack = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hwnd_w = Arc::clone(&hwnd_cell);
+            let ack_w = Arc::clone(&ack);
+            let stop_w = Arc::clone(&stop);
+
+            let join = thread::Builder::new()
+                .name("airglow-power-session".to_string())
+                .spawn(move || {
+                    let class_name = to_wide_null("AirglowPowerSessionHiddenWindow");
+                    let title = to_wide_null("AirglowPowerSession");
+                    let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+                    let wc = WndClassExW {
+                        cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                        style: 0,
+                        lpfn_wnd_proc: Some(power_session_wndproc),
+                        cb_cls_extra: 0,
+                        cb_wnd_extra: 0,
+                        h_instance: hinst,
+                        h_icon: 0,
+                        h_cursor: 0,
+                        hbr_background: 0,
+                        lpsz_menu_name: std::ptr::null(),
+                        lpsz_class_name: class_name.as_ptr(),
+                        h_icon_sm: 0,
+                    };
+                    unsafe {
+                        let _ = RegisterClassExW(&wc);
+                    }
+                    let ctx = Box::new(PowerWindowContext {
+                        tx,
+                        on_event,
+                        ack: ack_w,
+                        stop: Arc::clone(&stop_w),
+                        last_resume: Mutex::new(None),
+                    });
+                    let ctx_ptr = Box::into_raw(ctx);
+                    // Top-level hidden window (hWndParent = 0, no WS_VISIBLE) — required because
+                    // Windows does not broadcast WM_POWERBROADCAST / WM_ENDSESSION to HWND_MESSAGE.
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            0,
+                            class_name.as_ptr(),
+                            title.as_ptr(),
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            hinst,
+                            ctx_ptr.cast(),
+                        )
+                    };
+                    if hwnd == 0 {
+                        unsafe {
+                            drop(Box::from_raw(ctx_ptr));
+                        }
+                        return;
+                    }
+                    hwnd_w.store(hwnd, Ordering::Release);
+                    if stop_w.load(Ordering::Acquire) {
+                        unsafe {
+                            DestroyWindow(hwnd);
+                        }
+                    } else {
+                        let mut msg = Msg::default();
+                        while unsafe { GetMessageW(&mut msg, 0, 0, 0) } > 0 {
+                            unsafe {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                    }
+                    hwnd_w.store(0, Ordering::Release);
+                    unsafe {
+                        set_window_userdata(hwnd, 0);
+                        drop(Box::from_raw(ctx_ptr));
+                    }
+                })
+                .ok();
+
+            Self {
+                rx,
+                hwnd: hwnd_cell,
+                ack,
+                stop,
+                join,
+            }
+        }
+
+        pub fn poll_events(&self) -> Vec<PowerSessionEvent> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+
+        pub fn notify_handled(&self) {
+            if let Ok(mut g) = self.ack.0.lock() {
+                *g = g.wrapping_add(1);
+                self.ack.1.notify_all();
+            }
+        }
+    }
+
+    impl Drop for PowerSessionMonitor {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            self.notify_handled();
+            let mut hwnd = self.hwnd.load(Ordering::Acquire);
+            if hwnd == 0 && self.join.is_some() {
+                for _ in 0..25 {
+                    thread::sleep(Duration::from_millis(2));
+                    hwnd = self.hwnd.load(Ordering::Acquire);
+                    if hwnd != 0 {
+                        break;
+                    }
+                }
+            }
+            if hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+            if let Some(h) = self.join.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    struct StaComGuard(bool);
+    impl Drop for StaComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
     pub fn pick_json_backup_file() -> Option<String> {
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED) };
+        let _com = StaComGuard(hr == S_OK || hr == S_FALSE);
+
         let mut filter: Vec<u16> = "Airglow Backup (*.json)\0*.json\0All Files (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
@@ -659,6 +1598,9 @@ mod imp {
         let def_ext = to_wide_null("json");
         let mut file_buf = vec![0u16; 4096];
 
+        // Runs on a Tokio blocking worker thread (not the winit UI thread), so leave `hwnd_owner`
+        // as 0 to avoid cross-thread modal input-queue attachment or teardown deadlocks if the
+        // main window closes to tray / quits while the dialog is open.
         let mut ofn = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
             hwnd_owner: 0,
@@ -673,7 +1615,7 @@ mod imp {
             n_max_file_title: 0,
             lpstr_initial_dir: std::ptr::null(),
             lpstr_title: title.as_ptr(),
-            flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
             n_file_offset: 0,
             n_file_extension: 0,
             lpstr_def_ext: def_ext.as_ptr(),
@@ -696,7 +1638,10 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{GlobalHotkeyAction, MainWindowWin32State, SingleInstanceResult};
+    use super::{
+        GlobalHotkeyAction, MainWindowWin32State, MonitorWorkArea, PowerSessionEvent,
+        SingleInstanceResult,
+    };
     use std::sync::Arc;
 
     pub fn invalidate_cached_main_window() {}
@@ -704,6 +1649,24 @@ mod imp {
     pub fn query_main_window_state() -> Option<MainWindowWin32State> {
         None
     }
+
+    pub fn main_window_hwnd() -> isize {
+        0
+    }
+
+    pub fn query_main_window_dpi_scale() -> Option<f32> {
+        None
+    }
+
+    pub fn query_monitors() -> Vec<MonitorWorkArea> {
+        Vec::new()
+    }
+
+    pub fn is_shell_taskbar_ready() -> bool {
+        true
+    }
+
+    pub fn show_fatal_error_dialog(_title: &str, _body: &str) {}
 
     pub struct SingleInstanceGuard;
 
@@ -736,15 +1699,38 @@ mod imp {
         }
     }
 
+    pub struct PowerSessionMonitor;
+
+    impl PowerSessionMonitor {
+        pub fn start_with_wakeup(_on_event: Arc<dyn Fn() + Send + Sync>) -> Self {
+            Self
+        }
+
+        pub fn poll_events(&self) -> Vec<PowerSessionEvent> {
+            Vec::new()
+        }
+
+        pub fn notify_handled(&self) {}
+    }
+
     pub fn pick_json_backup_file() -> Option<String> {
         None
     }
 }
 
 pub use imp::{
-    GlobalHotkeyManager, SingleInstanceGuard, invalidate_cached_main_window,
-    pick_json_backup_file, query_main_window_state,
+    GlobalHotkeyManager, PowerSessionMonitor, SingleInstanceGuard, invalidate_cached_main_window,
+    is_shell_taskbar_ready, main_window_hwnd, pick_json_backup_file, query_main_window_dpi_scale,
+    query_main_window_state, query_monitors, show_fatal_error_dialog,
 };
+
+/// Returns the primary monitor's OS DPI scale factor (`dpi / 96.0`), defaulting to `1.0`.
+pub fn primary_monitor_dpi_scale() -> f32 {
+    let monitors = query_monitors();
+    primary_monitor(&monitors)
+        .map(MonitorWorkArea::safe_scale)
+        .unwrap_or(1.0)
+}
 
 #[cfg(test)]
 mod tests {
@@ -752,6 +1738,237 @@ mod tests {
     #[test]
     fn openfilenamew_matches_win64_abi_size() {
         assert_eq!(std::mem::size_of::<super::imp::OpenFileNameW>(), 152);
+        assert_eq!(std::mem::size_of::<super::imp::MonitorInfo>(), 40);
+        assert_eq!(std::mem::size_of::<super::imp::WndClassExW>(), 80);
+        assert_eq!(std::mem::size_of::<super::imp::SecurityAttributes>(), 24);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cross_uac_event_sddl_creates_and_signals_with_modify_state() {
+        let pid = std::process::id();
+        let name = super::imp::to_wide_null(&format!("Local\\AirglowCrossUacEventTest_{pid}"));
+        let created = super::imp::create_cross_uac_event(&name);
+        assert_ne!(created, 0, "create_cross_uac_event should succeed");
+
+        let opened = unsafe { super::imp::open_event_modify_state_for_test(name.as_ptr()) };
+        assert_ne!(opened, 0, "OpenEventW(EVENT_MODIFY_STATE) should succeed");
+        let signaled = unsafe { super::imp::signal_and_wait_for_test(created, opened) };
+        assert!(signaled, "SetEvent on opened handle should wake created handle");
+    }
+
+    #[test]
+    fn resolve_window_rect_preserves_mixed_dpi_secondary_monitors() {
+        use super::{MonitorWorkArea, resolve_window_rect};
+
+        // Case A: Primary 4K @ 150% (0..3840) + right 1080p @ 100% (3840..5760)
+        // Window at phys_x=4000, phys_y=120 is saved in primary_dpi-logical: (4000/1.5, 120/1.5).
+        let primary_4k = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2100,
+            scale_factor: 1.5,
+            is_primary: true,
+        };
+        let right_1080 = MonitorWorkArea {
+            left: 3840,
+            top: 0,
+            right: 5760,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let (_, pos_a, dpi_a) = resolve_window_rect(
+            Some((4000.0 / 1.5, 120.0 / 1.5)),
+            (1440.0, 900.0),
+            &[primary_4k, right_1080],
+        );
+        let (ax, ay) = pos_a.expect("pos_a");
+        assert!((ax * 1.5 - 4000.0).abs() < 0.5);
+        assert!((ay * 1.5 - 120.0).abs() < 0.5);
+        assert!((dpi_a - 1.0).abs() < 0.01);
+
+        // Case B: Primary 1080p @ 100% (0..1920) + right 4K @ 150% (1920..5760)
+        // Window at phys_x=2400, phys_y=150 is saved in primary_dpi-logical: (2400, 150).
+        let primary_1080 = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right_4k = MonitorWorkArea {
+            left: 1920,
+            top: 0,
+            right: 5760,
+            bottom: 2100,
+            scale_factor: 1.5,
+            is_primary: false,
+        };
+        let (_, pos_b, dpi_b) = resolve_window_rect(
+            Some((2400.0, 150.0)),
+            (1440.0, 900.0),
+            &[primary_1080, right_4k],
+        );
+        let (bx, by) = pos_b.expect("pos_b");
+        assert!((bx - 2400.0).abs() < 0.5);
+        assert!((by - 150.0).abs() < 0.5);
+        assert!((dpi_b - 1.5).abs() < 0.01);
+
+        // Case C: Primary 4K @ 150% (0..3840) + left 1080p @ 100% (-1920..0)
+        // Window at phys_x=-1600, phys_y=100 saved in primary_dpi-logical: (-1600/1.5, 100/1.5).
+        let left_1080 = MonitorWorkArea {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let (_, pos_c, dpi_c) = resolve_window_rect(
+            Some((-1600.0 / 1.5, 100.0 / 1.5)),
+            (1440.0, 900.0),
+            &[primary_4k, left_1080],
+        );
+        let (cx, cy) = pos_c.expect("pos_c");
+        assert!((cx * 1.5 - -1600.0).abs() < 0.5);
+        assert!((cy * 1.5 - 100.0).abs() < 0.5);
+        assert!((dpi_c - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn mutex_classifier_treats_access_denied_as_already_running() {
+        use super::{
+            MutexAcquireOutcome, WIN_ERROR_ACCESS_DENIED, WIN_ERROR_ALREADY_EXISTS,
+            classify_mutex_acquire,
+        };
+        // Cross-UAC: elevated instance owns mutex, unelevated CreateMutexW returns NULL + ERROR_ACCESS_DENIED.
+        assert_eq!(
+            classify_mutex_acquire(0, WIN_ERROR_ACCESS_DENIED),
+            MutexAcquireOutcome::AlreadyRunning
+        );
+        // Same-integrity duplicate: CreateMutexW returns handle + ERROR_ALREADY_EXISTS.
+        assert_eq!(
+            classify_mutex_acquire(123, WIN_ERROR_ALREADY_EXISTS),
+            MutexAcquireOutcome::AlreadyRunning
+        );
+        // Fresh primary launch.
+        assert_eq!(classify_mutex_acquire(123, 0), MutexAcquireOutcome::Primary);
+        // Non-permission failure still fails open so users are never locked out.
+        assert_eq!(
+            classify_mutex_acquire(0, 2),
+            MutexAcquireOutcome::FailedAllowPrimary
+        );
+    }
+
+    #[test]
+    fn window_size_clamps_to_monitor_work_area_across_dpi_tiers() {
+        use super::{MonitorWorkArea, clamp_window_size_to_work_area};
+
+        // 1920x1040 work area @ 125% Windows DPI (1536x832 logical)
+        let fhd_125 = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.25,
+            is_primary: true,
+        };
+        let (w, h) = clamp_window_size_to_work_area((1440.0, 900.0), Some(&fhd_125));
+        assert!((w - 1440.0).abs() < 0.01);
+        assert!(h <= 832.0 - 56.0 + 0.01);
+
+        // 1920x1040 work area @ 150% Windows DPI (1280x693.3 logical)
+        let fhd_150 = MonitorWorkArea {
+            scale_factor: 1.50,
+            ..fhd_125
+        };
+        let (w, h) = clamp_window_size_to_work_area((1440.0, 900.0), Some(&fhd_150));
+        assert!(w <= 1280.0 - 28.0 + 0.01);
+        assert!(h <= 693.4 - 56.0 + 0.5);
+
+        // 1366x728 laptop work area @ 100% DPI
+        let hd_100 = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let (w, h) = clamp_window_size_to_work_area((1440.0, 900.0), Some(&hd_100));
+        assert!(w <= 1366.0 - 28.0 + 0.01);
+        assert!(h <= 728.0 - 56.0 + 0.01);
+
+        // 4K work area @ 150% DPI (2560x1400 logical) keeps 1440x900 untouched
+        let uhd_150 = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2100,
+            scale_factor: 1.50,
+            is_primary: true,
+        };
+        let (w, h) = clamp_window_size_to_work_area((1440.0, 900.0), Some(&uhd_150));
+        assert!((w - 1440.0).abs() < 0.01);
+        assert!((h - 900.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn resolve_window_rect_recenters_offscreen_and_keeps_valid_secondary_monitor() {
+        use super::{MonitorWorkArea, resolve_window_rect};
+
+        let primary = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let right_secondary = MonitorWorkArea {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let left_secondary = MonitorWorkArea {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+
+        // Saved on a disconnected right monitor -> recenters cleanly on primary
+        let (sz, pos, dpi) =
+            resolve_window_rect(Some((2300.0, 120.0)), (1440.0, 900.0), &[primary]);
+        assert!((dpi - 1.0).abs() < 0.01);
+        assert!(sz.0 <= 1920.0 && sz.1 <= 1040.0);
+        let (x, y) = pos.expect("recentered position");
+        assert!((0.0..1920.0).contains(&x), "x={x} should lie inside primary");
+        assert!((0.0..1040.0).contains(&y), "y={y} should lie inside primary");
+
+        // Connected right monitor -> preserves saved position
+        let (_, pos_right, _) = resolve_window_rect(
+            Some((2100.0, 120.0)),
+            (1440.0, 900.0),
+            &[primary, right_secondary],
+        );
+        assert_eq!(pos_right, Some((2100.0, 120.0)));
+
+        // Connected left monitor (negative coordinates) -> preserves saved position
+        let (_, pos_left, _) = resolve_window_rect(
+            Some((-1700.0, 80.0)),
+            (1440.0, 900.0),
+            &[primary, left_secondary],
+        );
+        assert_eq!(pos_left, Some((-1700.0, 80.0)));
     }
 
     #[cfg(windows)]

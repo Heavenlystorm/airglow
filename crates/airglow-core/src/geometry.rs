@@ -297,7 +297,7 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
             color_order: ColorOrder::Rgb,
             layout: ZoneLayout::Fans {
                 fans: 3,
-                leds_per_fan: 16,
+                leds_per_fan: 12,
                 x: 1.36,
                 y: 0.52,
                 angle: 90.0,
@@ -352,6 +352,384 @@ pub fn sample_case_zones() -> Vec<ZoneConfig> {
     ]
 }
 
+const SAMPLE_ZONE_IDS: [&str; 4] = ["front-intake", "top-radiator", "rear-exhaust", "psu-strip"];
+
+/// Returns `true` when `zones` only contains the built-in placeholder `sample_case_zones()`
+/// (i.e. a fresh install that has not yet been bound to real hardware or customized).
+pub fn is_sample_case_zones(zones: &[ZoneConfig]) -> bool {
+    zones.is_empty()
+        || zones
+            .iter()
+            .all(|z| SAMPLE_ZONE_IDS.contains(&z.id.as_str()))
+}
+
+/// Synthesizes real hardware-bound `ZoneConfig` entries (`nzxt-hub/ch*`, `asus-aura/argb*`, and
+/// `openrgb:<slug>:<loc>/z<N>`) from discovered native HID and OpenRGB controllers, automatically
+/// skipping OpenRGB controllers that duplicate an active native USB HID controller.
+pub fn synthesize_hardware_zones(
+    hid_specs: &[crate::devices::HidControllerSpec],
+    openrgb_controllers: &[crate::openrgb::OpenRgbControllerMeta],
+) -> Vec<ZoneConfig> {
+    let mut zones = Vec::new();
+    let native_vid_pids: Vec<(u16, u16)> = hid_specs
+        .iter()
+        .filter(|s| s.online && s.rgb_channels > 0)
+        .map(|s| (s.vid, s.pid))
+        .collect();
+
+    // 1. Native NZXT HUE 2 / Control Hub RGB channels (each <= 40 LEDs hardware cap)
+    let max_nzxt_channels = hid_specs
+        .iter()
+        .filter(|s| s.online && s.is_nzxt && s.rgb_channels > 0)
+        .map(|s| s.rgb_channels as usize)
+        .max()
+        .unwrap_or(0)
+        .min(6);
+    for ch in 0..max_nzxt_channels {
+        let ch1 = ch + 1;
+        let (name, layout) = match ch {
+            0 => (
+                "NZXT Channel 1 (Front fans)".to_string(),
+                ZoneLayout::Fans {
+                    fans: 3,
+                    leds_per_fan: 12,
+                    x: 1.36,
+                    y: 0.52,
+                    angle: 90.0,
+                    size: 0.21,
+                    reverse: false,
+                },
+            ),
+            1 => (
+                "NZXT Channel 2 (Top fans)".to_string(),
+                ZoneLayout::Fans {
+                    fans: 2,
+                    leds_per_fan: 12,
+                    x: 0.72,
+                    y: 0.17,
+                    angle: 0.0,
+                    size: 0.22,
+                    reverse: false,
+                },
+            ),
+            2 => (
+                "NZXT Channel 3 (Rear fan)".to_string(),
+                ZoneLayout::Fans {
+                    fans: 1,
+                    leds_per_fan: 16,
+                    x: 0.22,
+                    y: 0.36,
+                    angle: 0.0,
+                    size: 0.21,
+                    reverse: false,
+                },
+            ),
+            _ => (
+                format!("NZXT Channel {ch1}"),
+                ZoneLayout::Strip {
+                    leds: 20,
+                    x: 0.66,
+                    y: (0.76 + (ch - 3) as f32 * 0.07).min(0.92),
+                    angle: 0.0,
+                    length: 0.80,
+                    reverse: false,
+                },
+            ),
+        };
+        zones.push(ZoneConfig {
+            id: format!("nzxt-hub/ch{ch1}"),
+            name,
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout,
+        });
+    }
+
+    // 2. Native ASUS Aura USB motherboard ARGB headers (channels 1..=3)
+    let has_asus_aura = hid_specs.iter().any(|s| s.online && s.is_asus_aura);
+    if has_asus_aura {
+        let aura_positions = [
+            ("ASUS Aura ARGB 1", 0.56f32, 0.42f32, 0.0f32),
+            ("ASUS Aura ARGB 2", 0.56f32, 0.56f32, 0.0f32),
+            ("ASUS Aura ARGB 3", 0.66f32, 0.86f32, 0.0f32),
+        ];
+        for (idx, &(label, x, y, angle)) in aura_positions.iter().enumerate() {
+            zones.push(ZoneConfig {
+                id: format!("asus-aura/argb{}", idx + 1),
+                name: label.to_string(),
+                enabled: true,
+                color_order: ColorOrder::Rgb,
+                layout: ZoneLayout::Strip {
+                    leds: 24,
+                    x,
+                    y,
+                    angle,
+                    length: 0.64,
+                    reverse: false,
+                },
+            });
+        }
+    }
+
+    // 3. OpenRGB controllers (excluding any controller already owned via native USB HID)
+    let mut orgb_slot = 0usize;
+    for ctrl in openrgb_controllers {
+        if ctrl.matches_native_hid(&native_vid_pids) {
+            continue;
+        }
+        let non_empty_zones: Vec<&crate::openrgb::OpenRgbZoneInfo> =
+            ctrl.zones.iter().filter(|z| z.led_count > 0).collect();
+
+        if !non_empty_zones.is_empty() {
+            let multi = non_empty_zones.len() > 1;
+            for z in non_empty_zones {
+                let (cx, cy) = openrgb_stage_slot(orgb_slot);
+                orgb_slot += 1;
+                let name = if multi {
+                    format!("{} — {}", ctrl.name, z.name)
+                } else {
+                    ctrl.name.clone()
+                };
+                let layout = match z.zone_type {
+                    crate::openrgb::OpenRgbZoneType::Matrix
+                        if z.matrix_rows > 0 && z.matrix_cols > 0 =>
+                    {
+                        ZoneLayout::Matrix {
+                            leds: z.led_count.min(MAX_ZONE_MATRIX_LEDS),
+                            rows: z.matrix_rows.clamp(1, MAX_ZONE_MATRIX_DIM),
+                            cols: z.matrix_cols.clamp(1, MAX_ZONE_MATRIX_DIM),
+                            x: cx,
+                            y: cy,
+                            angle: 0.0,
+                            length: 0.56,
+                            reverse: false,
+                            map: z
+                                .matrix_map
+                                .iter()
+                                .copied()
+                                .take(MAX_ZONE_MATRIX_MAP_LEN)
+                                .collect(),
+                        }
+                    }
+                    _ => ZoneLayout::Strip {
+                        leds: z.led_count.min(MAX_ZONE_STRIP_LEDS),
+                        x: cx,
+                        y: cy,
+                        angle: 0.0,
+                        length: if z.led_count <= 8 { 0.30 } else { 0.56 },
+                        reverse: false,
+                    },
+                };
+                zones.push(ZoneConfig {
+                    id: ctrl.zone_id(z.index),
+                    name,
+                    enabled: true,
+                    color_order: ColorOrder::Rgb,
+                    layout,
+                });
+            }
+        } else if ctrl.led_count > 0 {
+            let (cx, cy) = openrgb_stage_slot(orgb_slot);
+            orgb_slot += 1;
+            zones.push(ZoneConfig {
+                id: ctrl.zone_id(0),
+                name: ctrl.name.clone(),
+                enabled: true,
+                color_order: ColorOrder::Rgb,
+                layout: ZoneLayout::Strip {
+                    leds: ctrl.led_count.min(MAX_ZONE_STRIP_LEDS),
+                    x: cx,
+                    y: cy,
+                    angle: 0.0,
+                    length: if ctrl.led_count <= 8 { 0.30 } else { 0.56 },
+                    reverse: false,
+                },
+            });
+        }
+    }
+
+    zones
+}
+
+fn openrgb_stage_slot(slot: usize) -> (f32, f32) {
+    let col = slot % 2;
+    let row = (slot / 2) % 4;
+    let x = if col == 0 { 0.52 } else { 1.04 };
+    let y = (0.24 + row as f32 * 0.19).clamp(0.14, 0.88);
+    (x, y)
+}
+
+/// Extracts the controller prefix of a hardware zone ID (everything before the last `/`,
+/// e.g. `"nzxt-hub"` from `"nzxt-hub/ch1"`, `"asus-aura"` from `"asus-aura/argb2"`,
+/// `"openrgb:gpu:i2c-0"` from `"openrgb:gpu:i2c-0/z0"`).
+fn zone_controller_prefix(id: &str) -> Option<&str> {
+    let (prefix, rest) = id.rsplit_once('/')?;
+    if prefix.is_empty() || rest.is_empty() {
+        None
+    } else {
+        Some(prefix)
+    }
+}
+
+/// Extracts `(slug, zone_suffix)` from an OpenRGB zone ID:
+/// - `"openrgb:my-gpu:loc/z2"` -> `Some(("my-gpu", "z2"))`
+/// - `"openrgb:my-gpu/z2"` -> `Some(("my-gpu", "z2"))`
+fn openrgb_slug_and_zone(id: &str) -> Option<(&str, &str)> {
+    let rest = id.strip_prefix("openrgb:")?;
+    let (head, z_suffix) = rest.rsplit_once('/')?;
+    if head.is_empty() || z_suffix.is_empty() {
+        return None;
+    }
+    let slug = head.split_once(':').map_or(head, |(s, _)| s);
+    (!slug.is_empty()).then_some((slug, z_suffix))
+}
+
+/// Counts `(zone_count, distinct_controller_count)` for an OpenRGB controller `slug` in `zones`.
+fn openrgb_slug_stats(zones: &[ZoneConfig], slug: &str) -> (usize, usize) {
+    let mut zone_count = 0usize;
+    let mut prefixes: Vec<&str> = Vec::new();
+    for z in zones {
+        if let Some((s, _)) = openrgb_slug_and_zone(&z.id)
+            && s == slug
+        {
+            zone_count += 1;
+            if let Some(prefix) = zone_controller_prefix(&z.id)
+                && !prefixes.contains(&prefix)
+            {
+                prefixes.push(prefix);
+            }
+        }
+    }
+    (zone_count, prefixes.len())
+}
+
+/// True when a discovered OpenRGB zone is already covered by an existing `openrgb:<slug>:*`
+/// controller (preventing duplicates when an older config stored a slightly different location
+/// segment, while still allowing genuinely additional physical controllers like a 2nd RAM stick).
+fn openrgb_zone_already_covered(
+    existing: &[ZoneConfig],
+    discovered: &[ZoneConfig],
+    z: &ZoneConfig,
+    existing_prefixes: &[&str],
+    include_siblings: bool,
+) -> bool {
+    let Some((slug, z_suffix)) = openrgb_slug_and_zone(&z.id) else {
+        return false;
+    };
+    let (existing_zones, existing_ctrls) = openrgb_slug_stats(existing, slug);
+    if existing_zones == 0 {
+        return false;
+    }
+    let (discovered_zones, discovered_ctrls) = openrgb_slug_stats(discovered, slug);
+    if existing_zones >= discovered_zones {
+        return true;
+    }
+    if existing_ctrls >= discovered_ctrls {
+        if !include_siblings {
+            return true;
+        }
+        let prefix_known = zone_controller_prefix(&z.id)
+            .is_some_and(|p| existing_prefixes.contains(&p));
+        if !prefix_known
+            && existing
+                .iter()
+                .any(|cur| openrgb_slug_and_zone(&cur.id) == Some((slug, z_suffix)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn merge_zones_impl(
+    existing: &[ZoneConfig],
+    discovered: &[ZoneConfig],
+    dismissed: &[String],
+    auto_new_controllers_only: bool,
+) -> Vec<ZoneConfig> {
+    if discovered.is_empty() {
+        return existing.to_vec();
+    }
+    if is_sample_case_zones(existing) {
+        let filtered: Vec<ZoneConfig> = discovered
+            .iter()
+            .filter(|z| !dismissed.iter().any(|d| d == &z.id))
+            .cloned()
+            .collect();
+        return if filtered.is_empty() {
+            existing.to_vec()
+        } else {
+            filtered
+        };
+    }
+
+    let existing_prefixes: Vec<&str> = existing
+        .iter()
+        .filter_map(|cur| zone_controller_prefix(&cur.id))
+        .collect();
+
+    let mut merged = existing.to_vec();
+    for z in discovered {
+        if dismissed.iter().any(|d| d == &z.id) {
+            continue;
+        }
+        if merged.iter().any(|cur| cur.id == z.id) {
+            continue;
+        }
+        if auto_new_controllers_only
+            && let Some(prefix) = zone_controller_prefix(&z.id)
+            && existing_prefixes.contains(&prefix)
+        {
+            continue;
+        }
+        if openrgb_zone_already_covered(
+            existing,
+            discovered,
+            z,
+            &existing_prefixes,
+            !auto_new_controllers_only,
+        ) {
+            continue;
+        }
+        merged.push(z.clone());
+    }
+    merged
+}
+
+/// Explicit hardware zone merge (used by manual "Rediscover zones"): replaces placeholder sample
+/// zones on a fresh install, or preserves user-configured zones and appends any missing discovered
+/// zones without duplicating an existing `openrgb:<slug>:*` controller whose zone count is already
+/// covered under a different location segment.
+pub fn merge_discovered_zones(
+    existing: &[ZoneConfig],
+    discovered: &[ZoneConfig],
+) -> Vec<ZoneConfig> {
+    merge_zones_impl(existing, discovered, &[], false)
+}
+
+/// Automatic background hardware zone merge:
+/// - When `is_sample_case_zones(existing)` is true, replaces placeholder sample zones with all
+///   non-dismissed discovered zones.
+/// - When `existing` already has custom or migrated zones, only appends zones belonging to
+///   brand-new controllers (controller prefix not already present in `existing` and OpenRGB slug
+///   not already covered) whose IDs are not in `dismissed_ids` — never re-adding intentionally
+///   omitted sibling channels (e.g. unused `asus-aura/argb3` or `nzxt-hub/ch4`).
+pub fn merge_discovered_zones_auto<I, S>(
+    existing: &[ZoneConfig],
+    discovered: &[ZoneConfig],
+    dismissed_ids: I,
+) -> Vec<ZoneConfig>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let dismissed: Vec<String> = dismissed_ids
+        .into_iter()
+        .map(|s| s.as_ref().to_string())
+        .collect();
+    merge_zones_impl(existing, discovered, &dismissed, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +738,11 @@ mod tests {
     fn sample_case_builds_normalized_leds() {
         let zones = sample_case_zones();
         let geoms: Vec<_> = zones.iter().map(ZoneGeometry::from_layout).collect();
-        assert_eq!(geoms[0].len(), 48);
+        assert_eq!(geoms[0].len(), 36);
+        assert!(
+            geoms.iter().all(|g| g.len() <= crate::devices::NZXT_MAX_LEDS),
+            "sample case zones must fit within NZXT 40-LED channel limit"
+        );
         assert_eq!(geoms[3].len(), 24);
         for g in &geoms {
             for [x, y] in &g.norm_pos {
@@ -473,5 +855,359 @@ mod tests {
             }
             _ => panic!("expected matrix layout"),
         }
+    }
+
+    #[test]
+    fn synthesizes_hardware_zones_and_deduplicates_native_hid_from_openrgb() {
+        use crate::devices::{ASUS_AURA_19AF_PID, ASUS_VID, HidControllerSpec, NZXT_CONTROL_HUB_PID, NZXT_VID};
+        use crate::openrgb::{OpenRgbControllerMeta, OpenRgbZoneInfo, OpenRgbZoneType};
+
+        let hid = vec![
+            HidControllerSpec {
+                id: "nzxt-2022".to_string(),
+                name: "NZXT Control Hub".to_string(),
+                vid: NZXT_VID,
+                pid: NZXT_CONTROL_HUB_PID,
+                rgb_channels: 5,
+                fan_ports: 5,
+                online: true,
+                is_nzxt: true,
+                is_asus_aura: false,
+            },
+            HidControllerSpec {
+                id: "asus-19af".to_string(),
+                name: "ASUS Aura USB".to_string(),
+                vid: ASUS_VID,
+                pid: ASUS_AURA_19AF_PID,
+                rgb_channels: 3,
+                fan_ports: 0,
+                online: true,
+                is_nzxt: false,
+                is_asus_aura: true,
+            },
+        ];
+
+        let orgb = vec![
+            // Duplicate of the native ASUS Aura HID controller -> MUST be skipped!
+            OpenRgbControllerMeta {
+                index: 0,
+                device_type: 0,
+                name: "ASUS AURA LED Controller".to_string(),
+                slug: "asus-aura-led-controller".to_string(),
+                vendor: "ASUS".to_string(),
+                description: String::new(),
+                version: String::new(),
+                serial: String::new(),
+                location: r"HID: \\?\hid#vid_0b05&pid_19af&mi_02#7&1234".to_string(),
+                location_key: "loc-1234".to_string(),
+                led_count: 40,
+                zones: vec![OpenRgbZoneInfo {
+                    index: 0,
+                    name: "ARGB 1".to_string(),
+                    zone_type: OpenRgbZoneType::Linear,
+                    led_count: 40,
+                    leds_min: 0,
+                    leds_max: 120,
+                    start_led: 0,
+                    matrix_rows: 0,
+                    matrix_cols: 0,
+                    matrix_map: Vec::new(),
+                }],
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: Some((ASUS_VID, ASUS_AURA_19AF_PID)),
+            },
+            // Distinct OpenRGB keyboard matrix -> MUST be included!
+            OpenRgbControllerMeta {
+                index: 1,
+                device_type: 5,
+                name: "Keychron K2 HE".to_string(),
+                slug: "keychron-k2-he".to_string(),
+                vendor: "Keychron".to_string(),
+                description: String::new(),
+                version: String::new(),
+                serial: "ABC123".to_string(),
+                location: r"HID: \\?\hid#vid_3434&pid_0a21#...".to_string(),
+                location_key: "abc123".to_string(),
+                led_count: 84,
+                zones: vec![OpenRgbZoneInfo {
+                    index: 0,
+                    name: "Keyboard".to_string(),
+                    zone_type: OpenRgbZoneType::Matrix,
+                    led_count: 84,
+                    leds_min: 84,
+                    leds_max: 84,
+                    start_led: 0,
+                    matrix_rows: 6,
+                    matrix_cols: 16,
+                    matrix_map: vec![0, 1, -1, 2],
+                }],
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: Some((0x3434, 0x0A21)),
+            },
+        ];
+
+        let synth = synthesize_hardware_zones(&hid, &orgb);
+        // 5 NZXT + 3 ASUS Aura + 1 Keychron (duplicate ASUS OpenRGB skipped!) = 9 zones
+        assert_eq!(synth.len(), 9);
+        assert!(synth.iter().any(|z| z.id == "nzxt-hub/ch5"));
+        assert!(synth.iter().any(|z| z.id == "asus-aura/argb3"));
+        assert!(synth.iter().any(|z| z.id == "openrgb:keychron-k2-he:abc123/z0"));
+        assert!(!synth.iter().any(|z| z.id.contains("asus-aura-led-controller")));
+
+        // Fresh install replaces sample_case_zones() cleanly
+        let sample = sample_case_zones();
+        assert!(is_sample_case_zones(&sample));
+        let merged = merge_discovered_zones(&sample, &synth);
+        assert_eq!(merged.len(), 9);
+        assert!(!is_sample_case_zones(&merged));
+    }
+
+    #[test]
+    fn auto_merge_preserves_omitted_siblings_dismissed_zones_and_legacy_openrgb_locations() {
+        let strip = |id: &str, name: &str| ZoneConfig {
+            id: id.to_string(),
+            name: name.to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Strip {
+                leds: 12,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.5,
+                reverse: false,
+            },
+        };
+
+        // Custom/migrated config intentionally omits asus-aura/argb3 and nzxt-hub/ch3, and has
+        // 4 RTX 5080 zones whose location segment differs slightly from a newly synthesized ID.
+        let existing = vec![
+            strip("nzxt-hub/ch1", "Front"),
+            strip("nzxt-hub/ch2", "Top"),
+            strip("asus-aura/argb1", "Strimer"),
+            strip("asus-aura/argb2", "Pump"),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:legacy-loc/z0",
+                "Right fan",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:legacy-loc/z1",
+                "Left fan",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:legacy-loc/z2",
+                "Center fan",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:legacy-loc/z3",
+                "Side",
+            ),
+            strip("openrgb:corsair-ram:addr-58/z0", "RAM 1"),
+        ];
+
+        let discovered = vec![
+            strip("nzxt-hub/ch1", "NZXT Channel 1"),
+            strip("nzxt-hub/ch2", "NZXT Channel 2"),
+            strip("nzxt-hub/ch3", "NZXT Channel 3"),
+            strip("asus-aura/argb1", "ASUS Aura ARGB 1"),
+            strip("asus-aura/argb2", "ASUS Aura ARGB 2"),
+            strip("asus-aura/argb3", "ASUS Aura ARGB 3"),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:i2c-nvidia-gpu-0/z0",
+                "GPU 0",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:i2c-nvidia-gpu-0/z1",
+                "GPU 1",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:i2c-nvidia-gpu-0/z2",
+                "GPU 2",
+            ),
+            strip(
+                "openrgb:gigabyte-geforce-rtx-5080-gaming-oc:i2c-nvidia-gpu-0/z3",
+                "GPU 3",
+            ),
+            strip("openrgb:corsair-ram:addr-58/z0", "RAM 1"),
+            strip("openrgb:corsair-ram:addr-59/z0", "RAM 2"),
+            strip("openrgb:new-keyboard:sn1/z0", "Keyboard"),
+            strip("openrgb:dismissed-mouse:sn2/z0", "Mouse"),
+        ];
+
+        let dismissed = vec!["openrgb:dismissed-mouse:sn2/z0".to_string()];
+        let auto_merged = merge_discovered_zones_auto(&existing, &discovered, &dismissed);
+        let auto_ids: Vec<&str> = auto_merged.iter().map(|z| z.id.as_str()).collect();
+
+        // Must NOT re-add omitted siblings on already-configured HID controllers.
+        assert!(!auto_ids.contains(&"nzxt-hub/ch3"));
+        assert!(!auto_ids.contains(&"asus-aura/argb3"));
+        // Must NOT duplicate RTX 5080 even with a different location segment.
+        assert!(!auto_ids.iter().any(|id| id.contains("i2c-nvidia-gpu-0")));
+        // Must NOT re-add dismissed controller.
+        assert!(!auto_ids.contains(&"openrgb:dismissed-mouse:sn2/z0"));
+        // MUST add genuinely new physical controllers (2nd RAM stick + new keyboard).
+        assert!(auto_ids.contains(&"openrgb:corsair-ram:addr-59/z0"));
+        assert!(auto_ids.contains(&"openrgb:new-keyboard:sn1/z0"));
+        assert_eq!(auto_merged.len(), existing.len() + 2);
+
+        // Explicit Rediscover (merge_discovered_zones) restores missing HID siblings & dismissed
+        // hardware, while STILL never duplicating the already-covered RTX 5080 slug.
+        let explicit_merged = merge_discovered_zones(&existing, &discovered);
+        let explicit_ids: Vec<&str> = explicit_merged.iter().map(|z| z.id.as_str()).collect();
+        assert!(explicit_ids.contains(&"nzxt-hub/ch3"));
+        assert!(explicit_ids.contains(&"asus-aura/argb3"));
+        assert!(explicit_ids.contains(&"openrgb:dismissed-mouse:sn2/z0"));
+        assert!(!explicit_ids.iter().any(|id| id.contains("i2c-nvidia-gpu-0")));
+
+        // Fresh sample install with one dismissed zone replaces samples with all non-dismissed.
+        let sample = sample_case_zones();
+        let fresh_auto = merge_discovered_zones_auto(&sample, &discovered, &dismissed);
+        assert!(!is_sample_case_zones(&fresh_auto));
+        assert!(!fresh_auto
+            .iter()
+            .any(|z| z.id == "openrgb:dismissed-mouse:sn2/z0"));
+        assert!(fresh_auto
+            .iter()
+            .any(|z| z.id == "openrgb:new-keyboard:sn1/z0"));
+    }
+
+    #[test]
+    fn fan_only_nzxt_and_external_asus_terminal_are_synthesized_from_openrgb() {
+        use crate::devices::HidControllerSpec;
+        use crate::openrgb::{OpenRgbControllerMeta, OpenRgbZoneInfo, OpenRgbZoneType};
+
+        let hid = vec![
+            HidControllerSpec {
+                id: "nzxt-2011".to_string(),
+                name: "NZXT RGB & Fan Controller".to_string(),
+                vid: 0x1E71,
+                pid: 0x2011,
+                rgb_channels: 0,
+                fan_ports: 3,
+                online: true,
+                is_nzxt: true,
+                is_asus_aura: false,
+            },
+            HidControllerSpec {
+                id: "asus-19af".to_string(),
+                name: "ASUS Aura USB".to_string(),
+                vid: 0x0B05,
+                pid: 0x19AF,
+                rgb_channels: 3,
+                fan_ports: 0,
+                online: true,
+                is_nzxt: false,
+                is_asus_aura: true,
+            },
+        ];
+
+        let orgb = vec![
+            OpenRgbControllerMeta {
+                index: 0,
+                device_type: 1,
+                name: "NZXT RGB & Fan Controller".to_string(),
+                slug: "nzxt-rgb-fan-controller".to_string(),
+                vendor: "NZXT".to_string(),
+                description: String::new(),
+                version: String::new(),
+                serial: String::new(),
+                location: r"HID: \\?\hid#vid_1e71&pid_2011#7&9999".to_string(),
+                location_key: "hid-vid-1e71-pid-2011-7-9999".to_string(),
+                led_count: 24,
+                zones: vec![OpenRgbZoneInfo {
+                    index: 0,
+                    name: "Channel 1".to_string(),
+                    zone_type: OpenRgbZoneType::Linear,
+                    led_count: 24,
+                    leds_min: 0,
+                    leds_max: 40,
+                    start_led: 0,
+                    matrix_rows: 0,
+                    matrix_cols: 0,
+                    matrix_map: Vec::new(),
+                }],
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: Some((0x1E71, 0x2011)),
+            },
+            OpenRgbControllerMeta {
+                index: 1,
+                device_type: 0,
+                name: "ASUS AURA LED Controller".to_string(),
+                slug: "asus-aura-led-controller".to_string(),
+                vendor: "ASUS".to_string(),
+                description: String::new(),
+                version: String::new(),
+                serial: String::new(),
+                location: r"HID: \\?\hid#vid_0b05&pid_19af&mi_02#...".to_string(),
+                location_key: "hid-vid-0b05-pid-19af".to_string(),
+                led_count: 40,
+                zones: vec![OpenRgbZoneInfo {
+                    index: 0,
+                    name: "ARGB 1".to_string(),
+                    zone_type: OpenRgbZoneType::Linear,
+                    led_count: 40,
+                    leds_min: 0,
+                    leds_max: 120,
+                    start_led: 0,
+                    matrix_rows: 0,
+                    matrix_cols: 0,
+                    matrix_map: Vec::new(),
+                }],
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: Some((0x0B05, 0x19AF)),
+            },
+            OpenRgbControllerMeta {
+                index: 2,
+                device_type: 1,
+                name: "ASUS ROG Aura Terminal Addressable".to_string(),
+                slug: "asus-rog-aura-terminal-addressable".to_string(),
+                vendor: "ASUS".to_string(),
+                description: String::new(),
+                version: String::new(),
+                serial: String::new(),
+                location: r"HID: \\?\hid#vid_0b05&pid_1889&mi_00#...".to_string(),
+                location_key: "hid-vid-0b05-pid-1889".to_string(),
+                led_count: 20,
+                zones: vec![OpenRgbZoneInfo {
+                    index: 0,
+                    name: "Channel 1".to_string(),
+                    zone_type: OpenRgbZoneType::Linear,
+                    led_count: 20,
+                    leds_min: 0,
+                    leds_max: 90,
+                    start_led: 0,
+                    matrix_rows: 0,
+                    matrix_cols: 0,
+                    matrix_map: Vec::new(),
+                }],
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: Some((0x0B05, 0x1889)),
+            },
+        ];
+
+        let synth = synthesize_hardware_zones(&hid, &orgb);
+        // 3 native ASUS ARGB headers + 1 OpenRGB NZXT 0x2011 + 1 OpenRGB ASUS Terminal 0x1889 = 5
+        // (native ASUS 0x19AF is deduplicated from OpenRGB; fan-only NZXT 0x2011 is NOT!)
+        assert_eq!(synth.len(), 5);
+        assert!(synth.iter().any(|z| z.id == "asus-aura/argb1"));
+        assert!(synth
+            .iter()
+            .any(|z| z.id.starts_with("openrgb:nzxt-rgb-fan-controller:")));
+        assert!(synth
+            .iter()
+            .any(|z| z.id.starts_with("openrgb:asus-rog-aura-terminal-addressable:")));
+        assert!(!synth
+            .iter()
+            .any(|z| z.id.starts_with("openrgb:asus-aura-led-controller:")));
     }
 }

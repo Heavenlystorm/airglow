@@ -484,13 +484,16 @@ pub fn view_fans<'a>(
         accent_override: t.accent_override,
         hysteresis_c: hyst,
         anim_t: app.anim_t,
-        // A finished auto-tune proposal, until it is the curve on screen.
+        // A finished auto-tune proposal, until it is saved & active on screen.
         ghost_points: app
             .snapshot
             .fan_tune
             .result
             .as_ref()
-            .filter(|_| active_name != airglow_core::engine::TUNED_CURVE)
+            .filter(|_| {
+                !app.snapshot.fan_tune.saved_curve
+                    || active_name != airglow_core::engine::TUNED_CURVE
+            })
             .map(|r| r.curve.as_slice()),
     })
     .width(Length::Fill)
@@ -639,6 +642,7 @@ pub fn view_fans<'a>(
         .into()
     };
 
+    let curve_card_h = (app.window_size.height - 280.0).clamp(310.0, 540.0);
     let curve_hero_card = container(
         column![
             hero_head,
@@ -706,7 +710,7 @@ pub fn view_fans<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .height(Length::Fill)
+    .height(Length::Fixed(curve_card_h))
     .style(theme::rich_instrument_card_style(
         t,
         card_tint(t, t.data_primary),
@@ -779,6 +783,26 @@ pub fn view_fans<'a>(
     ]
     .spacing(8);
 
+    if let Some(err) = app.snapshot.cooling_last_error.as_deref() {
+        recorder_col = recorder_col.push(
+            container(
+                row![
+                    status_dot(p.warm, 6.5),
+                    text(err)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.warm))
+                        .width(Length::Fill),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.warm)),
+        );
+    }
+
     if !app.snapshot.cooling_sessions.is_empty() {
         let mut sess_row = row![].spacing(8);
         for sess in app.snapshot.cooling_sessions.iter().take(3) {
@@ -798,10 +822,19 @@ pub fn view_fans<'a>(
             sess_row = sess_row.push(
                 container(
                     column![
-                        text(name)
-                            .size(11.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink)),
+                        row![
+                            text(name)
+                                .size(11.5)
+                                .font(theme::ui_semibold(t.design))
+                                .color(theme::rgb(p.ink))
+                                .width(Length::Fill),
+                            button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))
+                                .padding([2, 4])
+                                .style(quiet_btn(t, false))
+                                .on_press(Message::DeleteCoolingSession(sess.id.clone())),
+                        ]
+                        .spacing(4)
+                        .align_y(Alignment::Center),
                         text(format!(
                             "{:.0}s · {cpu_s} · {gpu_s}",
                             sess.duration_seconds
@@ -826,10 +859,23 @@ pub fn view_fans<'a>(
         .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
     let tune_card = fan_tune_card(app, t, font);
-    let left_col = column![curve_hero_card, tune_card, recorder_card]
-        .spacing(t.sp(14))
-        .width(Length::FillPortion(7))
-        .height(Length::Fill);
+    let left_col = theme::styled_scrollable(
+        container(
+            column![curve_hero_card, tune_card, recorder_card]
+                .spacing(t.sp(14))
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding {
+            top: 0.0,
+            right: 10.0,
+            bottom: 0.0,
+            left: 0.0,
+        })
+        .width(Length::Fill),
+        t,
+    )
+    .width(Length::FillPortion(7))
+    .height(Length::Fill);
 
     // -----------------------------------------------------------------------
     // RIGHT COLUMN (`FillPortion(5)`): Telemetry Strip + Tactile Channel Cards + Hysteresis
@@ -1322,24 +1368,62 @@ pub fn view_fans<'a>(
             );
         }
 
+        if app.snapshot.fan_rpms.is_empty() {
+            channels_list = channels_list.push(
+                container(
+                    column![
+                        text("No controllable fan headers detected yet")
+                            .size(12.5)
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.ink)),
+                        text("Connect a supported USB fan controller or run LibreHardwareMonitor as Administrator to control motherboard PWM headers.")
+                            .size(11.5)
+                            .font(font)
+                            .color(theme::rgb(p.ink_3)),
+                    ]
+                    .spacing(3),
+                )
+                .padding(if t.glass { [10, 2] } else { [10, 12] })
+                .width(Length::Fill)
+                .style(list_row_style(t)),
+            );
+        }
+
         if t.glass {
             channels_list = channels_list.push(hairline());
         }
+        let mut lhm_hint_col = column![
+            row![
+                status_dot(p.warm, 7.0),
+                text("Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run to unlock per-header PWM control and Steady/Auto overrides.")
+                    .size(11)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3))
+                    .width(Length::Fill),
+                button(text("Sensors & devices").size(11).font(theme::ui_semibold(t.design)))
+                    .padding([4, 10])
+                    .style(quiet_btn(t, false))
+                    .on_press(Message::JumpSettingsSection(
+                        SettingsSection::SensorsDevices
+                    )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        if let Some(err) = app.snapshot.lhm_last_error.as_deref() {
+            lhm_hint_col = lhm_hint_col.push(
+                text(format!("LHM status: {err}"))
+                    .size(10.5)
+                    .font(font)
+                    .color(theme::rgb(p.warm)),
+            );
+        }
         channels_list = channels_list.push(
-            container(
-                row![
-                    status_dot(p.warm, 7.0),
-                    text("Enable LibreHardwareMonitor Remote Web Server in Settings → Sensors and devices to unlock per-header Steady/Auto overrides.")
-                        .size(11)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3))
-                        .width(Length::Fill),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .padding(if t.glass { [12, 2] } else { [8, 10] })
-            .style(list_row_style(t)),
+            container(lhm_hint_col)
+                .padding(if t.glass { [12, 2] } else { [8, 10] })
+                .width(Length::Fill)
+                .style(list_row_style(t)),
         );
     }
 
@@ -1676,7 +1760,9 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
             }
             _ => {
                 let can_apply = st.result.is_some()
-                    && app.snapshot.config.active_curve != airglow_core::engine::TUNED_CURVE;
+                    && (!st.saved_curve
+                        || app.snapshot.config.active_curve
+                            != airglow_core::engine::TUNED_CURVE);
                 if can_apply {
                     actions = actions.push(primary("Apply Tuned curve", Message::ApplyFanTune));
                 }
@@ -3443,7 +3529,7 @@ pub fn view_devices<'a>(
             if lhm_sensor_count > 0 {
                 int_cow(lhm_sensor_count as i32)
             } else {
-                Cow::Borrowed("12")
+                Cow::Borrowed("8")
             },
             Cow::Borrowed(if s.lhm_connected { "Live" } else { "Windows" }),
             Cow::Borrowed(if s.lhm_connected {
@@ -3580,10 +3666,26 @@ pub fn view_devices<'a>(
     }
     let _ = hw_rows;
 
-    let zones_heading = text("Zones and colour order")
-        .size(title_px(t))
-        .font(theme::ui_semibold(t.design))
-        .color(theme::rgb(t.p.ink));
+    let zones_heading = row![
+        text("Zones and colour order")
+            .size(title_px(t))
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink)),
+        Space::new().width(Length::Fill),
+        button(
+            row![
+                icon_canvas(UiIcon::Refresh, theme::rgb(p.ink_2), 11.5),
+                text("Rediscover zones").size(11).font(font),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .style(quiet_btn(t, false))
+        .on_press(Message::RediscoverZones),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
     if t.glass {
         // A little air above the second group so it reads as its own list.
         hw_scroll_col = hw_scroll_col.push(
@@ -3673,6 +3775,10 @@ pub fn view_devices<'a>(
             .padding([4, 10])
             .style(quiet_btn(t, expanded))
             .on_press(Message::ToggleExpandZone(z.id.clone())),
+            button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 11.0))
+                .padding([4, 7])
+                .style(quiet_btn(t, false))
+                .on_press(Message::RemoveZone(z.id.clone())),
         ]
         .spacing(if t.glass { 8 } else { 6 })
         .align_y(Alignment::Center);
@@ -4108,55 +4214,86 @@ pub fn view_devices<'a>(
         Column::with_children(row_items).spacing(list_gap(t, 7)).into()
     };
 
-    let sensor_explorer_inner = container(
-        column![
-            row![
-                icon_canvas(UiIcon::Search, theme::rgb(head_icon(t, t.data_primary)), 15.0),
-                text("Sensors")
-                    .size(title_px(t))
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-                Space::new().width(Length::Fill),
-                tag(
-                    t,
-                    format!("{match_count} live"),
-                    10.5,
-                    mono,
-                    t.data_primary,
-                    [2, 9],
-                    Some(t.data_primary),
-                ),
-            ]
-            .spacing(if t.glass { 8 } else { 7 })
-            .align_y(Alignment::Center),
-            watch_text_input(
-                text_input(
-                    "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
-                    &app.sensor_search_query
-                )
-                .size(if t.glass { 13.0 } else { 12.5 })
-                .padding(if t.glass { [8, 12] } else { [5, 5] })
-                .style(theme::text_input_style(t))
-                .on_input(Message::SensorSearchChanged)
-                .width(Length::Fill),
-            ),
-            theme::styled_scrollable(
-                container(sensor_rows)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 12.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    })
-                    .width(Length::Fill),
+    let mut explorer_col = column![
+        row![
+            icon_canvas(UiIcon::Search, theme::rgb(head_icon(t, t.data_primary)), 15.0),
+            text("Sensors")
+                .size(title_px(t))
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.p.ink)),
+            Space::new().width(Length::Fill),
+            tag(
                 t,
-            )
-            .height(Length::Fill),
+                format!("{match_count} live"),
+                10.5,
+                mono,
+                t.data_primary,
+                [2, 9],
+                Some(t.data_primary),
+            ),
         ]
-        .spacing(if t.glass { 12 } else { 10 })
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center),
+        watch_text_input(
+            text_input(
+                "Filter sensors (CPU, GPU, Vcore, Fan, Power, NVMe, Clock)…",
+                &app.sensor_search_query
+            )
+            .size(if t.glass { 13.0 } else { 12.5 })
+            .padding(if t.glass { [8, 12] } else { [5, 5] })
+            .style(theme::text_input_style(t))
+            .on_input(Message::SensorSearchChanged)
+            .width(Length::Fill),
+        ),
+    ]
+    .spacing(if t.glass { 12 } else { 10 })
+    .height(Length::Fill);
+
+    if !s.lhm_connected
+        && let Some(err) = app.snapshot.lhm_last_error.as_deref()
+    {
+        explorer_col = explorer_col.push(
+            container(
+                row![
+                    status_dot(p.warm, 6.5),
+                    text(format!("LibreHardwareMonitor: {err}"))
+                        .size(11)
+                        .font(font)
+                        .color(theme::rgb(p.warm))
+                        .width(Length::Fill),
+                    button(text("Setup").size(10.5).font(theme::ui_semibold(t.design)))
+                        .padding([3, 9])
+                        .style(quiet_btn(t, false))
+                        .on_press(Message::JumpSettingsSection(
+                            SettingsSection::SensorsDevices
+                        )),
+                ]
+                .spacing(7)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.warm)),
+        );
+    }
+
+    explorer_col = explorer_col.push(
+        theme::styled_scrollable(
+            container(sensor_rows)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
         .height(Length::Fill),
-    )
-    .padding(gpad(t, 15, 16))
+    );
+
+    let sensor_explorer_inner = container(explorer_col)
+        .padding(gpad(t, 15, 16))
     .width(Length::Fill)
     .height(Length::Fill)
     .style(theme::rich_instrument_card_style(
@@ -5818,6 +5955,10 @@ fn view_settings_updates<'a>(
                     .padding([6, 13])
                     .style(theme::btn_secondary(t, false))
                     .on_press(Message::CheckForUpdates),
+                button(text("Dismiss").size(11.5).font(font))
+                    .padding([6, 12])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::DismissUpdateError),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
@@ -5850,56 +5991,86 @@ fn view_settings_updates<'a>(
             .style(theme::brand_badge_style(t)),
         );
     }
-    let updater_hero_card = container(
-        column![
-            updater_hdr
-                .push(
-                    column![
-                        row![
-                            text(format!("Airglow v{}", current_version()))
-                                .size(if t.glass { 26 } else { 22 })
-                                .font(theme::display_semibold(t.design))
-                                .color(theme::rgb(p.ink)),
-                            Space::new().width(if t.glass { 12 } else { 8 }),
-                            tag(
-                                t,
-                                cfg.update_channel.label(),
-                                10.0,
-                                mono,
-                                p.brass_hi,
-                                [3, 8],
-                                Some(p.brass),
-                            ),
-                        ]
-                        .align_y(Alignment::Center),
-                        text("Native Rust and Iced 0.14 GPU UI · Pure-Rust HID and OpenRGB engine · Zero telemetry")
-                            .size(if t.glass { 13.0 } else { 12.0 })
-                            .font(font)
-                            .color(theme::rgb(p.ink_3)),
+    let mut updater_hero_col = column![
+        updater_hdr
+            .push(
+                column![
+                    row![
+                        text(format!("Airglow v{}", current_version()))
+                            .size(if t.glass { 26 } else { 22 })
+                            .font(theme::display_semibold(t.design))
+                            .color(theme::rgb(p.ink)),
+                        Space::new().width(if t.glass { 12 } else { 8 }),
+                        tag(
+                            t,
+                            cfg.update_channel.label(),
+                            10.0,
+                            mono,
+                            p.brass_hi,
+                            [3, 8],
+                            Some(p.brass),
+                        ),
                     ]
-                    .spacing(if t.glass { 4 } else { 3 })
-                    .width(Length::Fill),
+                    .align_y(Alignment::Center),
+                    text("Native Rust and Iced 0.14 GPU UI · Pure-Rust HID and OpenRGB engine · Zero telemetry")
+                        .size(if t.glass { 13.0 } else { 12.0 })
+                        .font(font)
+                        .color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(if t.glass { 4 } else { 3 })
+                .width(Length::Fill),
+            )
+            .push(
+                button(
+                    row![
+                        icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.5),
+                        text(if is_busy {
+                            "Checking…"
+                        } else {
+                            "Check for updates"
+                        })
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 )
-                .push(
-                    button(
-                        row![
-                            icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.5),
-                            text(if is_busy {
-                                "Checking…"
-                            } else {
-                                "Check for updates"
-                            })
-                            .size(12)
-                            .font(theme::ui_semibold(t.design)),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([8, 16])
-                    .style(theme::btn_primary(t))
-                    .on_press(Message::CheckForUpdates),
-                ),
-            status_panel,
+                .padding([8, 16])
+                .style(theme::btn_primary(t))
+                .on_press(Message::CheckForUpdates),
+            ),
+        status_panel,
+    ]
+    .spacing(if t.glass { 16 } else { 14 });
+
+    if !matches!(app.snapshot.update_status, UpdateStatus::Error(_))
+        && let Some(err) = app.snapshot.update_last_error.as_deref()
+    {
+        updater_hero_col = updater_hero_col.push(
+            container(
+                row![
+                    status_dot(p.warm, 7.5),
+                    text(err)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink))
+                        .width(Length::Fill),
+                    button(text("Dismiss").size(11).font(font))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary(t, false))
+                        .on_press(Message::DismissUpdateError),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.warm)),
+        );
+    }
+
+    let updater_hero_card = container(
+        updater_hero_col.push(
             row![
                 row![
                     pill_toggle(
@@ -5935,8 +6106,7 @@ fn view_settings_updates<'a>(
             ]
             .spacing(12)
             .align_y(Alignment::Center),
-        ]
-        .spacing(if t.glass { 16 } else { 14 }),
+        ),
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
@@ -6829,84 +6999,109 @@ fn view_settings_sensors_devices<'a>(
     };
 
     let lhm_col = if s.lhm_connected { p.ok } else { p.warm };
-    let lhm_card = container(
-        column![
-            card_header(t, UiIcon::Sliders, t.data_primary, "LibreHardwareMonitor")
-                .push(Space::new().width(Length::Fill))
-                .push(status_dot(lhm_col, if t.glass { 6.0 } else { 7.5 }))
-                .push(
-                    text(if s.lhm_connected {
-                        format!("Online · {} sensors", s.readings.len())
-                    } else {
-                        "Sysinfo fallback".to_string()
-                    })
-                    .size(if t.glass { 12.0 } else { 11.0 })
-                    .font(if t.glass { font } else { mono })
-                    .color(theme::rgb(if t.glass { p.ink_2 } else { lhm_col })),
-                ),
-            text("Connects to LibreHardwareMonitor's JSON web server for 200+ sensors and PWM fan headers.")
-                .size(if t.glass { 12.0 } else { 11.5 })
+    let mut lhm_col_body = column![
+        card_header(t, UiIcon::Sliders, t.data_primary, "LibreHardwareMonitor")
+            .push(Space::new().width(Length::Fill))
+            .push(status_dot(lhm_col, if t.glass { 6.0 } else { 7.5 }))
+            .push(
+                text(if s.lhm_connected {
+                    format!("Online · {} sensors", s.readings.len())
+                } else {
+                    "Sysinfo fallback".to_string()
+                })
+                .size(if t.glass { 12.0 } else { 11.0 })
+                .font(if t.glass { font } else { mono })
+                .color(theme::rgb(if t.glass { p.ink_2 } else { lhm_col })),
+            ),
+        text("Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run for 200+ sensors and motherboard PWM fan headers.")
+            .size(if t.glass { 12.0 } else { 11.5 })
+            .font(font)
+            .color(theme::rgb(p.ink_3)),
+        row![
+            text(if t.glass { "Endpoint" } else { "Endpoint:" })
+                .size(12.5)
                 .font(font)
-                .color(theme::rgb(p.ink_3)),
-            row![
-                text(if t.glass { "Endpoint" } else { "Endpoint:" })
-                    .size(12.5)
-                    .font(font)
-                    .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink })),
-                watch_text_input(
-                    text_input("http://127.0.0.1:8085", &app.lhm_url_draft)
-                        .font(mono)
-                        .size(input_px(t))
-                        .padding(input_pad)
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::SetLhmUrl)
-                        .width(Length::Fill),
-                ),
-                button(
-                    row![
-                        icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 12.5),
-                        text("Reconnect")
-                            .size(12)
-                            .font(theme::ui_semibold(t.design)),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 14])
-                .style(theme::btn_primary(t))
-                .on_press(Message::RescanHardware),
-            ]
-            .spacing(if t.glass { 10 } else { 8 })
-            .align_y(Alignment::Center),
+                .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink })),
+            watch_text_input(
+                text_input("http://127.0.0.1:8085", &app.lhm_url_draft)
+                    .font(mono)
+                    .size(input_px(t))
+                    .padding(input_pad)
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SetLhmUrl)
+                    .width(Length::Fill),
+            ),
+            button(
+                row![
+                    icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 12.5),
+                    text("Reconnect")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design)),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([7, 14])
+            .style(theme::btn_primary(t))
+            .on_press(Message::RescanHardware),
+        ]
+        .spacing(if t.glass { 10 } else { 8 })
+        .align_y(Alignment::Center),
+    ]
+    .spacing(if t.glass { 14 } else { 12 });
+
+    if !s.lhm_connected
+        && let Some(err) = app.snapshot.lhm_last_error.as_deref()
+    {
+        lhm_col_body = lhm_col_body.push(
             container(
                 row![
-                    status_dot(
-                        if app.snapshot.lhm_auth_configured {
-                            p.ok
-                        } else {
-                            p.ink_3
-                        },
-                        if t.glass { 6.0 } else { 6.5 },
-                    ),
-                    text(if app.snapshot.lhm_auth_configured {
-                        "HTTP Basic Auth credentials loaded from lhm-auth.json"
-                    } else {
-                        "Optional HTTP Basic Auth: place lhm-auth.json in config folder"
-                    })
-                    .size(if t.glass { 12.0 } else { 11.0 })
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
+                    status_dot(p.warm, 6.5),
+                    text(err)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.warm))
+                        .width(Length::Fill),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             )
-            .padding(if t.glass { [4, 2] } else { [8, 11] })
+            .padding([7, 11])
             .width(Length::Fill)
-            .style(list_row_style(t)),
-        ]
-        .spacing(if t.glass { 14 } else { 12 }),
-    )
-    .padding(gpad(t, 18, 20))
+            .style(theme::banner_style(t, p.warm)),
+        );
+    }
+
+    lhm_col_body = lhm_col_body.push(
+        container(
+            row![
+                status_dot(
+                    if app.snapshot.lhm_auth_configured {
+                        p.ok
+                    } else {
+                        p.ink_3
+                    },
+                    if t.glass { 6.0 } else { 6.5 },
+                ),
+                text(if app.snapshot.lhm_auth_configured {
+                    "HTTP Basic Auth credentials loaded from lhm-auth.json"
+                } else {
+                    "Optional HTTP Basic Auth: place lhm-auth.json in config folder"
+                })
+                .size(if t.glass { 12.0 } else { 11.0 })
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding(if t.glass { [4, 2] } else { [8, 11] })
+        .width(Length::Fill)
+        .style(list_row_style(t)),
+    );
+
+    let lhm_card = container(lhm_col_body)
+        .padding(gpad(t, 18, 20))
     .width(Length::Fill)
     .style(theme::rich_instrument_card_style(
         t,

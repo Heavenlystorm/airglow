@@ -2422,14 +2422,26 @@ fn shortcuts_sheet<'a>(
     .spacing(20)
     .width(Length::Fill);
 
+    let (win_w, win_h) = app
+        .map(|a| (a.window_size.width, a.window_size.height))
+        .unwrap_or((1280.0, 800.0));
+    let modal_w = (win_w - 28.0).clamp(320.0, 720.0);
+    let compact = modal_w < 580.0 || win_h < 520.0;
+    let top_pad = if compact {
+        16.0
+    } else {
+        (win_h * 0.11).clamp(24.0, 92.0)
+    };
+    let max_body_h = (win_h - top_pad - 118.0).max(160.0);
+
     let header = row![
         column![
             text("Keyboard shortcuts")
-                .size(20)
+                .size(if compact { 16 } else { 20 })
                 .font(theme::display_semibold(t.design))
                 .color(theme::rgb(p.ink)),
             text("Keys that work across Airglow, plus a few that work anywhere in Windows.")
-                .size(12.5)
+                .size(if compact { 11.5 } else { 12.5 })
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
         ]
@@ -2440,22 +2452,46 @@ fn shortcuts_sheet<'a>(
     .spacing(12)
     .align_y(Alignment::Start);
 
-    let modal_w = 720.0;
-    let face = container(
-        column![
-            container(header).padding(Padding {
-                top: 20.0,
-                right: 18.0,
+    let body_inner: Element<'a, Message> = if compact {
+        container(column![left_col, right_col].spacing(18))
+            .padding(Padding {
+                top: 14.0,
+                right: 16.0,
                 bottom: 16.0,
-                left: 24.0,
-            }),
-            sheet_rule(t),
-            container(row![left_col, right_col].spacing(32)).padding(Padding {
+                left: 16.0,
+            })
+            .width(Length::Fill)
+            .into()
+    } else {
+        container(row![left_col, right_col].spacing(32))
+            .padding(Padding {
                 top: 18.0,
                 right: 24.0,
                 bottom: 20.0,
                 left: 24.0,
+            })
+            .width(Length::Fill)
+            .into()
+    };
+
+    let body_scroll = container(
+        theme::styled_scrollable(body_inner, t)
+            .width(Length::Fill)
+            .height(Length::Shrink),
+    )
+    .max_height(max_body_h)
+    .width(Length::Fill);
+
+    let face = container(
+        column![
+            container(header).padding(Padding {
+                top: if compact { 14.0 } else { 20.0 },
+                right: if compact { 14.0 } else { 18.0 },
+                bottom: if compact { 12.0 } else { 16.0 },
+                left: if compact { 16.0 } else { 24.0 },
             }),
+            sheet_rule(t),
+            body_scroll,
         ]
         .spacing(0),
     )
@@ -2468,7 +2504,7 @@ fn shortcuts_sheet<'a>(
     mouse_area(
         container(
             column![
-                Space::new().height(Length::Fixed(92.0)),
+                Space::new().height(Length::Fixed(top_pad)),
                 container(modal_card).center_x(Length::Fill),
                 Space::new().height(Length::Fill),
             ]

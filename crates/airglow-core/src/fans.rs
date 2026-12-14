@@ -4,6 +4,14 @@
 use crate::config::{CurvePoint, MIN_FAN_DUTY, SAFETY_TEMP, TempSource};
 use crate::sensors::SensorSnapshot;
 
+/// Per-component emergency 100% fan override thresholds (°C).
+/// Modern AMD/Intel CPUs routinely boost to 90–93 °C and AMD/NVIDIA GPU hotspots
+/// sit 15–20 °C above core, so component-specific limits prevent false 100% blasts
+/// while catching genuine thermal emergencies (including coolant overheat).
+pub const SAFETY_CORE_TEMP_C: f32 = 95.0;
+pub const SAFETY_HOTSPOT_TEMP_C: f32 = 108.0;
+pub const SAFETY_LIQUID_TEMP_C: f32 = 55.0;
+
 /// Acoustic hysteresis filter for smooth, whisper-quiet fan control.
 ///
 /// - Heating up or reaching [`SAFETY_TEMP`] (≥ 90 °C) responds immediately with zero lag.
@@ -107,16 +115,61 @@ pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> 
 }
 
 fn max_known(s: &SensorSnapshot) -> Option<f32> {
-    [s.cpu_temp, s.gpu_temp, s.gpu_hotspot]
+    [s.cpu_temp, s.gpu_temp]
         .into_iter()
         .flatten()
         .reduce(f32::max)
+}
+
+/// Returns the overheating component label if any thermal emergency threshold is reached.
+pub fn safety_override_reason(sensors: &SensorSnapshot) -> Option<&'static str> {
+    if sensors.cpu_temp.is_some_and(|t| t >= SAFETY_CORE_TEMP_C) {
+        return Some("CPU");
+    }
+    if sensors.gpu_temp.is_some_and(|t| t >= SAFETY_CORE_TEMP_C) {
+        return Some("GPU");
+    }
+    if sensors
+        .gpu_hotspot
+        .is_some_and(|t| t >= SAFETY_HOTSPOT_TEMP_C)
+    {
+        return Some("GPU hotspot");
+    }
+    if sensors
+        .liquid_temp
+        .is_some_and(|t| t >= SAFETY_LIQUID_TEMP_C)
+    {
+        return Some("Coolant");
+    }
+    None
+}
+
+/// Returns `true` when any component has reached its emergency 100% fan threshold.
+pub fn safety_override_triggered(sensors: &SensorSnapshot) -> bool {
+    safety_override_reason(sensors).is_some()
 }
 
 pub fn target_duty(points: &[CurvePoint], temp: Option<f32>, failsafe: u8) -> f32 {
     match temp {
         None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
         Some(t) if t >= SAFETY_TEMP => 100.0,
+        Some(t) => curve_duty(points, t),
+    }
+}
+
+/// Computes target fan duty using an explicit per-component `safety_override` flag
+/// (from [`safety_override_triggered`]) instead of a single flat temperature ceiling.
+pub fn target_duty_safe(
+    points: &[CurvePoint],
+    temp: Option<f32>,
+    failsafe: u8,
+    safety_override: bool,
+) -> f32 {
+    if safety_override {
+        return 100.0;
+    }
+    match temp {
+        None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
         Some(t) => curve_duty(points, t),
     }
 }
@@ -141,6 +194,77 @@ pub fn step_toward(current: Option<u8>, target: f32, max_step: u8) -> u8 {
                 .clamp(-(max_step as i16), max_step as i16);
             (cur as i16 + delta).clamp(MIN_FAN_DUTY as i16, 100) as u8
         }
+    }
+}
+
+/// Time-aware fan ramp limiter that steps at most `max_step_per_sec * dt_secs` percentage points
+/// per call, keeping acoustic ramp rate independent of engine tick rate (e.g. 30 Hz vs 1 Hz).
+/// Emergency 100% targets always jump immediately with zero lag.
+pub fn step_toward_dt(
+    current: Option<f32>,
+    target: f32,
+    max_step_per_sec: f32,
+    dt_secs: f32,
+) -> f32 {
+    let min_duty = MIN_FAN_DUTY as f32;
+    if !target.is_finite() {
+        return current.unwrap_or(min_duty).clamp(min_duty, 100.0);
+    }
+    let clamped_target = target.clamp(min_duty, 100.0);
+    match current {
+        None => clamped_target,
+        Some(_) if clamped_target >= 100.0 => 100.0,
+        Some(cur) => {
+            let rate = if max_step_per_sec.is_finite() {
+                max_step_per_sec.max(0.5)
+            } else {
+                100.0
+            };
+            let dt = if dt_secs.is_finite() {
+                dt_secs.clamp(0.0, 60.0)
+            } else {
+                0.0
+            };
+            let max_delta = rate * dt;
+            let delta = (clamped_target - cur).clamp(-max_delta, max_delta);
+            (cur + delta).clamp(min_duty, 100.0)
+        }
+    }
+}
+
+/// Stateful fractional-duty ramp filter so 30 Hz ticks accumulate smooth `max_step_per_sec`
+/// movement without integer-rounding stall or frame-rate-dependent acceleration.
+#[derive(Debug, Clone, Default)]
+pub struct FanRamp {
+    current: Option<f32>,
+}
+
+impl FanRamp {
+    pub fn new() -> Self {
+        Self { current: None }
+    }
+
+    pub fn update(&mut self, target: f32, max_step_per_sec: f32, dt_secs: f32) -> u8 {
+        let next = step_toward_dt(self.current, target, max_step_per_sec, dt_secs);
+        self.current = Some(next);
+        next.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8
+    }
+
+    pub fn set(&mut self, duty: u8) {
+        self.current = Some((duty as f32).clamp(MIN_FAN_DUTY as f32, 100.0));
+    }
+
+    pub fn reset(&mut self) {
+        self.current = None;
+    }
+
+    pub fn current(&self) -> Option<f32> {
+        self.current
+    }
+
+    pub fn current_u8(&self) -> Option<u8> {
+        self.current
+            .map(|v| v.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8)
     }
 }
 
@@ -218,5 +342,81 @@ mod tests {
         assert_eq!(hold_when_blind(30.0, None, None), 30.0);
         // A known temperature is left to the curve.
         assert_eq!(hold_when_blind(35.0, Some(40.0), Some(80)), 35.0);
+    }
+
+    #[test]
+    fn max_source_ignores_gpu_hotspot_and_safety_override_uses_per_component_limits() {
+        let pts = balanced();
+
+        // Normal AMD Ryzen / Radeon gaming load: 92°C CPU, 74°C GPU core, 98°C GPU hotspot, 39°C coolant.
+        let normal_load = SensorSnapshot {
+            cpu_temp: Some(92.0),
+            gpu_temp: Some(74.0),
+            gpu_hotspot: Some(98.0),
+            liquid_temp: Some(39.0),
+            ..Default::default()
+        };
+        assert_eq!(source_temp(&normal_load, TempSource::Max), Some(92.0));
+        assert!(!safety_override_triggered(&normal_load));
+        assert_eq!(safety_override_reason(&normal_load), None);
+        assert_eq!(
+            target_duty_safe(&pts, source_temp(&normal_load, TempSource::Max), 35, false),
+            90.0
+        );
+
+        // 95°C CPU core triggers emergency override.
+        let hot_cpu = SensorSnapshot {
+            cpu_temp: Some(95.0),
+            ..Default::default()
+        };
+        assert!(safety_override_triggered(&hot_cpu));
+        assert_eq!(safety_override_reason(&hot_cpu), Some("CPU"));
+        assert_eq!(
+            target_duty_safe(&pts, hot_cpu.cpu_temp, 35, safety_override_triggered(&hot_cpu)),
+            100.0
+        );
+
+        // 95°C GPU core triggers emergency override.
+        let hot_gpu = SensorSnapshot {
+            gpu_temp: Some(95.0),
+            ..Default::default()
+        };
+        assert_eq!(safety_override_reason(&hot_gpu), Some("GPU"));
+
+        // 108°C GPU hotspot triggers emergency override even when core is cool.
+        let hot_spot = SensorSnapshot {
+            gpu_temp: Some(82.0),
+            gpu_hotspot: Some(108.0),
+            ..Default::default()
+        };
+        assert_eq!(safety_override_reason(&hot_spot), Some("GPU hotspot"));
+
+        // 55°C AIO coolant triggers emergency override even when CPU/GPU appear cool (pump failure).
+        let hot_liquid = SensorSnapshot {
+            cpu_temp: Some(70.0),
+            liquid_temp: Some(55.0),
+            ..Default::default()
+        };
+        assert_eq!(safety_override_reason(&hot_liquid), Some("Coolant"));
+    }
+
+    #[test]
+    fn dt_ramp_limits_by_percent_per_second_regardless_of_tick_rate() {
+        let mut ramp = FanRamp::new();
+        ramp.set(30);
+
+        // 30 frames at 33.33ms (= 1.0 s) with 5%/s max ramp should move 30% -> 35%, not 100%.
+        let mut duty = 30;
+        for _ in 0..30 {
+            duty = ramp.update(80.0, 5.0, 1.0 / 30.0);
+        }
+        assert_eq!(duty, 35);
+        assert!((ramp.current().unwrap() - 35.0).abs() < 0.05);
+
+        // Emergency 100% jumps immediately even over a single 33ms tick.
+        assert_eq!(ramp.update(100.0, 5.0, 1.0 / 30.0), 100);
+
+        // Cooling down at 5%/s over 2.0 s moves 100% -> 90%.
+        assert_eq!(ramp.update(40.0, 5.0, 2.0), 90);
     }
 }

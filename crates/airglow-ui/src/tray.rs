@@ -335,6 +335,9 @@ fn build_menu(presets: &[(String, String)], state: &TrayMenuState<'_>) -> (Menu,
 
 impl TrayController {
     pub fn new(presets: &[(String, String)], state: &TrayMenuState<'_>) -> Option<Self> {
+        if !crate::platform::is_shell_taskbar_ready() {
+            return None;
+        }
         let (menu, bindings) = build_menu(presets, state);
         let rgba = brand::tray_mark_rgba(32, [0, 155, 222]);
         let icon = Icon::from_rgba(rgba, 32, 32).ok()?;
@@ -368,6 +371,20 @@ impl TrayController {
             last_tooltip_duty: u8::MAX,
             last_tooltip_unit: u8::MAX,
         })
+    }
+
+    /// Queries Windows Shell (`Shell_NotifyIconGetRect`) to confirm `NIM_ADD` actually
+    /// registered this tray icon (because `tray-icon` returns `Ok` even when `NIM_ADD`
+    /// fails while Explorer is busy at early logon).
+    pub fn is_verified_in_shell(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.tray.rect().is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            true
+        }
     }
 
     #[allow(dead_code)]

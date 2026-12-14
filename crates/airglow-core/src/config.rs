@@ -987,6 +987,22 @@ impl AppearanceConfig {
         }
     }
 
+    /// Resolves Airglow's additional UI scale factor while respecting the OS DPI scale factor.
+    ///
+    /// `iced_winit` multiplies the window's OS DPI scale (`window.scale_factor()`) by the app's
+    /// scale factor. When Windows DPI scaling is already active (`os_dpi > 1.05`, e.g. 125% or
+    /// 150% on a 1080p/1440p/4K display), Auto mode stays at `1.0` to avoid double-scaling
+    /// (such as 1.5 × 1.25 = 187.5%). Manual presets (`ui_scale_pct > 0`) always take precedence.
+    pub fn resolve_scale_factor_for_os_dpi(&self, os_logical_width: f32, os_dpi: f32) -> f32 {
+        if self.ui_scale_pct > 0 {
+            (self.ui_scale_pct as f32 / 100.0).clamp(0.85, 1.50)
+        } else if os_dpi.is_finite() && os_dpi > 1.05 {
+            1.0
+        } else {
+            self.resolve_scale_factor(os_logical_width)
+        }
+    }
+
     pub fn is_tile_visible(&self, tile_id: &str) -> bool {
         !self.hidden_overview_tiles.iter().any(|t| t == tile_id)
     }
@@ -1912,6 +1928,10 @@ pub struct AppConfig {
     pub fan_channels: BTreeMap<String, FanChannelMode>,
     pub presets: Vec<Preset>,
     pub zones: Vec<ZoneConfig>,
+    /// Hardware zone IDs explicitly removed by the user so automatic background discovery
+    /// never respawns them across restarts (cleared on explicit `RediscoverZones`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dismissed_zone_ids: Vec<String>,
     #[serde(default = "default_rules")]
     pub automations: Vec<AutomationRule>,
     #[serde(default)]
@@ -1949,7 +1969,39 @@ pub fn normalize_hidden_conflict_warnings(names: &mut Vec<String>) {
     *names = kept;
 }
 
+/// Trims zone IDs and drops empty and duplicate entries, preserving first order.
+pub fn normalize_dismissed_zone_ids(ids: &mut Vec<String>) {
+    let mut kept: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids.drain(..) {
+        let id = id.trim();
+        if id.is_empty() || kept.iter().any(|k| k == id) {
+            continue;
+        }
+        kept.push(id.to_string());
+    }
+    *ids = kept;
+}
+
 impl AppConfig {
+    /// Records a hardware zone ID as dismissed by the user (deduped). Returns whether the list changed.
+    pub fn dismiss_zone_id(&mut self, zone_id: &str) -> bool {
+        let id = zone_id.trim();
+        if id.is_empty() || self.dismissed_zone_ids.iter().any(|cur| cur == id) {
+            return false;
+        }
+        self.dismissed_zone_ids.push(id.to_string());
+        true
+    }
+
+    /// Clears all dismissed hardware zone IDs (e.g. on explicit `RediscoverZones`).
+    /// Returns whether any IDs were cleared.
+    pub fn clear_dismissed_zone_ids(&mut self) -> bool {
+        if self.dismissed_zone_ids.is_empty() {
+            return false;
+        }
+        self.dismissed_zone_ids.clear();
+        true
+    }
     /// Whether the user dismissed the conflict warning for this app name.
     pub fn is_conflict_warning_hidden(&self, name: &str) -> bool {
         self.hidden_conflict_warnings
@@ -2019,6 +2071,7 @@ impl AppConfig {
         }
         self.window_state.normalize_in_place();
         normalize_hidden_conflict_warnings(&mut self.hidden_conflict_warnings);
+        normalize_dismissed_zone_ids(&mut self.dismissed_zone_ids);
 
         if self.overview_workspaces.is_empty() {
             self.overview_workspaces = default_overview_workspaces();
@@ -2487,6 +2540,7 @@ impl Default for AppConfig {
             fan_channels: BTreeMap::new(),
             presets,
             zones: crate::geometry::sample_case_zones(),
+            dismissed_zone_ids: Vec::new(),
             automations: default_rules(),
             automations_paused: false,
             studio_effects: default_studio_effects(),
@@ -4214,6 +4268,29 @@ mod tests {
     }
 
     #[test]
+    fn auto_ui_scale_avoids_double_scaling_when_os_dpi_is_active() {
+        let auto = AppearanceConfig::default();
+        // 4K @ 150% Windows DPI (2560x1440 logical) -> stay 1.0 instead of 1.5 * 1.25 = 1.875
+        assert!((auto.resolve_scale_factor_for_os_dpi(2560.0, 1.50) - 1.0).abs() < 1e-6);
+        // 4K @ 125% Windows DPI (3072x1728 logical) -> stay 1.0
+        assert!((auto.resolve_scale_factor_for_os_dpi(3072.0, 1.25) - 1.0).abs() < 1e-6);
+        // 1440p @ 125% Windows DPI -> stay 1.0
+        assert!((auto.resolve_scale_factor_for_os_dpi(2048.0, 1.25) - 1.0).abs() < 1e-6);
+        // 1080p @ 150% Windows DPI -> stay 1.0
+        assert!((auto.resolve_scale_factor_for_os_dpi(1280.0, 1.50) - 1.0).abs() < 1e-6);
+        // Native 100% OS DPI keeps quarter-step HiDPI scaling for unscaled 1440p/4K displays
+        assert!((auto.resolve_scale_factor_for_os_dpi(1920.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((auto.resolve_scale_factor_for_os_dpi(2560.0, 1.0) - 1.25).abs() < 1e-6);
+        assert!((auto.resolve_scale_factor_for_os_dpi(3840.0, 1.0) - 1.50).abs() < 1e-6);
+        // Manual override applies regardless of OS DPI
+        let manual = AppearanceConfig {
+            ui_scale_pct: 115,
+            ..AppearanceConfig::default()
+        };
+        assert!((manual.resolve_scale_factor_for_os_dpi(2560.0, 1.50) - 1.15).abs() < 1e-6);
+    }
+
+    #[test]
     fn tray_and_overview_animation_flags_default_true_and_roundtrip() {
         let def = AppConfig::default();
         assert!(def.settings.minimize_to_tray_on_close);
@@ -4679,5 +4756,41 @@ mod tests {
 
         drop(writer);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dismissed_zone_ids_default_omit_when_empty_normalize_and_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.dismissed_zone_ids.is_empty());
+
+        // Empty list is omitted from serialized JSON for clean backwards compatibility
+        let raw_default = serde_json::to_string(&cfg).expect("serialize default");
+        assert!(!raw_default.contains("dismissed_zone_ids"));
+
+        // Legacy JSON missing `dismissed_zone_ids` deserializes cleanly
+        let parsed: AppConfig = serde_json::from_str(&raw_default).expect("deserialize legacy");
+        assert!(parsed.dismissed_zone_ids.is_empty());
+
+        // Dismissing dedups, trims, and roundtrips
+        assert!(cfg.dismiss_zone_id(" asus-aura/argb3 "));
+        assert!(!cfg.dismiss_zone_id("asus-aura/argb3"));
+        assert!(!cfg.dismiss_zone_id("   "));
+        cfg.dismissed_zone_ids.push("  nzxt-hub/ch4 ".to_string());
+        cfg.dismissed_zone_ids.push("asus-aura/argb3".to_string());
+        cfg.dismissed_zone_ids.push(String::new());
+        cfg.normalize();
+        assert_eq!(
+            cfg.dismissed_zone_ids,
+            vec!["asus-aura/argb3".to_string(), "nzxt-hub/ch4".to_string()]
+        );
+
+        let raw_with = serde_json::to_string(&cfg).expect("serialize with dismissed");
+        assert!(raw_with.contains("dismissed_zone_ids"));
+        let reloaded: AppConfig = serde_json::from_str(&raw_with).expect("deserialize with dismissed");
+        assert_eq!(reloaded.dismissed_zone_ids, cfg.dismissed_zone_ids);
+
+        assert!(cfg.clear_dismissed_zone_ids());
+        assert!(!cfg.clear_dismissed_zone_ids());
+        assert!(cfg.dismissed_zone_ids.is_empty());
     }
 }

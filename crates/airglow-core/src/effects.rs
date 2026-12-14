@@ -1040,7 +1040,6 @@ pub fn render_effect_into(
             let rad = (eff_angle as f32).to_radians();
             let (dx, dy) = (rad.cos(), rad.sin());
             let (px, py) = (-dy, dx);
-            let dir_sign = if params.reverse { -1.0 } else { 1.0 };
             let tail_len = 0.20 + 0.55 * (params.tail as f32 / 100.0);
             let width = 0.10 + 0.14 * (params.size as f32 / 100.0);
             let base_raw = rgb_f(params.secondary);
@@ -1067,20 +1066,29 @@ pub fn render_effect_into(
                 let mf = m as f64;
                 let lane = -0.30 + 0.22 * m as f32;
                 let rate = base_rate * (0.82 + 0.12 * mf);
-                let head = ((t * rate + mf * 0.41).rem_euclid(1.85) as f32 - 0.25) * dir_sign;
+                let progress = (t * rate + mf * 0.41).rem_euclid(1.85) as f32;
+                let head = if params.reverse {
+                    1.60 - progress
+                } else {
+                    progress - 0.25
+                };
                 *slot = (head, lane);
             }
 
             for (i, &pos) in geom.norm_pos.iter().enumerate() {
                 let mut col = bg;
-                let proj = (pos[0] * dx + pos[1] * dy) * dir_sign;
+                let proj = pos[0] * dx + pos[1] * dy;
                 let perp = pos[0] * px + pos[1] * py;
                 for &(head, lane) in &meteors {
                     let perp_d = (perp - lane).abs();
                     if perp_d >= width {
                         continue;
                     }
-                    let behind = head - proj;
+                    let behind = if params.reverse {
+                        proj - head
+                    } else {
+                        head - proj
+                    };
                     if behind >= -0.05 && behind <= tail_len {
                         let along_k = if behind < 0.0 {
                             (1.0 + behind / 0.05).clamp(0.0, 1.0)
@@ -1162,11 +1170,7 @@ pub fn render_effect_into(
             let gain = 0.4 + 1.6 * params.sensitivity as f32 / 100.0;
             let hue_off = params.hue_shift as f32 / 360.0;
             for &pos in &geom.norm_pos {
-                let mut x = along(pos, params.angle);
-                if x >= 1.0 {
-                    x = 1.0 - 1e-6;
-                }
-                x = x.rem_euclid(1.0);
+                let x = along_norm(pos, params.angle).min(0.999_999);
                 let level = (inputs.audio_band(x) * gain).clamp(0.0, 1.0);
                 let h = (hue_off + 0.66 - x * 0.66).rem_euclid(1.0);
                 out.push(to_u8(scale3(hsv_to_rgb(h, 1.0, level.powf(1.4)), bright)));
@@ -1629,5 +1633,128 @@ mod tests {
                 "{eff:?} should still advance smoothly across a 33ms frame at 10 days uptime"
             );
         }
+    }
+
+    #[test]
+    fn meteor_shower_reverse_moves_head_in_opposite_direction_with_trailing_tail() {
+        use crate::config::{ColorOrder, ZoneConfig};
+        use crate::geometry::ZoneLayout;
+
+        // Horizontal strip along y=0.5 (x from 0..1) at angle=360 (Wait: 0 maps to 35°, use 1° -> ~horizontal)
+        let strip = ZoneConfig {
+            id: "test-strip".to_string(),
+            name: "Strip".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Strip {
+                leds: 40,
+                x: 0.8,
+                y: 0.36,
+                angle: 0.0,
+                length: 1.5,
+                reverse: false,
+            },
+        };
+        let geom = ZoneGeometry::from_layout(&strip);
+        let sensors = SensorSnapshot::default();
+        let stack = LayerStack::default();
+
+        let luma = |c: [u8; 3]| -> f32 { c[0] as f32 + c[1] as f32 + c[2] as f32 };
+        let peak_idx = |frame: &[[u8; 3]]| -> usize {
+            frame
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| luma(**a).total_cmp(&luma(**b)))
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+
+        // Place the strip directly on meteor lane 3 (y=0.36) with size=0 (width=0.10) so only
+        // lane 3 hits the strip at full intensity (neighbor lanes are 0.22 away).
+        let fwd_params = SceneParams {
+            angle: 1,
+            speed: 50,
+            tail: 40,
+            size: 0,
+            reverse: false,
+            ..SceneParams::default()
+        };
+        let rev_params = SceneParams {
+            reverse: true,
+            ..fwd_params.clone()
+        };
+
+        // At t=1.75 -> 2.00, lane 3 is mid-strip in both forward (0.51 -> 0.70) and reverse (0.84 -> 0.65).
+        let f_a = render_zone(EffectId::MeteorShower, &fwd_params, &stack, &geom, 1.75, 100, true, &sensors);
+        let f_b = render_zone(EffectId::MeteorShower, &fwd_params, &stack, &geom, 2.00, 100, true, &sensors);
+        let r_a = render_zone(EffectId::MeteorShower, &rev_params, &stack, &geom, 1.75, 100, true, &sensors);
+        let r_b = render_zone(EffectId::MeteorShower, &rev_params, &stack, &geom, 2.00, 100, true, &sensors);
+
+        let f_peak_a = peak_idx(&f_a);
+        let f_peak_b = peak_idx(&f_b);
+        let r_peak_a = peak_idx(&r_a);
+        let r_peak_b = peak_idx(&r_b);
+
+        assert_ne!(f_a, r_a, "reverse meteor shower must differ from forward");
+        assert!(
+            f_peak_b > f_peak_a + 3,
+            "forward meteor head should advance right: {f_peak_a} -> {f_peak_b}"
+        );
+        assert!(
+            r_peak_b + 3 < r_peak_a,
+            "reversed meteor head should advance left: {r_peak_a} -> {r_peak_b}"
+        );
+        // Trailing tail: forward tail sits to the left of the head; reverse tail sits to the right.
+        assert!(
+            luma(f_b[f_peak_b - 4]) > luma(f_b[f_peak_b + 4]),
+            "forward meteor tail should trail behind (left of) head at {f_peak_b}"
+        );
+        assert!(
+            luma(r_b[r_peak_b + 4]) > luma(r_b[r_peak_b - 4]),
+            "reversed meteor tail should trail behind (right of) head at {r_peak_b}"
+        );
+    }
+
+    #[test]
+    fn spectrum_effect_normalizes_non_zero_angles_without_discontinuity() {
+        use crate::config::{ColorOrder, ZoneConfig};
+        use crate::geometry::ZoneLayout;
+
+        let strip = ZoneConfig {
+            id: "s".to_string(),
+            name: "Strip".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Strip {
+                leds: 20,
+                x: 0.8,
+                y: 0.5,
+                angle: 0.0,
+                length: 1.5,
+                reverse: false,
+            },
+        };
+        let geom = ZoneGeometry::from_layout(&strip);
+        let mut bands = [0.0f32; crate::inputs::AUDIO_BANDS];
+        // Bass high on band 0, silence on treble -> angle 180 should flip bass to the right end
+        bands[0] = 1.0;
+        let audio = AudioFrame {
+            bands,
+            bass: 1.0,
+            level: 0.2,
+            beat: false,
+        };
+        let ctx = InputContext::new(None, Some(audio));
+        let sensors = SensorSnapshot::default();
+
+        let p0 = SceneParams { angle: 0, ..SceneParams::default() };
+        let p180 = SceneParams { angle: 180, ..SceneParams::default() };
+        let f0 = render_zone_with_inputs(EffectId::Spectrum, &p0, &LayerStack::default(), &geom, 0.0, 100, true, &sensors, &ctx);
+        let f180 = render_zone_with_inputs(EffectId::Spectrum, &p180, &LayerStack::default(), &geom, 0.0, 100, true, &sensors, &ctx);
+
+        // At angle=0, bass lights the left end (LED 0) and right end (LED 19) is dark.
+        assert!(f0[0] != [0, 0, 0] && f0[19] == [0, 0, 0]);
+        // At angle=180, bass flips cleanly to the right end (LED 19) and left end (LED 0) is dark.
+        assert!(f180[19] != [0, 0, 0] && f180[0] == [0, 0, 0]);
     }
 }

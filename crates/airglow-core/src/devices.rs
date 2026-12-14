@@ -10,6 +10,10 @@ pub const NZXT_VID: u16 = 0x1E71;
 pub const NZXT_CONTROL_HUB_PID: u16 = 0x2022;
 pub const ASUS_VID: u16 = 0x0B05;
 pub const ASUS_AURA_19AF_PID: u16 = 0x19AF;
+pub const ASUS_AURA_USAGE_PAGE: u16 = 0xFF72;
+pub const ASUS_AURA_USAGE: u16 = 0x00A1;
+pub const NZXT_MAX_LEDS: usize = 40;
+pub const ASUS_AURA_MAX_LEDS: usize = 255;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -157,7 +161,7 @@ fn for_each_nzxt_stream_packet(
     order: ColorOrder,
     mut emit: impl FnMut(&[u8; 64]) -> bool,
 ) {
-    let total = colors.len().min(40);
+    let total = colors.len().min(NZXT_MAX_LEDS);
     let wire_order = compose_nzxt_order(order);
     let mask = 1u8 << channel;
     let mut n = 0u8;
@@ -236,13 +240,14 @@ pub fn nzxt_parse_fans(report: &[u8], ports: usize) -> Vec<(u16, u8)> {
 }
 
 /// Streams 65-byte HID packets for ASUS Aura USB direct mode via stack arrays (zero heap allocs).
+/// Caps LEDs at `ASUS_AURA_MAX_LEDS` (255) so the 8-bit `sent` offset byte never wraps around.
 fn for_each_aura_direct_packet(
     channel: u8,
     colors: &[[u8; 3]],
     order: ColorOrder,
     mut emit: impl FnMut(&[u8; 65]) -> bool,
 ) {
-    let total = colors.len();
+    let total = colors.len().min(ASUS_AURA_MAX_LEDS);
     let mut sent = 0usize;
     while sent < total {
         let count = (total - sent).min(20);
@@ -262,7 +267,8 @@ fn for_each_aura_direct_packet(
 }
 
 pub fn aura_direct_packets(channel: u8, colors: &[[u8; 3]], order: ColorOrder) -> Vec<[u8; 65]> {
-    let mut packets = Vec::with_capacity(colors.len().div_ceil(20));
+    let clamped = colors.len().min(ASUS_AURA_MAX_LEDS);
+    let mut packets = Vec::with_capacity(clamped.div_ceil(20));
     for_each_aura_direct_packet(channel, colors, order, |pkt| {
         packets.push(*pkt);
         true
@@ -279,21 +285,179 @@ pub struct DiscoveredDevice {
     pub note: String,
 }
 
+/// Rich controller topology reported by `HidOutputManager` for hardware zone synthesis and
+/// OpenRGB HID deduplication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HidControllerSpec {
+    pub id: String,
+    pub name: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub rgb_channels: u8,
+    pub fan_ports: u8,
+    pub online: bool,
+    pub is_nzxt: bool,
+    pub is_asus_aura: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
     Nzxt { channels: u8, fan_ports: u8 },
     AsusAura,
 }
 
+impl Family {
+    fn rgb_channels(self) -> u8 {
+        match self {
+            Self::Nzxt { channels, .. } => channels,
+            Self::AsusAura => 3,
+        }
+    }
+}
+
+fn is_asus_aura_pid(pid: u16) -> bool {
+    matches!(
+        pid,
+        0x19AF | 0x18F3 | 0x1939 | 0x1AA6 | 0x1BED | 0x1872 | 0x18A3 | 0x18A5 | 0x1867 | 0x1876
+    )
+}
+
+/// Returns `true` when a USB HID interface matches an ASUS Aura motherboard controller.
+/// Matches by vendor-defined HID `usage_page == 0xFF72` (preferring `usage == 0x00A1`) rather
+/// than hardcoding `interface_number == 2`, so single-interface boards (`interface_number == -1`
+/// on Windows hidapi) and `MI_00`/`MI_01` boards are detected reliably.
+fn is_asus_aura_hid(
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    usage: u16,
+    interface_number: i32,
+) -> bool {
+    if vid != ASUS_VID || !is_asus_aura_pid(pid) {
+        return false;
+    }
+    if usage_page == ASUS_AURA_USAGE_PAGE {
+        return usage == ASUS_AURA_USAGE || usage == 0x0001 || usage == 0;
+    }
+    // Fallback only when the OS/hidapi did not populate usage_page (0).
+    usage_page == 0 && (interface_number == 2 || interface_number == -1)
+}
+
+/// Strips trailing Windows HID collection suffixes (`&col01`, `&col02`) so multiple top-level
+/// collections on the same USB interface group together cleanly during deduplication.
+fn physical_hid_key(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if bytes[i] == b'&'
+            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'o')
+            && bytes[i + 3].eq_ignore_ascii_case(&b'l')
+        {
+            return &path[..i];
+        }
+    }
+    path
+}
+
+fn fnv1a_16(s: &str) -> u16 {
+    let mut h: u32 = 0x811C_9DC5;
+    for &b in s.as_bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    ((h >> 16) ^ (h & 0xFFFF)) as u16
+}
+
+fn clean_serial_suffix(serial: Option<&str>) -> Option<String> {
+    let raw = serial?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let keep = cleaned.len().min(8);
+    Some(cleaned[cleaned.len() - keep..].to_string())
+}
+
+/// Assigns stable unique controller IDs across discovered HID entries. A lone controller keeps
+/// its classic `base_id` (`nzxt-2022`, `asus-19af`); duplicate identical controllers receive a
+/// deterministic serial or path-hash suffix so `HashMap` lookups never drop one.
+fn assign_unique_controller_ids(items: &[(String, Option<String>, String)]) -> Vec<String> {
+    let mut base_counts: HashMap<&str, usize> = HashMap::new();
+    for (base_id, _, _) in items {
+        *base_counts.entry(base_id.as_str()).or_insert(0) += 1;
+    }
+    let mut used: HashMap<String, usize> = HashMap::new();
+    items
+        .iter()
+        .map(|(base_id, serial, path)| {
+            let candidate = if base_counts.get(base_id.as_str()).copied().unwrap_or(0) <= 1 {
+                base_id.clone()
+            } else if let Some(ser) = clean_serial_suffix(serial.as_deref()) {
+                format!("{base_id}-{ser}")
+            } else {
+                format!("{base_id}-{:04x}", fnv1a_16(path))
+            };
+            let entry = used.entry(candidate.clone()).or_insert(0);
+            *entry += 1;
+            if *entry == 1 {
+                candidate
+            } else {
+                format!("{candidate}-{:04x}", fnv1a_16(path))
+            }
+        })
+        .collect()
+}
+
+fn controller_online_note(family: Family) -> String {
+    match family {
+        Family::Nzxt {
+            channels: 0,
+            fan_ports,
+        } if fan_ports > 0 => {
+            "Fan control only (RGB protocol unsupported on this hub revision)".to_string()
+        }
+        _ => "Active direct USB stream".to_string(),
+    }
+}
+
+#[inline]
+fn channel_frame_unchanged(
+    prev: &[[u8; 3]],
+    prev_order: Option<ColorOrder>,
+    prev_ts: Option<Instant>,
+    next: &[[u8; 3]],
+    next_order: ColorOrder,
+    now: Instant,
+) -> bool {
+    prev_order == Some(next_order)
+        && prev_ts.is_some_and(|ts| now.duration_since(ts) < KEEPALIVE_INTERVAL)
+        && prev == next
+}
+
+type LastSentChannel = (Vec<[u8; 3]>, Option<ColorOrder>, Option<Instant>);
+
 struct OpenHidController {
     id: String,
+    path: String,
+    vid: u16,
+    pid: u16,
     name: String,
     family: Family,
     dev: hidapi::HidDevice,
-    last_sent: Vec<(Vec<[u8; 3]>, Option<Instant>)>,
+    last_sent: Vec<LastSentChannel>,
+    max_leds_written: Vec<usize>,
     last_fan_rpms: [(u16, u8); 8],
     last_fan_rpm_len: u8,
+    ever_spun_mask: u8,
     consecutive_write_failures: u8,
+    consecutive_read_failures: u8,
     last_error: Option<String>,
 }
 
@@ -324,6 +488,7 @@ fn record_controller_write_outcome(
 pub struct HidOutputManager {
     api: Option<hidapi::HidApi>,
     controllers: Vec<OpenHidController>,
+    last_specs: Vec<HidControllerSpec>,
     last_duty: Option<u8>,
     last_scan_had_offline: bool,
     ever_found_controller: bool,
@@ -334,10 +499,69 @@ impl HidOutputManager {
         Self {
             api: None,
             controllers: Vec::new(),
+            last_specs: Vec::new(),
             last_duty: None,
             last_scan_had_offline: false,
             ever_found_controller: false,
         }
+    }
+
+    /// USB `(vid, pid)` pairs for every currently discovered native HID controller that actively
+    /// drives RGB channels (`rgb_channels > 0`). Fan-only hubs (`0x2011`/`0x2019`/`0x201F`) are
+    /// excluded so OpenRGB can still drive their LEDs without being blocked by HID deduplication.
+    pub fn active_vid_pids(&self) -> Vec<(u16, u16)> {
+        let mut out = Vec::with_capacity(self.controllers.len());
+        for c in &self.controllers {
+            if c.last_error.is_none()
+                && c.family.rgb_channels() > 0
+                && !out.contains(&(c.vid, c.pid))
+            {
+                out.push((c.vid, c.pid));
+            }
+        }
+        out
+    }
+
+    /// Detailed topology of all HID controllers seen in the latest `rescan()`.
+    pub fn controller_specs(&self) -> &[HidControllerSpec] {
+        &self.last_specs
+    }
+
+    /// Re-sends hardware initialization / Direct-mode enable packets to every surviving open HID
+    /// controller and invalidates cached frames/duties. Call after Windows sleep/resume so ASUS
+    /// Aura boards and NZXT hubs never remain stuck in hardware rainbow or firmware fan curves.
+    pub fn reinit_all_direct_mode(&mut self) {
+        self.last_duty = None;
+        for ctrl in &mut self.controllers {
+            if ctrl.last_error.is_some() {
+                continue;
+            }
+            init_controller(&ctrl.dev, ctrl.family);
+            for slot in &mut ctrl.last_sent {
+                slot.1 = None;
+                slot.2 = None;
+            }
+        }
+    }
+
+    /// Returns port-indexed RPMs `(port_index_0based, rpm)` for all active or previously-spinning
+    /// NZXT hub fan ports, preserving `0 RPM` readings so fan Auto-Tune can detect hub stalls.
+    pub fn fan_port_rpms(&self) -> Vec<(u8, u16)> {
+        let mut out = Vec::new();
+        for ctrl in &self.controllers {
+            if let Family::Nzxt { fan_ports, .. } = ctrl.family
+                && fan_ports > 0
+                && ctrl.last_error.is_none()
+            {
+                let count = (ctrl.last_fan_rpm_len as usize).min(ctrl.last_fan_rpms.len());
+                for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
+                    if rpm > 0 || (ctrl.ever_spun_mask & (1u8 << i)) != 0 {
+                        out.push((i as u8, rpm));
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// True when at least one active HID controller has controllable/readable fan ports.
@@ -403,20 +627,34 @@ impl HidOutputManager {
             return Vec::new();
         };
 
+        // Key surviving open controllers by unique OS HID path (never by PID-only id) so two
+        // identical NZXT hubs or multi-collection interfaces never overwrite each other.
         let mut existing: HashMap<String, OpenHidController> = self
             .controllers
             .drain(..)
             .filter(|c| c.last_error.is_none())
-            .map(|c| (c.id.clone(), c))
+            .map(|c| (c.path.clone(), c))
             .collect();
 
-        let mut discovered = Vec::new();
-        let mut any_offline = false;
+        struct Candidate<'a> {
+            info: &'a hidapi::DeviceInfo,
+            path: String,
+            vid: u16,
+            pid: u16,
+            base_id: String,
+            serial: Option<String>,
+            label: String,
+            family: Family,
+            priority: u8,
+        }
+
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        let mut asus_phys_slot: HashMap<(u16, u16, String), usize> = HashMap::new();
 
         for info in api.device_list() {
             let vid = info.vendor_id();
             let pid = info.product_id();
-            let (id, default_name, family) = if vid == NZXT_VID
+            let (base_id, default_name, family, priority) = if vid == NZXT_VID
                 && let Some((ch, fans)) = nzxt_spec(pid)
             {
                 (
@@ -426,16 +664,36 @@ impl HidOutputManager {
                         channels: ch,
                         fan_ports: fans,
                     },
+                    2u8,
                 )
-            } else if vid == ASUS_VID
-                && matches!(pid, 0x19AF | 0x18F3 | 0x1939 | 0x1AA6 | 0x1BED)
-                && info.interface_number() == 2
-            {
-                (format!("asus-{pid:04x}"), "ASUS Aura USB", Family::AsusAura)
+            } else if is_asus_aura_hid(
+                vid,
+                pid,
+                info.usage_page(),
+                info.usage(),
+                info.interface_number(),
+            ) {
+                let prio = if info.usage_page() == ASUS_AURA_USAGE_PAGE
+                    && info.usage() == ASUS_AURA_USAGE
+                {
+                    3u8
+                } else if info.usage_page() == ASUS_AURA_USAGE_PAGE {
+                    2u8
+                } else {
+                    1u8
+                };
+                (
+                    format!("asus-{pid:04x}"),
+                    "ASUS Aura USB",
+                    Family::AsusAura,
+                    prio,
+                )
             } else {
                 continue;
             };
 
+            let path = info.path().to_string_lossy().into_owned();
+            let serial = info.serial_number().map(str::to_string);
             let label = info
                 .product_string()
                 .map(str::trim)
@@ -443,54 +701,142 @@ impl HidOutputManager {
                 .unwrap_or(default_name)
                 .to_string();
 
-            if let Some(ctrl) = existing.remove(&id) {
+            let cand = Candidate {
+                info,
+                path,
+                vid,
+                pid,
+                base_id,
+                serial,
+                label,
+                family,
+                priority,
+            };
+
+            if matches!(family, Family::AsusAura) {
+                let phys_key = (
+                    vid,
+                    pid,
+                    physical_hid_key(&cand.path).to_ascii_lowercase(),
+                );
+                if let Some(&slot) = asus_phys_slot.get(&phys_key) {
+                    if cand.priority > candidates[slot].priority {
+                        candidates[slot] = cand;
+                    }
+                    continue;
+                }
+                asus_phys_slot.insert(phys_key, candidates.len());
+            }
+            candidates.push(cand);
+        }
+
+        let id_inputs: Vec<(String, Option<String>, String)> = candidates
+            .iter()
+            .map(|c| (c.base_id.clone(), c.serial.clone(), c.path.clone()))
+            .collect();
+        let assigned_ids = assign_unique_controller_ids(&id_inputs);
+
+        let mut discovered = Vec::new();
+        let mut specs = Vec::new();
+        let mut any_offline = false;
+
+        for (cand, id) in candidates.into_iter().zip(assigned_ids) {
+            let (rgb_channels, fan_ports, is_nzxt, is_asus_aura) = match cand.family {
+                Family::Nzxt {
+                    channels,
+                    fan_ports,
+                } => (channels, fan_ports, true, false),
+                Family::AsusAura => (3, 0, false, true),
+            };
+
+            if let Some(mut ctrl) = existing.remove(&cand.path) {
+                ctrl.id = id;
+                let note = controller_online_note(ctrl.family);
                 discovered.push(DiscoveredDevice {
                     id: ctrl.id.clone(),
                     name: ctrl.name.clone(),
                     kind: "USB HID".to_string(),
                     online: true,
-                    note: "Active direct USB stream".to_string(),
+                    note,
+                });
+                specs.push(HidControllerSpec {
+                    id: ctrl.id.clone(),
+                    name: ctrl.name.clone(),
+                    vid: ctrl.vid,
+                    pid: ctrl.pid,
+                    rgb_channels,
+                    fan_ports,
+                    online: true,
+                    is_nzxt,
+                    is_asus_aura,
                 });
                 self.controllers.push(ctrl);
                 continue;
             }
 
-            let channel_slots = match family {
-                Family::Nzxt { channels, .. } => channels as usize,
-                Family::AsusAura => 3,
-            };
+            let channel_slots = rgb_channels as usize;
+            let default_clear_leds = if is_asus_aura { 120 } else { NZXT_MAX_LEDS };
 
-            match info.open_device(api) {
+            match cand.info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
-                    init_controller(&dev, family);
+                    init_controller(&dev, cand.family);
+                    let note = controller_online_note(cand.family);
                     discovered.push(DiscoveredDevice {
                         id: id.clone(),
-                        name: label.clone(),
+                        name: cand.label.clone(),
                         kind: "USB HID".to_string(),
                         online: true,
-                        note: "Active direct USB stream".to_string(),
+                        note,
+                    });
+                    specs.push(HidControllerSpec {
+                        id: id.clone(),
+                        name: cand.label.clone(),
+                        vid: cand.vid,
+                        pid: cand.pid,
+                        rgb_channels,
+                        fan_ports,
+                        online: true,
+                        is_nzxt,
+                        is_asus_aura,
                     });
                     self.controllers.push(OpenHidController {
                         id,
-                        name: label,
-                        family,
+                        path: cand.path,
+                        vid: cand.vid,
+                        pid: cand.pid,
+                        name: cand.label,
+                        family: cand.family,
                         dev,
-                        last_sent: vec![(Vec::new(), None); channel_slots],
+                        last_sent: vec![(Vec::new(), None, None); channel_slots],
+                        max_leds_written: vec![default_clear_leds; channel_slots],
                         last_fan_rpms: [(0, 0); 8],
                         last_fan_rpm_len: 0,
+                        ever_spun_mask: 0,
                         consecutive_write_failures: 0,
+                        consecutive_read_failures: 0,
                         last_error: None,
                     });
                 }
                 Err(e) => {
                     any_offline = true;
                     discovered.push(DiscoveredDevice {
-                        id,
-                        name: label,
+                        id: id.clone(),
+                        name: cand.label.clone(),
                         kind: "USB HID".to_string(),
                         online: false,
                         note: format!("Busy or inaccessible ({e})"),
+                    });
+                    specs.push(HidControllerSpec {
+                        id,
+                        name: cand.label,
+                        vid: cand.vid,
+                        pid: cand.pid,
+                        rgb_channels,
+                        fan_ports,
+                        online: false,
+                        is_nzxt,
+                        is_asus_aura,
                     });
                 }
             }
@@ -500,6 +846,7 @@ impl HidOutputManager {
             self.ever_found_controller = true;
         }
         self.last_scan_had_offline = any_offline;
+        self.last_specs = specs;
         discovered
     }
 
@@ -543,9 +890,15 @@ impl HidOutputManager {
                             continue;
                         }
                         let order = get_order(zi);
-                        if let Some((prev, Some(ts))) = ctrl.last_sent.get(ch_idx)
-                            && prev.as_slice() == colors
-                            && now.duration_since(*ts) < KEEPALIVE_INTERVAL
+                        if let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(ch_idx)
+                            && channel_frame_unchanged(
+                                prev.as_slice(),
+                                *prev_order,
+                                *prev_ts,
+                                colors,
+                                order,
+                                now,
+                            )
                         {
                             continue;
                         }
@@ -564,9 +917,13 @@ impl HidOutputManager {
                             last_err = Some(err);
                             continue;
                         }
-                        if let Some((prev, ts)) = ctrl.last_sent.get_mut(ch_idx) {
+                        if let Some(max_w) = ctrl.max_leds_written.get_mut(ch_idx) {
+                            *max_w = (*max_w).max(colors.len().min(NZXT_MAX_LEDS));
+                        }
+                        if let Some((prev, prev_order, ts)) = ctrl.last_sent.get_mut(ch_idx) {
                             prev.clear();
                             prev.extend_from_slice(colors);
+                            *prev_order = Some(order);
                             *ts = Some(now);
                         }
                     }
@@ -585,9 +942,15 @@ impl HidOutputManager {
                             continue;
                         }
                         let order = get_order(zi);
-                        if let Some((prev, Some(ts))) = ctrl.last_sent.get(idx)
-                            && prev.as_slice() == colors
-                            && now.duration_since(*ts) < KEEPALIVE_INTERVAL
+                        if let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(idx)
+                            && channel_frame_unchanged(
+                                prev.as_slice(),
+                                *prev_order,
+                                *prev_ts,
+                                colors,
+                                order,
+                                now,
+                            )
                         {
                             continue;
                         }
@@ -606,9 +969,13 @@ impl HidOutputManager {
                             last_err = Some(err);
                             continue;
                         }
-                        if let Some((prev, ts)) = ctrl.last_sent.get_mut(idx) {
+                        if let Some(max_w) = ctrl.max_leds_written.get_mut(idx) {
+                            *max_w = (*max_w).max(colors.len().min(ASUS_AURA_MAX_LEDS));
+                        }
+                        if let Some((prev, prev_order, ts)) = ctrl.last_sent.get_mut(idx) {
                             prev.clear();
                             prev.extend_from_slice(colors);
+                            *prev_order = Some(order);
                             *ts = Some(now);
                         }
                     }
@@ -730,17 +1097,44 @@ impl HidOutputManager {
                 for _ in 0..8 {
                     match ctrl.dev.read(&mut buf) {
                         Ok(n) if n >= 45 && buf[0] == 0x67 && buf[1] == 0x02 => {
-                            ctrl.last_fan_rpm_len =
-                                nzxt_parse_fans_into(&buf[..n], fan_ports as usize, &mut ctrl.last_fan_rpms)
-                                    as u8;
+                            ctrl.consecutive_read_failures = 0;
+                            let parsed = nzxt_parse_fans_into(
+                                &buf[..n],
+                                fan_ports as usize,
+                                &mut ctrl.last_fan_rpms,
+                            );
+                            ctrl.last_fan_rpm_len = parsed as u8;
+                            for (i, &(rpm, _)) in ctrl.last_fan_rpms[..parsed].iter().enumerate() {
+                                if rpm > 0 && i < 8 {
+                                    ctrl.ever_spun_mask |= 1u8 << i;
+                                }
+                            }
                         }
-                        Ok(0) | Err(_) => break,
-                        Ok(_) => {}
+                        Ok(0) => {
+                            ctrl.consecutive_read_failures = 0;
+                            break;
+                        }
+                        Ok(_) => {
+                            ctrl.consecutive_read_failures = 0;
+                        }
+                        Err(e) => {
+                            ctrl.consecutive_read_failures =
+                                ctrl.consecutive_read_failures.saturating_add(1);
+                            if ctrl.consecutive_read_failures >= 2 {
+                                ctrl.last_error = Some(format!("HID read failed: {e}"));
+                                ctrl.last_fan_rpm_len = 0;
+                            }
+                            break;
+                        }
                     }
+                }
+                if ctrl.last_error.is_some() {
+                    continue;
                 }
                 let count = (ctrl.last_fan_rpm_len as usize).min(ctrl.last_fan_rpms.len());
                 for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
-                    if rpm > 0 && next_len < next.len() {
+                    let known_port = (ctrl.ever_spun_mask & (1u8 << i)) != 0;
+                    if (rpm > 0 || known_port) && next_len < next.len() {
                         next[next_len] = (FAN_LABELS[i], rpm);
                         next_len += 1;
                     }
@@ -779,7 +1173,8 @@ impl HidOutputManager {
     }
 
     pub fn blackout(&mut self) {
-        let dark = [[0u8; 3]; 40];
+        let dark_nzxt = [[0u8; 3]; NZXT_MAX_LEDS];
+        let dark_aura = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
         for ctrl in &mut self.controllers {
             if ctrl.last_error.is_some() {
                 continue;
@@ -787,7 +1182,7 @@ impl HidOutputManager {
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
                     for ch in 0..channels {
-                        for_each_nzxt_stream_packet(&dark, ch, ColorOrder::Grb, |pkt| {
+                        for_each_nzxt_stream_packet(&dark_nzxt, ch, ColorOrder::Grb, |pkt| {
                             let _ = ctrl.dev.write(pkt);
                             true
                         });
@@ -795,10 +1190,21 @@ impl HidOutputManager {
                 }
                 Family::AsusAura => {
                     for ch in 0..3 {
-                        for_each_aura_direct_packet(ch, &dark, ColorOrder::Rgb, |pkt| {
-                            let _ = ctrl.dev.write(pkt);
-                            true
-                        });
+                        let clear_len = ctrl
+                            .max_leds_written
+                            .get(ch as usize)
+                            .copied()
+                            .unwrap_or(120)
+                            .clamp(40, ASUS_AURA_MAX_LEDS);
+                        for_each_aura_direct_packet(
+                            ch,
+                            &dark_aura[..clear_len],
+                            ColorOrder::Rgb,
+                            |pkt| {
+                                let _ = ctrl.dev.write(pkt);
+                                true
+                            },
+                        );
                     }
                 }
             }
@@ -978,5 +1384,125 @@ mod tests {
         mgr.last_scan_had_offline = false;
         mgr.ever_found_controller = true;
         assert!(mgr.needs_fast_rescan());
+    }
+
+    #[test]
+    fn asus_aura_hid_matches_usage_page_across_single_and_composite_interfaces() {
+        // Composite MI_02 board (e.g. 0x19AF) with Aura usage page 0xFF72 / usage 0x00A1
+        assert!(is_asus_aura_hid(ASUS_VID, 0x19AF, 0xFF72, 0x00A1, 2));
+        // Single-interface board on Windows hidapi reports interface_number == -1
+        assert!(is_asus_aura_hid(ASUS_VID, 0x18F3, 0xFF72, 0x00A1, -1));
+        assert!(is_asus_aura_hid(ASUS_VID, 0x1939, 0xFF72, 0x00A1, 0));
+        assert!(is_asus_aura_hid(ASUS_VID, 0x1AA6, 0xFF72, 0x00A1, 1));
+        assert!(is_asus_aura_hid(ASUS_VID, 0x1BED, 0xFF72, 0x00A1, 2));
+        // Non-Aura HID collections (keyboard/consumer/generic desktop) must be rejected
+        assert!(!is_asus_aura_hid(ASUS_VID, 0x19AF, 0x0001, 0x0006, 0));
+        assert!(!is_asus_aura_hid(ASUS_VID, 0x19AF, 0x000C, 0x0001, 2));
+        // Wrong vendor or non-Aura PID rejected
+        assert!(!is_asus_aura_hid(NZXT_VID, 0x19AF, 0xFF72, 0x00A1, 2));
+        assert!(!is_asus_aura_hid(ASUS_VID, 0x9999, 0xFF72, 0x00A1, 2));
+    }
+
+    #[test]
+    fn duplicate_hid_controllers_get_stable_unique_ids() {
+        let single = vec![("nzxt-2022".to_string(), Some("ABC123".to_string()), "path1".to_string())];
+        assert_eq!(assign_unique_controller_ids(&single), vec!["nzxt-2022"]);
+
+        let dup_with_serial = vec![
+            ("nzxt-2022".to_string(), Some("SER0001".to_string()), "path1".to_string()),
+            ("nzxt-2022".to_string(), Some("SER0002".to_string()), "path2".to_string()),
+        ];
+        let ids = assign_unique_controller_ids(&dup_with_serial);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids[0].starts_with("nzxt-2022-"));
+        assert!(ids[1].starts_with("nzxt-2022-"));
+
+        let dup_no_serial = vec![
+            ("nzxt-2022".to_string(), None, r"\\?\hid#vid_1e71&pid_2022#a".to_string()),
+            ("nzxt-2022".to_string(), None, r"\\?\hid#vid_1e71&pid_2022#b".to_string()),
+        ];
+        let ids2 = assign_unique_controller_ids(&dup_no_serial);
+        assert_eq!(ids2.len(), 2);
+        assert_ne!(ids2[0], ids2[1]);
+    }
+
+    #[test]
+    fn color_order_change_invalidates_hid_cache_immediately() {
+        let now = Instant::now();
+        let frame = [[255u8, 0, 0]; 8];
+        // Same colors & same order within keepalive -> skipped
+        assert!(channel_frame_unchanged(
+            &frame,
+            Some(ColorOrder::Rgb),
+            Some(now),
+            &frame,
+            ColorOrder::Rgb,
+            now + Duration::from_millis(50),
+        ));
+        // Same colors & DIFFERENT order -> must flush immediately (not wait 5 s!)
+        assert!(!channel_frame_unchanged(
+            &frame,
+            Some(ColorOrder::Rgb),
+            Some(now),
+            &frame,
+            ColorOrder::Grb,
+            now + Duration::from_millis(50),
+        ));
+    }
+
+    #[test]
+    fn aura_direct_packets_cap_at_255_leds_without_u8_wrap() {
+        let huge = vec![[10u8, 20, 30]; 300];
+        let pkts = aura_direct_packets(0, &huge, ColorOrder::Rgb);
+        // 255 / 20 = 12 full chunks (240) + 1 tail chunk (15) = 13 packets
+        assert_eq!(pkts.len(), 13);
+        let mut prev_offset = 0u16;
+        for (i, pkt) in pkts.iter().enumerate() {
+            let offset = pkt[3] as u16;
+            let count = pkt[4] as u16;
+            assert_eq!(offset, prev_offset);
+            assert!(offset + count <= 255);
+            if i + 1 == pkts.len() {
+                assert_eq!(pkt[2] & 0x80, 0x80);
+                assert_eq!(offset + count, 255);
+            } else {
+                assert_eq!(pkt[2] & 0x80, 0x00);
+            }
+            prev_offset += count;
+        }
+    }
+
+    #[test]
+    fn nzxt_fan_only_hubs_report_clear_fan_only_note() {
+        let fan_only = Family::Nzxt {
+            channels: 0,
+            fan_ports: 3,
+        };
+        let note = controller_online_note(fan_only);
+        assert!(note.to_ascii_lowercase().contains("fan control only"));
+        assert!(note.to_ascii_lowercase().contains("rgb"));
+        assert_eq!(fan_only.rgb_channels(), 0);
+        for pid in [0x2011u16, 0x2019, 0x201F] {
+            let (ch, fans) = nzxt_spec(pid).expect("fan-only nzxt pid");
+            assert_eq!(ch, 0, "fan-only NZXT 0x{pid:04x} must have 0 native RGB channels");
+            assert_eq!(fans, 3);
+        }
+        assert_eq!(
+            Family::Nzxt {
+                channels: 5,
+                fan_ports: 5,
+            }
+            .rgb_channels(),
+            5
+        );
+        assert_eq!(Family::AsusAura.rgb_channels(), 3);
+        assert_eq!(
+            controller_online_note(Family::Nzxt {
+                channels: 5,
+                fan_ports: 5,
+            }),
+            "Active direct USB stream"
+        );
     }
 }

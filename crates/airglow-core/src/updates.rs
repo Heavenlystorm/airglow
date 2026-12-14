@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -449,11 +450,21 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
     outcome
 }
 
+fn resolve_local_app_data(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let val = raw?;
+    if val.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(val))
+    }
+}
+
 /// Resolves the staging path for a downloaded update (`%LOCALAPPDATA%\Airglow\Airglow.new.exe`,
 /// falling back alongside the current executable).
 pub fn staged_update_path() -> PathBuf {
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        let dir = PathBuf::from(local_app_data).join("Airglow");
+    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    {
+        let dir = local_app_data.join("Airglow");
         return dir.join("Airglow.new.exe");
     }
     if let Ok(exe) = std::env::current_exe()
@@ -462,6 +473,78 @@ pub fn staged_update_path() -> PathBuf {
         return parent.join("Airglow.new.exe");
     }
     std::env::temp_dir().join("Airglow.new.exe")
+}
+
+/// Resolves the always-writable log path for detached update-swapper errors
+/// (`%LOCALAPPDATA%\Airglow\update-last-error.log`, falling back to the temp directory).
+pub fn update_error_log_path() -> PathBuf {
+    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    {
+        return local_app_data.join("Airglow").join("update-last-error.log");
+    }
+    std::env::temp_dir().join("airglow-update-last-error.log")
+}
+
+/// Reads and removes any error written by the detached update swapper on the previous restart
+/// attempt. Returns `None` when no log exists or it is blank.
+pub fn take_last_update_error() -> Option<String> {
+    take_last_update_error_from(&update_error_log_path())
+}
+
+/// Same as [`take_last_update_error`] for an explicit log path.
+pub fn take_last_update_error_from(path: &Path) -> Option<String> {
+    let raw = fs::read_to_string(path).ok()?;
+    let _ = fs::remove_file(path);
+    let cleaned = raw.trim_start_matches('\u{FEFF}').trim();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_string())
+    }
+}
+
+/// Verifies that the directory containing `exe_path` allows creating and removing files,
+/// catching write-protected locations (such as `C:\Program Files\Airglow\`) before downloading
+/// or exiting to swap the binary.
+pub fn check_install_dir_writable(exe_path: &Path) -> Result<()> {
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        bail!(
+            "Cannot determine install folder for {} — download the update manually from GitHub Releases.",
+            exe_path.display()
+        );
+    };
+    let seq = PROBE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let probe = dir.join(format!(
+        ".airglow-write-probe-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&probe);
+            bail!(
+                "Cannot update in place because Airglow's folder ({}) is not writable ({e}). \
+                 Move Airglow.exe to a user-writable folder (for example %LOCALAPPDATA%\\Programs\\Airglow) \
+                 or download the latest release manually from GitHub Releases.",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// Verifies that the directory containing the currently running Airglow executable is writable.
+pub fn check_current_exe_writable() -> Result<()> {
+    let current = std::env::current_exe().context("resolve current executable path")?;
+    check_install_dir_writable(&current)
 }
 
 /// Parses a `SHA256SUMS.txt` file and returns the lowercase 64-hex-char SHA-256 hash matching
@@ -510,7 +593,19 @@ pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String
 
 #[cfg(windows)]
 fn ps_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        // PowerShell 5.1 treats ASCII ' and Unicode curly single quotes as single-quote delimiters.
+        if matches!(ch, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            out.push(ch);
+            out.push(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 fn encode_sha256_hex_lower(digest: &[u8; 32]) -> String {
@@ -825,6 +920,9 @@ where
     if !s_url.starts_with("https://") {
         return UpdateStatus::Error("Checksum URL must use HTTPS.".to_string());
     }
+    if let Err(e) = check_current_exe_writable() {
+        return UpdateStatus::Error(e.to_string());
+    }
 
     let client = match shared_http_client() {
         Ok(c) => c,
@@ -997,10 +1095,17 @@ fn swap_script_bytes(script: &str) -> Vec<u8> {
 }
 
 #[cfg(windows)]
-fn build_swap_script(pid: u32, staged: &Path, target: &Path, self_script: &Path) -> String {
+fn build_swap_script(
+    pid: u32,
+    staged: &Path,
+    target: &Path,
+    self_script: &Path,
+    err_log: &Path,
+) -> String {
     let staged_q = ps_single_quote(&staged.to_string_lossy());
     let target_q = ps_single_quote(&target.to_string_lossy());
     let self_q = ps_single_quote(&self_script.to_string_lossy());
+    let err_log_q = ps_single_quote(&err_log.to_string_lossy());
     let backup_q = ps_single_quote(&format!("{}.bak", target.to_string_lossy()));
 
     format!(
@@ -1010,8 +1115,9 @@ $staged = {staged_q}\r\n\
 $target = {target_q}\r\n\
 $backup = {backup_q}\r\n\
 $self = {self_q}\r\n\
+$errLog = {err_log_q}\r\n\
 $targetDir = Split-Path -Parent $target\r\n\
-$errLog = Join-Path $targetDir 'update-last-error.log'\r\n\
+$errLogDir = Split-Path -Parent $errLog\r\n\
 for ($i = 0; $i -lt 50; $i++) {{\r\n\
     if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
     Start-Sleep -Milliseconds 300\r\n\
@@ -1038,9 +1144,14 @@ if ($swapped) {{\r\n\
     Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue\r\n\
     Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
 }} else {{\r\n\
-    if ($lastErr) {{ Set-Content -LiteralPath $errLog -Value $lastErr -Encoding UTF8 -ErrorAction SilentlyContinue }}\r\n\
+    if ($lastErr) {{\r\n\
+        if ($errLogDir) {{ try {{ [void][System.IO.Directory]::CreateDirectory($errLogDir) }} catch {{}} }}\r\n\
+        Set-Content -LiteralPath $errLog -Value $lastErr -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
+    }}\r\n\
     if (Test-Path -LiteralPath $backup) {{\r\n\
         Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
+    }}\r\n\
+    if (Test-Path -LiteralPath $target) {{\r\n\
         Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
     }}\r\n\
 }}\r\n\
@@ -1056,6 +1167,7 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
         bail!("Staged update binary not found at {}", staged.display());
     }
     let current = std::env::current_exe().context("resolve current executable path")?;
+    check_install_dir_writable(&current)?;
     let pid = std::process::id();
 
     #[cfg(windows)]
@@ -1064,7 +1176,8 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
 
         let script_path =
             std::env::temp_dir().join(format!("airglow-apply-update-{pid}.ps1"));
-        let script = build_swap_script(pid, &staged, &current, &script_path);
+        let err_log_path = update_error_log_path();
+        let script = build_swap_script(pid, &staged, &current, &script_path, &err_log_path);
 
         fs::write(&script_path, swap_script_bytes(&script)).context("write update swap script")?;
         std::process::Command::new("powershell.exe")
@@ -1282,15 +1395,39 @@ mod tests {
         let script = build_swap_script(
             4242,
             Path::new(r"C:\Users\demo\AppData\Local\Airglow\Airglow.new.exe"),
-            Path::new(r"C:\Users\demo\AppData\Local\Airglow\Airglow.exe"),
+            Path::new(r"C:\Program Files\Airglow\Airglow.exe"),
             Path::new(r"C:\Temp\airglow-apply-update-4242.ps1"),
+            Path::new(r"C:\Users\demo\AppData\Local\Airglow\update-last-error.log"),
         );
         // Must only delete old $backup inside `if (Test-Path -LiteralPath $target)` so retries stay safe
         let target_if = script.find("if (Test-Path -LiteralPath $target)").unwrap();
         let backup_rm = script.find("Remove-Item -LiteralPath $backup").unwrap();
         assert!(backup_rm > target_if);
         assert!(script.contains("-WorkingDirectory $targetDir"));
-        assert!(script.contains("update-last-error.log"));
+        assert!(script.contains(r"C:\Users\demo\AppData\Local\Airglow\update-last-error.log"));
+        // Error log must NOT be written into $targetDir (which may be read-only Program Files),
+        // and directory creation must use .NET CreateDirectory (immune to `[`/`]` wildcard paths).
+        assert!(!script.contains("Join-Path $targetDir 'update-last-error.log'"));
+        assert!(script.contains("[System.IO.Directory]::CreateDirectory($errLogDir)"));
+        assert!(!script.contains("New-Item -ItemType Directory"));
+        // On failure, relaunch must run when $target exists even if $backup was never created.
+        let else_block = &script[script.find("} else {").unwrap()..];
+        let backup_restore_end = else_block.find("Move-Item -LiteralPath $backup").unwrap();
+        let relaunch_pos = else_block.rfind("Start-Process -FilePath $target").unwrap();
+        assert!(relaunch_pos > backup_restore_end);
+        assert!(else_block[backup_restore_end..relaunch_pos].contains("if (Test-Path -LiteralPath $target)"));
+    }
+
+    #[test]
+    fn empty_local_app_data_env_is_ignored_instead_of_yielding_relative_paths() {
+        use std::ffi::OsStr;
+        assert_eq!(resolve_local_app_data(None), None);
+        assert_eq!(resolve_local_app_data(Some(OsStr::new(""))), None);
+        assert_eq!(resolve_local_app_data(Some(OsStr::new("   "))), None);
+        assert_eq!(
+            resolve_local_app_data(Some(OsStr::new(r"C:\Users\Alice\AppData\Local"))),
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local"))
+        );
     }
 
     #[cfg(windows)]
@@ -1301,10 +1438,44 @@ mod tests {
             Path::new(r"C:\Users\Jürgen\AppData\Local\Airglow\Airglow.new.exe"),
             Path::new(r"C:\Users\Jürgen\AppData\Local\Airglow\Airglow.exe"),
             Path::new(r"C:\Temp\s.ps1"),
+            Path::new(r"C:\Users\Jürgen\AppData\Local\Airglow\update-last-error.log"),
         );
         let bytes = swap_script_bytes(&script);
         assert_eq!(bytes[..3], [0xEF, 0xBB, 0xBF]);
         assert!(String::from_utf8(bytes[3..].to_vec()).unwrap().contains("Jürgen"));
+    }
+
+    #[test]
+    fn install_dir_writability_and_take_last_update_error_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_upd_check_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Writable dir passes and leaves no probe file behind.
+        check_install_dir_writable(&dir.join("Airglow.exe")).expect("temp dir is writable");
+        let leftover: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(leftover.is_empty(), "probe file should be cleaned up");
+
+        // Missing parent dir fails with an actionable error message.
+        let missing = dir.join("nonexistent-subdir").join("Airglow.exe");
+        let err = check_install_dir_writable(&missing).unwrap_err().to_string();
+        assert!(err.contains("not writable"), "err: {err}");
+
+        // take_last_update_error_from strips UTF-8 BOM, returns message once, and deletes log.
+        let log_path = dir.join("update-last-error.log");
+        assert_eq!(take_last_update_error_from(&log_path), None);
+        fs::write(&log_path, "\u{FEFF}Access to the path is denied.\r\n").unwrap();
+        assert_eq!(
+            take_last_update_error_from(&log_path).as_deref(),
+            Some("Access to the path is denied.")
+        );
+        assert!(!log_path.exists());
+        assert_eq!(take_last_update_error_from(&log_path), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
