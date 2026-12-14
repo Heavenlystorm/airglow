@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 pub const MAX_LHM_CHANNELS: usize = 32;
@@ -152,12 +152,26 @@ pub fn parse_lhm_fan_channels(
         let hid = node.get("HardwareId").and_then(Value::as_str).unwrap_or("");
         let img = node.get("ImageURL").and_then(Value::as_str).unwrap_or("");
 
+        let looks_like_cpu = contains_ascii_icase(text, "ryzen")
+            || contains_ascii_icase(text, "core ")
+            || contains_ascii_icase(text, "xeon")
+            || contains_ascii_icase(text, "pentium")
+            || contains_ascii_icase(text, "celeron")
+            || contains_ascii_icase(text, "athlon")
+            || contains_ascii_icase(text, "threadripper")
+            || contains_ascii_icase(text, "epyc")
+            || contains_ascii_icase(img, "cpu");
+
+        let img_is_gpu = contains_ascii_icase(img, "nvidia")
+            || contains_ascii_icase(img, "ati")
+            || contains_ascii_icase(img, "gpu")
+            || (contains_ascii_icase(img, "intel") && !looks_like_cpu);
+
         let (next_hw, next_gpu) = if !hid.is_empty() {
-            let gpu = contains_ascii_icase(hid, "gpu")
-                || contains_ascii_icase(img, "nvidia")
-                || contains_ascii_icase(img, "ati")
-                || contains_ascii_icase(img, "gpu");
+            let gpu = contains_ascii_icase(hid, "gpu") || img_is_gpu;
             (if text.is_empty() { hw_name } else { text }, gpu)
+        } else if img_is_gpu {
+            (if text.is_empty() { hw_name } else { text }, true)
         } else {
             (hw_name, is_gpu)
         };
@@ -263,40 +277,22 @@ struct ParsedLhmEndpoint {
 fn parse_lhm_endpoint(lhm_url: &str) -> Result<ParsedLhmEndpoint> {
     let trimmed = lhm_url.trim().trim_end_matches('/');
     let host_port_path = trimmed
-        .strip_prefix("http://")
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
         .context("LHM URL must use http://")?;
-    let (host_port, base_path) = match host_port_path.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{}", p.trim_matches('/'))),
-        None => (host_port_path, String::new()),
+    let (host_port, raw_path) = match host_port_path.split_once('/') {
+        Some((hp, p)) => (hp, p),
+        None => (host_port_path, ""),
     };
 
-    let normalized_host_port = if let Some(rest) = host_port.strip_prefix("localhost")
-        && (rest.is_empty() || rest.starts_with(':'))
-    {
-        format!("127.0.0.1{rest}")
-    } else {
-        host_port.to_string()
-    };
-
-    let addr_str = if normalized_host_port.contains(':') {
-        normalized_host_port.clone()
-    } else {
-        format!("{normalized_host_port}:8085")
-    };
-
-    let addr: SocketAddr = addr_str
-        .parse()
-        .or_else(|_| {
-            addr_str
-                .to_socket_addrs()?
-                .next()
-                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no addr"))
-        })
-        .with_context(|| format!("resolve LHM address '{addr_str}'"))?;
+    let (addr, host_header) = crate::sensors::resolve_lhm_host_port(host_port)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let base_path = crate::sensors::normalize_lhm_base_path(raw_path);
 
     Ok(ParsedLhmEndpoint {
         addr,
-        host_header: normalized_host_port,
+        host_header,
         base_path,
     })
 }
@@ -388,7 +384,7 @@ fn post_lhm_sensor_set(
     let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
         .context("LibreHardwareMonitor didn't answer (connect)")?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(crate::sensors::LHM_READ_DEADLINE));
     let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
     stream
         .write_all(req.as_bytes())
@@ -399,7 +395,7 @@ fn post_lhm_sensor_set(
         &mut stream,
         &mut raw,
         crate::sensors::LHM_MAX_BODY_BYTES,
-        Instant::now() + HTTP_TIMEOUT,
+        Instant::now() + crate::sensors::LHM_READ_DEADLINE,
     )
     .context("LibreHardwareMonitor didn't answer (read)")?;
 
@@ -423,7 +419,10 @@ enum PostOutcome {
     Ok,
     /// LHM answered with HTTP non-200 or JSON refusal (host is reachable).
     Rejected(anyhow::Error),
-    /// TCP connect/write/read failed (host likely unreachable/stalled).
+    /// Peer accepted TCP and closed/reset the stream mid-reply (single-request drop;
+    /// host may still answer subsequent channels on a fresh socket).
+    StreamClosed(anyhow::Error),
+    /// Host unreachable (invalid endpoint, connect refused/timed out, or read/write timed out).
     Transport(anyhow::Error),
 }
 
@@ -453,14 +452,17 @@ impl LhmPostClient {
         if self.cached_url != lhm_url || self.cached_endpoint.is_none() {
             self.cached_url.clear();
             self.cached_url.push_str(lhm_url);
-            self.cached_endpoint = parse_lhm_endpoint(lhm_url).ok();
             self.conn = None;
+            match parse_lhm_endpoint(lhm_url) {
+                Ok(ep) => self.cached_endpoint = Some(ep),
+                Err(e) => {
+                    self.cached_endpoint = None;
+                    return PostOutcome::Transport(e);
+                }
+            }
         }
         let Some(ref ep) = self.cached_endpoint else {
-            return match parse_lhm_endpoint(lhm_url) {
-                Ok(_) => unreachable!(),
-                Err(e) => PostOutcome::Transport(e),
-            };
+            return PostOutcome::Transport(anyhow::anyhow!("LHM endpoint unavailable"));
         };
         let addr = ep.addr;
 
@@ -517,11 +519,17 @@ impl LhmPostClient {
             match self.exchange_once() {
                 PostOutcome::Ok => return PostOutcome::Ok,
                 PostOutcome::Rejected(e) => return PostOutcome::Rejected(e),
-                PostOutcome::Transport(e) => {
+                PostOutcome::StreamClosed(e) => {
                     self.conn = None;
                     if attempt + 1 >= max_attempts {
-                        return PostOutcome::Transport(e);
+                        return PostOutcome::StreamClosed(e);
                     }
+                }
+                PostOutcome::Transport(e) => {
+                    // Host timed out or failed at the transport layer: don't pay another
+                    // full read deadline retrying immediately.
+                    self.conn = None;
+                    return PostOutcome::Transport(e);
                 }
             }
         }
@@ -534,9 +542,17 @@ impl LhmPostClient {
         };
 
         if let Err(e) = stream.write_all(&self.req_buf) {
-            return PostOutcome::Transport(
-                anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (write)"),
-            );
+            let kind = e.kind();
+            let err = anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (write)");
+            if matches!(
+                kind,
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+            ) {
+                return PostOutcome::StreamClosed(err);
+            }
+            return PostOutcome::Transport(err);
         }
 
         // Same reply budget as the sensor poll: a busy LHM can take a few seconds to answer.
@@ -566,16 +582,23 @@ impl LhmPostClient {
             let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
             match stream.read(&mut tmp) {
                 Ok(0) => {
-                    return PostOutcome::Transport(anyhow::anyhow!(
+                    return PostOutcome::StreamClosed(anyhow::anyhow!(
                         "LibreHardwareMonitor didn't answer (read)"
                     ));
                 }
                 Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
-                    return PostOutcome::Transport(
-                        anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)"),
-                    );
+                    let kind = e.kind();
+                    let err =
+                        anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)");
+                    if matches!(
+                        kind,
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) {
+                        return PostOutcome::StreamClosed(err);
+                    }
+                    return PostOutcome::Transport(err);
                 }
             }
         };
@@ -722,17 +745,24 @@ impl LhmPostClient {
                 let want = (target_len - self.resp_buf.len()).min(tmp.len());
                 match stream.read(&mut tmp[..want]) {
                     Ok(0) => {
-                        return PostOutcome::Transport(anyhow::anyhow!(
+                        return PostOutcome::StreamClosed(anyhow::anyhow!(
                             "LibreHardwareMonitor didn't answer (read)"
                         ));
                     }
                     Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(e) => {
-                        return PostOutcome::Transport(
-                            anyhow::Error::new(e)
-                                .context("LibreHardwareMonitor didn't answer (read)"),
-                        );
+                        let kind = e.kind();
+                        let err = anyhow::Error::new(e)
+                            .context("LibreHardwareMonitor didn't answer (read)");
+                        if matches!(
+                            kind,
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionAborted
+                        ) {
+                            return PostOutcome::StreamClosed(err);
+                        }
+                        return PostOutcome::Transport(err);
                     }
                 }
             }
@@ -819,6 +849,8 @@ pub struct LhmFanController {
     last_auth_header: Option<String>,
     failsafe_duty: u8,
     http: LhmPostClient,
+    #[cfg(test)]
+    attempt_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 impl Default for LhmFanController {
@@ -836,7 +868,7 @@ impl Drop for LhmFanController {
             && !url.trim().is_empty()
         {
             let auth = self.last_auth_header.clone();
-            let duty = self.failsafe_duty.clamp(MIN_FAN_DUTY, 100);
+            let duty = self.failsafe_duty.clamp(DEFAULT_DROP_FAILSAFE_DUTY, 100);
             let _ = self.failsafe(&url, auth.as_deref(), duty);
         }
     }
@@ -853,12 +885,21 @@ impl LhmFanController {
             last_auth_header: None,
             failsafe_duty: DEFAULT_DROP_FAILSAFE_DUTY,
             http: LhmPostClient::new(),
+            #[cfg(test)]
+            attempt_counter: None,
         }
     }
 
-    /// Configures the minimum emergency duty pushed on abnormal drop if driven channels remain unreleased.
+    #[cfg(test)]
+    fn set_test_attempt_counter(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        self.attempt_counter = Some(counter);
+    }
+
+    /// Configures the minimum emergency duty pushed on abnormal drop if driven channels remain
+    /// unreleased. Clamped to `DEFAULT_DROP_FAILSAFE_DUTY..=100` (60..=100%) so a low sensor-loss
+    /// failsafe setting can never weaken crash protection.
     pub fn set_failsafe_duty(&mut self, duty: u8) {
-        self.failsafe_duty = duty.clamp(MIN_FAN_DUTY, 100);
+        self.failsafe_duty = duty.clamp(DEFAULT_DROP_FAILSAFE_DUTY, 100);
     }
 
     pub fn errors(&self) -> &HashMap<String, String> {
@@ -896,9 +937,15 @@ impl LhmFanController {
         }
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
         let mut host_down_err: Option<String> = None;
+        #[cfg(test)]
+        let counter = self.attempt_counter.clone();
         self.apply_with(targets, false, |sid, val| {
             if let Some(ref msg) = host_down_err {
                 bail!("{msg}");
+            }
+            #[cfg(test)]
+            if let Some(ref c) = counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             let val_buf;
             let val_str = match val {
@@ -911,7 +958,7 @@ impl LhmFanController {
             match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
                 PostOutcome::Ok => Ok(()),
                 PostOutcome::Rejected(e) => Err(e),
-                PostOutcome::Transport(e) => {
+                PostOutcome::StreamClosed(e) | PostOutcome::Transport(e) => {
                     host_down_err = Some(e.to_string());
                     Err(e)
                 }
@@ -921,11 +968,26 @@ impl LhmFanController {
     }
 
     /// Immediately pushes every currently driven channel to at least `duty` (e.g. shutdown failsafe).
+    ///
+    /// Keeps trying remaining channels if LHM rejects or drops an individual reply, but
+    /// short-circuits on the first host-level transport error (refused/timeout/unreachable) so
+    /// abnormal drop or shutdown cannot block sequentially across all `N` channels on a dead host.
     pub fn failsafe(&mut self, lhm_url: &str, auth_header: Option<&str>, duty: u8) -> usize {
-        // Safety path: try every channel on its own, even after another one failed, so one
-        // slow or dropped reply can't leave the remaining fans at a low manual duty.
+        if self.sent.is_empty() {
+            return 0;
+        }
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        let mut host_down_err: Option<String> = None;
+        #[cfg(test)]
+        let counter = self.attempt_counter.clone();
         let updated = self.failsafe_with(duty, |sid, val| {
+            if let Some(ref msg) = host_down_err {
+                bail!("{msg}");
+            }
+            #[cfg(test)]
+            if let Some(ref c) = counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             let val_buf;
             let val_str = match val {
                 Some(d) => {
@@ -936,24 +998,79 @@ impl LhmFanController {
             };
             match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
+                PostOutcome::Rejected(e) | PostOutcome::StreamClosed(e) => Err(e),
+                PostOutcome::Transport(e) => {
+                    host_down_err = Some(e.to_string());
+                    Err(e)
+                }
             }
         });
         self.http = http;
         updated
     }
 
-    /// Hands every channel Airglow drove back to its own control (`value=null`).
-    /// Like [`Self::failsafe`], every channel gets its own attempt.
+    /// Hands every channel Airglow drove back to its own control (`value=null`), short-circuiting
+    /// immediately on the first transport error so a closed or hung LHM server never stalls across
+    /// all `N` channels sequentially.
     pub fn release_all(&mut self, lhm_url: &str, auth_header: Option<&str>) {
+        self.release_all_inner(lhm_url, auth_header, false);
+    }
+
+    /// Hands every channel Airglow drove back to BIOS/firmware control (`value=null`) during
+    /// application exit or Windows shutdown, short-circuiting on the first transport error.
+    ///
+    /// If LHM is unreachable or unresponsive during shutdown, clears the tracked driven-channel
+    /// set so a subsequent shutdown pass or [`Drop`] will not re-attempt `failsafe()` against the
+    /// same dead socket. Channels rejected by a *live* LHM server remain tracked so `Drop` can
+    /// still push emergency failsafe duty to them.
+    pub fn release_all_for_shutdown(&mut self, lhm_url: &str, auth_header: Option<&str>) {
+        self.release_all_inner(lhm_url, auth_header, true);
+    }
+
+    fn release_all_inner(
+        &mut self,
+        lhm_url: &str,
+        auth_header: Option<&str>,
+        clear_on_transport_error: bool,
+    ) {
+        if self.sent.is_empty() {
+            return;
+        }
+        if lhm_url.trim().is_empty() {
+            if clear_on_transport_error {
+                self.sent.clear();
+                self.retry_at.clear();
+                self.release_retry_at.clear();
+            }
+            return;
+        }
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
+        let mut host_down_err: Option<String> = None;
+        #[cfg(test)]
+        let counter = self.attempt_counter.clone();
         self.release_all_with(|sid| {
+            if let Some(ref msg) = host_down_err {
+                bail!("{msg}");
+            }
+            #[cfg(test)]
+            if let Some(ref c) = counter {
+                c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
             match http.post_sensor_set(lhm_url, auth_header, sid, "null") {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
+                PostOutcome::Rejected(e) => Err(e),
+                PostOutcome::StreamClosed(e) | PostOutcome::Transport(e) => {
+                    host_down_err = Some(e.to_string());
+                    Err(e)
+                }
             }
         });
         self.http = http;
+        if clear_on_transport_error && host_down_err.is_some() {
+            self.sent.clear();
+            self.retry_at.clear();
+            self.release_retry_at.clear();
+        }
     }
 
     /// Hands one specific channel back to Auto (`value=null`).
@@ -962,7 +1079,9 @@ impl LhmFanController {
         self.release_one_with(sid, |s| {
             match http.post_sensor_set(lhm_url, auth_header, s, "null") {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) | PostOutcome::Transport(e) => Err(e),
+                PostOutcome::Rejected(e)
+                | PostOutcome::StreamClosed(e)
+                | PostOutcome::Transport(e) => Err(e),
             }
         });
         self.http = http;
@@ -1208,7 +1327,7 @@ mod tests {
         assert!(req_set.starts_with(
             "POST /Sensor?action=Set&id=%2Flpc%2Fnct6701d%2F0%2Fcontrol%2F1&value=65 HTTP/1.1\r\n"
         ));
-        assert!(req_set.contains("Host: 127.0.0.1:8085\r\n"));
+        assert!(req_set.contains("Host: localhost:8085\r\n"));
         assert!(req_set.contains("Authorization: Basic dGVzdDp0ZXN0\r\n"));
 
         let (_, req_auto) = build_sensor_set_request(
@@ -1424,5 +1543,312 @@ mod tests {
             );
         }
         assert_eq!(updated, 2, "the dropped channel is not counted as updated");
+    }
+
+    #[test]
+    fn endpoint_strips_data_json_preserves_localhost_host_and_rejects_invalid_without_panic() {
+        let (addr, req) = build_sensor_set_request(
+            "HTTP://localhost:8085/data.json",
+            None,
+            "/lpc/nct6701d/0/control/0",
+            "55",
+        )
+        .expect("strip /data.json and keep Host: localhost:8085");
+        assert_eq!(addr.to_string(), "127.0.0.1:8085");
+        assert!(
+            req.starts_with(
+                "POST /Sensor?action=Set&id=%2Flpc%2Fnct6701d%2F0%2Fcontrol%2F0&value=55 HTTP/1.1\r\n"
+            ),
+            "unexpected request line: {req}"
+        );
+        assert!(req.contains("Host: localhost:8085\r\n"), "req: {req}");
+
+        let (v6_addr, v6_req) = build_sensor_set_request(
+            "http://[::1]:8085/lhm/data.json",
+            None,
+            "/lpc/nct6701d/0/control/0",
+            "null",
+        )
+        .expect("IPv6 URL with prefix and /data.json");
+        assert_eq!(v6_addr.to_string(), "[::1]:8085");
+        assert!(v6_req.starts_with(
+            "POST /lhm/Sensor?action=Set&id=%2Flpc%2Fnct6701d%2F0%2Fcontrol%2F0&value=null HTTP/1.1\r\n"
+        ));
+        assert!(v6_req.contains("Host: [::1]:8085\r\n"));
+
+        // Invalid endpoint must return Transport without panicking (regression for unreachable!()).
+        let mut client = LhmPostClient::new();
+        assert!(matches!(
+            client.post_sensor_set("https://127.0.0.1:8085", None, "/lpc/0/control/0", "50"),
+            PostOutcome::Transport(_)
+        ));
+        assert!(matches!(
+            client.post_sensor_set("http://127.0.0.1:99999", None, "/lpc/0/control/0", "50"),
+            PostOutcome::Transport(_)
+        ));
+    }
+
+    #[test]
+    fn drop_failsafe_never_drops_below_default_floor_even_when_configured_lower() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = Arc::clone(&requests);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = stream.read(&mut buf) {
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    req_log.lock().unwrap().push(line);
+                }
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 30);
+
+        {
+            let mut ctrl = LhmFanController::new();
+            ctrl.set_failsafe_duty(30);
+            ctrl.apply(&url, None, &targets);
+        }
+
+        server.join().expect("mock LHM server finished");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        let expected = format!("value={DEFAULT_DROP_FAILSAFE_DUTY}");
+        assert!(
+            captured[1].contains(&expected),
+            "expected drop failsafe >= {DEFAULT_DROP_FAILSAFE_DUTY}%, got: {}",
+            captured[1]
+        );
+    }
+
+    #[test]
+    fn skips_intel_gpu_fans_even_without_hardware_id() {
+        let tree = serde_json::json!({
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "Intel Arc A770",
+                    "ImageURL": "images_icon/intel.png",
+                    "Children": [
+                        { "Text": "GPU Fan", "SensorId": "/intelgpu/0/control/0", "Type": "Control", "Value": "40 %" }
+                    ]
+                },
+                {
+                    "Text": "Nuvoton NCT6798D",
+                    "HardwareId": "/lpc/nct6798d/0",
+                    "Children": [
+                        { "Text": "Fan #1", "SensorId": "/lpc/nct6798d/0/control/0", "Type": "Control", "Value": "-" }
+                    ]
+                }
+            ]
+        });
+
+        let channels = parse_lhm_fan_channels(&tree, &BTreeMap::new());
+        assert_eq!(channels.len(), 1);
+        assert_eq!(channels[0].id, "/lpc/nct6798d/0/control/0");
+        assert_eq!(channels[0].duty, None);
+    }
+
+    #[test]
+    fn release_all_shutdown_and_drop_short_circuit_on_closed_port_with_one_attempt() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        // Spin up a temporary mock LHM server to drive 5 channels, then shut it down so the
+        // loopback port is closed (simulating LHM exiting before Airglow during Windows shutdown).
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        for ch in 0..5 {
+            targets.insert(format!("/lpc/nct6701d/0/control/{ch}"), 40);
+        }
+
+        let mut ctrl = LhmFanController::new();
+        ctrl.apply(&url, None, &targets);
+        server.join().expect("mock server exited and closed port");
+        assert_eq!(ctrl.driven_ids().len(), 5);
+        assert!(ctrl.errors().is_empty());
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        ctrl.set_test_attempt_counter(Arc::clone(&attempts));
+
+        // 1. Runtime release_all against closed port short-circuits on the 1st transport error.
+        ctrl.release_all(&url, None);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "release_all must short-circuit after 1 transport attempt across 5 channels"
+        );
+        assert_eq!(ctrl.errors().len(), 5);
+        assert_eq!(ctrl.driven_ids().len(), 5);
+
+        // 2. Shutdown release + second shutdown pass + Drop must total 1 attempt (not 15).
+        attempts.store(0, Ordering::SeqCst);
+        ctrl.release_all_for_shutdown(&url, None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert!(
+            ctrl.driven_ids().is_empty(),
+            "shutdown transport error must clear driven channels so Drop skips dead socket"
+        );
+        ctrl.release_all_for_shutdown(&url, None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        drop(ctrl);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "Drop must not re-attempt failsafe() on dead socket after release_all_for_shutdown"
+        );
+    }
+
+    #[test]
+    fn failsafe_short_circuits_on_closed_port_with_one_attempt() {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        for ch in 0..5 {
+            targets.insert(format!("/lpc/nct6701d/0/control/{ch}"), 35);
+        }
+
+        let mut ctrl = LhmFanController::new();
+        ctrl.apply(&url, None, &targets);
+        server.join().expect("mock server exited and closed port");
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        ctrl.set_test_attempt_counter(Arc::clone(&attempts));
+
+        let updated = ctrl.failsafe(&url, None, 65);
+        assert_eq!(updated, 0);
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "failsafe must short-circuit on the first connect failure instead of trying all 5 channels"
+        );
+        // Prevent Drop from making a second attempt against the closed port after this assertion.
+        ctrl.release_all_for_shutdown("", None);
+        drop(ctrl);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn release_all_for_shutdown_keeps_live_rejected_channel_for_drop_failsafe() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = Arc::clone(&requests);
+
+        // 2 apply writes + 2 shutdown release attempts (ch 0 ok, ch 1 rejected) + 1 Drop failsafe on ch 1.
+        let server = thread::spawn(move || {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let line = match stream.read(&mut buf) {
+                    Ok(n) => String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(_) => String::new(),
+                };
+                let reject_release = line.contains("control%2F1&value=null");
+                req_log.lock().unwrap().push(line);
+                if reject_release {
+                    let body = "{\"result\":\"error\",\"message\":\"locked\"}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                    );
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 35);
+        targets.insert("/lpc/nct6701d/0/control/1".to_string(), 35);
+
+        {
+            let mut ctrl = LhmFanController::new();
+            ctrl.apply(&url, None, &targets);
+            ctrl.release_all_for_shutdown(&url, None);
+            assert_eq!(ctrl.driven_ids(), vec!["/lpc/nct6701d/0/control/1"]);
+        }
+
+        server.join().expect("mock server finished");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 5, "captured: {captured:?}");
+        assert!(
+            captured[4].contains("control%2F1&value=60"),
+            "Drop should push failsafe only to the live rejected channel: {}",
+            captured[4]
+        );
     }
 }

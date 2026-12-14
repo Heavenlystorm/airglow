@@ -9,6 +9,7 @@ use airglow_core::config::{
 };
 use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind, SceneParams};
 use airglow_core::sensors;
+use airglow_core::updates::UpdateStatus;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Renderer as _, Shell, Widget, renderer};
@@ -714,6 +715,324 @@ pub fn view_corrupt_config_banner<'a>(
         .padding([10, 14])
         .width(Length::Fill)
         .style(theme::banner_style(t, p.warm))
+        .into(),
+    )
+}
+
+pub fn view_safety_override_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    let reason = app.snapshot.safety_override_reason.as_deref()?;
+    let p = t.p;
+    Some(
+        container(
+            row![
+                status_dot(p.hot, 8.0),
+                column![
+                    text("Thermal safety override active")
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.hot)),
+                    text(format!(
+                        "{reason} temperature exceeded the safety threshold — fans are forced to 100% until temperatures cool down."
+                    ))
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(
+                    text("Open Fans")
+                        .size(11.5)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .padding([5, 12])
+                .style(theme::btn_danger(t))
+                .on_press(Message::SelectTab(crate::Tab::Fans)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.hot))
+        .into(),
+    )
+}
+
+pub fn view_update_error_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    let err = app.snapshot.update_last_error.as_deref()?;
+    let p = t.p;
+    Some(
+        container(
+            row![
+                status_dot(p.warm, 7.5),
+                column![
+                    text("Update error")
+                        .size(12)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.warm)),
+                    text(err)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("Updates").size(11).font(theme::ui_semibold(t.design)))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::JumpSettingsSection(
+                        crate::SettingsSection::Updates
+                    )),
+                button(text("Dismiss").size(11).font(font))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::DismissUpdateError),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.warm))
+        .into(),
+    )
+}
+
+pub fn update_banner_key(status: &UpdateStatus) -> Option<String> {
+    match status {
+        UpdateStatus::Available { latest, .. } => Some(format!("avail:{latest}")),
+        UpdateStatus::ReadyToRestart { latest, .. } => Some(format!("ready:{latest}")),
+        _ => None,
+    }
+}
+
+pub fn view_update_available_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    // Avoid duplicating the full interactive card when already viewing Settings → Updates.
+    if app.tab == crate::Tab::Settings
+        && app.settings_section == crate::SettingsSection::Updates
+    {
+        return None;
+    }
+    let key = update_banner_key(&app.snapshot.update_status)?;
+    if app.dismissed_update_banner_key.as_deref() == Some(key.as_str()) {
+        return None;
+    }
+    let p = t.p;
+    match &app.snapshot.update_status {
+        UpdateStatus::ReadyToRestart { latest, .. } => Some(
+            container(
+                row![
+                    status_dot(p.ok, 7.5),
+                    column![
+                        text(format!("Airglow v{latest} is ready to install"))
+                            .size(12.5)
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.ok)),
+                        text("Update verified and staged — restart Airglow whenever you're ready.")
+                            .size(11.5)
+                            .font(font)
+                            .color(theme::rgb(p.ink)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    button(
+                        text("Restart to update")
+                            .size(11.5)
+                            .font(theme::ui_semibold(t.design)),
+                    )
+                    .padding([5, 12])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::ApplyStagedUpdateAndRestart),
+                    button(text("Later").size(11).font(font))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary(t, false))
+                        .on_press(Message::DismissUpdateBanner),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 14])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.ok))
+            .into(),
+        ),
+        UpdateStatus::Available {
+            latest,
+            exe_url,
+            sha256_url,
+            is_prerelease,
+            ..
+        } => {
+            let can_stage = exe_url.is_some() && sha256_url.is_some();
+            let title = if *is_prerelease {
+                format!("Airglow v{latest} (pre-release) is available")
+            } else {
+                format!("Airglow v{latest} is available")
+            };
+            let mut action_row = row![
+                status_dot(p.brass_hi, 7.5),
+                column![
+                    text(title)
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.brass_hi)),
+                    text("A newer version is ready with verified SHA-256 download.")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if can_stage {
+                action_row = action_row.push(
+                    button(
+                        text("Download & update")
+                            .size(11.5)
+                            .font(theme::ui_semibold(t.design)),
+                    )
+                    .padding([5, 12])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::DownloadAndStageUpdate),
+                );
+            }
+            action_row = action_row
+                .push(
+                    button(text("Updates").size(11).font(theme::ui_semibold(t.design)))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary(t, false))
+                        .on_press(Message::JumpSettingsSection(
+                            crate::SettingsSection::Updates
+                        )),
+                )
+                .push(
+                    button(text("Later").size(11).font(font))
+                        .padding([5, 11])
+                        .style(theme::btn_secondary(t, false))
+                        .on_press(Message::DismissUpdateBanner),
+                );
+            Some(
+                container(action_row)
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(theme::banner_style(t, p.brass))
+                    .into(),
+            )
+        }
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewSetupBannerKind {
+    NoRgbNoLhm,
+    LhmOnlyNoRgb,
+    SampleZonesWithRgbHw,
+}
+
+fn preview_setup_banner_kind(
+    edit_tiles_mode: bool,
+    has_rgb_hw: bool,
+    lhm_connected: bool,
+    using_sample_zones: bool,
+) -> Option<PreviewSetupBannerKind> {
+    if edit_tiles_mode || (has_rgb_hw && !using_sample_zones) {
+        return None;
+    }
+    if !has_rgb_hw && !lhm_connected {
+        Some(PreviewSetupBannerKind::NoRgbNoLhm)
+    } else if !has_rgb_hw && lhm_connected {
+        if using_sample_zones {
+            Some(PreviewSetupBannerKind::LhmOnlyNoRgb)
+        } else {
+            None
+        }
+    } else {
+        Some(PreviewSetupBannerKind::SampleZonesWithRgbHw)
+    }
+}
+
+fn view_preview_setup_banner<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Option<Element<'a, Message>> {
+    let s = &app.snapshot.sensors;
+    let has_rgb_hw = app.snapshot.hid_devices.iter().any(|d| d.online)
+        || (app.snapshot.openrgb.connected && app.snapshot.openrgb.controller_count > 0);
+    let kind = preview_setup_banner_kind(
+        app.edit_tiles_mode,
+        has_rgb_hw,
+        s.lhm_connected,
+        app.snapshot.using_sample_zones,
+    )?;
+    let p = t.p;
+    let (headline, detail) = match kind {
+        PreviewSetupBannerKind::NoRgbNoLhm => (
+            "Virtual preview — no lighting controllers or LibreHardwareMonitor detected yet",
+            "Showing sample zones and basic Windows telemetry. Connect a supported USB RGB controller, enable OpenRGB SDK Server, or run LibreHardwareMonitor as Administrator for full sensor and PWM fan control.",
+        ),
+        PreviewSetupBannerKind::LhmOnlyNoRgb => (
+            "Virtual lighting preview — no RGB controller detected",
+            "LibreHardwareMonitor sensors and fan control are live, while sample zones are shown for lighting preview. Connect a supported NZXT / ASUS USB controller or enable the OpenRGB SDK Server in Settings to drive physical LEDs.",
+        ),
+        PreviewSetupBannerKind::SampleZonesWithRgbHw => (
+            "Using sample lighting zones",
+            "RGB hardware is connected, but your zone layout is still using the default sample mapping. Open Devices and click Rediscover zones to map your controllers.",
+        ),
+    };
+    Some(
+        container(
+            row![
+                status_dot(t.data_primary, 7.5),
+                column![
+                    text(headline)
+                        .size(12.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.ink)),
+                    text(detail)
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text("Devices").size(11.5).font(theme::ui_semibold(t.design)))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::SelectTab(crate::Tab::Devices)),
+                button(text("Setup").size(11.5).font(font))
+                    .padding([5, 11])
+                    .style(theme::btn_secondary(t, false))
+                    .on_press(Message::JumpSettingsSection(
+                        crate::SettingsSection::SensorsDevices
+                    )),
+                button(text("Rescan").size(11.5).font(theme::ui_semibold(t.design)))
+                    .padding([5, 12])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::RescanHardware),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, t.data_primary))
         .into(),
     )
 }
@@ -2216,6 +2535,7 @@ fn render_fans_tile<'a>(
     let curve_seg = Row::with_children(curve_btns).spacing(2);
 
     let fans_word = |n: usize| if n == 1 { "fan" } else { "fans" };
+    let has_fans = !app.snapshot.fan_rpms.is_empty() || !app.snapshot.lhm_channels.is_empty();
     let rpm_badge: Cow<'static, str> = if !app.snapshot.fan_rpms.is_empty() {
         let sum: u32 = app.snapshot.fan_rpms.iter().map(|(_, r)| *r as u32).sum();
         let n = app.snapshot.fan_rpms.len();
@@ -2235,7 +2555,7 @@ fn render_fans_tile<'a>(
             Cow::Owned(format!("{avg} rpm · {count} {}", fans_word(count)))
         }
     } else {
-        Cow::Borrowed("Quiet curve")
+        Cow::Borrowed("No fans detected")
     };
 
     let mut head = row![
@@ -2275,12 +2595,17 @@ fn render_fans_tile<'a>(
     };
 
     let duty_shown = shown(app, "fan_duty", app.snapshot.fan_duty as f32);
+    let (hero_val, hero_unit, hero_col) = if has_fans {
+        (int_cow_f32(duty_shown), Cow::Borrowed("%"), p.ink)
+    } else {
+        (Cow::Borrowed("—"), Cow::Borrowed(""), p.ink_3)
+    };
     let mut stat_row = row![bento_hero_number(
-        int_cow_f32(duty_shown),
-        Cow::Borrowed("%"),
+        hero_val,
+        hero_unit,
         num_sz,
         unit_sz,
-        p.ink,
+        hero_col,
         p.ink_3,
         t,
     ),]
@@ -2303,23 +2628,29 @@ fn render_fans_tile<'a>(
         (75.0, 75.0),
         (90.0, 100.0),
     ];
+    let live_curve_temp = if has_fans {
+        app.snapshot.fan_temp
+    } else {
+        None
+    };
+    let live_curve_spin = has_fans && app.snapshot.config.appearance.spinning_fans;
     let inline_curve = match app.snapshot.config.fan_curves.get(&app.snapshot.effective_curve) {
         Some(pts) => MiniFanCurveCanvas::from_curve_points(
             pts.as_slice(),
-            app.snapshot.fan_temp,
+            live_curve_temp,
             duty_shown,
             app.anim_t,
-            app.snapshot.config.appearance.spinning_fans,
+            live_curve_spin,
             p,
             t.accent_override,
             false,
         ),
         None => MiniFanCurveCanvas::from_slice(
             &DEFAULT_MINI_CURVE,
-            app.snapshot.fan_temp,
+            live_curve_temp,
             duty_shown,
             app.anim_t,
-            app.snapshot.config.appearance.spinning_fans,
+            live_curve_spin,
             p,
             t.accent_override,
             false,
@@ -2365,23 +2696,28 @@ fn render_hardware_tile<'a>(
     .align_y(Alignment::Center);
 
     if !app.edit_tiles_mode {
+        let demo = app.snapshot.config.settings.demo_mode;
+        let dot_col = if s.lhm_connected {
+            p.ok
+        } else if demo {
+            p.warm
+        } else {
+            t.data_primary
+        };
+        let status_txt = if s.lhm_connected {
+            "LHM live"
+        } else if demo {
+            "Demo mode"
+        } else {
+            "Windows telemetry"
+        };
         head = head.push(
             row![
-                status_dot(if s.lhm_connected { p.ok } else { p.warm }, 6.5),
-                text(if s.lhm_connected {
-                    "LHM live"
-                } else {
-                    "Demo fallback"
-                })
-                .size(if t.glass { 12.0 } else { 11.5 })
-                .font(font)
-                .color(theme::rgb(if t.glass {
-                    p.ink_3
-                } else if s.lhm_connected {
-                    p.ok
-                } else {
-                    p.warm
-                })),
+                status_dot(dot_col, 6.5),
+                text(status_txt)
+                    .size(if t.glass { 12.0 } else { 11.5 })
+                    .font(font)
+                    .color(theme::rgb(if t.glass { p.ink_3 } else { dot_col })),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -2903,13 +3239,17 @@ fn extract_sensor_data<'a>(
             SensorTileData {
                 title: Cow::Borrowed("Liquid coolant"),
                 lead_sub: Cow::Borrowed(""),
-                trail_sub: Cow::Borrowed("20°C to 60°C"),
+                trail_sub: Cow::Owned(format!(
+                    "{} to {}",
+                    unit.format_temp(20.0),
+                    unit.format_temp(60.0)
+                )),
                 right_meta: Some(Cow::Borrowed("AIO loop")),
                 num,
                 unit: Cow::Borrowed(u),
                 fraction: temp_frac(v, 20.0, 40.0),
                 target_fraction: temp_frac(s.liquid_temp, 20.0, 40.0),
-                samples: &app.snapshot.cpu_temp_history,
+                samples: &[],
                 min_v: 20.0,
                 max_v: 60.0,
                 accent: t.data_primary,
@@ -3055,7 +3395,7 @@ fn extract_sensor_data<'a>(
             let tariff = app.snapshot.config.settings.energy_price_eur_kwh;
             let cost_hr = (total_w / 1000.0) * tariff;
             let cost_raw = (s.total_power_w.unwrap_or(0.0) / 1000.0) * tariff;
-            let cost_mo = cost_hr * 8.0 * 30.0;
+            let cost_mo = cost_hr * 6.0 * 30.0;
             SensorTileData {
                 title: Cow::Borrowed("Cost & efficiency"),
                 lead_sub: Cow::Owned(format!("€{cost_mo:.1}/mo")),
@@ -3564,6 +3904,9 @@ pub fn view_overview<'a>(
     let mut page = column![].spacing(if t.glass { 16 } else { 14 });
     if let Some(conflict_banner) = view_conflict_banner(app, t, font) {
         page = page.push(conflict_banner);
+    }
+    if let Some(setup_banner) = view_preview_setup_banner(app, t, font) {
+        page = page.push(setup_banner);
     }
     page = page.push(view_overview_masthead(app, t, font));
 
@@ -5223,53 +5566,73 @@ pub fn view_studio<'a>(
         .into()
     };
 
-    let center_panel = theme::shadow_wrap(
-        container(
-            column![
-                row![
-                    text(format!(
-                        "{:.0} fps · {active_zones} zones · {total_leds} LEDs",
-                        app.snapshot.fps
-                    ))
-                    .size(11.5)
-                    .font(theme::mono_font())
-                    .color(theme::rgb(p.ink_3)),
-                    Space::new().width(Length::Fill),
-                    status_el,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                container(stage_el)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .clip(true)
-                    .style(theme::bento_stage_well_style(t)),
-                container(audio_eq)
-                    .padding([5, 8])
-                    .style(theme::well_style(t)),
-                studio_pill_slider(
-                    t,
-                    "Master speed (all layers)",
-                    format!("{}%", stack_cfg.master_speed),
-                    10,
-                    200,
-                    stack_cfg.master_speed as u16,
-                    Some(accent_ink),
-                    Message::SetStudioMasterSpeed,
-                ),
-                column![
-                    text("Colour palettes")
-                        .size(13.5)
-                        .font(medium_or_semibold)
-                        .color(theme::rgb(t.p.ink)),
-                    palette_strip,
-                ]
-                .spacing(if t.glass { 8 } else { 5 }),
+    let mut center_col = column![
+        row![
+            text(format!(
+                "{:.0} fps · {active_zones} zones · {total_leds} LEDs",
+                app.snapshot.fps
+            ))
+            .size(11.5)
+            .font(theme::mono_font())
+            .color(theme::rgb(p.ink_3)),
+            Space::new().width(Length::Fill),
+            status_el,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        container(stage_el)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(theme::bento_stage_well_style(t)),
+        container(audio_eq)
+            .padding([5, 8])
+            .style(theme::well_style(t)),
+    ]
+    .spacing(if t.glass { 12 } else { 9 })
+    .height(Length::Fill);
+
+    if audio_active
+        && let Some(err) = app.snapshot.audio_last_error.as_deref()
+    {
+        center_col = center_col.push(
+            row![
+                status_dot(p.warm, 6.5),
+                text(format!("Audio capture: {err}"))
+                    .size(11)
+                    .font(font)
+                    .color(theme::rgb(p.warm)),
             ]
-            .spacing(if t.glass { 12 } else { 9 })
-            .height(Length::Fill),
-        )
-        .padding(t.pad(if t.glass { 16 } else { 15 }))
+            .spacing(6)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    center_col = center_col
+        .push(studio_pill_slider(
+            t,
+            "Master speed (all layers)",
+            format!("{}%", stack_cfg.master_speed),
+            10,
+            200,
+            stack_cfg.master_speed as u16,
+            Some(accent_ink),
+            Message::SetStudioMasterSpeed,
+        ))
+        .push(
+            column![
+                text("Colour palettes")
+                    .size(13.5)
+                    .font(medium_or_semibold)
+                    .color(theme::rgb(t.p.ink)),
+                palette_strip,
+            ]
+            .spacing(if t.glass { 8 } else { 5 }),
+        );
+
+    let center_panel = theme::shadow_wrap(
+        container(center_col)
+            .padding(t.pad(if t.glass { 16 } else { 15 }))
         .width(Length::Fill)
         .height(Length::Fill)
         .style(theme::hero_panel_style(t)),
@@ -6159,5 +6522,67 @@ mod tests {
         assert!(h_1080 > h_900);
         assert!(h_1152 > h_1080);
         assert!(h_1440 > h_1152 && h_1440 <= 290.0);
+    }
+
+    #[test]
+    fn preview_setup_banner_distinguishes_lhm_only_from_rgb_hardware() {
+        use super::{PreviewSetupBannerKind, preview_setup_banner_kind};
+
+        // Hidden during tile editing or when real RGB hardware is mapped
+        assert_eq!(preview_setup_banner_kind(true, false, false, true), None);
+        assert_eq!(preview_setup_banner_kind(false, true, true, false), None);
+        assert_eq!(preview_setup_banner_kind(false, true, false, false), None);
+
+        // Clean machine (no RGB, no LHM)
+        assert_eq!(
+            preview_setup_banner_kind(false, false, false, true),
+            Some(PreviewSetupBannerKind::NoRgbNoLhm)
+        );
+        // LHM-only user with sample zones gets LhmOnlyNoRgb (NOT the useless "Rediscover zones" prompt!)
+        assert_eq!(
+            preview_setup_banner_kind(false, false, true, true),
+            Some(PreviewSetupBannerKind::LhmOnlyNoRgb)
+        );
+        // LHM-only user with custom non-sample zones is not nagged
+        assert_eq!(preview_setup_banner_kind(false, false, true, false), None);
+        // Real RGB hardware connected while still on sample zones -> SampleZonesWithRgbHw
+        assert_eq!(
+            preview_setup_banner_kind(false, true, true, true),
+            Some(PreviewSetupBannerKind::SampleZonesWithRgbHw)
+        );
+        assert_eq!(
+            preview_setup_banner_kind(false, true, false, true),
+            Some(PreviewSetupBannerKind::SampleZonesWithRgbHw)
+        );
+    }
+
+    #[test]
+    fn update_banner_key_tracks_available_and_ready_states_distinctly() {
+        use super::update_banner_key;
+        use airglow_core::updates::UpdateStatus;
+
+        assert_eq!(update_banner_key(&UpdateStatus::Idle), None);
+        assert_eq!(update_banner_key(&UpdateStatus::Checking), None);
+        assert_eq!(
+            update_banner_key(&UpdateStatus::Error("fail".to_string())),
+            None
+        );
+
+        let avail = UpdateStatus::Available {
+            current: "2.10.0".to_string(),
+            latest: "2.11.0".to_string(),
+            notes: String::new(),
+            html_url: String::new(),
+            exe_url: Some("https://example.invalid/Airglow.exe".to_string()),
+            sha256_url: Some("https://example.invalid/SHA256SUMS.txt".to_string()),
+            is_prerelease: false,
+        };
+        let ready = UpdateStatus::ReadyToRestart {
+            latest: "2.11.0".to_string(),
+            staged_exe: "C:\\staged\\Airglow.exe".to_string(),
+        };
+        assert_eq!(update_banner_key(&avail).as_deref(), Some("avail:2.11.0"));
+        assert_eq!(update_banner_key(&ready).as_deref(), Some("ready:2.11.0"));
+        assert_ne!(update_banner_key(&avail), update_banner_key(&ready));
     }
 }

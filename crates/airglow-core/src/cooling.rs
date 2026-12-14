@@ -210,8 +210,32 @@ fn write_cooling_file(path: &Path, snap: &PersistSnapshot) -> Result<()> {
     file.sync_all()
         .context("sync temporary cooling sessions file")?;
     drop(file);
-    fs::rename(&tmp, path).context("replace cooling-sessions.json")?;
+    let mut last_err = None;
+    for attempt in 0..4u32 {
+        match fs::rename(&tmp, path) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) if is_transient_rename_err(&e) && attempt < 3 => {
+                last_err = Some(e);
+                thread::sleep(Duration::from_millis(20u64 << attempt));
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        return Err(e).context("replace cooling-sessions.json");
+    }
     Ok(())
+}
+
+fn is_transient_rename_err(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[derive(Default)]
@@ -442,6 +466,14 @@ impl CoolingRecorder {
         self.save_error.as_deref()
     }
 
+    /// Polls the background writer for any finished save outcome (including after an automatic
+    /// `sample_limit` stop when no more samples are being recorded) and returns the current
+    /// save or load error, if any.
+    pub fn poll_status(&mut self) -> Option<&str> {
+        self.poll_writer();
+        self.save_error.as_deref().or(self.load_error.as_deref())
+    }
+
     /// Returns summaries of completed sessions, newest first (served from cache).
     pub fn summaries(&self) -> Vec<CoolingSessionSummary> {
         self.cached_summaries.clone()
@@ -596,6 +628,53 @@ impl CoolingRecorder {
         Ok(id)
     }
 
+    /// Starts a new cooling recording, automatically evicting the oldest completed session if
+    /// `MAX_SESSIONS` (12) are already stored. Returns `(new_session_id, evicted_session_id)`.
+    /// If persisting fails, any eviction is rolled back cleanly.
+    pub fn start_evicting_oldest(
+        &mut self,
+        annotation: impl Into<String>,
+    ) -> Result<(String, Option<String>)> {
+        if let Some(err) = &self.load_error {
+            bail!("{err}");
+        }
+        if self.active.is_some() {
+            bail!("A cooling recording is already running");
+        }
+        let annotation = annotation.into();
+        if annotation.chars().count() > MAX_ANNOTATION_CHARS {
+            bail!("Workload annotation must be at most 1,000 characters");
+        }
+
+        let evicted = if self.sessions.len() >= MAX_SESSIONS {
+            let sess = Arc::make_mut(&mut self.sessions).remove(0);
+            let json = if !self.session_json_cache.is_empty() {
+                Some(self.session_json_cache.remove(0))
+            } else {
+                None
+            };
+            self.rebuild_summary_cache();
+            Some((sess, json))
+        } else {
+            None
+        };
+
+        let evicted_id = evicted.as_ref().map(|(s, _)| s.id.clone());
+        match self.start(annotation) {
+            Ok(id) => Ok((id, evicted_id)),
+            Err(e) => {
+                if let Some((sess, json)) = evicted {
+                    Arc::make_mut(&mut self.sessions).insert(0, sess);
+                    if let Some(cached) = json {
+                        self.session_json_cache.insert(0, cached);
+                    }
+                    self.rebuild_summary_cache();
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Appends a sample if a recording is active and at least `SAMPLE_INTERVAL_SECS` (2 s)
     /// has passed since the last sample. Returns `true` if a sample was recorded.
     pub fn record_sample(&mut self, input: CoolingSampleInput) -> bool {
@@ -680,12 +759,22 @@ impl CoolingRecorder {
         let Some(pos) = self.sessions.iter().position(|s| s.id == session_id) else {
             bail!("Recording not found");
         };
-        Arc::make_mut(&mut self.sessions).remove(pos);
-        if pos < self.session_json_cache.len() {
-            self.session_json_cache.remove(pos);
-        }
+        let removed = Arc::make_mut(&mut self.sessions).remove(pos);
+        let removed_json = if pos < self.session_json_cache.len() {
+            Some(self.session_json_cache.remove(pos))
+        } else {
+            None
+        };
         self.rebuild_summary_cache();
-        self.persist()
+        if let Err(e) = self.persist() {
+            Arc::make_mut(&mut self.sessions).insert(pos, removed);
+            if let Some(json) = removed_json {
+                self.session_json_cache.insert(pos, json);
+            }
+            self.rebuild_summary_cache();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Looks up either a completed session or the active recording by ID.
@@ -1445,5 +1534,94 @@ mod tests {
             write_opt_f64(&mut got, Some(val));
             assert_eq!(got, format!("{val}"), "mismatch for round3 value {val:?}");
         }
+    }
+
+    #[test]
+    fn delete_session_and_start_evicting_oldest_rotate_history_atomically() {
+        let dir = temp_dir("evict_and_delete");
+        let mut rec = CoolingRecorder::new(&dir);
+
+        let mut ids = Vec::new();
+        for n in 0..MAX_SESSIONS {
+            let id = rec.start(format!("run {n}")).unwrap();
+            rec.record_sample_at(sample(50.0 + n as f32), 0.0, 1_700_000_000.0 + n as f64);
+            rec.stop().unwrap();
+            ids.push(id);
+        }
+        assert_eq!(rec.sessions().len(), MAX_SESSIONS);
+
+        // If persist fails, start_evicting_oldest must roll back the eviction cleanly.
+        let blocker = dir.join("cooling-sessions.json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        assert!(rec.start_evicting_oldest("blocked").is_err());
+        assert_eq!(rec.sessions().len(), MAX_SESSIONS);
+        assert_eq!(rec.sessions()[0].id, ids[0]);
+        assert!(!rec.is_recording());
+        fs::remove_dir_all(&blocker).unwrap();
+
+        // When disk is writable, start_evicting_oldest drops ids[0] and starts a new session.
+        let (new_id, evicted_id) = rec.start_evicting_oldest("run 12").unwrap();
+        assert_eq!(evicted_id.as_deref(), Some(ids[0].as_str()));
+        assert!(rec.is_recording());
+        assert_eq!(rec.sessions().len(), MAX_SESSIONS - 1);
+        rec.stop().unwrap();
+        assert_eq!(rec.sessions().len(), MAX_SESSIONS);
+        assert_eq!(rec.sessions()[0].id, ids[1]);
+        assert_eq!(rec.sessions().last().unwrap().id, new_id);
+
+        // Deleting a completed session removes it from memory, summary cache, and disk.
+        rec.delete_session(&ids[1]).unwrap();
+        assert_eq!(rec.sessions().len(), MAX_SESSIONS - 1);
+        assert!(rec.get(&ids[1]).is_none());
+        assert!(!rec.summaries().iter().any(|s| s.id == ids[1]));
+
+        drop(rec);
+        let reloaded = CoolingRecorder::new(&dir);
+        assert_eq!(reloaded.sessions().len(), MAX_SESSIONS - 1);
+        assert!(reloaded.get(&ids[0]).is_none());
+        assert!(reloaded.get(&ids[1]).is_none());
+        assert!(reloaded.get(&new_id).is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_status_surfaces_async_save_failure_after_sample_limit() {
+        let dir = temp_dir("sample_limit_err");
+        let mut rec = CoolingRecorder::new(&dir);
+        rec.start("auto-stop error").unwrap();
+
+        // Fill up to MAX_SAMPLES - 1 cleanly.
+        for i in 0..(MAX_SAMPLES - 1) {
+            assert!(rec.record_sample_at(sample(55.0), i as f64, 1_700_000_000.0 + i as f64));
+        }
+        rec.flush_writer();
+        assert!(rec.poll_status().is_none());
+
+        // Block writes just before the final sample triggers auto-stop (wait = false).
+        let blocker = dir.join("cooling-sessions.json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        assert!(rec.record_sample_at(
+            sample(56.0),
+            (MAX_SAMPLES - 1) as f64,
+            1_700_000_000.0 + (MAX_SAMPLES - 1) as f64,
+        ));
+        assert!(!rec.is_recording());
+
+        // Wait for the background writer thread to finish and verify poll_status surfaces the error.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut surfaced = None;
+        while Instant::now() < deadline {
+            if let Some(err) = rec.poll_status() {
+                surfaced = Some(err.to_string());
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let err = surfaced.expect("poll_status must report async save failure after sample_limit");
+        assert!(err.contains("checkpoint save failed"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&blocker);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -26,11 +26,11 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download v2.8.0</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download Latest</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.8.0.md">v2.8.0 Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v2.10.0.md">Release Notes</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -61,11 +61,11 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 2.9.5
+## What's new in 2.10.0
 
-2.9.5 stops a small window from flashing up when you open Airglow from the tray while it was last maximized. The window now opens maximized right away instead of showing at its normal size first.
+2.10.0 makes Airglow work cleanly out of the box on a much wider range of Windows PCs: no Visual C++ Redistributable needed, an embedded app icon and Windows manifest, automatic hardware zone discovery for NZXT/ASUS/OpenRGB, Fahrenheit and GPU-hotspot-safe fan control, smoother HiDPI and multi-monitor window sizing, and safer in-place updates.
 
-[Release notes for 2.9.5](docs/RELEASE_NOTES_v2.9.5.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 2.10.0](docs/RELEASE_NOTES_v2.10.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +74,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.9.5](docs/RELEASE_NOTES_v2.9.5.md) | No window flash when opening maximized from the tray |
 | [2.9.4](docs/RELEASE_NOTES_v2.9.4.md) | Only one window opens from the tray |
 | [2.9.3](docs/RELEASE_NOTES_v2.9.3.md) | Dismiss button per app on the other RGB software warning |
 | [2.9.2](docs/RELEASE_NOTES_v2.9.2.md) | Far fewer OpenRGB updates when lights move slowly |
@@ -174,7 +175,7 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ### Hardware
 
-- NZXT HUE 2 and Control Hub, and ASUS Aura, over USB HID without extra drivers.
+- NZXT HUE 2 and Control Hub, and ASUS Aura, over USB HID without extra drivers. *(Note: NZXT RGB & Fan Controller revisions `0x2011`, `0x2019`, and `0x201F` support USB fan control only — their lighting uses a newer protocol outside HUE 2.)*
 - Anything OpenRGB supports, through the OpenRGB SDK server.
 - A check for other RGB software that would conflict.
 
@@ -215,9 +216,9 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ## Getting started
 
-1. Download `Airglow.exe` from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). The same program is also there as `Airglow-2.8.0-windows-x64-portable.zip`, with `SHA256SUMS.txt` if you want to check the download.
-2. Run it. There's no installer. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts. Windows may warn you because the exe isn't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
-3. For fan control and most temperatures, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) with its web server on (port 8085). For devices Airglow doesn't drive itself, such as most GPUs and keyboards, run [OpenRGB](https://openrgb.org/) with its SDK server on.
+1. Download `Airglow.exe` from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). The same program is also there as a portable `.zip` archive (`Airglow-<version>-windows-x64-portable.zip`), with `SHA256SUMS.txt` if you want to check the download.
+2. Run it. There's no installer or extra runtime to install. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts. Windows may warn you because the exe isn't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
+3. For fan control and most temperatures, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on (port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`). For devices Airglow doesn't drive itself, such as most GPUs and keyboards, run [OpenRGB](https://openrgb.org/) with its SDK server on.
 
 Later versions can be installed from **Settings → Updates and about**.
 

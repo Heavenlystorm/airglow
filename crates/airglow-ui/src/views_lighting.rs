@@ -29,7 +29,7 @@ use crate::canvas_stage::{CaseStageCanvas, StageFlare, StageMessage};
 use crate::canvas_widgets::EffectThumbCanvas;
 use crate::motion::MotionLevel;
 use crate::theme::{self, DesignTokens};
-use crate::views::{CURATED_SWATCHES, color_dot, pill_toggle, truncate_str};
+use crate::views::{CURATED_SWATCHES, color_dot, pill_toggle, status_dot, truncate_str};
 use crate::views_palette::{
     FlarePulse, ascii_contains_ignore_case, flare_pulse, mix, shift, watch_text_input,
 };
@@ -1214,23 +1214,44 @@ pub fn view_lighting<'a>(
         );
     }
 
-    let zone_filter_bar = container(zone_strip)
+    let zone_filter_bar = container(zone_strip.wrap().vertical_spacing(4))
         .padding(3)
         .width(Length::Fill)
         .style(theme::segmented_track_style(t));
 
+    let mut hero_col = column![stage_header, zone_filter_bar].spacing(if t.glass { 12 } else { 8 });
+    if app.snapshot.using_sample_zones {
+        hero_col = hero_col.push(
+            container(
+                row![
+                    status_dot(t.data_primary, 6.5),
+                    text("Showing sample preview zones — connect USB RGB or OpenRGB in Devices to drive real hardware.")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_2))
+                        .width(Length::Fill),
+                    button(text("Devices").size(11).font(theme::ui_semibold(t.design)))
+                        .padding([3, 10])
+                        .style(theme::btn_secondary(t, false))
+                        .on_press(Message::SelectTab(crate::Tab::Devices)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 10])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, t.data_primary)),
+        );
+    }
+    hero_col = hero_col.push(
+        container(stage_el)
+            .width(Length::Fill)
+            .clip(true)
+            .style(theme::bento_stage_well_style(t)),
+    );
+
     let rig_hero_card = theme::shadow_wrap(
-        container(
-            column![
-                stage_header,
-                zone_filter_bar,
-                container(stage_el)
-                    .width(Length::Fill)
-                    .clip(true)
-                    .style(theme::bento_stage_well_style(t)),
-            ]
-            .spacing(if t.glass { 12 } else { 8 }),
-        )
+        container(hero_col)
         .padding(t.pad(if t.glass { 16 } else { 12 }))
         .width(Length::Fill)
         .style(theme::hero_panel_style(t)),
@@ -2017,6 +2038,25 @@ pub fn view_lighting<'a>(
         } else {
             viz.style(theme::well_style(t))
         });
+        if let Some(err) = app.snapshot.audio_last_error.as_deref() {
+            inspector_col = inspector_col.push(
+                container(
+                    row![
+                        status_dot(p.warm, 6.5),
+                        text(format!("Audio capture: {err}"))
+                            .size(11.5)
+                            .font(font)
+                            .color(theme::rgb(p.warm))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(7)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 10])
+                .width(Length::Fill)
+                .style(theme::banner_style(t, p.warm)),
+            );
+        }
     }
 
     // Glass: more air between controls so the panel reads calm, not packed.
@@ -2042,6 +2082,25 @@ pub fn view_lighting<'a>(
             );
         }
         EffectId::Screen => {
+            if let Some(err) = app.snapshot.screen_last_error.as_deref() {
+                controls_col = controls_col.push(
+                    container(
+                        row![
+                            status_dot(p.warm, 6.5),
+                            text(format!("Screen capture: {err}"))
+                                .size(11.5)
+                                .font(font)
+                                .color(theme::rgb(p.warm))
+                                .width(Length::Fill),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(theme::banner_style(t, p.warm)),
+                );
+            }
             controls_col = controls_col
                 .push(
                     checkbox(active_params.mirror)

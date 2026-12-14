@@ -6,7 +6,7 @@
 //! - [`InputContext`]: lightweight per-frame snapshot passed into `effects::render_zone`.
 
 use std::f32::consts::PI;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,9 +21,22 @@ pub const AUDIO_BANDS: usize = 24;
 pub const FFT_SIZE: usize = 1024;
 
 const SCREEN_MIN_INTERVAL: Duration = Duration::from_millis(50); // ~20 FPS
+const SCREEN_MAX_ERROR_BACKOFF: Duration = Duration::from_millis(2000);
 const SCREEN_SMOOTH: f32 = 0.45;
 const AUDIO_SILENCE_DECAY_AFTER: Duration = Duration::from_millis(80);
+const AUDIO_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(80);
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+
+/// Capped exponential backoff for repeated GDI capture failures (e.g. Windows lock screen or UAC
+/// secure desktop) so `airglow-screen` never thrashes GDI object creation/destruction at 20 Hz.
+fn screen_error_backoff(consecutive_errors: u32) -> Duration {
+    if consecutive_errors == 0 {
+        return SCREEN_MIN_INTERVAL;
+    }
+    let shift = consecutive_errors.min(6);
+    let ms = (SCREEN_MIN_INTERVAL.as_millis() as u64).saturating_mul(1u64 << shift);
+    Duration::from_millis(ms).min(SCREEN_MAX_ERROR_BACKOFF)
+}
 
 // -----------------------------------------------------------------------------
 // Screen capture & sampling
@@ -207,14 +220,23 @@ impl Drop for ScreenWorker {
 fn run_screen_worker(shared: &ScreenWorkerShared) {
     let mut session = ScreenCaptureSession::new();
     let mut next_due = Instant::now();
+    let mut consecutive_errors: u32 = 0;
+    let mut last_display: u8 = u8::MAX;
     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if st.stop {
             return;
         }
         if !st.active {
+            consecutive_errors = 0;
             st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
+            next_due = Instant::now();
             continue;
+        }
+        if st.display != last_display {
+            last_display = st.display;
+            consecutive_errors = 0;
+            next_due = Instant::now();
         }
         let now = Instant::now();
         if now < next_due {
@@ -233,9 +255,18 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
         drop(st);
         let started = Instant::now();
         let result = session.capture_into(display, SCREEN_W, SCREEN_H, &mut buf);
-        // Same pacing as before (at most one capture per 50 ms), measured from the start of a
-        // capture so a slow capture does not add a full extra interval.
-        next_due = started + SCREEN_MIN_INTERVAL;
+        match &result {
+            Ok(()) => {
+                consecutive_errors = 0;
+                // Same pacing as before (at most one capture per 50 ms), measured from the start of
+                // a capture so a slow capture does not add a full extra interval.
+                next_due = started + SCREEN_MIN_INTERVAL;
+            }
+            Err(_) => {
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                next_due = Instant::now() + screen_error_backoff(consecutive_errors);
+            }
+        }
         st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         match result {
             Ok(()) => {
@@ -635,6 +666,69 @@ fn real_fft_plan() -> &'static RealFftPlan {
     })
 }
 
+/// Integer decimation factor keeping high-sample-rate DACs (88.2/96/176.4/192/384 kHz) near
+/// ~44.1–48 kHz before the 1024-point FFT, preserving full sub-bass/kick bin resolution
+/// (~46.9 Hz/bin) and wall-clock decay timing without extra FFT CPU load.
+pub fn sample_rate_decimation(sample_rate: u32) -> usize {
+    if sample_rate <= 72_000 {
+        1
+    } else {
+        ((sample_rate.saturating_add(24_000)) / 48_000).clamp(1, 16) as usize
+    }
+}
+
+/// Simple boxcar-averaging integer decimator that downsamples high-rate mono PCM streams to
+/// ~44.1–48 kHz for `SpectrumProcessor`.
+#[derive(Debug, Clone)]
+pub struct MonoDecimator {
+    factor: usize,
+    inv_factor: f32,
+    acc: f32,
+    count: usize,
+}
+
+impl MonoDecimator {
+    pub fn new(sample_rate: u32) -> Self {
+        let factor = sample_rate_decimation(sample_rate);
+        Self {
+            factor,
+            inv_factor: 1.0 / factor as f32,
+            acc: 0.0,
+            count: 0,
+        }
+    }
+
+    pub fn factor(&self) -> usize {
+        self.factor
+    }
+
+    pub fn effective_rate(&self, sample_rate: u32) -> u32 {
+        (sample_rate / self.factor.max(1) as u32).max(8_000)
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, sample: f32) -> Option<f32> {
+        if self.factor <= 1 {
+            return Some(sample);
+        }
+        self.acc += sample;
+        self.count += 1;
+        if self.count >= self.factor {
+            let out = self.acc * self.inv_factor;
+            self.acc = 0.0;
+            self.count = 0;
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.acc = 0.0;
+        self.count = 0;
+    }
+}
+
 /// Pure-Rust Hann-windowed real-valued radix-2 FFT and 24-band log-spaced spectrum analyzer with
 /// slow auto-gain and fast-attack / soft-release smoothing.
 #[derive(Debug, Clone)]
@@ -644,6 +738,9 @@ pub struct SpectrumProcessor {
     band_scales: [f32; AUDIO_BANDS],
     min_bin: usize,
     max_bin: usize,
+    peak_decay: f32,
+    smooth_decay: f32,
+    bass_decay: f32,
     peak: [f32; AUDIO_BANDS],
     smooth: [f32; AUDIO_BANDS],
     bass: f32,
@@ -667,12 +764,18 @@ impl SpectrumProcessor {
             min_bin = min_bin.min(lo);
             max_bin = max_bin.max(hi);
         }
+        // Normalize decay exponents to 48 kHz wall-clock timing so higher/lower sample rates
+        // decay at the same physical speed.
+        let rate_scale = (48_000.0 / rate as f32).clamp(0.1, 2.0);
         Self {
             sample_rate: rate,
             band_bins,
             band_scales,
             min_bin,
             max_bin,
+            peak_decay: 0.995_f32.powf(rate_scale),
+            smooth_decay: 0.82_f32.powf(rate_scale),
+            bass_decay: 0.80_f32.powf(rate_scale),
             peak: [1e-3; AUDIO_BANDS],
             smooth: [0.0; AUDIO_BANDS],
             bass: 0.0,
@@ -715,13 +818,13 @@ impl SpectrumProcessor {
                 sum += mag;
             }
             let raw = sum * self.band_scales[b];
-            self.peak[b] = raw.max(self.peak[b] * 0.995);
+            self.peak[b] = raw.max(self.peak[b] * self.peak_decay);
             let n = (raw / self.peak[b].max(1e-4)).clamp(0.0, 1.0);
             *slot = n;
             self.smooth[b] = if n > self.smooth[b] {
                 n
             } else {
-                self.smooth[b] * 0.82
+                self.smooth[b] * self.smooth_decay
             };
         }
 
@@ -729,7 +832,7 @@ impl SpectrumProcessor {
         self.bass = if raw_bass > self.bass {
             raw_bass
         } else {
-            self.bass * 0.80
+            self.bass * self.bass_decay
         };
         let beat = self.beats.update(raw_bass, now_secs);
         let level = self.smooth.iter().sum::<f32>() * (1.0 / AUDIO_BANDS as f32);
@@ -748,12 +851,12 @@ impl SpectrumProcessor {
             return AudioFrame::default();
         }
         for s in &mut self.smooth {
-            *s *= 0.82;
+            *s *= self.smooth_decay;
             if *s < 1e-4 {
                 *s = 0.0;
             }
         }
-        self.bass *= 0.80;
+        self.bass *= self.bass_decay;
         if self.bass < 1e-4 {
             self.bass = 0.0;
         }
@@ -823,6 +926,8 @@ pub struct AudioAnalyzer {
     started: Instant,
     shared: Arc<Mutex<AudioSharedState>>,
     stop_flag: Arc<AtomicBool>,
+    worker_gen: Arc<AtomicU64>,
+    worker_done: Option<Arc<(Mutex<bool>, Condvar)>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -858,6 +963,8 @@ impl AudioAnalyzer {
             started: Instant::now(),
             shared: Arc::new(Mutex::new(AudioSharedState::default())),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            worker_gen: Arc::new(AtomicU64::new(0)),
+            worker_done: None,
             worker: None,
         }
     }
@@ -941,10 +1048,40 @@ impl AudioAnalyzer {
     }
 
     /// Stop the background capture thread if running and clear live state.
+    /// Bounds waiting on the OS WASAPI thread to `AUDIO_STOP_JOIN_TIMEOUT` so a hung Bluetooth
+    /// or USB audio driver can never freeze the lighting/fan engine thread.
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
+        self.worker_gen.fetch_add(1, Ordering::AcqRel);
+        let done = self.worker_done.take();
         if let Some(handle) = self.worker.take() {
-            let _ = handle.join();
+            let mut exited = handle.is_finished();
+            if !exited
+                && let Some(sig) = done
+            {
+                let (lock, cvar) = &*sig;
+                let deadline = Instant::now() + AUDIO_STOP_JOIN_TIMEOUT;
+                let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*g {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next_g, res) = cvar
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    g = next_g;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+                exited = *g;
+            }
+            if exited || handle.is_finished() {
+                let _ = handle.join();
+            }
+            // Otherwise detach `handle`: `stop_flag` + bumped `worker_gen` guarantee the old
+            // thread exits cleanly without modifying `shared` as soon as the OS call returns.
         }
         if let Ok(mut state) = self.shared.lock() {
             state.frame = AudioFrame::default();
@@ -964,12 +1101,32 @@ impl AudioAnalyzer {
             }
             let stop = Arc::new(AtomicBool::new(false));
             self.stop_flag = Arc::clone(&stop);
+            let my_gen = self
+                .worker_gen
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let worker_gen = Arc::clone(&self.worker_gen);
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let done_for_thread = Arc::clone(&done);
             let shared = Arc::clone(&self.shared);
             let started = self.started;
             self.worker = thread::Builder::new()
                 .name("airglow-audio".to_string())
-                .spawn(move || run_audio_worker(stop, shared, started))
+                .spawn(move || {
+                    struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+                    impl Drop for DoneGuard {
+                        fn drop(&mut self) {
+                            let (lock, cvar) = &*self.0;
+                            let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            *g = true;
+                            cvar.notify_all();
+                        }
+                    }
+                    let _done_guard = DoneGuard(done_for_thread);
+                    run_audio_worker(stop, my_gen, worker_gen, shared, started);
+                })
                 .ok();
+            self.worker_done = self.worker.is_some().then_some(done);
         } else {
             self.stop();
         }
@@ -1268,13 +1425,27 @@ impl ScreenCaptureSession {
 }
 
 #[cfg(windows)]
-fn run_audio_worker(stop: Arc<AtomicBool>, shared: Arc<Mutex<AudioSharedState>>, started: Instant) {
-    win_audio::run_loopback_worker(stop, shared, started);
+fn run_audio_worker(
+    stop: Arc<AtomicBool>,
+    my_gen: u64,
+    worker_gen: Arc<AtomicU64>,
+    shared: Arc<Mutex<AudioSharedState>>,
+    started: Instant,
+) {
+    win_audio::run_loopback_worker(stop, my_gen, worker_gen, shared, started);
 }
 
 #[cfg(not(windows))]
-fn run_audio_worker(_stop: Arc<AtomicBool>, shared: Arc<Mutex<AudioSharedState>>, _started: Instant) {
-    if let Ok(mut state) = shared.lock() {
+fn run_audio_worker(
+    _stop: Arc<AtomicBool>,
+    my_gen: u64,
+    worker_gen: Arc<AtomicU64>,
+    shared: Arc<Mutex<AudioSharedState>>,
+    _started: Instant,
+) {
+    if worker_gen.load(Ordering::Acquire) == my_gen
+        && let Ok(mut state) = shared.lock()
+    {
         state.capturing = false;
         state.error = Some("system audio loopback is only supported on Windows".to_string());
     }
@@ -1415,6 +1586,12 @@ mod win_screen {
         1
     }
 
+    fn sort_monitor_rects(monitors: &mut [(bool, Rect)]) {
+        // Put primary monitor first (display == 1), then secondary monitors deterministically
+        // left-to-right, top-to-bottom rather than arbitrary OS enumeration order.
+        monitors.sort_by_key(|(primary, rc)| (!*primary, rc.left, rc.top));
+    }
+
     fn resolve_display_rect(display: u8) -> Rect {
         unsafe {
             if display == 0 {
@@ -1434,8 +1611,7 @@ mod win_screen {
                 let mut monitors: Vec<(bool, Rect)> = Vec::new();
                 let ptr = (&mut monitors as *mut Vec<(bool, Rect)>) as isize;
                 let _ = EnumDisplayMonitors(null_mut(), null(), enum_monitor_cb, ptr);
-                // Put primary monitor first (display == 1), then remaining displays.
-                monitors.sort_by_key(|(primary, _)| !*primary);
+                sort_monitor_rects(&mut monitors);
                 let idx = (display - 1) as usize;
                 if let Some((_, rc)) = monitors.get(idx)
                     && rc.right > rc.left
@@ -1649,10 +1825,13 @@ mod win_screen {
 
 #[cfg(windows)]
 mod win_audio {
-    use super::{AudioFrame, AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, SpectrumProcessor};
+    use super::{
+        AudioFrame, AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, MonoDecimator,
+        SpectrumProcessor,
+    };
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -1991,14 +2170,16 @@ mod win_audio {
     }
 
     /// Decodes PCM/float WASAPI frames into `block[block_len..]` with format dispatch hoisted
-    /// outside the per-frame loop and fast stereo `F32` specialization, firing `on_block`
-    /// whenever a full `FFT_SIZE` block is ready. Silent packets fast-path to `on_silent_block`
-    /// without running any FFT.
+    /// outside the per-frame loop, integer decimation for 96/192 kHz DACs, and fast stereo `F32`
+    /// specialization, firing `on_event` whenever a full `FFT_SIZE` block is ready. Silent packets
+    /// fast-path to `on_event(None)` without running any FFT.
+    #[allow(clippy::too_many_arguments)]
     fn consume_wasapi_packet(
         data: *const u8,
         frames: usize,
         silent: bool,
         fmt: &MixFormat,
+        decim: &mut MonoDecimator,
         block: &mut [f32; FFT_SIZE],
         block_len: &mut usize,
         mut on_event: impl FnMut(Option<&[f32; FFT_SIZE]>),
@@ -2006,9 +2187,11 @@ mod win_audio {
         if frames == 0 {
             return;
         }
+        let factor = decim.factor().max(1);
         if silent || data.is_null() {
             // Fast-path silence: decay spectrum directly without running FFTs on all-zero blocks.
-            let mut rem = frames;
+            decim.reset();
+            let mut rem = frames / factor;
             while *block_len + rem >= FFT_SIZE {
                 rem -= FFT_SIZE - *block_len;
                 *block_len = 0;
@@ -2021,9 +2204,12 @@ mod win_audio {
             return;
         }
 
-        // If a burst exceeds 4 FFT blocks, skip oldest frames so latency stays bounded.
-        let max_keep = FFT_SIZE * 4;
+        // If a burst exceeds 4 decimated FFT blocks, skip oldest frames so latency stays bounded.
+        let max_keep = FFT_SIZE * 4 * factor;
         let skip_frames = frames.saturating_sub(max_keep);
+        if skip_frames > 0 {
+            decim.reset();
+        }
         let kept_frames = frames - skip_frames;
         let start_byte = skip_frames.saturating_mul(fmt.block_align);
         let kept_bytes = kept_frames.saturating_mul(fmt.block_align);
@@ -2033,11 +2219,15 @@ mod win_audio {
         #[inline(always)]
         fn push_sample(
             sample: f32,
+            decim: &mut MonoDecimator,
             block: &mut [f32; FFT_SIZE],
             block_len: &mut usize,
             on_event: &mut impl FnMut(Option<&[f32; FFT_SIZE]>),
         ) {
-            block[*block_len] = sample;
+            let Some(decimated) = decim.push(sample) else {
+                return;
+            };
+            block[*block_len] = decimated;
             *block_len += 1;
             if *block_len == FFT_SIZE {
                 on_event(Some(block));
@@ -2050,7 +2240,7 @@ mod win_audio {
                 for f in bytes.as_chunks::<8>().0 {
                     let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
                     let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
-                    push_sample((l + r) * 0.5, block, block_len, &mut on_event);
+                    push_sample((l + r) * 0.5, decim, block, block_len, &mut on_event);
                 }
             }
             SampleFormat::F32 => {
@@ -2066,7 +2256,7 @@ mod win_audio {
                             frame_bytes[off + 3],
                         ]);
                     }
-                    push_sample(sum * inv_ch, block, block_len, &mut on_event);
+                    push_sample(sum * inv_ch, decim, block, block_len, &mut on_event);
                 }
             }
             SampleFormat::I16 => {
@@ -2080,7 +2270,7 @@ mod win_audio {
                         let v = i16::from_le_bytes([frame_bytes[off], frame_bytes[off + 1]]);
                         sum += v as f32;
                     }
-                    push_sample(sum * scale, block, block_len, &mut on_event);
+                    push_sample(sum * scale, decim, block, block_len, &mut on_event);
                 }
             }
             SampleFormat::I24 => {
@@ -2096,7 +2286,7 @@ mod win_audio {
                             | ((frame_bytes[off + 2] as i32) << 24);
                         sum += (raw >> 8) as f32;
                     }
-                    push_sample(sum * scale, block, block_len, &mut on_event);
+                    push_sample(sum * scale, decim, block, block_len, &mut on_event);
                 }
             }
             SampleFormat::I32 => {
@@ -2115,7 +2305,7 @@ mod win_audio {
                         ]);
                         sum += v as f32;
                     }
-                    push_sample(sum * scale, block, block_len, &mut on_event);
+                    push_sample(sum * scale, decim, block, block_len, &mut on_event);
                 }
             }
         }
@@ -2123,13 +2313,17 @@ mod win_audio {
 
     pub fn run_loopback_worker(
         stop: Arc<AtomicBool>,
+        my_gen: u64,
+        worker_gen: Arc<AtomicU64>,
         shared: Arc<Mutex<AudioSharedState>>,
         started: Instant,
     ) {
         let hr = unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
         let should_uninit = hr == S_OK || hr == S_FALSE;
         if hr < 0 && hr != RPC_E_CHANGED_MODE {
-            if let Ok(mut state) = shared.lock() {
+            if worker_gen.load(Ordering::Acquire) == my_gen
+                && let Ok(mut state) = shared.lock()
+            {
                 state.capturing = false;
                 state.error = Some(format!("CoInitializeEx failed: 0x{:08X}", hr as u32));
             }
@@ -2137,19 +2331,21 @@ mod win_audio {
         }
         let _co_guard = CoInitGuard(should_uninit);
 
-        while !stop.load(Ordering::Relaxed) {
-            match run_single_endpoint(&stop, &shared, started) {
+        while !stop.load(Ordering::Acquire) {
+            match run_single_endpoint(&stop, my_gen, &worker_gen, &shared, started) {
                 Ok(()) => {
                     // Clean exit (stop requested or default output changed).
                 }
                 Err(err) => {
-                    if let Ok(mut state) = shared.lock() {
+                    if worker_gen.load(Ordering::Acquire) == my_gen
+                        && let Ok(mut state) = shared.lock()
+                    {
                         state.capturing = false;
                         state.error = Some(err);
                     }
                     // Back off briefly before retrying if audio service/device is unavailable.
                     for _ in 0..20 {
-                        if stop.load(Ordering::Relaxed) {
+                        if stop.load(Ordering::Acquire) {
                             break;
                         }
                         thread::sleep(Duration::from_millis(50));
@@ -2158,13 +2354,17 @@ mod win_audio {
             }
         }
 
-        if let Ok(mut state) = shared.lock() {
+        if worker_gen.load(Ordering::Acquire) == my_gen
+            && let Ok(mut state) = shared.lock()
+        {
             state.capturing = false;
         }
     }
 
     fn run_single_endpoint(
         stop: &AtomicBool,
+        my_gen: u64,
+        worker_gen: &AtomicU64,
         shared: &Mutex<AudioSharedState>,
         started: Instant,
     ) -> Result<(), String> {
@@ -2319,18 +2519,22 @@ mod win_audio {
             return Err(format!("IAudioClient::Start failed: 0x{:08X}", hr as u32));
         }
 
-        if let Ok(mut state) = shared.lock() {
+        if worker_gen.load(Ordering::Acquire) == my_gen
+            && let Ok(mut state) = shared.lock()
+        {
             state.capturing = true;
             state.error = None;
         }
 
-        let mut processor = SpectrumProcessor::new(mix_fmt.sample_rate.max(DEFAULT_SAMPLE_RATE / 6));
+        let mut decim = MonoDecimator::new(mix_fmt.sample_rate);
+        let eff_rate = decim.effective_rate(mix_fmt.sample_rate);
+        let mut processor = SpectrumProcessor::new(eff_rate.max(DEFAULT_SAMPLE_RATE / 6));
         let mut block = [0.0f32; FFT_SIZE];
         let mut block_len = 0usize;
         let mut last_device_check = Instant::now();
 
         let result = loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Acquire) {
                 break Ok(());
             }
 
@@ -2381,7 +2585,8 @@ mod win_audio {
             }
 
             let mut latest_frame: Option<AudioFrame> = None;
-            while packet_frames > 0 && !stop.load(Ordering::Relaxed) {
+            let mut burst_beat = false;
+            while packet_frames > 0 && !stop.load(Ordering::Acquire) {
                 let mut data_ptr: *const u8 = null();
                 let mut num_frames: u32 = 0;
                 let mut flags: u32 = 0;
@@ -2414,12 +2619,18 @@ mod win_audio {
                     num_frames as usize,
                     silent,
                     &mix_fmt,
+                    &mut decim,
                     &mut block,
                     &mut block_len,
                     |ev| {
-                        latest_frame = Some(match ev {
+                        let frame = match ev {
                             Some(blk) => processor.process_mono(blk, now_secs),
                             None => processor.decay(),
+                        };
+                        burst_beat |= frame.beat;
+                        latest_frame = Some(AudioFrame {
+                            beat: burst_beat,
+                            ..frame
                         });
                     },
                 );
@@ -2445,6 +2656,7 @@ mod win_audio {
 
             // Publish once per packet burst instead of locking on every FFT block.
             if let Some(frame) = latest_frame
+                && worker_gen.load(Ordering::Acquire) == my_gen
                 && let Ok(mut state) = shared.lock()
             {
                 state.frame = frame;
@@ -2687,5 +2899,58 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn screen_error_backoff_scales_exponentially_and_caps_at_two_seconds() {
+        assert_eq!(screen_error_backoff(0), Duration::from_millis(50));
+        assert_eq!(screen_error_backoff(1), Duration::from_millis(100));
+        assert_eq!(screen_error_backoff(2), Duration::from_millis(200));
+        assert_eq!(screen_error_backoff(3), Duration::from_millis(400));
+        assert_eq!(screen_error_backoff(4), Duration::from_millis(800));
+        assert_eq!(screen_error_backoff(5), Duration::from_millis(1600));
+        assert_eq!(screen_error_backoff(6), Duration::from_millis(2000));
+        assert_eq!(screen_error_backoff(100), Duration::from_millis(2000));
+    }
+
+    #[test]
+    fn high_sample_rate_192khz_decimation_preserves_sub_bass_and_treble_resolution() {
+        assert_eq!(sample_rate_decimation(44_100), 1);
+        assert_eq!(sample_rate_decimation(48_000), 1);
+        assert_eq!(sample_rate_decimation(96_000), 2);
+        assert_eq!(sample_rate_decimation(192_000), 4);
+
+        let sr = 192_000u32;
+        let mut decim = MonoDecimator::new(sr);
+        let eff_rate = decim.effective_rate(sr);
+        assert_eq!(eff_rate, 48_000);
+        let mut proc_bass = SpectrumProcessor::new(eff_rate);
+
+        // 80 Hz kick drum sine wave sampled at 192 kHz (4096 raw samples -> 1024 decimated)
+        let mut decimated_bass = Vec::with_capacity(FFT_SIZE);
+        for i in 0..(FFT_SIZE * decim.factor()) {
+            let s = (2.0 * PI * 80.0 * i as f32 / sr as f32).sin();
+            if let Some(d) = decim.push(s) {
+                decimated_bass.push(d);
+            }
+        }
+        assert_eq!(decimated_bass.len(), FFT_SIZE);
+        let frame = proc_bass.process_mono(&decimated_bass, 0.5);
+        // Sub-bass bands 0..4 must cleanly distinguish an 80 Hz tone (not collapse onto 187.5 Hz!)
+        let sub_bass: f32 = frame.bands[0..4].iter().sum();
+        let mid_high: f32 = frame.bands[8..24].iter().sum();
+        assert!(
+            sub_bass > mid_high * 3.0,
+            "192 kHz 80 Hz tone should localize in sub-bass ({sub_bass}) vs mid/high ({mid_high})"
+        );
+        assert!(frame.bass > 0.25);
+    }
+
+    #[test]
+    fn audio_stop_is_bounded_and_does_not_block_on_idle_analyzer() {
+        let mut analyzer = AudioAnalyzer::new();
+        let t0 = Instant::now();
+        analyzer.stop();
+        assert!(t0.elapsed() < Duration::from_millis(20));
     }
 }

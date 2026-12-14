@@ -91,11 +91,12 @@ jobs:
             "dist\Airglow.exe",
             $zip,
             "dist\SHA256SUMS.txt",
-            "--title", "Airglow $ver",
-            "--latest"
+            "--title", "Airglow $ver"
           )
           if ($isPrerelease) {
             $args += "--prerelease"
+          } else {
+            $args += "--latest"
           }
           if (Test-Path $notesFile) {
             $args += @("--notes-file", $notesFile)

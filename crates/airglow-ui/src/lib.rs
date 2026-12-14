@@ -22,6 +22,7 @@ pub mod views_palette;
 pub mod views_system;
 
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,10 @@ use iced::{
 
 use crate::canvas_ambient::{BackdropMotesCanvas, build_backdrop_handle};
 use crate::canvas_stage::StageMessage;
-use crate::platform::{GlobalHotkeyAction, GlobalHotkeyManager, SingleInstanceGuard, SingleInstanceResult};
+use crate::platform::{
+    GlobalHotkeyAction, GlobalHotkeyManager, PowerSessionEvent, PowerSessionMonitor,
+    SingleInstanceGuard, SingleInstanceResult,
+};
 use crate::theme::DesignTokens;
 use crate::tray::{RawTrayEvents, TrayAction, TrayController, TrayMenuState};
 use crate::views_palette::{PALETTE_INPUT_ID, filtered_palette_items};
@@ -140,6 +144,7 @@ fn log_app_event(level: &str, message: &str) {
 }
 
 fn install_panic_hook() {
+    static PANIC_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info
@@ -155,6 +160,15 @@ fn install_panic_hook() {
         };
         let bt = std::backtrace::Backtrace::force_capture();
         log_app_event("PANIC", &format!("panic at {location}: {payload}\n{bt}"));
+        if !PANIC_DIALOG_SHOWN.swap(true, Ordering::Relaxed) {
+            platform::show_fatal_error_dialog(
+                "Airglow crashed",
+                &format!(
+                    "Airglow encountered an unexpected error and had to close.\n\n{payload}\n\nCrash details were saved to:\n{}",
+                    crash_log_path().display()
+                ),
+            );
+        }
         prev(info);
     }));
 }
@@ -474,6 +488,7 @@ pub struct PollBackgroundData {
     show_requested: bool,
     hk_actions: Vec<GlobalHotkeyAction>,
     tray_events: RawTrayEvents,
+    power_events: Vec<PowerSessionEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -482,6 +497,8 @@ pub enum Message {
     EngineUpdated,
     EngineDisconnected,
     DismissCorruptConfigBanner,
+    DismissUpdateError,
+    DismissUpdateBanner,
     /// Hide (`true`) or show again (`false`) the "other RGB software" warning for one app.
     SetConflictWarningHidden(String, bool),
     QuitApp,
@@ -503,6 +520,7 @@ pub enum Message {
     DevSnapshotTaken(window::Screenshot),
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
+    WindowRescaled(window::Id, f32),
     WindowMoved,
     CloseRequested(window::Id),
     SelectTab(Tab),
@@ -662,6 +680,7 @@ pub enum Message {
     SetFanChannelMode(String, FanChannelMode),
     ToggleCoolingRecording,
     ExportCoolingCsv,
+    DeleteCoolingSession(String),
 
     // Automations
     SetAutoTriggerDraft(AutoTriggerDraft),
@@ -691,6 +710,8 @@ pub enum Message {
     PinLhmSensor(String),
     UpdateZone(ZoneConfig),
     RescanHardware,
+    RediscoverZones,
+    RemoveZone(String),
 
     // Settings
     SelectSettingsSection(SettingsSection),
@@ -729,6 +750,7 @@ pub enum Message {
 struct BackgroundHandles {
     single_instance: Mutex<Option<SingleInstanceGuard>>,
     hotkeys: Mutex<Option<GlobalHotkeyManager>>,
+    power_session: Mutex<Option<PowerSessionMonitor>>,
     wakeup: Arc<tokio::sync::Notify>,
 }
 
@@ -835,12 +857,23 @@ fn background_poll_stream(
                 .map(|h| h.as_ref().map(|mgr| mgr.poll_actions()).unwrap_or_default())
                 .unwrap_or_default();
             let tray_events = tray::drain_pending_events();
-            if show_requested || !hk_actions.is_empty() || !tray_events.is_empty() {
+            let power_events = handles
+                .power_session
+                .lock()
+                .ok()
+                .map(|p| p.as_ref().map(|mon| mon.poll_events()).unwrap_or_default())
+                .unwrap_or_default();
+            if show_requested
+                || !hk_actions.is_empty()
+                || !tray_events.is_empty()
+                || !power_events.is_empty()
+            {
                 if tx
                     .send(Message::PollBackground(PollBackgroundData {
                         show_requested,
                         hk_actions,
                         tray_events,
+                        power_events,
                     }))
                     .await
                     .is_err()
@@ -888,6 +921,7 @@ pub struct AirglowApp {
     pub engine_dead: bool,
     pub engine_error: Option<String>,
     pub corrupt_config_banner_dismissed: bool,
+    pub dismissed_update_banner_key: Option<String>,
     pub tray: Option<TrayController>,
     bg_handles: Arc<BackgroundHandles>,
     pub main_window: Option<window::Id>,
@@ -919,6 +953,7 @@ pub struct AirglowApp {
     saved_window_size_phys: Option<(f32, f32)>,
     window_state_dirty_at: Option<Instant>,
     pub approx_physical_width: f32,
+    pub os_scale_factor: f32,
     pub auto_scale: f32,
     pub applied_scale: f32,
     pub is_fullscreen: bool,
@@ -1029,11 +1064,23 @@ pub fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -
 pub fn run() -> iced::Result {
     install_panic_hook();
 
+    // Prefer DX12 on Windows when unset so wgpu does not pick Vulkan first (avoiding broken
+    // third-party Vulkan overlay layers and discrete-GPU wake on Optimus laptops), and request
+    // the low-power adapter so hybrid laptops stay on the iGPU. Users can override either env var,
+    // and iced falls back to tiny-skia software rendering if no GPU adapter is usable.
     #[cfg(windows)]
-    if std::env::var_os("WGPU_BACKEND").is_none() {
-        // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
-        unsafe {
-            std::env::set_var("WGPU_BACKEND", "dx12");
+    {
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+            unsafe {
+                std::env::set_var("WGPU_BACKEND", "dx12");
+            }
+        }
+        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+            unsafe {
+                std::env::set_var("WGPU_POWER_PREF", "low");
+            }
         }
     }
 
@@ -1066,6 +1113,13 @@ pub fn run() -> iced::Result {
         .run();
     if let Err(ref err) = res {
         log_app_event("FATAL", &format!("iced daemon exited with error: {err}"));
+        platform::show_fatal_error_dialog(
+            "Airglow failed to start",
+            &format!(
+                "Airglow could not initialize its graphics window.\n\n{err}\n\nIf you are on an older GPU, VM, or remote desktop, try updating your graphics drivers or setting WGPU_BACKEND=gl.\n\nDetails were saved to:\n{}",
+                crash_log_path().display()
+            ),
+        );
     }
     res
 }
@@ -1089,6 +1143,124 @@ pub fn resolve_auto_scale_with_hysteresis(approx_phys_w: f32, current_auto_scale
         ..Default::default()
     }
     .resolve_scale_factor(approx_phys_w)
+}
+
+/// DPI-aware variant of [`resolve_auto_scale_with_hysteresis`]: when Windows DPI scaling is
+/// already active (`os_dpi > 1.05`), keeps Airglow's extra Auto scale at `1.0` so the UI is
+/// never double-scaled (e.g. 150% OS DPI × 125% app scale = 187.5%).
+pub fn resolve_auto_scale_with_hysteresis_for_dpi(
+    os_logical_w: f32,
+    current_auto_scale: f32,
+    os_dpi: f32,
+) -> f32 {
+    if os_dpi.is_finite() && os_dpi > 1.05 {
+        1.0
+    } else {
+        resolve_auto_scale_with_hysteresis(os_logical_w, current_auto_scale)
+    }
+}
+
+/// Converts a `window::Event::Moved` point (which iced divides by `window_os_dpi * app_scale`)
+/// into primary-monitor OS-logical coordinates (`phys / primary_dpi`) so `Position::Specific`
+/// (which winit multiplies by `primary_dpi` on window creation) restores the exact physical
+/// position across mixed-DPI multi-monitor layouts without jumping monitors or drifting.
+/// Rejects Windows' `-32000` minimized sentinel.
+fn unscale_moved_window_pos(
+    pos: Point,
+    applied_scale: f32,
+    window_os_dpi: f32,
+    primary_dpi: f32,
+) -> Option<Point> {
+    let scale = applied_scale.max(0.5);
+    let win_dpi = if window_os_dpi.is_finite() && window_os_dpi >= 0.5 {
+        window_os_dpi.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let pri_dpi = if primary_dpi.is_finite() && primary_dpi >= 0.5 {
+        primary_dpi.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let factor = scale * (win_dpi / pri_dpi);
+    let norm = Point::new(pos.x * factor, pos.y * factor);
+    let phys_x = norm.x * pri_dpi;
+    let phys_y = norm.y * pri_dpi;
+    if norm.x.is_finite() && norm.y.is_finite() && phys_x > -10000.0 && phys_y > -10000.0 {
+        Some(norm)
+    } else {
+        None
+    }
+}
+
+/// Clears optimistic UI update error state without clobbering `Available` or `ReadyToRestart`.
+fn clear_update_error_state(status: &mut UpdateStatus, last_error: &mut Option<String>) {
+    *last_error = None;
+    if matches!(status, UpdateStatus::Error(_)) {
+        *status = UpdateStatus::Idle;
+    }
+}
+
+/// Pure geometry update for `Message::WindowResized`: computes the OS-logical window dimensions
+/// using `prev_scale` (the scale under which iced delivered `size`), resolves the next auto and
+/// effective scale factors, and returns `(os_logical_w, next_auto_scale, next_applied_scale,
+/// next_iced_size, saved_os_logical_size)`.
+fn compute_resized_window_state(
+    size: Size,
+    prev_scale: f32,
+    current_auto_scale: f32,
+    os_dpi: f32,
+    ui_scale_pct: u16,
+) -> (f32, f32, f32, Size, (f32, f32)) {
+    let prev = prev_scale.max(0.5);
+    let os_logical_w = (size.width * prev).max(400.0);
+    let os_logical_h = size.height * prev;
+    let next_auto =
+        resolve_auto_scale_with_hysteresis_for_dpi(os_logical_w, current_auto_scale, os_dpi);
+    let next_applied = if ui_scale_pct > 0 {
+        (ui_scale_pct as f32 / 100.0).clamp(0.85, 1.50)
+    } else {
+        next_auto
+    };
+    let next_size = Size::new(
+        size.width * prev / next_applied,
+        size.height * prev / next_applied,
+    );
+    (
+        os_logical_w,
+        next_auto,
+        next_applied,
+        next_size,
+        (os_logical_w, os_logical_h),
+    )
+}
+
+/// Pure scale update for `Message::WindowRescaled` when OS DPI changes.
+fn compute_rescaled_window_state(
+    window_size: Size,
+    os_logical_w: f32,
+    prev_scale: f32,
+    current_auto_scale: f32,
+    os_dpi: f32,
+    ui_scale_pct: u16,
+) -> (f32, f32, Size) {
+    let prev = prev_scale.max(0.5);
+    let next_auto =
+        resolve_auto_scale_with_hysteresis_for_dpi(os_logical_w, current_auto_scale, os_dpi);
+    let next_applied = if ui_scale_pct > 0 {
+        (ui_scale_pct as f32 / 100.0).clamp(0.85, 1.50)
+    } else {
+        next_auto
+    };
+    let next_size = if (prev - next_applied).abs() > 0.001 {
+        Size::new(
+            window_size.width * prev / next_applied,
+            window_size.height * prev / next_applied,
+        )
+    } else {
+        window_size
+    };
+    (next_auto, next_applied, next_size)
 }
 
 impl AirglowApp {
@@ -1131,7 +1303,19 @@ impl AirglowApp {
                     .contains_key(airglow_core::engine::TUNED_CURVE),
                 overview_stage_animated: snapshot.config.appearance.overview_stage_animated,
             };
-            let tray = TrayController::new(&presets, &tray_state);
+            let mut tray = TrayController::new(&presets, &tray_state);
+            if let Some(ref t) = tray
+                && !t.is_verified_in_shell()
+            {
+                std::thread::sleep(Duration::from_millis(250));
+                if !t.is_verified_in_shell() {
+                    log_app_event(
+                        "WARN",
+                        "System tray icon was not visible in shell during --background startup; opening window instead",
+                    );
+                    tray = None;
+                }
+            }
             let retry = if tray.is_some() {
                 None
             } else {
@@ -1148,6 +1332,9 @@ impl AirglowApp {
         } else {
             None
         };
+        let power_session = Some(PowerSessionMonitor::start_with_wakeup(make_wakeup_cb(
+            &wakeup,
+        )));
         let selected_layer = snapshot
             .config
             .scene
@@ -1219,29 +1406,40 @@ impl AirglowApp {
         let (clock_key, clock_hhmm, clock_date) = local_clock_strings_with_key();
 
         let ws = snapshot.config.window_state.clone().normalized();
+        let desired_size_logical = match (ws.width, ws.height) {
+            (Some(w), Some(h)) => (w, h),
+            _ => (1440.0, 900.0),
+        };
+        let saved_pos_logical = match (ws.x, ws.y) {
+            (Some(x), Some(y)) => Some((x as f32, y as f32)),
+            _ => None,
+        };
+        let monitors = platform::query_monitors();
+        let ((clamped_w, clamped_h), resolved_pos, os_scale_factor) =
+            platform::resolve_window_rect(saved_pos_logical, desired_size_logical, &monitors);
         let saved_window_size_phys = match (ws.width, ws.height) {
-            (Some(w), Some(h)) => Some((w, h)),
+            (Some(_), Some(_)) => Some((clamped_w, clamped_h)),
             _ => None,
         };
-        let window_pos = match (ws.x, ws.y) {
-            (Some(x), Some(y)) => Some(Point::new(x as f32, y as f32)),
-            _ => None,
-        };
-        let approx_physical_width = saved_window_size_phys.map(|(w, _)| w).unwrap_or(1440.0);
-        let approx_physical_height = saved_window_size_phys.map(|(_, h)| h).unwrap_or(900.0);
-        let auto_scale = resolve_auto_scale_with_hysteresis(approx_physical_width, 1.0);
+        let window_pos = resolved_pos.map(|(x, y)| Point::new(x, y));
+        let approx_physical_width = clamped_w;
+        let auto_scale = resolve_auto_scale_with_hysteresis_for_dpi(
+            approx_physical_width,
+            1.0,
+            os_scale_factor,
+        );
         let applied_scale = if compact_window {
             1.0
         } else {
-            snapshot.config.appearance.resolve_scale_factor(approx_physical_width)
+            snapshot
+                .config
+                .appearance
+                .resolve_scale_factor_for_os_dpi(approx_physical_width, os_scale_factor)
         };
         let initial_window_size = if compact_window {
             Size::new(430.0, 404.0)
         } else {
-            Size::new(
-                approx_physical_width / applied_scale,
-                approx_physical_height / applied_scale,
-            )
+            Size::new(clamped_w / applied_scale, clamped_h / applied_scale)
         };
         let initial_position = if compact_window {
             window::Position::Default
@@ -1254,6 +1452,7 @@ impl AirglowApp {
         let bg_handles = Arc::new(BackgroundHandles {
             single_instance: Mutex::new(single_instance),
             hotkeys: Mutex::new(hotkeys),
+            power_session: Mutex::new(power_session),
             wakeup,
         });
         let design = snapshot.config.settings.design;
@@ -1275,7 +1474,8 @@ impl AirglowApp {
             snapshot.config.appearance.accent_override
         };
         let backdrop_key = (design, initial_backdrop_accent);
-        let start_in_background = launch.background && tray.is_some();
+        let start_in_background =
+            launch.background && tray.as_ref().is_some_and(TrayController::is_verified_in_shell);
         let (backdrop_art, backdrop_ready) = if start_in_background {
             // Defer 320×180 CPU backdrop synthesis until a window is actually opened.
             (image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]), false)
@@ -1307,6 +1507,7 @@ impl AirglowApp {
             engine_dead,
             engine_error,
             corrupt_config_banner_dismissed: false,
+            dismissed_update_banner_key: None,
             tray,
             bg_handles,
             main_window: None,
@@ -1329,6 +1530,7 @@ impl AirglowApp {
             saved_window_size_phys,
             window_state_dirty_at: None,
             approx_physical_width,
+            os_scale_factor,
             auto_scale,
             applied_scale,
             is_fullscreen: launch.fullscreen,
@@ -1476,6 +1678,7 @@ impl AirglowApp {
         let bg_handles = Arc::new(BackgroundHandles {
             single_instance: Mutex::new(None),
             hotkeys: Mutex::new(None),
+            power_session: Mutex::new(None),
             wakeup,
         });
         let design = snapshot.config.settings.design;
@@ -1525,6 +1728,7 @@ impl AirglowApp {
             engine_dead,
             engine_error,
             corrupt_config_banner_dismissed: false,
+            dismissed_update_banner_key: None,
             tray: None,
             bg_handles,
             main_window: Some(window::Id::unique()),
@@ -1547,6 +1751,7 @@ impl AirglowApp {
             saved_window_size_phys: Some((1440.0, 900.0)),
             window_state_dirty_at: None,
             approx_physical_width: 1440.0,
+            os_scale_factor: 1.0,
             auto_scale: 1.0,
             applied_scale: 1.0,
             is_fullscreen: false,
@@ -2093,25 +2298,48 @@ impl AirglowApp {
         }
     }
 
-    fn current_window_position(&self) -> window::Position {
+    fn resolve_open_geometry(&mut self) -> (Size, window::Position) {
         if self.compact_window {
-            window::Position::Default
-        } else if let Some(pt) = self.window_pos {
-            window::Position::Specific(pt)
-        } else {
-            window::Position::Default
+            return (Size::new(430.0, 404.0), window::Position::Default);
         }
+        let desired = self.saved_window_size_phys.unwrap_or((1440.0, 900.0));
+        let saved_pos = self.window_pos.map(|p| (p.x, p.y));
+        let monitors = platform::query_monitors();
+        let ((clamped_w, clamped_h), resolved_pos, target_dpi) =
+            platform::resolve_window_rect(saved_pos, desired, &monitors);
+        self.os_scale_factor = target_dpi;
+        self.approx_physical_width = clamped_w;
+        self.auto_scale = resolve_auto_scale_with_hysteresis_for_dpi(
+            clamped_w,
+            self.auto_scale,
+            self.os_scale_factor,
+        );
+        let next_scale = self.effective_scale_factor();
+        self.applied_scale = next_scale;
+        if self.saved_window_size_phys.is_some() {
+            self.saved_window_size_phys = Some((clamped_w, clamped_h));
+        }
+        self.window_pos = resolved_pos.map(|(x, y)| Point::new(x, y));
+        let size = Size::new(clamped_w / next_scale, clamped_h / next_scale);
+        let pos = self
+            .window_pos
+            .map(window::Position::Specific)
+            .unwrap_or(window::Position::Default);
+        (size, pos)
     }
 
     fn current_restore_size(&self) -> Size {
         if self.compact_window {
             Size::new(430.0, 404.0)
-        } else if let Some((w, h)) = self.saved_window_size_phys {
-            let s = self.effective_scale_factor();
-            Size::new(w / s, h / s)
         } else {
+            let desired = self.saved_window_size_phys.unwrap_or((1440.0, 900.0));
+            let monitors = platform::query_monitors();
+            let (clamped_w, clamped_h) = platform::clamp_window_size_to_work_area(
+                desired,
+                platform::primary_monitor(&monitors),
+            );
             let s = self.effective_scale_factor();
-            Size::new(1440.0 / s, 900.0 / s)
+            Size::new(clamped_w / s, clamped_h / s)
         }
     }
 
@@ -2154,8 +2382,7 @@ impl AirglowApp {
             }
             WindowOpenDecision::WaitForPending => Task::none(),
             WindowOpenDecision::OpenNew => {
-                let sz = self.current_restore_size();
-                let pos = self.current_window_position();
+                let (sz, pos) = self.resolve_open_geometry();
                 self.spawn_main_window(self.compact_window, sz, pos)
             }
         }
@@ -2177,11 +2404,14 @@ impl AirglowApp {
             && !self.is_fullscreen
             && !self.is_maximized
             && !self.window_minimized
-            // A minimized window reports -32000.
-            && pos.x > -10000.0
-            && pos.y > -10000.0
         {
-            self.window_pos = Some(pos);
+            let win_dpi = platform::query_main_window_dpi_scale().unwrap_or(self.os_scale_factor);
+            let primary_dpi = platform::primary_monitor_dpi_scale();
+            if let Some(unscaled) =
+                unscale_moved_window_pos(pos, self.applied_scale, win_dpi, primary_dpi)
+            {
+                self.window_pos = Some(unscaled);
+            }
         }
         let next = WindowState {
             width: self.saved_window_size_phys.map(|(w, _)| w),
@@ -2203,6 +2433,9 @@ impl AirglowApp {
         self.tray = None;
         if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
             *hk = None;
+        }
+        if let Ok(mut ps) = self.bg_handles.power_session.lock() {
+            *ps = None;
         }
         if let Ok(mut si) = self.bg_handles.single_instance.lock() {
             *si = None;
@@ -2478,6 +2711,19 @@ impl AirglowApp {
                 self.send_engine(EngineCommand::ClearNotice);
                 Task::none()
             }
+            Message::DismissUpdateError => {
+                clear_update_error_state(
+                    &mut self.snapshot.update_status,
+                    &mut self.snapshot.update_last_error,
+                );
+                self.send_engine(EngineCommand::DismissUpdateError);
+                Task::none()
+            }
+            Message::DismissUpdateBanner => {
+                self.dismissed_update_banner_key =
+                    views::update_banner_key(&self.snapshot.update_status);
+                Task::none()
+            }
             Message::SetConflictWarningHidden(name, hidden) => {
                 Arc::make_mut(&mut self.snapshot.config).set_conflict_warning_hidden(&name, hidden);
                 if self.send_engine(EngineCommand::SetConflictWarningHidden {
@@ -2573,6 +2819,40 @@ impl AirglowApp {
                 let mut tasks: Vec<Task<Message>> = Vec::new();
                 let mut open_requested = bg.show_requested;
                 let mut compact_opened_window = false;
+
+                for ev in bg.power_events {
+                    match ev {
+                        PowerSessionEvent::Suspend => {
+                            let _ = self.engine.suspend_sync(Duration::from_millis(250));
+                            if let Ok(ps) = self.bg_handles.power_session.lock()
+                                && let Some(mon) = ps.as_ref()
+                            {
+                                mon.notify_handled();
+                            }
+                        }
+                        PowerSessionEvent::Resume => {
+                            self.send_engine(EngineCommand::SystemResume);
+                        }
+                        PowerSessionEvent::Shutdown => {
+                            self.flush_window_state();
+                            let _ = self.engine.send(EngineCommand::SystemShutdown);
+                            self.tray = None;
+                            if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
+                                *hk = None;
+                            }
+                            if let Ok(mut si) = self.bg_handles.single_instance.lock() {
+                                *si = None;
+                            }
+                            self.engine.shutdown();
+                            if let Ok(ps) = self.bg_handles.power_session.lock()
+                                && let Some(mon) = ps.as_ref()
+                            {
+                                mon.notify_handled();
+                            }
+                            return iced::exit();
+                        }
+                    }
+                }
 
                 for act in bg.hk_actions {
                     match act {
@@ -2719,6 +2999,25 @@ impl AirglowApp {
                 self.motion.window_opened(self.last_frame_now);
                 self.titlebar_applied = false;
                 self.sync_window_titlebar();
+                if let Some(os_dpi) = platform::query_main_window_dpi_scale() {
+                    self.os_scale_factor = os_dpi;
+                    if !self.compact_window {
+                        let prev_scale = self.applied_scale.max(0.5);
+                        self.auto_scale = resolve_auto_scale_with_hysteresis_for_dpi(
+                            self.approx_physical_width,
+                            self.auto_scale,
+                            self.os_scale_factor,
+                        );
+                        let next_scale = self.effective_scale_factor();
+                        if (prev_scale - next_scale).abs() > 0.001 {
+                            self.applied_scale = next_scale;
+                            self.window_size = Size::new(
+                                self.window_size.width * prev_scale / next_scale,
+                                self.window_size.height * prev_scale / next_scale,
+                            );
+                        }
+                    }
+                }
                 let is_dev_snapshot = dev_snapshot::requested_path().is_some();
                 let init_tray = if self.tray.is_none() && !is_dev_snapshot {
                     Task::perform(
@@ -2877,22 +3176,46 @@ impl AirglowApp {
                         self.window_size = size;
                         self.applied_scale = 1.0;
                     } else {
-                        let prev_scale = self.applied_scale.max(0.5);
-                        let phys_w = (size.width * prev_scale).max(400.0);
-                        self.approx_physical_width = phys_w;
-                        self.auto_scale =
-                            resolve_auto_scale_with_hysteresis(phys_w, self.auto_scale);
-                        let next_scale = self.effective_scale_factor();
-                        self.applied_scale = next_scale;
-                        self.window_size = Size::new(
-                            size.width * prev_scale / next_scale,
-                            size.height * prev_scale / next_scale,
-                        );
+                        let (os_logical_w, next_auto, next_applied, next_size, saved_size) =
+                            compute_resized_window_state(
+                                size,
+                                self.applied_scale,
+                                self.auto_scale,
+                                self.os_scale_factor,
+                                self.snapshot.config.appearance.ui_scale_pct,
+                            );
+                        self.approx_physical_width = os_logical_w;
+                        self.auto_scale = next_auto;
+                        self.applied_scale = next_applied;
+                        self.window_size = next_size;
                         if !self.is_fullscreen && !self.is_maximized {
-                            self.saved_window_size_phys =
-                                Some((size.width * next_scale, size.height * next_scale));
+                            self.saved_window_size_phys = Some(saved_size);
                             self.window_state_dirty_at = Some(Instant::now());
                         }
+                    }
+                }
+                Task::none()
+            }
+            Message::WindowRescaled(id, os_dpi) => {
+                if (self.main_window == Some(id)
+                    || self.pending_window.is_some_and(|(pid, _)| pid == id)
+                    || (self.main_window.is_none() && self.pending_window.is_none()))
+                    && os_dpi.is_finite()
+                    && os_dpi >= 0.5
+                {
+                    self.os_scale_factor = os_dpi.clamp(0.5, 4.0);
+                    if !self.compact_window {
+                        let (next_auto, next_applied, next_size) = compute_rescaled_window_state(
+                            self.window_size,
+                            self.approx_physical_width,
+                            self.applied_scale,
+                            self.auto_scale,
+                            self.os_scale_factor,
+                            self.snapshot.config.appearance.ui_scale_pct,
+                        );
+                        self.auto_scale = next_auto;
+                        self.applied_scale = next_applied;
+                        self.window_size = next_size;
                     }
                 }
                 Task::none()
@@ -3018,9 +3341,10 @@ impl AirglowApp {
                     .ui_scale_pct = normalized_pct;
                 let sent = self.send_engine(EngineCommand::SetUiScalePct(normalized_pct));
                 if normalized_pct == 0 {
-                    self.auto_scale = resolve_auto_scale_with_hysteresis(
+                    self.auto_scale = resolve_auto_scale_with_hysteresis_for_dpi(
                         self.approx_physical_width,
                         self.auto_scale,
+                        self.os_scale_factor,
                     );
                 }
                 let next_scale = self.effective_scale_factor();
@@ -4320,6 +4644,12 @@ impl AirglowApp {
                 }
                 Task::none()
             }
+            Message::DeleteCoolingSession(id) => {
+                if self.send_engine(EngineCommand::DeleteCoolingSession(id)) {
+                    self.show_toast("Cooling session deleted", self.current_accent_hex());
+                }
+                Task::none()
+            }
 
             // Automations
             Message::SetAutoTriggerDraft(t) => {
@@ -4571,6 +4901,24 @@ impl AirglowApp {
                 }
                 Task::none()
             }
+            Message::RediscoverZones => {
+                if self.send_engine(EngineCommand::RediscoverZones) {
+                    self.show_toast("Rediscovering hardware zones…", 0xa5dece);
+                }
+                Task::none()
+            }
+            Message::RemoveZone(id) => {
+                if self.selected_zone.as_deref() == Some(id.as_str()) {
+                    self.selected_zone = None;
+                }
+                if self.expanded_zone.as_deref() == Some(id.as_str()) {
+                    self.expanded_zone = None;
+                }
+                if self.send_engine(EngineCommand::RemoveZone(id)) {
+                    self.show_toast("Zone removed", self.current_accent_hex());
+                }
+                Task::none()
+            }
 
             // Settings
             Message::SelectSettingsSection(sec) => {
@@ -4585,6 +4933,8 @@ impl AirglowApp {
                 Task::none()
             }
             Message::CheckForUpdates => {
+                self.dismissed_update_banner_key = None;
+                self.snapshot.update_last_error = None;
                 if self.send_engine(EngineCommand::CheckForUpdates) {
                     self.snapshot.update_status = UpdateStatus::Checking;
                     self.show_toast("Checking GitHub for Airglow updates…", 0x6bcbf7);
@@ -4592,6 +4942,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::DownloadAndStageUpdate => {
+                self.dismissed_update_banner_key = None;
                 if self.send_engine(EngineCommand::DownloadAndStageUpdate) {
                     self.show_toast("Downloading Airglow update…", 0x6bcbf7);
                 }
@@ -4939,7 +5290,7 @@ impl AirglowApp {
                 layers.push(views_palette::view_command_palette(self, t, font));
             }
             if self.show_shortcuts {
-                layers.push(views_palette::view_shortcuts_modal(t, font));
+                layers.push(views_palette::view_shortcuts_sheet(self, t, font));
             }
             return stack(layers).width(Length::Fill).height(Length::Fill).into();
         }
@@ -4959,7 +5310,7 @@ impl AirglowApp {
                 layers.push(views_palette::view_command_palette(self, t, font));
             }
             if self.show_shortcuts {
-                layers.push(views_palette::view_shortcuts_modal(t, font));
+                layers.push(views_palette::view_shortcuts_sheet(self, t, font));
             }
             return stack(layers).width(Length::Fill).height(Length::Fill).into();
         }
@@ -4987,6 +5338,24 @@ impl AirglowApp {
         if let Some(corrupt_banner) = views::view_corrupt_config_banner(self, t, font) {
             has_banners = true;
             banner_col = banner_col.push(corrupt_banner);
+        }
+
+        // Thermal safety override banner
+        if let Some(safety_banner) = views::view_safety_override_banner(self, t, font) {
+            has_banners = true;
+            banner_col = banner_col.push(safety_banner);
+        }
+
+        // Update check / download error banner
+        if let Some(update_err_banner) = views::view_update_error_banner(self, t, font) {
+            has_banners = true;
+            banner_col = banner_col.push(update_err_banner);
+        }
+
+        // Update available / ready-to-restart banner (user-initiated, dismissible per version)
+        if let Some(update_banner) = views::view_update_available_banner(self, t, font) {
+            has_banners = true;
+            banner_col = banner_col.push(update_banner);
         }
 
         // Trial profile Keep / Revert banner
@@ -5549,6 +5918,7 @@ fn handle_iced_event(
         Event::Window(window::Event::CloseRequested) => Some(Message::CloseRequested(win)),
         Event::Window(window::Event::Closed) => Some(Message::WindowClosed(win)),
         Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(win, size)),
+        Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowRescaled(win, scale)),
         Event::Window(window::Event::Moved(pos)) => {
             park_window_pos(pos).then_some(Message::WindowMoved)
         }
@@ -6329,5 +6699,143 @@ mod tests {
             WindowOpenedDecision::CloseStale
         );
         assert_eq!(stalled, Some((id2, t0 + PENDING_WINDOW_TIMEOUT)));
+    }
+
+    #[test]
+    fn auto_scale_for_dpi_suppresses_double_scaling_above_105_percent() {
+        use super::resolve_auto_scale_with_hysteresis_for_dpi;
+
+        // 4K @ 150% DPI, 4K @ 125% DPI, 1440p @ 125% DPI -> always 1.0 (no double-scaling)
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(2560.0, 1.25, 1.50) - 1.0).abs() < 1e-4);
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(3840.0, 1.50, 1.25) - 1.0).abs() < 1e-4);
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(2048.0, 1.0, 1.25) - 1.0).abs() < 1e-4);
+
+        // Native 100% OS DPI keeps full quarter-step hysteresis
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(2560.0, 1.0, 1.0) - 1.25).abs() < 1e-4);
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(2120.0, 1.25, 1.0) - 1.25).abs() < 1e-4);
+        assert!((resolve_auto_scale_with_hysteresis_for_dpi(3840.0, 1.25, 1.0) - 1.50).abs() < 1e-4);
+    }
+
+    #[test]
+    fn window_resize_across_scale_tier_does_not_inflate_saved_size() {
+        use super::compute_resized_window_state;
+        use iced::Size;
+
+        // Resizing past 2200px at 100% OS DPI transitions app scale 1.0 -> 1.25.
+        // Saved OS-logical dimensions must stay (2300, 1200) rather than inflating by +25% to (2875, 1500).
+        let (os_w, next_auto, next_applied, next_iced, saved) =
+            compute_resized_window_state(Size::new(2300.0, 1200.0), 1.0, 1.0, 1.0, 0);
+        assert!((os_w - 2300.0).abs() < 0.01);
+        assert!((next_auto - 1.25).abs() < 0.001);
+        assert!((next_applied - 1.25).abs() < 0.001);
+        assert!((next_iced.width - 1840.0).abs() < 0.01);
+        assert!((next_iced.height - 960.0).abs() < 0.01);
+        assert!((saved.0 - 2300.0).abs() < 0.01);
+        assert!((saved.1 - 1200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn window_moved_unscale_handles_mixed_dpi_and_app_scale_and_rejects_minimized() {
+        use super::unscale_moved_window_pos;
+        use iced::Point;
+
+        // Same-DPI: physical (200, 100) @ 100% OS DPI & 1.25x app scale arrives in iced as (160, 80).
+        // Unscaling restores exact (200, 100) so Position::Specific has zero drift across reopens.
+        let p = unscale_moved_window_pos(Point::new(160.0, 80.0), 1.25, 1.0, 1.0)
+            .expect("valid pos");
+        assert!((p.x - 200.0).abs() < 0.01);
+        assert!((p.y - 100.0).abs() < 0.01);
+
+        // Mixed-DPI Case A: Primary 4K @ 150% + right 1080p @ 100%.
+        // Window at phys (4000, 120) on right monitor arrives as (4000, 120) @ win_dpi=1.0.
+        // Normalized to primary_dpi=1.5 -> (2666.67, 80.0); multiplying by primary_dpi restores (4000, 120).
+        let mix_a = unscale_moved_window_pos(Point::new(4000.0, 120.0), 1.0, 1.0, 1.5)
+            .expect("mixed-dpi right 1080p");
+        assert!((mix_a.x * 1.5 - 4000.0).abs() < 0.05);
+        assert!((mix_a.y * 1.5 - 120.0).abs() < 0.05);
+
+        // Mixed-DPI Case B: Primary 1080p @ 100% + right 4K @ 150%.
+        // Window at phys (2400, 150) on right monitor arrives as (1600, 100) @ win_dpi=1.5.
+        // Normalized to primary_dpi=1.0 -> (2400, 150).
+        let mix_b = unscale_moved_window_pos(Point::new(1600.0, 100.0), 1.0, 1.5, 1.0)
+            .expect("mixed-dpi right 4K");
+        assert!((mix_b.x - 2400.0).abs() < 0.05);
+        assert!((mix_b.y - 150.0).abs() < 0.05);
+
+        // Mixed-DPI Case C: Primary 4K @ 150% + left 1080p @ 100% (negative coordinates).
+        // Window at phys (-1600, 100) arrives as (-1600, 100) @ win_dpi=1.0.
+        // Normalized to primary_dpi=1.5 -> (-1066.67, 66.67); multiplying by primary_dpi restores (-1600, 100).
+        let mix_c = unscale_moved_window_pos(Point::new(-1600.0, 100.0), 1.0, 1.0, 1.5)
+            .expect("mixed-dpi left 1080p");
+        assert!((mix_c.x * 1.5 - -1600.0).abs() < 0.05);
+        assert!((mix_c.y * 1.5 - 100.0).abs() < 0.05);
+
+        // Minimized Windows sentinel (-32000 physical) is rejected regardless of DPI/scale
+        assert_eq!(
+            unscale_moved_window_pos(Point::new(-32000.0, -32000.0), 1.0, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            unscale_moved_window_pos(Point::new(-25600.0, -25600.0), 1.25, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            unscale_moved_window_pos(Point::new(-21333.0, -21333.0), 1.0, 1.5, 1.5),
+            None
+        );
+    }
+
+    #[test]
+    fn dismiss_update_error_clears_error_status_without_clobbering_available() {
+        use super::clear_update_error_state;
+        use airglow_core::updates::UpdateStatus;
+
+        let mut st = UpdateStatus::Error("network timeout".to_string());
+        let mut last = Some("network timeout".to_string());
+        clear_update_error_state(&mut st, &mut last);
+        assert_eq!(last, None);
+        assert!(matches!(st, UpdateStatus::Idle));
+
+        // Non-error statuses (e.g. ReadyToRestart) remain intact when dismissing a stale error note.
+        let mut ready = UpdateStatus::ReadyToRestart {
+            latest: "2.11.0".to_string(),
+            staged_exe: "C:\\staged\\Airglow.exe".to_string(),
+        };
+        let mut stale_err = Some("old error".to_string());
+        clear_update_error_state(&mut ready, &mut stale_err);
+        assert_eq!(stale_err, None);
+        assert!(matches!(ready, UpdateStatus::ReadyToRestart { .. }));
+    }
+
+    #[test]
+    fn window_rescaled_drops_double_scale_when_os_dpi_increases() {
+        use super::compute_rescaled_window_state;
+        use iced::Size;
+
+        // Moving a 2560px logical window from a 100% DPI display (auto 1.25x) to a 150% DPI
+        // display drops Airglow's extra scale back to 1.0x and expands iced viewport proportionally.
+        let (next_auto, next_applied, next_size) = compute_rescaled_window_state(
+            Size::new(2048.0, 1152.0),
+            2560.0,
+            1.25,
+            1.25,
+            1.50,
+            0,
+        );
+        assert!((next_auto - 1.0).abs() < 0.001);
+        assert!((next_applied - 1.0).abs() < 0.001);
+        assert!((next_size.width - 2560.0).abs() < 0.01);
+        assert!((next_size.height - 1440.0).abs() < 0.01);
+
+        // Manual UI scale override stays pinned even when OS DPI changes.
+        let (_, manual_applied, _) = compute_rescaled_window_state(
+            Size::new(2048.0, 1152.0),
+            2560.0,
+            1.15,
+            1.25,
+            1.50,
+            115,
+        );
+        assert!((manual_applied - 1.15).abs() < 0.001);
     }
 }

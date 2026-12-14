@@ -1074,6 +1074,133 @@ pub fn foreground_exe() -> Option<String> {
 pub const AUTOSTART_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 pub const AUTOSTART_VALUE_NAME: &str = "Airglow";
 
+/// Extracts the executable path from a Windows `Run` registry command string (quoted or unquoted).
+pub fn extract_exe_path_from_command(cmd: &str) -> Option<PathBuf> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let inner = rest[..end].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        return Some(PathBuf::from(inner));
+    }
+    // Unquoted command: handle paths with spaces if they contain `.exe` followed by end/whitespace.
+    let lower = trimmed.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(".exe") {
+        let end = search_from + rel + 4;
+        if end == trimmed.len()
+            || trimmed[end..].starts_with(|c: char| c.is_ascii_whitespace())
+        {
+            let exe = trimmed[..end].trim();
+            if !exe.is_empty() {
+                return Some(PathBuf::from(exe));
+            }
+        }
+        search_from = end;
+    }
+    trimmed
+        .split_whitespace()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Decodes a Windows `Explorer\StartupApproved\Run` binary blob.
+/// Windows marks user-disabled entries with an odd leading byte (e.g. `0x03`, `0x07`) and
+/// enabled entries with an even leading byte (e.g. `0x02`, `0x06`). Missing/empty blobs mean enabled.
+pub fn is_startup_approved_bytes_enabled(bytes: &[u8]) -> bool {
+    bytes.first().is_none_or(|&b| (b & 1) == 0)
+}
+
+fn normalize_path_for_compare(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    s.replace('/', "\\").to_ascii_lowercase()
+}
+
+fn is_ephemeral_or_dev_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
+    let norm = normalize_path_for_compare(path);
+    if norm.contains(r"\target\debug\")
+        || norm.contains(r"\target\release\")
+        || norm.contains(r"\appdata\local\temp\")
+        || norm.contains(r"\windows\temp\")
+    {
+        return true;
+    }
+    if let Some(tmp) = temp_dir {
+        let tmp_norm = normalize_path_for_compare(tmp);
+        let tmp_prefix = tmp_norm.trim_end_matches('\\');
+        if !tmp_prefix.is_empty()
+            && norm.starts_with(tmp_prefix)
+            && norm
+                .as_bytes()
+                .get(tmp_prefix.len())
+                .is_some_and(|&b| b == b'\\')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_legacy_airglow_1x_path(path: &Path) -> bool {
+    let norm = normalize_path_for_compare(path);
+    norm.contains(r"\appdata\local\airglow\current\")
+        || norm.ends_with(r"\appdata\local\airglow\update.exe")
+}
+
+fn is_downloads_path(path: &Path) -> bool {
+    normalize_path_for_compare(path).contains(r"\downloads\")
+}
+
+fn autostart_command_needs_refresh(existing_cmd: &str, current_exe: &Path) -> bool {
+    let existing_exists = extract_exe_path_from_command(existing_cmd).is_some_and(|p| p.is_file());
+    let temp_dir = std::env::temp_dir();
+    autostart_command_needs_refresh_inner(existing_cmd, current_exe, existing_exists, Some(&temp_dir))
+}
+
+fn autostart_command_needs_refresh_inner(
+    existing_cmd: &str,
+    current_exe: &Path,
+    existing_exists: bool,
+    temp_dir: Option<&Path>,
+) -> bool {
+    // Never automatically redirect autostart to an ephemeral (%TEMP%) or Cargo dev build.
+    if is_ephemeral_or_dev_exe_path(current_exe, temp_dir) {
+        return false;
+    }
+    let Some(existing_exe) = extract_exe_path_from_command(existing_cmd) else {
+        return true;
+    };
+    if !existing_exists {
+        return true;
+    }
+    let expected_exe = stabilize_scoop_path(current_exe);
+    let existing_norm = normalize_path_for_compare(&existing_exe);
+    let expected_norm = normalize_path_for_compare(&expected_exe);
+    if existing_norm == expected_norm {
+        return !contains_ascii_icase(existing_cmd, "--background");
+    }
+    // Upgrade versioned Scoop paths (`...\scoop\apps\airglow\<ver>\...`) to `current`.
+    if normalize_path_for_compare(&stabilize_scoop_path(&existing_exe)) == expected_norm {
+        return true;
+    }
+    // Upgrade legacy Airglow 1.x installs or a Downloads copy when launched from a permanent folder.
+    if is_legacy_airglow_1x_path(&existing_exe) {
+        return true;
+    }
+    if is_downloads_path(&existing_exe) && !is_downloads_path(current_exe) {
+        return true;
+    }
+    // Existing entry still points to a valid installed executable: leave it untouched.
+    false
+}
+
 /// Builds the startup command line for `exe_path`, rewriting Scoop versioned paths
 /// (`...\scoop\apps\airglow\<ver>\...`) to `current` like Python Airglow's `autostart.py`.
 pub fn autostart_command_for_exe(exe_path: &Path) -> String {
@@ -1168,36 +1295,78 @@ mod win_reg {
         b'A' as u16, b'i' as u16, b'r' as u16, b'g' as u16, b'l' as u16, b'o' as u16, b'w' as u16,
         0,
     ];
+    /// `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` in UTF-16.
+    const STARTUP_APPROVED_SUBKEY_WIDE: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'W' as u16, b'i' as u16,
+        b'n' as u16, b'd' as u16, b'o' as u16, b'w' as u16, b's' as u16, b'\\' as u16, b'C' as u16,
+        b'u' as u16, b'r' as u16, b'r' as u16, b'e' as u16, b'n' as u16, b't' as u16, b'V' as u16,
+        b'e' as u16, b'r' as u16, b's' as u16, b'i' as u16, b'o' as u16, b'n' as u16, b'\\' as u16,
+        b'E' as u16, b'x' as u16, b'p' as u16, b'l' as u16, b'o' as u16, b'r' as u16, b'e' as u16,
+        b'r' as u16, b'\\' as u16, b'S' as u16, b't' as u16, b'a' as u16, b'r' as u16, b't' as u16,
+        b'u' as u16, b'p' as u16, b'A' as u16, b'p' as u16, b'p' as u16, b'r' as u16, b'o' as u16,
+        b'v' as u16, b'e' as u16, b'd' as u16, b'\\' as u16, b'R' as u16, b'u' as u16, b'n' as u16,
+        0,
+    ];
 
-    /// Zero-allocation existence check for `HKCU\...\Run\Airglow` (single `RegQueryValueExW`).
-    pub fn has_airglow_run_value() -> bool {
+    /// Checks whether Windows Task Manager / Startup Apps (`StartupApproved\Run\Airglow`) has
+    /// disabled Airglow. Returns `true` when enabled or when no `StartupApproved` entry exists.
+    pub fn is_airglow_startup_approved() -> bool {
         let mut hkey: HKey = 0;
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
-                SUBKEY_WIDE.as_ptr(),
+                STARTUP_APPROVED_SUBKEY_WIDE.as_ptr(),
                 0,
                 KEY_READ,
                 &mut hkey,
             )
         };
         if rc != ERROR_SUCCESS {
-            return false;
+            return true;
         }
         let mut reg_type: u32 = 0;
-        let mut size_bytes: u32 = 0;
-        let rc_len = unsafe {
+        let mut buf = [0u8; 32];
+        let mut size_bytes: u32 = buf.len() as u32;
+        let rc_val = unsafe {
             RegQueryValueExW(
                 hkey,
                 AIRGLOW_VAL_WIDE.as_ptr(),
                 std::ptr::null_mut(),
                 &mut reg_type,
-                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
                 &mut size_bytes,
             )
         };
         unsafe { RegCloseKey(hkey) };
-        rc_len == ERROR_SUCCESS && size_bytes >= 2
+        if rc_val != ERROR_SUCCESS || size_bytes == 0 {
+            return true;
+        }
+        let n = (size_bytes as usize).min(buf.len());
+        super::is_startup_approved_bytes_enabled(&buf[..n])
+    }
+
+    /// Removes any Task Manager disabled override in `StartupApproved\Run\Airglow` so re-enabling
+    /// autostart in Airglow actually takes effect at next logon.
+    pub fn clear_airglow_startup_disabled() {
+        let mut hkey: HKey = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                STARTUP_APPROVED_SUBKEY_WIDE.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return;
+        }
+        unsafe {
+            let _ = RegDeleteValueW(hkey, AIRGLOW_VAL_WIDE.as_ptr());
+            RegCloseKey(hkey);
+        }
     }
 
     pub fn read_run_value(value_name: &str) -> Option<String> {
@@ -1339,15 +1508,56 @@ pub fn current_autostart_command() -> Option<String> {
     }
 }
 
-/// Returns `true` when Airglow is registered to start with Windows.
+/// Returns `true` when Airglow is registered to start with Windows, is not disabled in
+/// Windows Startup Apps (`StartupApproved\Run`), and its configured executable still exists.
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        win_reg::has_airglow_run_value()
+        let Some(cmd) = win_reg::read_run_value(AUTOSTART_VALUE_NAME) else {
+            return false;
+        };
+        if !win_reg::is_airglow_startup_approved() {
+            return false;
+        }
+        extract_exe_path_from_command(&cmd).is_some_and(|p| p.is_file())
     }
     #[cfg(not(windows))]
     {
-        current_autostart_command().is_some()
+        current_autostart_command()
+            .and_then(|cmd| extract_exe_path_from_command(&cmd))
+            .is_some_and(|p| p.is_file())
+    }
+}
+
+/// If `HKCU\...\Run\Airglow` already exists (and is not disabled in `StartupApproved\Run`)
+/// but points to a stale, deleted, moved, or Airglow 1.x executable, updates it to the
+/// currently running executable. Returns `Ok(true)` when refreshed, `Ok(false)` otherwise.
+pub fn refresh_autostart_if_stale() -> Result<bool> {
+    let exe = std::env::current_exe().context("resolve current executable path")?;
+    refresh_autostart_if_stale_for_exe(&exe)
+}
+
+/// Same as [`refresh_autostart_if_stale`] for an explicit executable path.
+pub fn refresh_autostart_if_stale_for_exe(exe_path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        let Some(existing) = win_reg::read_run_value(AUTOSTART_VALUE_NAME) else {
+            return Ok(false);
+        };
+        if !win_reg::is_airglow_startup_approved() {
+            return Ok(false);
+        }
+        if !autostart_command_needs_refresh(&existing, exe_path) {
+            return Ok(false);
+        }
+        let cmd = autostart_command_for_exe(exe_path);
+        win_reg::set_run_value(AUTOSTART_VALUE_NAME, &cmd)?;
+        Ok(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe_path;
+        Ok(false)
     }
 }
 
@@ -1363,7 +1573,9 @@ pub fn set_autostart_for_exe(enabled: bool, exe_path: &Path) -> Result<()> {
     {
         if enabled {
             let cmd = autostart_command_for_exe(exe_path);
-            win_reg::set_run_value(AUTOSTART_VALUE_NAME, &cmd)
+            win_reg::set_run_value(AUTOSTART_VALUE_NAME, &cmd)?;
+            win_reg::clear_airglow_startup_disabled();
+            Ok(())
         } else {
             win_reg::delete_run_value(AUTOSTART_VALUE_NAME)
         }
@@ -1612,10 +1824,17 @@ pub fn apply_window_titlebar_theme(
 ) -> bool {
     use std::ffi::c_void;
 
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
     const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
+
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
 
     #[repr(C)]
     #[derive(Default)]
@@ -1648,6 +1867,15 @@ pub fn apply_window_titlebar_theme(
         fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
     }
 
     #[link(name = "dwmapi")]
@@ -1676,12 +1904,21 @@ pub fn apply_window_titlebar_theme(
         }
         let sz = std::mem::size_of::<u32>() as u32;
         unsafe {
-            let _ = DwmSetWindowAttribute(
+            let hr_dark = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&state.dark as *const u32).cast::<c_void>(),
                 sz,
             );
+            if hr_dark < 0 {
+                // Windows 10 1903/1909 used attribute 19 before 2004 standardized attribute 20.
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                    (&state.dark as *const u32).cast::<c_void>(),
+                    sz,
+                );
+            }
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR,
@@ -1699,6 +1936,16 @@ pub fn apply_window_titlebar_theme(
                 DWMWA_TEXT_COLOR,
                 (&state.text as *const u32).cast::<c_void>(),
                 sz,
+            );
+            // Force Windows 10 to repaint the non-client titlebar immediately without stealing focus.
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
             );
         }
         state.applied = true;
@@ -1731,7 +1978,68 @@ pub fn apply_window_titlebar_theme(
 
 // ------------------------------------------------------------------ Rig Config Backup & Shell Open
 
+#[cfg(windows)]
+fn known_desktop_dir() -> Option<PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // FOLDERID_Desktop = {B4BFCC3A-DB2C-424C-B029-7FE99A87C641}
+    const FOLDERID_DESKTOP: Guid = Guid {
+        data1: 0xB4BF_CC3A,
+        data2: 0xDB2C,
+        data3: 0x424C,
+        data4: [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+    };
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHGetKnownFolderPath(
+            rfid: *const Guid,
+            dw_flags: u32,
+            h_token: *mut c_void,
+            ppsz_path: *mut *mut u16,
+        ) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    let mut raw_ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, std::ptr::null_mut(), &mut raw_ptr) };
+    if raw_ptr.is_null() {
+        return None;
+    }
+    let result = if hr >= 0 {
+        let mut len = 0usize;
+        while len < 32_768 && unsafe { *raw_ptr.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(raw_ptr, len) };
+        (len > 0).then(|| PathBuf::from(OsString::from_wide(slice)))
+    } else {
+        None
+    };
+    unsafe { CoTaskMemFree(raw_ptr.cast::<c_void>()) };
+    result
+}
+
 fn preferred_backup_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(desktop) = known_desktop_dir()
+        && desktop.is_dir()
+    {
+        return desktop;
+    }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let desktop = PathBuf::from(profile).join("Desktop");
         if desktop.is_dir() {
@@ -1908,6 +2216,147 @@ mod tests {
         ));
         assert!(cmd.contains(r"scoop\apps\airglow\current\Airglow.exe"));
         assert!(cmd.ends_with(" --background"));
+    }
+
+    #[test]
+    fn autostart_command_parsing_approval_bytes_and_staleness() {
+        assert_eq!(
+            extract_exe_path_from_command(r#""C:\Program Files\Airglow\Airglow.exe" --background"#),
+            Some(PathBuf::from(r"C:\Program Files\Airglow\Airglow.exe"))
+        );
+        assert_eq!(
+            extract_exe_path_from_command(r"C:\Tools\My Apps\Airglow.exe --background"),
+            Some(PathBuf::from(r"C:\Tools\My Apps\Airglow.exe"))
+        );
+        assert_eq!(
+            extract_exe_path_from_command(r"C:\Tools\Airglow.exe"),
+            Some(PathBuf::from(r"C:\Tools\Airglow.exe"))
+        );
+        assert_eq!(extract_exe_path_from_command("   "), None);
+        assert_eq!(extract_exe_path_from_command(r#""""#), None);
+
+        // StartupApproved\Run binary blobs: even = enabled, odd = disabled.
+        assert!(is_startup_approved_bytes_enabled(&[]));
+        assert!(is_startup_approved_bytes_enabled(&[0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]));
+        assert!(is_startup_approved_bytes_enabled(&[0x06, 0, 0, 0]));
+        assert!(!is_startup_approved_bytes_enabled(&[0x03, 0, 0, 0, 0xDC, 0x13, 0x20, 0xCA]));
+        assert!(!is_startup_approved_bytes_enabled(&[0x07, 0, 0, 0]));
+
+        // Staleness detection: never hijack a working install from %TEMP% / target\debug / target\release / Downloads.
+        let installed = Path::new(r"C:\Tools\Airglow\Airglow.exe");
+        let installed_cmd = autostart_command_for_exe(installed);
+        let temp_root = Path::new(r"C:\Users\Alice\AppData\Local\Temp");
+
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            installed,
+            true,
+            Some(temp_root),
+        ));
+        // Running from %TEMP% (e.g. opened directly from portable .zip) must NEVER overwrite autostart.
+        let zip_temp_exe = Path::new(r"C:\Users\Alice\AppData\Local\Temp\Temp1_Airglow.zip\Airglow.exe");
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            zip_temp_exe,
+            true,
+            Some(temp_root),
+        ));
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            zip_temp_exe,
+            false,
+            Some(temp_root),
+        ));
+        // Running from Cargo target\debug or target\release must NEVER overwrite autostart.
+        let cargo_debug = Path::new(r"C:\Users\Alice\Desktop\airglow-rs\target\debug\airglow-ui.exe");
+        let cargo_release = Path::new(r"C:\Users\Alice\Desktop\airglow-rs\target\release\airglow-ui.exe");
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            cargo_debug,
+            true,
+            Some(temp_root),
+        ));
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            cargo_release,
+            true,
+            Some(temp_root),
+        ));
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            cargo_debug,
+            false,
+            Some(temp_root),
+        ));
+        // Running a freshly downloaded copy in Downloads must not hijack a valid installed path.
+        let downloads_exe = Path::new(r"C:\Users\Alice\Downloads\Airglow.exe");
+        assert!(!autostart_command_needs_refresh_inner(
+            &installed_cmd,
+            downloads_exe,
+            true,
+            Some(temp_root),
+        ));
+        // Missing --background on the same installed exe does refresh.
+        let no_bg = format!("\"{}\"", installed.display());
+        assert!(autostart_command_needs_refresh_inner(
+            &no_bg,
+            installed,
+            true,
+            Some(temp_root),
+        ));
+        // Broken / deleted existing target refreshes when launched from a permanent folder.
+        let deleted_cmd = autostart_command_for_exe(Path::new(r"C:\Old\Airglow.exe"));
+        assert!(autostart_command_needs_refresh_inner(
+            &deleted_cmd,
+            installed,
+            false,
+            Some(temp_root),
+        ));
+        // Legacy Airglow 1.x or Downloads entry upgrades when launched from a permanent folder.
+        let legacy_1x = autostart_command_for_exe(Path::new(
+            r"C:\Users\Alice\AppData\Local\Airglow\current\Airglow.exe",
+        ));
+        assert!(autostart_command_needs_refresh_inner(
+            &legacy_1x,
+            installed,
+            true,
+            Some(temp_root),
+        ));
+        let downloads_cmd = autostart_command_for_exe(downloads_exe);
+        assert!(autostart_command_needs_refresh_inner(
+            &downloads_cmd,
+            installed,
+            true,
+            Some(temp_root),
+        ));
+        // Versioned Scoop entry refreshes to `current`.
+        let scoop_ver = r#""C:\Users\Alice\scoop\apps\airglow\2.5.1\Airglow.exe" --background"#;
+        let scoop_cur = Path::new(r"C:\Users\Alice\scoop\apps\airglow\2.10.0\Airglow.exe");
+        assert!(autostart_command_needs_refresh_inner(
+            scoop_ver,
+            scoop_cur,
+            true,
+            Some(temp_root),
+        ));
+
+        // Real filesystem check with actual %TEMP% dir verifies end-to-end guard.
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_autostart_stale_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let exe_in_temp = dir.join("Airglow.exe");
+        fs::write(&exe_in_temp, b"stub").unwrap();
+        assert!(!autostart_command_needs_refresh(&installed_cmd, &exe_in_temp));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn known_desktop_folder_resolves_to_existing_directory() {
+        let dir = known_desktop_dir().expect("FOLDERID_Desktop should resolve on Windows");
+        assert!(dir.is_dir(), "expected Desktop dir to exist: {}", dir.display());
     }
 
     #[test]

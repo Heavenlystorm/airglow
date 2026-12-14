@@ -183,10 +183,19 @@ enum BodySlice {
     Chunked,
 }
 
+enum FetchOutcome<'a> {
+    Ok(&'a [u8]),
+    /// Skipped because an offline backoff window is still active (not a fresh miss).
+    BackoffSkipped,
+    /// A real probe failed (reason recorded in `self.last_error`).
+    Err,
+}
+
 /// Persistent HTTP/1.1 keep-alive client for LibreHardwareMonitor (`http://127.0.0.1:8085/data.json`).
 /// Reuses one loopback TCP socket across 2s polls (eliminating ephemeral `TIME_WAIT` churn),
 /// caches the parsed address and request bytes, uses a single receive buffer for `Content-Length`
-/// responses, enforces an overall read deadline, and applies exponential backoff when LHM is down.
+/// responses, enforces an overall 3 s read deadline, surfaces concise error diagnostics, and
+/// applies backoff only after consecutive failures.
 struct LhmKeepAliveClient {
     conn: Option<(SocketAddr, TcpStream)>,
     raw_buf: Vec<u8>,
@@ -194,9 +203,10 @@ struct LhmKeepAliveClient {
     io_buf: Vec<u8>,
     cached_url: String,
     cached_auth: Option<String>,
-    cached_target: Option<(SocketAddr, Vec<u8>)>,
+    cached_target: Option<Result<(SocketAddr, Vec<u8>), String>>,
     consecutive_failures: u8,
     next_retry_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 impl LhmKeepAliveClient {
@@ -211,6 +221,7 @@ impl LhmKeepAliveClient {
             cached_target: None,
             consecutive_failures: 0,
             next_retry_at: None,
+            last_error: None,
         }
     }
 
@@ -223,28 +234,42 @@ impl LhmKeepAliveClient {
         self.next_retry_at = None;
     }
 
-    fn record_failure(&mut self) {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        // Short cap: fan curves read these temperatures, so after LHM restarts the feed should
-        // come back within a few seconds. The backoff only spares a hung LHM repeated 3 s reads.
-        let delay = match self.consecutive_failures {
-            1 => Duration::from_millis(1500),
-            2 => Duration::from_secs(3),
-            _ => Duration::from_secs(5),
-        };
-        self.next_retry_at = Some(Instant::now() + delay);
+    fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
-    fn ensure_cached_request(&mut self, base_url: &str, auth_header: Option<&str>) -> Option<SocketAddr> {
+    fn record_failure(&mut self, err: String) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_error = Some(err);
+        // Allow up to 3 genuine consecutive probes before engaging offline backoff so two
+        // transient hiccups never cascade into a synthetic 3rd miss via backoff skipping.
+        let delay = match self.consecutive_failures {
+            0..=2 => None,
+            3 => Some(Duration::from_secs(3)),
+            _ => Some(Duration::from_secs(5)),
+        };
+        self.next_retry_at = delay.map(|d| Instant::now() + d);
+    }
+
+    fn ensure_cached_request(
+        &mut self,
+        base_url: &str,
+        auth_header: Option<&str>,
+    ) -> Result<SocketAddr, String> {
         let url_changed = self.cached_url != base_url;
-        if url_changed || self.cached_auth.as_deref() != auth_header {
-            if url_changed {
+        let auth_changed = self.cached_auth.as_deref() != auth_header;
+        let retry_failed_parse = self
+            .cached_target
+            .as_ref()
+            .is_some_and(Result::is_err);
+        if url_changed || auth_changed || self.cached_target.is_none() || retry_failed_parse {
+            if url_changed || auth_changed {
                 self.reset_backoff();
             }
             self.cached_url.clear();
             self.cached_url.push_str(base_url);
             self.cached_auth = auth_header.map(str::to_string);
-            self.cached_target = parse_lhm_url(base_url).map(|(addr, host, path)| {
+            self.cached_target = Some(parse_lhm_url(base_url).map(|(addr, host, path)| {
                 let mut req = Vec::with_capacity(128);
                 req.extend_from_slice(b"GET ");
                 req.extend_from_slice(path.as_bytes());
@@ -262,19 +287,33 @@ impl LhmKeepAliveClient {
                 }
                 req.extend_from_slice(b"\r\n");
                 (addr, req)
-            });
+            }));
         }
-        self.cached_target.as_ref().map(|(addr, _)| *addr)
+        match self.cached_target.as_ref() {
+            Some(Ok((addr, _))) => Ok(*addr),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("Invalid LHM URL".to_string()),
+        }
     }
 
-    fn fetch_bytes<'a>(&'a mut self, base_url: &str, auth_header: Option<&str>) -> Option<&'a [u8]> {
-        let addr = self.ensure_cached_request(base_url, auth_header)?;
+    fn fetch_outcome<'a>(
+        &'a mut self,
+        base_url: &str,
+        auth_header: Option<&str>,
+    ) -> FetchOutcome<'a> {
+        let addr = match self.ensure_cached_request(base_url, auth_header) {
+            Ok(addr) => addr,
+            Err(e) => {
+                self.record_failure(e);
+                return FetchOutcome::Err;
+            }
+        };
 
         if self
             .next_retry_at
             .is_some_and(|at| Instant::now() < at)
         {
-            return None;
+            return FetchOutcome::BackoffSkipped;
         }
 
         // Try reusing an existing keep-alive socket first; if stale/reset, retry once on a fresh socket.
@@ -287,43 +326,65 @@ impl LhmKeepAliveClient {
         }
 
         let max_attempts = if had_existing { 2 } else { 1 };
+        let mut last_err = "LibreHardwareMonitor did not respond".to_string();
         for attempt in 0..max_attempts {
             if self.conn.is_none() {
-                let Ok(stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(350)) else {
-                    self.record_failure();
-                    return None;
+                let stream = match TcpStream::connect_timeout(&addr, Duration::from_millis(500)) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        self.record_failure(classify_connect_error(&e));
+                        return FetchOutcome::Err;
+                    }
                 };
                 let _ = stream.set_nodelay(true);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(700)));
-                let _ = stream.set_write_timeout(Some(Duration::from_millis(350)));
+                let _ = stream.set_read_timeout(Some(LHM_READ_DEADLINE));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                 self.conn = Some((addr, stream));
             }
 
-            if let Some(slice) = self.exchange_once() {
-                self.reset_backoff();
-                return Some(match slice {
-                    BodySlice::Raw(range) => &self.raw_buf[range],
-                    BodySlice::Chunked => &self.body_buf,
-                });
-            }
-            self.disconnect();
-            if attempt + 1 >= max_attempts {
-                self.record_failure();
-                return None;
+            match self.exchange_once() {
+                Ok(slice) => {
+                    self.reset_backoff();
+                    self.last_error = None;
+                    return FetchOutcome::Ok(match slice {
+                        BodySlice::Raw(range) => &self.raw_buf[range],
+                        BodySlice::Chunked => &self.body_buf,
+                    });
+                }
+                Err(e) => {
+                    last_err = e;
+                    self.disconnect();
+                    if attempt + 1 >= max_attempts {
+                        self.record_failure(last_err);
+                        return FetchOutcome::Err;
+                    }
+                }
             }
         }
-        self.record_failure();
-        None
+        self.record_failure(last_err);
+        FetchOutcome::Err
     }
 
-    fn exchange_once(&mut self) -> Option<BodySlice> {
-        const BASE_READ_TIMEOUT: Duration = Duration::from_millis(700);
-        let (peer_addr, mut stream) = self.conn.take()?;
-        let (_, req_bytes) = self.cached_target.as_ref()?;
-        let req_bytes = req_bytes.as_slice();
+    #[cfg(test)]
+    fn fetch_bytes<'a>(&'a mut self, base_url: &str, auth_header: Option<&str>) -> Option<&'a [u8]> {
+        match self.fetch_outcome(base_url, auth_header) {
+            FetchOutcome::Ok(bytes) => Some(bytes),
+            FetchOutcome::BackoffSkipped | FetchOutcome::Err => None,
+        }
+    }
 
-        if stream.write_all(req_bytes).is_err() {
-            return None;
+    fn exchange_once(&mut self) -> Result<BodySlice, String> {
+        let (peer_addr, mut stream) = self
+            .conn
+            .take()
+            .ok_or_else(|| "No active connection to LibreHardwareMonitor".to_string())?;
+        let req_bytes = match self.cached_target.as_ref() {
+            Some(Ok((_, req))) => req.as_slice(),
+            _ => return Err("Invalid LHM URL".to_string()),
+        };
+
+        if let Err(e) = stream.write_all(req_bytes) {
+            return Err(classify_io_error("writing to", &e));
         }
 
         let deadline = Instant::now() + LHM_READ_DEADLINE;
@@ -334,7 +395,6 @@ impl LhmKeepAliveClient {
         if self.io_buf.is_empty() {
             self.io_buf.resize(32 * 1024, 0);
         }
-        let mut timeout_tightened = false;
         let mut scan_from = 0usize;
         let split = loop {
             if let Some(rel) = self.raw_buf[scan_from..]
@@ -345,31 +405,34 @@ impl LhmKeepAliveClient {
             }
             scan_from = self.raw_buf.len().saturating_sub(3);
             if self.raw_buf.len() >= LHM_MAX_HEADER_BYTES {
-                return None;
+                return Err("LibreHardwareMonitor sent an oversized HTTP header".to_string());
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return None;
+                return Err("Timed out waiting for LibreHardwareMonitor".to_string());
             }
-            if left < BASE_READ_TIMEOUT {
-                let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                timeout_tightened = true;
-            }
+            let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
             match stream.read(&mut self.io_buf) {
-                Ok(0) | Err(_) => return None,
+                Ok(0) => {
+                    return Err("LibreHardwareMonitor closed the connection unexpectedly".to_string());
+                }
                 Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(classify_io_error("reading from", &e)),
             }
         };
 
-        let head_str = std::str::from_utf8(&self.raw_buf[..split]).ok()?;
+        let head_str = std::str::from_utf8(&self.raw_buf[..split])
+            .map_err(|_| "LibreHardwareMonitor sent malformed HTTP headers".to_string())?;
         let mut lines = head_str.lines();
         let status_line = lines.next().unwrap_or("");
-        let status_ok = status_line
+        let status_code = status_line
             .split_whitespace()
             .nth(1)
-            .is_some_and(|code| code == "200");
-        if !status_ok {
-            return None;
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status_code != 200 {
+            return Err(classify_http_status(status_code));
         }
 
         let mut content_length: Option<usize> = None;
@@ -410,24 +473,27 @@ impl LhmKeepAliveClient {
                     }
                     line_scan = self.raw_buf.len().saturating_sub(1).max(cursor);
                     if self.raw_buf.len() >= LHM_MAX_BODY_BYTES {
-                        return None;
+                        return Err("LibreHardwareMonitor response exceeded 8 MB limit".to_string());
                     }
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return None;
+                        return Err("Timed out waiting for LibreHardwareMonitor".to_string());
                     }
-                    if left < BASE_READ_TIMEOUT {
-                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                        timeout_tightened = true;
-                    }
+                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                     match stream.read(&mut self.io_buf) {
-                        Ok(0) | Err(_) => return None,
+                        Ok(0) => {
+                            return Err("LibreHardwareMonitor truncated chunked response".to_string());
+                        }
                         Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(classify_io_error("reading from", &e)),
                     }
                 };
-                let size_str = std::str::from_utf8(&self.raw_buf[cursor..line_end]).ok()?;
+                let size_str = std::str::from_utf8(&self.raw_buf[cursor..line_end])
+                    .map_err(|_| "Malformed chunked response from LibreHardwareMonitor".to_string())?;
                 let size_hex = size_str.split(';').next().unwrap_or("").trim();
-                let chunk_len = usize::from_str_radix(size_hex, 16).ok()?;
+                let chunk_len = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| "Malformed chunk size from LibreHardwareMonitor".to_string())?;
                 cursor = line_end + 2;
                 if chunk_len == 0 {
                     // Consume trailing CRLF after terminating zero-length chunk
@@ -437,36 +503,42 @@ impl LhmKeepAliveClient {
                             keep_socket = false;
                             break;
                         }
-                        if left < BASE_READ_TIMEOUT {
-                            let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                            timeout_tightened = true;
-                        }
+                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                         match stream.read(&mut self.io_buf) {
-                            Ok(0) | Err(_) => {
+                            Ok(0) => {
                                 keep_socket = false;
                                 break;
                             }
                             Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(_) => {
+                                keep_socket = false;
+                                break;
+                            }
                         }
                     }
                     break;
                 }
                 if self.body_buf.len().saturating_add(chunk_len) > LHM_MAX_BODY_BYTES {
-                    return None;
+                    return Err("LibreHardwareMonitor response exceeded 8 MB limit".to_string());
                 }
-                let needed = cursor.checked_add(chunk_len)?.checked_add(2)?;
+                let needed = cursor
+                    .checked_add(chunk_len)
+                    .and_then(|v| v.checked_add(2))
+                    .ok_or_else(|| "Malformed chunk length from LibreHardwareMonitor".to_string())?;
                 while self.raw_buf.len() < needed {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return None;
+                        return Err("Timed out waiting for LibreHardwareMonitor".to_string());
                     }
-                    if left < BASE_READ_TIMEOUT {
-                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                        timeout_tightened = true;
-                    }
+                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                     match stream.read(&mut self.io_buf) {
-                        Ok(0) | Err(_) => return None,
+                        Ok(0) => {
+                            return Err("LibreHardwareMonitor truncated chunked response".to_string());
+                        }
                         Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(classify_io_error("reading from", &e)),
                     }
                 }
                 self.body_buf
@@ -476,24 +548,27 @@ impl LhmKeepAliveClient {
             BodySlice::Chunked
         } else if let Some(cl) = content_length {
             if cl > LHM_MAX_BODY_BYTES {
-                return None;
+                return Err("LibreHardwareMonitor response exceeded 8 MB limit".to_string());
             }
-            let target_len = body_start.checked_add(cl)?;
+            let target_len = body_start
+                .checked_add(cl)
+                .ok_or_else(|| "Invalid Content-Length from LibreHardwareMonitor".to_string())?;
             if target_len > self.raw_buf.len() {
                 self.raw_buf.reserve(target_len - self.raw_buf.len());
                 while self.raw_buf.len() < target_len {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return None;
+                        return Err("Timed out waiting for LibreHardwareMonitor".to_string());
                     }
-                    if left < BASE_READ_TIMEOUT {
-                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                        timeout_tightened = true;
-                    }
+                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                     let want = (target_len - self.raw_buf.len()).min(self.io_buf.len());
                     match stream.read(&mut self.io_buf[..want]) {
-                        Ok(0) | Err(_) => return None,
+                        Ok(0) => {
+                            return Err("LibreHardwareMonitor closed connection mid-response".to_string());
+                        }
                         Ok(n) => self.raw_buf.extend_from_slice(&self.io_buf[..n]),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                        Err(e) => return Err(classify_io_error("reading from", &e)),
                     }
                 }
             }
@@ -502,41 +577,163 @@ impl LhmKeepAliveClient {
             // Unknown framing: read until EOF directly into `raw_buf` and do not reuse the socket.
             keep_socket = false;
             let cap = body_start.saturating_add(LHM_MAX_BODY_BYTES);
-            read_to_end_bounded(&mut stream, &mut self.raw_buf, cap, deadline).ok()?;
+            read_to_end_bounded(&mut stream, &mut self.raw_buf, cap, deadline)
+                .map_err(|e| classify_io_error("reading from", &e))?;
             BodySlice::Raw(body_start..self.raw_buf.len())
         };
 
         if keep_socket {
-            if timeout_tightened {
-                let _ = stream.set_read_timeout(Some(BASE_READ_TIMEOUT));
-            }
+            let _ = stream.set_read_timeout(Some(LHM_READ_DEADLINE));
             self.conn = Some((peer_addr, stream));
         }
-        Some(body_slice)
+        Ok(body_slice)
     }
 }
 
-fn parse_lhm_url(base_url: &str) -> Option<(SocketAddr, String, String)> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let host_port = trimmed.strip_prefix("http://")?;
-    let (host, path) = match host_port.split_once('/') {
-        Some((hp, p)) => (hp, format!("/{p}/data.json")),
-        None => (host_port, "/data.json".to_string()),
+fn classify_connect_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionRefused => {
+            "Connection refused — start LibreHardwareMonitor as Admin with Remote Web Server enabled"
+                .to_string()
+        }
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            "Timed out connecting to LibreHardwareMonitor".to_string()
+        }
+        _ => format!("Could not connect to LibreHardwareMonitor ({e})"),
+    }
+}
+
+fn classify_io_error(verb: &str, e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+            "Timed out reading LibreHardwareMonitor".to_string()
+        }
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted => {
+            "LibreHardwareMonitor reset the connection".to_string()
+        }
+        _ => format!("Error {verb} LibreHardwareMonitor ({e})"),
+    }
+}
+
+fn classify_http_status(code: u16) -> String {
+    match code {
+        401 | 403 => {
+            format!("Authentication required (HTTP {code}) — check lhm-auth.json")
+        }
+        400 => "HTTP 400 Bad Request — check LHM URL / Listener IP".to_string(),
+        404 => "HTTP 404 Not Found — check LHM URL".to_string(),
+        0 => "Malformed HTTP response from LibreHardwareMonitor".to_string(),
+        _ => format!("LibreHardwareMonitor returned HTTP {code}"),
+    }
+}
+
+/// Splits a host[:port] into `(addr_str, original_host_header)` while properly handling
+/// case-insensitive `localhost`, IPv6 bracket notation `[::1]` / `[::1]:8085`, and DNS hostnames.
+pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, String), String> {
+    use std::net::ToSocketAddrs;
+
+    let host_port = host_port.trim();
+    if host_port.is_empty() {
+        return Err("LHM URL is missing a host".to_string());
+    }
+
+    let (host_part, port_opt) = if let Some(rest) = host_port.strip_prefix('[') {
+        let Some((ipv6, after)) = rest.split_once(']') else {
+            return Err(format!("Invalid IPv6 host in LHM URL '{host_port}'"));
+        };
+        let port = if let Some(p) = after.strip_prefix(':') {
+            Some(p)
+        } else if after.is_empty() {
+            None
+        } else {
+            return Err(format!("Invalid host in LHM URL '{host_port}'"));
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = host_port.rsplit_once(':') {
+        if h.contains(':') {
+            // Bare IPv6 address without brackets
+            (format!("[{host_port}]"), None)
+        } else {
+            (h.to_string(), Some(p))
+        }
+    } else {
+        (host_port.to_string(), None)
     };
-    let normalized_host = if let Some(rest) = host.strip_prefix("localhost")
-        && (rest.is_empty() || rest.starts_with(':'))
+
+    let port = match port_opt {
+        Some(p) => p
+            .parse::<u16>()
+            .map_err(|_| format!("Invalid port '{p}' in LHM URL"))?,
+        None => 8085,
+    };
+
+    let lookup_host = if host_part.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1".to_string()
+    } else {
+        host_part
+    };
+
+    let addr_str = format!("{lookup_host}:{port}");
+    let addr: SocketAddr = addr_str
+        .parse()
+        .or_else(|_| {
+            let mut resolved = addr_str
+                .to_socket_addrs()
+                .map_err(|e| format!("Could not resolve LHM host '{addr_str}': {e}"))?;
+            let mut first_v6: Option<SocketAddr> = None;
+            for a in &mut resolved {
+                if a.is_ipv4() {
+                    return Ok(a);
+                }
+                if first_v6.is_none() {
+                    first_v6 = Some(a);
+                }
+            }
+            first_v6.ok_or_else(|| format!("Could not resolve LHM host '{addr_str}'"))
+        })?;
+
+    Ok((addr, host_port.to_string()))
+}
+
+/// Strips a trailing `/data.json` (or `data.json`) path segment so pasting the full JSON URL
+/// into Settings still resolves cleanly for both `GET /data.json` and `POST /Sensor`.
+pub(crate) fn normalize_lhm_base_path(raw_path: &str) -> String {
+    let trimmed = raw_path.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("data.json") {
+        return String::new();
+    }
+    const SUFFIX: &str = "/data.json";
+    if let Some(split_at) = trimmed.len().checked_sub(SUFFIX.len())
+        && trimmed
+            .get(split_at..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
     {
-        format!("127.0.0.1{rest}")
-    } else {
-        host.to_string()
+        let prefix = trimmed[..split_at].trim_matches('/');
+        return if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("/{prefix}")
+        };
+    }
+    format!("/{trimmed}")
+}
+
+fn parse_lhm_url(base_url: &str) -> Result<(SocketAddr, String, String), String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let Some(host_port_path) = trimmed
+        .get(..7)
+        .filter(|p| p.eq_ignore_ascii_case("http://"))
+        .map(|_| &trimmed[7..])
+    else {
+        return Err("Invalid LHM URL (must start with http://)".to_string());
     };
-    let addr_str = if normalized_host.contains(':') {
-        normalized_host
-    } else {
-        format!("{normalized_host}:8085")
+    let (host_port, base_path) = match host_port_path.split_once('/') {
+        Some((hp, p)) => (hp, normalize_lhm_base_path(p)),
+        None => (host_port_path, String::new()),
     };
-    let addr: SocketAddr = addr_str.parse().ok()?;
-    Some((addr, host.to_string(), path))
+    let (addr, host_header) = resolve_lhm_host_port(host_port)?;
+    let path = format!("{base_path}/data.json");
+    Ok((addr, host_header, path))
 }
 
 #[cfg(windows)]
@@ -896,6 +1093,12 @@ impl SensorPoller {
         self.lhm_client.reset_backoff();
     }
 
+    /// Concise user-facing diagnostic for the latest failed LHM poll (`None` when connected or
+    /// before any failed attempt).
+    pub fn last_lhm_error(&self) -> Option<&str> {
+        self.lhm_client.last_error()
+    }
+
     fn cpu_name_fallback(&mut self) -> String {
         if let Some(ref name) = self.cached_cpu_name {
             return name.clone();
@@ -999,58 +1202,73 @@ impl SensorPoller {
     ) -> Arc<SensorSnapshot> {
         let (app_cpu_pct, app_mem_mb) = self.sample_self_process();
 
-        if let Some(json_bytes) = self.lhm_client.fetch_bytes(lhm_url, auth_header)
-            && let Some(mut snap) = parse_lhm_bytes(json_bytes)
-        {
-            snap.online = true;
-            snap.lhm_connected = true;
-            let need_sys_cpu_mem = snap.cpu_load == 0.0
-                || snap.ram_load == 0.0
-                || snap.ram_used_gb.is_none()
-                || snap.ram_total_gb.is_none();
-            if need_sys_cpu_mem {
-                let (cpu_load, ram_load, ram_used_gb, ram_total_gb) = self.sample_cpu_and_memory();
-                if snap.cpu_load == 0.0 {
-                    snap.cpu_load = cpu_load;
+        let mut backoff_skipped = false;
+        match self.lhm_client.fetch_outcome(lhm_url, auth_header) {
+            FetchOutcome::Ok(json_bytes) => {
+                if let Some(mut snap) = parse_lhm_bytes(json_bytes) {
+                    snap.online = true;
+                    snap.lhm_connected = true;
+                    let need_sys_cpu_mem = snap.cpu_load == 0.0
+                        || snap.ram_load == 0.0
+                        || snap.ram_used_gb.is_none()
+                        || snap.ram_total_gb.is_none();
+                    if need_sys_cpu_mem {
+                        let (cpu_load, ram_load, ram_used_gb, ram_total_gb) =
+                            self.sample_cpu_and_memory();
+                        if snap.cpu_load == 0.0 {
+                            snap.cpu_load = cpu_load;
+                        }
+                        if snap.ram_load == 0.0 {
+                            snap.ram_load = ram_load;
+                        }
+                        if snap.ram_used_gb.is_none() {
+                            snap.ram_used_gb = ram_used_gb;
+                        }
+                        if snap.ram_total_gb.is_none() {
+                            snap.ram_total_gb = ram_total_gb;
+                        }
+                    }
+                    let lhm_net_zero = snap.net_down_bps.is_none_or(|v| v <= 0.0)
+                        && snap.net_up_bps.is_none_or(|v| v <= 0.0);
+                    if lhm_net_zero {
+                        let (sys_net_down, sys_net_up) = self.sample_networks_lazy();
+                        if snap.net_down_bps.is_none() || sys_net_down > 0.0 {
+                            snap.net_down_bps = Some(sys_net_down);
+                        }
+                        if snap.net_up_bps.is_none() || sys_net_up > 0.0 {
+                            snap.net_up_bps = Some(sys_net_up);
+                        }
+                    }
+                    if snap.cpu_name == "Processor" {
+                        snap.cpu_name = self.cpu_name_fallback();
+                    }
+                    snap.app_cpu_pct = app_cpu_pct;
+                    snap.app_mem_mb = app_mem_mb;
+                    self.ever_connected_lhm = true;
+                    self.missed_lhm_polls = 0;
+                    let arc = Arc::new(snap);
+                    self.last_lhm_snap = Some(Arc::clone(&arc));
+                    return arc;
                 }
-                if snap.ram_load == 0.0 {
-                    snap.ram_load = ram_load;
-                }
-                if snap.ram_used_gb.is_none() {
-                    snap.ram_used_gb = ram_used_gb;
-                }
-                if snap.ram_total_gb.is_none() {
-                    snap.ram_total_gb = ram_total_gb;
-                }
+                self.lhm_client.record_failure(
+                    "LibreHardwareMonitor returned invalid JSON".to_string(),
+                );
             }
-            if snap.net_down_bps.is_none() || snap.net_up_bps.is_none() {
-                let (sys_net_down, sys_net_up) = self.sample_networks_lazy();
-                if snap.net_down_bps.is_none() {
-                    snap.net_down_bps = Some(sys_net_down);
-                }
-                if snap.net_up_bps.is_none() {
-                    snap.net_up_bps = Some(sys_net_up);
-                }
+            FetchOutcome::BackoffSkipped => {
+                backoff_skipped = true;
             }
-            if snap.cpu_name == "Processor" {
-                snap.cpu_name = self.cpu_name_fallback();
-            }
-            snap.app_cpu_pct = app_cpu_pct;
-            snap.app_mem_mb = app_mem_mb;
-            self.ever_connected_lhm = true;
-            self.missed_lhm_polls = 0;
-            let arc = Arc::new(snap);
-            self.last_lhm_snap = Some(Arc::clone(&arc));
-            return arc;
+            FetchOutcome::Err => {}
         }
 
         let (cpu_load, ram_load, ram_used_gb, ram_total_gb) = self.sample_cpu_and_memory();
         let (sys_net_down, sys_net_up) = self.sample_networks_lazy();
 
         // Once real LHM telemetry has been observed, never fall back to synthetic demo sine waves:
-        // hold the last real LHM reading across up to 2 transient HTTP misses, then report offline.
+        // hold the last real LHM reading across up to 2 genuine HTTP misses, then report offline.
         if self.ever_connected_lhm {
-            self.missed_lhm_polls = self.missed_lhm_polls.saturating_add(1);
+            if !backoff_skipped {
+                self.missed_lhm_polls = self.missed_lhm_polls.saturating_add(1);
+            }
             if self.missed_lhm_polls <= 2
                 && let Some(prev_arc) = self.last_lhm_snap.as_ref()
             {
@@ -1392,12 +1610,85 @@ fn sensor_unit(sensor_type: &str) -> &'static str {
     }
 }
 
+#[inline]
+fn value_is_fahrenheit(val_str: &str) -> bool {
+    let trimmed = val_str.trim_end();
+    if trimmed.ends_with("°F") || trimmed.ends_with("°f") {
+        return true;
+    }
+    let bytes = trimmed.as_bytes();
+    bytes.len() >= 2
+        && matches!(bytes[bytes.len() - 1], b'F' | b'f')
+        && bytes[bytes.len() - 2].is_ascii_whitespace()
+}
+
 fn is_igpu_name(name: &str) -> bool {
-    contains_ascii_icase(name, "radeon(tm) graphics")
+    if contains_ascii_icase(name, "radeon(tm) graphics")
         || contains_ascii_icase(name, "intel(r) graphics")
         || contains_ascii_icase(name, "intel(r) uhd")
         || contains_ascii_icase(name, "intel(r) iris")
+        || contains_ascii_icase(name, "uhd graphics")
+        || contains_ascii_icase(name, "hd graphics")
+        || contains_ascii_icase(name, "iris(r) xe")
+        || contains_ascii_icase(name, "iris xe")
+        || contains_ascii_icase(name, "iris plus")
         || contains_ascii_icase(name, "arc(tm) graphics")
+        || contains_ascii_icase(name, "arc(tm) 140v")
+        || contains_ascii_icase(name, "arc(tm) 130v")
+        || contains_ascii_icase(name, "arc(tm) 140t")
+        || contains_ascii_icase(name, "arc(tm) 130t")
+        || contains_ascii_icase(name, "arc 140v")
+        || contains_ascii_icase(name, "arc 130v")
+    {
+        return true;
+    }
+    if contains_ascii_icase(name, "radeon") {
+        if contains_ascii_icase(name, "780m")
+            || contains_ascii_icase(name, "890m")
+            || contains_ascii_icase(name, "880m")
+            || contains_ascii_icase(name, "760m")
+            || contains_ascii_icase(name, "740m")
+            || contains_ascii_icase(name, "680m")
+            || contains_ascii_icase(name, "660m")
+            || contains_ascii_icase(name, "610m")
+        {
+            return true;
+        }
+        // Integrated Ryzen APUs often report "AMD Radeon Graphics" (discrete cards use "RX ...").
+        if contains_ascii_icase(name, "radeon graphics") && !contains_ascii_icase(name, "rx ") {
+            return true;
+        }
+        // Integrated Vega APUs ("Radeon Vega 8/11 Graphics"), excluding discrete RX Vega 56/64/Frontier.
+        if contains_ascii_icase(name, "vega")
+            && !contains_ascii_icase(name, "rx vega")
+            && !contains_ascii_icase(name, "vega 56")
+            && !contains_ascii_icase(name, "vega 64")
+            && !contains_ascii_icase(name, "vega frontier")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn looks_like_cpu_text(text: &str) -> bool {
+    let has_gpu_hint = contains_ascii_icase(text, "graphics")
+        || contains_ascii_icase(text, "radeon")
+        || contains_ascii_icase(text, "arc")
+        || contains_ascii_icase(text, "uhd")
+        || contains_ascii_icase(text, "iris")
+        || contains_ascii_icase(text, "gpu");
+    if has_gpu_hint {
+        return false;
+    }
+    contains_ascii_icase(text, "ryzen")
+        || contains_ascii_icase(text, "epyc")
+        || contains_ascii_icase(text, "threadripper")
+        || contains_ascii_icase(text, "intel(r) core")
+        || contains_ascii_icase(text, "intel core")
+        || contains_ascii_icase(text, "xeon")
+        || contains_ascii_icase(text, "pentium")
+        || contains_ascii_icase(text, "celeron")
 }
 
 fn classify_hw_fields(hid: &str, img: &str, text: &str) -> Option<&'static str> {
@@ -1407,9 +1698,16 @@ fn classify_hw_fields(hid: &str, img: &str, text: &str) -> Option<&'static str> 
     if contains_ascii_icase(hid, "gpu")
         || ends_with_ascii_icase(img, "nvidia.png")
         || ends_with_ascii_icase(img, "ati.png")
-        || ends_with_ascii_icase(img, "amd.png")
+        || ends_with_ascii_icase(img, "gpu.png")
+        || (ends_with_ascii_icase(img, "amd.png") && !looks_like_cpu_text(text))
+        || (ends_with_ascii_icase(img, "intel.png") && !looks_like_cpu_text(text))
     {
         return Some(if is_igpu_name(text) { "igpu" } else { "gpu" });
+    }
+    if (ends_with_ascii_icase(img, "intel.png") || ends_with_ascii_icase(img, "amd.png"))
+        && looks_like_cpu_text(text)
+    {
+        return Some("cpu");
     }
     if contains_ascii_icase(hid, "motherboard")
         || contains_ascii_icase(hid, "lpc")
@@ -1439,6 +1737,9 @@ fn classify_hw_fields(hid: &str, img: &str, text: &str) -> Option<&'static str> 
     if contains_ascii_icase(hid, "cooler")
         || contains_ascii_icase(hid, "kraken")
         || contains_ascii_icase(hid, "nzxt")
+        || contains_ascii_icase(hid, "corsair")
+        || contains_ascii_icase(hid, "aqua")
+        || ends_with_ascii_icase(img, "cooler.png")
     {
         return Some("cooler");
     }
@@ -1486,6 +1787,7 @@ impl<'de> Deserialize<'de> for BorrowedOptStr<'de> {
 struct ParsedLhmValue {
     num: Option<f32>,
     throughput_mult: f32,
+    is_fahrenheit: bool,
 }
 
 impl<'de> Deserialize<'de> for ParsedLhmValue {
@@ -1500,18 +1802,21 @@ impl<'de> Deserialize<'de> for ParsedLhmValue {
                 Ok(ParsedLhmValue {
                     num: parse_number(v),
                     throughput_mult: throughput_multiplier(v),
+                    is_fahrenheit: value_is_fahrenheit(v),
                 })
             }
             fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(ParsedLhmValue {
                     num: None,
                     throughput_mult: 1.0,
+                    is_fahrenheit: false,
                 })
             }
             fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
                 Ok(ParsedLhmValue {
                     num: None,
                     throughput_mult: 1.0,
+                    is_fahrenheit: false,
                 })
             }
             fn visit_some<D2: Deserializer<'de>>(self, d: D2) -> Result<Self::Value, D2::Error> {
@@ -1629,6 +1934,27 @@ fn empty_arc_str() -> &'static Arc<str> {
     EMPTY.get_or_init(|| Arc::from(""))
 }
 
+/// Controllable fan/pump header whose current duty was reported as `"-"` / `"N/A"` by LHM
+/// (e.g. SuperIO/EC headers in BIOS mode that support writing PWM but not reading it back).
+struct UnreadableControl {
+    id: String,
+    name: String,
+    hardware: Arc<str>,
+    hw_kind: &'static str,
+}
+
+/// Fan tachometer sensor whose current RPM was reported as `"-"` / `"N/A"` (stopped or unreadable).
+struct UnreadableFan {
+    id: String,
+    name: String,
+}
+
+struct LhmParseOutput {
+    readings: Vec<SensorReading>,
+    unreadable_controls: Vec<UnreadableControl>,
+    unreadable_fans: Vec<UnreadableFan>,
+}
+
 /// Streaming serde visitor that flattens LibreHardwareMonitor's JSON tree directly into `out`
 /// without allocating intermediate `LhmNode` structs or `Vec<LhmNode>` child vectors.
 /// Shares a single `Arc<str>` per hardware subtree and `&'static str` `Cow`s for metadata.
@@ -1637,14 +1963,14 @@ struct LhmNodeSeed<'ctx> {
     hw_name: &'ctx Arc<str>,
     group: &'ctx str,
     is_root: bool,
-    out: &'ctx mut Vec<SensorReading>,
+    out: &'ctx mut LhmParseOutput,
 }
 
 struct LhmChildrenSeed<'ctx> {
     hw_kind: &'static str,
     hw_name: &'ctx Arc<str>,
     group: &'ctx str,
-    out: &'ctx mut Vec<SensorReading>,
+    out: &'ctx mut LhmParseOutput,
 }
 
 impl<'de> DeserializeSeed<'de> for LhmChildrenSeed<'_> {
@@ -1655,7 +1981,7 @@ impl<'de> DeserializeSeed<'de> for LhmChildrenSeed<'_> {
             hw_kind: &'static str,
             hw_name: &'ctx Arc<str>,
             group: &'ctx str,
-            out: &'ctx mut Vec<SensorReading>,
+            out: &'ctx mut LhmParseOutput,
         }
 
         impl<'de> Visitor<'de> for ChildrenVisitor<'_> {
@@ -1741,7 +2067,7 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
             hw_name: &'ctx Arc<str>,
             group: &'ctx str,
             is_root: bool,
-            out: &'ctx mut Vec<SensorReading>,
+            out: &'ctx mut LhmParseOutput,
         }
 
         impl<'de> Visitor<'de> for NodeVisitor<'_> {
@@ -1760,6 +2086,7 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                 let mut value: Option<ParsedLhmValue> = None;
                 let mut child_count = 0usize;
                 let mut children_range: Option<(usize, usize)> = None;
+                let mut ctrl_children_range: Option<(usize, usize)> = None;
                 let mut passed_kind: &'static str = self.hw_kind;
                 let mut passed_used_self_hw = true;
                 let mut late_hw_field = false;
@@ -1817,7 +2144,8 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                             } else {
                                 self.group
                             };
-                            let start = self.out.len();
+                            let start = self.out.readings.len();
+                            let ctrl_start = self.out.unreadable_controls.len();
                             let n = map.next_value_seed(LhmChildrenSeed {
                                 hw_kind: cur_hw,
                                 hw_name: cur_name,
@@ -1826,7 +2154,9 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                             })?;
                             child_count += n;
                             if n > 0 {
-                                children_range = Some((start, self.out.len()));
+                                children_range = Some((start, self.out.readings.len()));
+                                ctrl_children_range =
+                                    Some((ctrl_start, self.out.unreadable_controls.len()));
                             }
                         }
                         Field::Ignore => {
@@ -1852,7 +2182,7 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                             && (kind != passed_kind || cur_text != prev_name)
                         {
                             let new_hw: Arc<str> = Arc::from(cur_text);
-                            for r in &mut self.out[start..end] {
+                            for r in &mut self.out.readings[start..end] {
                                 if r.hw_kind.as_ref() == passed_kind
                                     && (r.hardware.as_ref() == prev_name || r.hardware.is_empty())
                                 {
@@ -1860,22 +2190,40 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                                     r.hardware = Arc::clone(&new_hw);
                                 }
                             }
+                            if let Some((cstart, cend)) = ctrl_children_range {
+                                for c in &mut self.out.unreadable_controls[cstart..cend] {
+                                    if c.hw_kind == passed_kind
+                                        && (c.hardware.as_ref() == prev_name
+                                            || c.hardware.is_empty())
+                                    {
+                                        c.hw_kind = kind;
+                                        c.hardware = Arc::clone(&new_hw);
+                                    }
+                                }
+                            }
                         }
                     }
                     return Ok(());
                 }
 
-                let Some(parsed) = value else {
-                    return Ok(());
-                };
-                let Some(mut val) = parsed.num else {
-                    return Ok(());
-                };
                 let st = sensor_type.unwrap_or_else(|| canonical_sensor_type(self.group));
-                if st.as_ref() == "throughput" {
-                    val *= parsed.throughput_mult;
-                }
-                let unit = Cow::Borrowed(sensor_unit(st.as_ref()));
+                let is_control_leaf = matches!(st.as_ref(), "control" | "controls");
+                let is_fan_leaf = matches!(st.as_ref(), "fan" | "fans");
+
+                let parsed = match value {
+                    Some(p) => p,
+                    None if (is_control_leaf || is_fan_leaf)
+                        && sensor_id.as_deref().is_some_and(|s| !s.is_empty()) =>
+                    {
+                        ParsedLhmValue {
+                            num: None,
+                            throughput_mult: 1.0,
+                            is_fahrenheit: false,
+                        }
+                    }
+                    None => return Ok(()),
+                };
+
                 let id = match sensor_id {
                     Some(Cow::Owned(s)) if !s.is_empty() => s,
                     Some(Cow::Borrowed(s)) if !s.is_empty() => s.to_owned(),
@@ -1891,7 +2239,29 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
                     Some(Cow::Borrowed(s)) => s.to_owned(),
                     None => String::new(),
                 };
-                self.out.push(SensorReading {
+
+                let Some(mut val) = parsed.num else {
+                    // Keep controllable headers and stopped fans whose LHM Value is "-" / "N/A".
+                    if is_control_leaf && id.starts_with('/') {
+                        self.out.unreadable_controls.push(UnreadableControl {
+                            id,
+                            name,
+                            hardware: Arc::clone(self.hw_name),
+                            hw_kind: self.hw_kind,
+                        });
+                    } else if is_fan_leaf && id.starts_with('/') {
+                        self.out.unreadable_fans.push(UnreadableFan { id, name });
+                    }
+                    return Ok(());
+                };
+
+                if matches!(st.as_ref(), "temperature" | "temperatures") && parsed.is_fahrenheit {
+                    val = (val - 32.0) * (5.0 / 9.0);
+                } else if st.as_ref() == "throughput" {
+                    val *= parsed.throughput_mult;
+                }
+                let unit = Cow::Borrowed(sensor_unit(st.as_ref()));
+                self.out.readings.push(SensorReading {
                     id,
                     name,
                     hardware: Arc::clone(self.hw_name),
@@ -1932,6 +2302,21 @@ impl BestPick {
 
     #[inline]
     fn consider(&mut self, name: &str, value: f32, prefer: &[&str]) {
+        if self.consider_strict(name, value, prefer) {
+            return;
+        }
+        if self.rank == u8::MAX
+            && (!self.found || value.total_cmp(&self.val) != std::cmp::Ordering::Less)
+        {
+            self.val = value;
+            self.found = true;
+        }
+    }
+
+    /// Matches only sensors whose name contains one of `prefer` (never falls back to unrelated
+    /// sensors of the same type). Returns `true` if a preferred keyword matched.
+    #[inline]
+    fn consider_strict(&mut self, name: &str, value: f32, prefer: &[&str]) -> bool {
         for (idx, word) in prefer.iter().enumerate() {
             let idx_u8 = idx as u8;
             if idx_u8 >= self.rank {
@@ -1941,15 +2326,10 @@ impl BestPick {
                 self.rank = idx_u8;
                 self.val = value;
                 self.found = true;
-                return;
+                return true;
             }
         }
-        if self.rank == u8::MAX
-            && (!self.found || value.total_cmp(&self.val) != std::cmp::Ordering::Less)
-        {
-            self.val = value;
-            self.found = true;
-        }
+        false
     }
 
     #[inline]
@@ -1975,6 +2355,27 @@ impl GpuPicks {
             power: BestPick::new(),
         }
     }
+
+    #[inline]
+    fn consider_temp(&mut self, name: &str, value: f32) {
+        let is_memory = contains_ascii_icase(name, "memory");
+        let is_hotspot_name = contains_ascii_icase(name, "hot spot")
+            || contains_ascii_icase(name, "hotspot")
+            || contains_ascii_icase(name, "junction");
+        let is_vrm = contains_ascii_icase(name, "vrm") || contains_ascii_icase(name, "vr ");
+
+        // GPU die hotspot must strictly match a real hotspot/junction sensor and NEVER fall back
+        // to GPU Core or GDDR Memory Junction.
+        if !is_memory {
+            self.hotspot
+                .consider_strict(name, value, &["hot spot", "hotspot", "junction"]);
+        }
+        // GPU core temp prefers core/edge and never falls back to hotspot, VRAM, or VRM temps.
+        if !is_hotspot_name && !is_memory && !is_vrm {
+            self.temp
+                .consider(name, value, &["gpu core", "edge", "core"]);
+        }
+    }
 }
 
 #[inline]
@@ -1992,18 +2393,22 @@ fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
 /// without allocating an intermediate `serde_json::Value` DOM or `LhmNode` tree, then extracts
 /// all telemetry and fan channels in a single pass.
 pub fn parse_lhm_bytes(json_bytes: &[u8]) -> Option<SensorSnapshot> {
-    let mut flat = Vec::with_capacity(280);
+    let mut parsed = LhmParseOutput {
+        readings: Vec::with_capacity(280),
+        unreadable_controls: Vec::new(),
+        unreadable_fans: Vec::new(),
+    };
     let mut de = serde_json::Deserializer::from_slice(json_bytes);
     LhmNodeSeed {
         hw_kind: "other",
         hw_name: empty_arc_str(),
         group: "",
         is_root: true,
-        out: &mut flat,
+        out: &mut parsed,
     }
     .deserialize(&mut de)
     .ok()?;
-    Some(finalize_lhm_snapshot(flat))
+    Some(finalize_lhm_snapshot(parsed))
 }
 
 struct SmallIndexList {
@@ -2046,7 +2451,13 @@ impl SmallIndexList {
     }
 }
 
-fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
+fn finalize_lhm_snapshot(parsed: LhmParseOutput) -> SensorSnapshot {
+    let LhmParseOutput {
+        readings: flat,
+        unreadable_controls,
+        unreadable_fans,
+    } = parsed;
+
     let mut has_discrete_gpu = false;
     let mut cpu_name_idx: Option<usize> = None;
     let mut gpu_name_idx: Option<usize> = None;
@@ -2058,8 +2469,8 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
     let mut dgpu = GpuPicks::new();
     let mut igpu = GpuPicks::new();
     let mut ssd_temp = BestPick::new();
-    let mut net_down = BestPick::new();
-    let mut net_up = BestPick::new();
+    let mut net_down_max: Option<f32> = None;
+    let mut net_up_max: Option<f32> = None;
     let mut liquid_temp: Option<f32> = None;
 
     let mut fan_indices = SmallIndexList::new();
@@ -2093,7 +2504,16 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
                     cpu_name_idx = Some(i);
                 }
                 if is_temp {
-                    cpu_temp.consider(&r.name, r.value, &["tctl/tdie", "tdie", "package", "core max"]);
+                    // Never pick Intel's inverted "Distance to TjMax" headroom sensor as CPU temp.
+                    if !contains_ascii_icase(&r.name, "tjmax")
+                        && !contains_ascii_icase(&r.name, "distance")
+                    {
+                        cpu_temp.consider(
+                            &r.name,
+                            r.value,
+                            &["tctl/tdie", "tdie", "package", "core max", "core average"],
+                        );
+                    }
                 } else if is_load {
                     cpu_load.consider(&r.name, r.value, &["total"]);
                 } else if is_power {
@@ -2106,9 +2526,7 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
                     gpu_name_idx = Some(i);
                 }
                 if is_temp {
-                    dgpu.temp.consider(&r.name, r.value, &["gpu core", "edge", "core"]);
-                    dgpu.hotspot
-                        .consider(&r.name, r.value, &["hot spot", "hotspot", "junction"]);
+                    dgpu.consider_temp(&r.name, r.value);
                 } else if is_load {
                     dgpu.load
                         .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
@@ -2126,9 +2544,7 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
                 }
                 if !has_discrete_gpu {
                     if is_temp {
-                        igpu.temp.consider(&r.name, r.value, &["gpu core", "edge", "core"]);
-                        igpu.hotspot
-                            .consider(&r.name, r.value, &["hot spot", "hotspot", "junction"]);
+                        igpu.consider_temp(&r.name, r.value);
                     } else if is_load {
                         igpu.load
                             .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
@@ -2147,9 +2563,13 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
                 }
             }
             "network" => {
-                if is_throughput {
-                    net_down.consider(&r.name, r.value, &["download"]);
-                    net_up.consider(&r.name, r.value, &["upload"]);
+                if is_throughput && r.value.is_finite() {
+                    // Pick the most active NIC rather than locking onto the first idle/unplugged adapter.
+                    if contains_ascii_icase(&r.name, "download") {
+                        net_down_max = Some(net_down_max.map_or(r.value, |cur| cur.max(r.value)));
+                    } else if contains_ascii_icase(&r.name, "upload") {
+                        net_up_max = Some(net_up_max.map_or(r.value, |cur| cur.max(r.value)));
+                    }
                 }
             }
             "memory" => {}
@@ -2169,7 +2589,10 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
 
         if is_fan {
             fan_indices.push(i);
-        } else if is_control && !matches!(hw_kind, "gpu" | "igpu") {
+        } else if is_control
+            && !matches!(hw_kind, "gpu" | "igpu")
+            && !contains_ascii_icase(&r.id, "/gpu")
+        {
             control_indices.push(i);
         }
     }
@@ -2195,32 +2618,73 @@ fn finalize_lhm_snapshot(flat: Vec<SensorReading>) -> SensorSnapshot {
         gpu_power_w: gpu.power.get(),
         liquid_temp,
         ssd_temp: ssd_temp.get(),
-        net_down_bps: net_down.get(),
-        net_up_bps: net_up.get(),
+        net_down_bps: net_down_max,
+        net_up_bps: net_up_max,
         ..SensorSnapshot::default()
     };
 
-    if let (Some(c), Some(g)) = (snap.cpu_power_w, snap.gpu_power_w) {
-        snap.total_power_w = Some(c + g + 30.0);
-    }
+    snap.total_power_w = match (snap.cpu_power_w, snap.gpu_power_w) {
+        (Some(c), Some(g)) => Some(c + g + 30.0),
+        (Some(c), None) => Some(c),
+        (None, Some(g)) => Some(g),
+        (None, None) => None,
+    };
 
-    // LHM controllable fan/pump channels (excluding GPU fans), paired without HashMap or replace()
-    snap.lhm_fan_channels.reserve(control_indices.total_len());
-    for ci in control_indices.iter() {
-        let r = &flat[ci];
-        let paired_fan = fan_indices
+    // LHM controllable fan/pump channels (excluding GPU fans), including headers whose current
+    // BIOS duty reads as "-" / "N/A", and pairing stopped fans whose RPM reads as "-" / "N/A".
+    snap.lhm_fan_channels
+        .reserve(control_indices.total_len() + unreadable_controls.len());
+
+    let pair_fan = |ctrl_id: &str, ctrl_name: &str| -> (Option<String>, Option<u16>, bool) {
+        if let Some(f) = fan_indices
             .iter()
             .map(|fi| &flat[fi])
-            .find(|f| control_matches_fan_id(&r.id, &f.id));
-        let is_pump = contains_ascii_icase(&r.name, "pump")
-            || paired_fan.is_some_and(|f| contains_ascii_icase(&f.name, "pump"));
+            .find(|f| control_matches_fan_id(ctrl_id, &f.id))
+        {
+            let is_pump = contains_ascii_icase(ctrl_name, "pump")
+                || contains_ascii_icase(&f.name, "pump");
+            return (
+                Some(f.id.clone()),
+                Some(f.value.round().clamp(0.0, u16::MAX as f32) as u16),
+                is_pump,
+            );
+        }
+        if let Some(uf) = unreadable_fans
+            .iter()
+            .find(|f| control_matches_fan_id(ctrl_id, &f.id))
+        {
+            let is_pump = contains_ascii_icase(ctrl_name, "pump")
+                || contains_ascii_icase(&uf.name, "pump");
+            return (Some(uf.id.clone()), Some(0), is_pump);
+        }
+        (None, None, contains_ascii_icase(ctrl_name, "pump"))
+    };
+
+    for ci in control_indices.iter() {
+        let r = &flat[ci];
+        let (fan_id, rpm, is_pump) = pair_fan(&r.id, &r.name);
         snap.lhm_fan_channels.push(LhmFanReading {
             id: r.id.clone(),
             name: r.name.clone(),
             hardware: r.hardware.to_string(),
-            fan_id: paired_fan.map(|f| f.id.clone()),
-            rpm: paired_fan.map(|f| f.value.round().clamp(0.0, u16::MAX as f32) as u16),
+            fan_id,
+            rpm,
             duty: Some(r.value),
+            is_pump,
+        });
+    }
+    for uc in unreadable_controls {
+        if matches!(uc.hw_kind, "gpu" | "igpu") || contains_ascii_icase(&uc.id, "/gpu") {
+            continue;
+        }
+        let (fan_id, rpm, is_pump) = pair_fan(&uc.id, &uc.name);
+        snap.lhm_fan_channels.push(LhmFanReading {
+            id: uc.id,
+            name: uc.name,
+            hardware: uc.hardware.to_string(),
+            fan_id,
+            rpm,
+            duty: None,
             is_pump,
         });
     }
@@ -2572,5 +3036,247 @@ mod tests {
         let encoded = serde_json::to_string(&snap.readings[0]).unwrap();
         let decoded: SensorReading = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, snap.readings[0]);
+    }
+
+    #[test]
+    fn converts_fahrenheit_lhm_temperatures_to_celsius() {
+        let raw = br#"{
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "AMD Ryzen 7 9800X3D",
+                    "HardwareId": "/amdcpu/0",
+                    "Children": [
+                        { "SensorId": "/amdcpu/0/temperature/2", "Text": "Core (Tctl/Tdie)", "Type": "Temperature", "Value": "95.0 \u00b0F" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 5080",
+                    "HardwareId": "/gpu-nvidia/0",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "104,0 \u00b0F" }
+                    ]
+                },
+                {
+                    "Text": "NZXT Kraken",
+                    "HardwareId": "/nzxt/kraken/0",
+                    "Children": [
+                        { "SensorId": "/nzxt/kraken/0/temperature/0", "Text": "Liquid", "Type": "Temperature", "Value": "86.0 F" }
+                    ]
+                }
+            ]
+        }"#;
+        let snap = parse_lhm_bytes(raw).expect("parse Fahrenheit payload");
+        assert!((snap.cpu_temp.unwrap() - 35.0).abs() < 0.05, "got {:?}", snap.cpu_temp);
+        assert!((snap.gpu_temp.unwrap() - 40.0).abs() < 0.05, "got {:?}", snap.gpu_temp);
+        assert!((snap.liquid_temp.unwrap() - 30.0).abs() < 0.05, "got {:?}", snap.liquid_temp);
+    }
+
+    #[test]
+    fn never_fabricates_gpu_hotspot_or_picks_distance_to_tjmax() {
+        let json = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "Intel Core i5-12400",
+                    "HardwareId": "/intelcpu/0",
+                    "Children": [
+                        { "SensorId": "/intelcpu/0/temperature/0", "Text": "CPU Core #1", "Type": "Temperature", "Value": "42.0 °C" },
+                        { "SensorId": "/intelcpu/0/temperature/1", "Text": "CPU Core #1 Distance to TjMax", "Type": "Temperature", "Value": "58.0 °C" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 5080",
+                    "HardwareId": "/gpu-nvidia/0",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "55.0 °C" },
+                        { "SensorId": "/gpu-nvidia/0/temperature/1", "Text": "GPU Memory Junction", "Type": "Temperature", "Value": "94.0 °C" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(snap.cpu_temp, Some(42.0));
+        assert_eq!(snap.gpu_temp, Some(55.0));
+        assert_eq!(snap.gpu_hotspot, None, "must not fabricate hotspot from GPU Core or Memory Junction");
+    }
+
+    #[test]
+    fn preserves_na_control_channels_and_stopped_fans() {
+        let json = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "ITE IT8688E",
+                    "HardwareId": "/lpc/it8688e/0",
+                    "Children": [
+                        { "SensorId": "/lpc/it8688e/0/fan/0", "Text": "Fan #1", "Type": "Fan", "Value": "1100 RPM" },
+                        { "SensorId": "/lpc/it8688e/0/control/0", "Text": "Fan #1", "Type": "Control", "Value": "-" },
+                        { "SensorId": "/lpc/it8688e/0/fan/1", "Text": "Fan #2", "Type": "Fan", "Value": "N/A" },
+                        { "SensorId": "/lpc/it8688e/0/control/1", "Text": "Fan #2", "Type": "Control", "Value": "25.0 %" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(snap.lhm_fan_channels.len(), 2);
+        let ch0 = snap
+            .lhm_fan_channels
+            .iter()
+            .find(|c| c.id == "/lpc/it8688e/0/control/0")
+            .expect("unreadable control preserved");
+        assert_eq!(ch0.rpm, Some(1100));
+        assert_eq!(ch0.duty, None);
+        let ch1 = snap
+            .lhm_fan_channels
+            .iter()
+            .find(|c| c.id == "/lpc/it8688e/0/control/1")
+            .expect("stopped fan channel preserved");
+        assert_eq!(ch1.rpm, Some(0));
+        assert_eq!(ch1.duty, Some(25.0));
+    }
+
+    #[test]
+    fn classifies_intel_gpu_without_hardware_id_and_modern_laptop_igpus() {
+        // LHM <= 0.9.4 Intel Arc without HardwareId (only ImageURL: intel.png) + GPU fan control must not leak.
+        let legacy_intel = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "Intel(R) Arc(TM) B580 Graphics",
+                    "ImageURL": "images_icon/intel.png",
+                    "Children": [
+                        { "SensorId": "/gpu-intel/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "49.0 °C" },
+                        { "SensorId": "/gpu-intel/0/control/0", "Text": "GPU Fan", "Type": "Control", "Value": "35.0 %" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&legacy_intel).unwrap()).unwrap();
+        assert_eq!(snap.gpu_name, "Intel(R) Arc(TM) B580 Graphics");
+        assert_eq!(snap.gpu_temp, Some(49.0));
+        assert!(snap.lhm_fan_channels.is_empty(), "GPU fan must not leak into case fan channels");
+
+        // Hybrid laptop with AMD Radeon 780M iGPU listed BEFORE discrete RTX 4070.
+        let hybrid = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "AMD Radeon 780M Graphics",
+                    "HardwareId": "/gpu-amd/0",
+                    "Children": [
+                        { "SensorId": "/gpu-amd/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "38.0 °C" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 4070 Laptop GPU",
+                    "HardwareId": "/gpu-nvidia/0",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "76.0 °C" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&hybrid).unwrap()).unwrap();
+        assert_eq!(snap.gpu_name, "NVIDIA GeForce RTX 4070 Laptop GPU");
+        assert_eq!(snap.gpu_temp, Some(76.0));
+        assert!(is_igpu_name("Intel(R) Arc(TM) 140V GPU"));
+        assert!(is_igpu_name("AMD Radeon Vega 8 Graphics"));
+        assert!(!is_igpu_name("AMD Radeon RX Vega 64"));
+    }
+
+    #[test]
+    fn picks_active_nic_and_single_sensor_total_power() {
+        let json = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "AMD Ryzen 7 8840U",
+                    "HardwareId": "/amdcpu/0",
+                    "Children": [
+                        { "SensorId": "/amdcpu/0/power/0", "Text": "Package", "Type": "Power", "Value": "28.5 W" }
+                    ]
+                },
+                {
+                    "Text": "Ethernet (Disconnected)",
+                    "HardwareId": "/nic/0",
+                    "Children": [
+                        { "SensorId": "/nic/0/throughput/7", "Text": "Download Speed", "Type": "Throughput", "Value": "0.0 B/s" },
+                        { "SensorId": "/nic/0/throughput/8", "Text": "Upload Speed", "Type": "Throughput", "Value": "0.0 B/s" }
+                    ]
+                },
+                {
+                    "Text": "Wi-Fi 6E",
+                    "HardwareId": "/nic/1",
+                    "Children": [
+                        { "SensorId": "/nic/1/throughput/7", "Text": "Download Speed", "Type": "Throughput", "Value": "12.0 MB/s" },
+                        { "SensorId": "/nic/1/throughput/8", "Text": "Upload Speed", "Type": "Throughput", "Value": "1.5 MB/s" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(snap.total_power_w, Some(28.5));
+        assert_eq!(snap.net_down_bps, Some(12.0 * 1024.0 * 1024.0));
+        assert_eq!(snap.net_up_bps, Some(1.5 * 1024.0 * 1024.0));
+    }
+
+    #[test]
+    fn url_parser_accepts_localhost_data_json_and_ipv6() {
+        let (addr, host, path) = parse_lhm_url("HTTP://LOCALHOST:8085/data.json").unwrap();
+        assert_eq!(addr.to_string(), "127.0.0.1:8085");
+        assert_eq!(host, "LOCALHOST:8085");
+        assert_eq!(path, "/data.json");
+
+        let (addr2, host2, path2) = parse_lhm_url("http://[::1]/").unwrap();
+        assert_eq!(addr2.to_string(), "[::1]:8085");
+        assert_eq!(host2, "[::1]");
+        assert_eq!(path2, "/data.json");
+
+        let (_, _, path3) = parse_lhm_url("http://127.0.0.1:8085/lhm/data.json").unwrap();
+        assert_eq!(path3, "/lhm/data.json");
+    }
+
+    #[test]
+    fn slow_lhm_over_700ms_succeeds_and_401_surfaces_error() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = br#"{"Text":"Computer","Children":[{"Text":"AMD Ryzen 7 9800X3D","HardwareId":"/amdcpu/0","Children":[{"SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","Type":"Temperature","Value":"50.0 C"}]}]}"#;
+
+        let server = thread::spawn(move || {
+            // Request 1: slow 900 ms response (used to fail under the old 700 ms SO_RCVTIMEO).
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                thread::sleep(Duration::from_millis(900));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+            }
+            // Request 2: HTTP 401 Unauthorized.
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut poller = SensorPoller::new();
+        let snap1 = poller.poll_arc(&url, None, false, 1.0);
+        assert!(snap1.lhm_connected, "900 ms response must succeed within 3 s deadline");
+        assert_eq!(snap1.cpu_temp, Some(50.0));
+        assert!(poller.last_lhm_error().is_none());
+
+        let _snap2 = poller.poll_arc(&url, None, false, 3.0);
+        let err = poller.last_lhm_error().expect("401 error surfaced");
+        assert!(err.contains("401"), "unexpected error: {err}");
+        let _ = server.join();
     }
 }

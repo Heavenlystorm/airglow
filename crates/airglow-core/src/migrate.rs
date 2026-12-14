@@ -40,11 +40,22 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
-/// Reads `%APPDATA%\Airglow\lhm-auth.json` if present and builds a `Basic <base64>`
-/// `Authorization` header value matching Python Airglow's `tools.lhm_headers()`.
+/// Reads `lhm-auth.json` from Airglow 2.x's config directory (`%APPDATA%\Airglow-rs\lhm-auth.json`)
+/// first, falling back to legacy Python Airglow's directory (`%APPDATA%\Airglow\lhm-auth.json`),
+/// and builds a `Basic <base64>` `Authorization` header value.
 pub fn load_lhm_auth_header() -> Option<String> {
-    let dir = default_python_airglow_dir()?;
-    load_lhm_auth_header_from(&dir)
+    let primary = crate::config::default_data_dir();
+    let legacy = default_python_airglow_dir();
+    load_lhm_auth_header_from_dirs(&primary, legacy.as_deref())
+}
+
+/// Reads `lhm-auth.json` from `primary_dir`, falling back to `legacy_dir` if missing or invalid.
+pub fn load_lhm_auth_header_from_dirs(
+    primary_dir: &Path,
+    legacy_dir: Option<&Path>,
+) -> Option<String> {
+    load_lhm_auth_header_from(primary_dir)
+        .or_else(|| legacy_dir.and_then(load_lhm_auth_header_from))
 }
 
 #[derive(Deserialize)]
@@ -1321,6 +1332,45 @@ mod tests {
             Some("Basic YWlyZ2xvdzpzZWNyZXQ=")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lhm_auth_prefers_airglow_rs_dir_and_falls_back_to_legacy_dir() {
+        let primary = temp_dir("auth_primary");
+        let legacy = temp_dir("auth_legacy");
+
+        // Legacy-only falls back cleanly.
+        fs::write(
+            legacy.join("lhm-auth.json"),
+            r#"{"user":"legacy","password":"old"}"#,
+        )
+        .expect("write legacy auth");
+        assert_eq!(
+            load_lhm_auth_header_from_dirs(&primary, Some(&legacy)).as_deref(),
+            Some(format!("Basic {}", encode_base64(b"legacy:old")).as_str())
+        );
+
+        // Invalid/empty primary still falls back to legacy.
+        fs::write(primary.join("lhm-auth.json"), r#"{"user":"","password":""}"#)
+            .expect("write empty primary auth");
+        assert_eq!(
+            load_lhm_auth_header_from_dirs(&primary, Some(&legacy)).as_deref(),
+            Some(format!("Basic {}", encode_base64(b"legacy:old")).as_str())
+        );
+
+        // Valid primary takes precedence over legacy.
+        fs::write(
+            primary.join("lhm-auth.json"),
+            r#"{"user":"v2user","password":"newpass"}"#,
+        )
+        .expect("write primary auth");
+        assert_eq!(
+            load_lhm_auth_header_from_dirs(&primary, Some(&legacy)).as_deref(),
+            Some(format!("Basic {}", encode_base64(b"v2user:newpass")).as_str())
+        );
+
+        let _ = fs::remove_dir_all(&primary);
+        let _ = fs::remove_dir_all(&legacy);
     }
 
     #[test]
