@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file lists the third-party software that Airglow 3.0.0 bundles, redistributes or
+This file lists the third-party software that Airglow 3.0.1 bundles, redistributes or
 runs alongside, with versions, licenses, upstream sources and SHA-256 hashes. It is a
 factual inventory, not legal advice. The license texts are in [`licenses/`](licenses/).
 
@@ -25,7 +25,10 @@ references.
 - **Where the files go.** The helper extracts LibreHardwareMonitor and OpenRGB into
   `%ProgramFiles%\Airglow\Backend\LibreHardwareMonitor` and
   `%ProgramFiles%\Airglow\Backend\OpenRGB`, and runs the PawnIO installer, which installs
-  the driver to `%ProgramFiles%\PawnIO` and the Windows driver store.
+  the driver to `%ProgramFiles%\PawnIO` and the Windows driver store. When OpenRGB is
+  selected and the Microsoft Visual C++ runtime is missing or older than 14.44, it also
+  runs Microsoft's `vc_redist.x64.exe`, which installs the runtime DLLs into
+  `%SystemRoot%\System32`.
 - **Local changes.** The only file the helper writes inside an extracted backend is
   `LibreHardwareMonitor.config`, which it creates or merges to point LibreHardwareMonitor's
   web server at `127.0.0.1:8085` and start it minimized to the tray. Existing LHM
@@ -67,7 +70,9 @@ More detail is in [docs/FULL_INSTALL.md](https://github.com/Heavenlystorm/airglo
 | PawnIO | 2.2.0 | Driver/library source: GPL-2.0-or-later with the PawnIO special exception; signed official installer (`PawnIO_setup.exe`) redistributed unmodified per `PawnIO.Setup` | [PawnIO `2.2.0`](https://github.com/namazso/PawnIO/tree/2.2.0) (driver, PawnIOLib, tooling); [PawnIO.Setup `2.2.0`](https://github.com/namazso/PawnIO.Setup/releases/tag/2.2.0) (official signed installer) | [`PawnIO_setup.exe`](https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe) | `1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032` | 3,410,960 bytes |
 | OpenRGB | 1.1 (commit `8e16de2`) | GPL-2.0-or-later | [OpenRGB `release_1.1`](https://github.com/CalcProgrammer1/OpenRGB/tree/release_1.1) ([commit `8e16de2`](https://github.com/CalcProgrammer1/OpenRGB/tree/8e16de2), [release notes](https://codeberg.org/OpenRGB/OpenRGB/releases/tag/release_1.1)) | [`OpenRGB_1.1_Windows_64_8e16de2.zip`](https://github.com/CalcProgrammer1/OpenRGB/releases/download/release_1.1/OpenRGB_1.1_Windows_64_8e16de2.zip) | `63291726c6fc84eb479ef2ee752e97e1187f6ce9c49fd27eee40ded588a8172a` | 22,019,605 bytes |
 
-All three assets were downloaded and hashed while preparing this notice; each hash
+| Microsoft Visual C++ v14 Redistributable (x64) | 14.52.37025 | Microsoft software license terms for the Visual C++ runtime (proprietary, redistributable) | Microsoft, [latest supported Visual C++ Redistributable downloads](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) | [`vc_redist.x64.exe`](https://download.visualstudio.microsoft.com/download/pr/c5d455ba-0384-409f-a5c4-c8faba4b0205/7ACA0477C32519E54D888102ECF02495C8C05F83D61858A73BF75958DDC29835/VC_redist.x64.exe) | `7aca0477c32519e54d888102ecf02495c8c05f83d61858a73bf75958ddc29835` | 18,863,152 bytes |
+
+All four assets were downloaded and hashed while preparing this notice; each hash
 matched the pin in `payload.lock.json`.
 
 Notes on each payload:
@@ -83,6 +88,15 @@ Notes on each payload:
 - **OpenRGB** is an RGB lighting controller. Airglow runs it headless as an SDK server.
   The Windows archive is a Qt application with bundled Qt and support DLLs, listed below.
   Corresponding source for the release is tag `release_1.1` (commit `8e16de2`) above.
+- **Microsoft Visual C++ Redistributable** is Microsoft's installer for the C++ runtime
+  DLLs (`msvcp140.dll`, `vcruntime140.dll` and related files) that OpenRGB.exe and its Qt
+  DLLs load. It is closed-source Microsoft software, Copyright (c) Microsoft Corporation,
+  and is redistributed unmodified as the digitally signed file Microsoft publishes. The
+  build checks that its Authenticode signature is valid and issued to Microsoft
+  Corporation. Airglow runs it silently (`/install /quiet /norestart`) only when the
+  runtime is missing or older than 14.44. It is covered by Microsoft's own license terms
+  for the Visual C++ runtime, which the installer carries; it is not covered by Airglow's
+  MIT license or any of the open-source licenses in `licenses/`.
 
 ## Inside the LibreHardwareMonitor 0.9.6 archive
 
@@ -205,7 +219,7 @@ bundled in the OpenRGB archive.
 
 - **Inno Setup 6.7.3** (Inno Setup License, Copyright (C) 1997-2026 Jordan Russell /
   Portions Copyright (C) 2000-2026 Martijn Laan; <https://jrsoftware.org/isinfo.php>).
-  Airglow's Windows installers (`Airglow-Setup-3.0.0-windows-x64.exe` and
+  Airglow's Windows installers (`Airglow-Setup-3.0.1-windows-x64.exe` and
   `Airglow-Setup-windows-x64.exe`) are compiled with unmodified Inno Setup 6.7.3,
   retaining Inno Setup's built-in copyright notices and references.
 - **Geist and Geist Mono fonts** (SIL Open Font License 1.1, Copyright 2026 The Geist
@@ -259,8 +273,8 @@ GPL-, LGPL-, or MPL-licensed components (including **OpenRGB 1.1** commit `8e16d
 libraries):
 
 > **Written offer (valid for at least three years):** For at least three (3) years from
-> the date you received a copy of the Airglow 3.0.0 full installer or helper pack from
-> us, we offer to provide any third party, upon request and at no charge (or for no more
+> the date you received a copy of an Airglow full installer or helper pack (3.0.0 or
+> later) from us, we offer to provide any third party, upon request and at no charge (or for no more
 > than the reasonable cost of physically performing source distribution if physical media
 > is requested), a complete machine-readable copy of the corresponding source code for
 > every GPL-, LGPL-, and MPL-licensed component redistributed in that release, under the
@@ -268,7 +282,7 @@ libraries):
 >
 > **How to request corresponding source:** Open a source-request issue at
 > <https://github.com/Heavenlystorm/airglow/issues> referencing the Airglow release tag
-> (for example `v3.0.0`) and the component(s) requested, and we will provide direct access
+> (for example `v3.0.1`) and the component(s) requested, and we will provide direct access
 > to the exact corresponding source archive(s) matching the redistributed binaries.
 
 If you redistribute Airglow's combined installer or the helper pack, keep `LICENSE`, this

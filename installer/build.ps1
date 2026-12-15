@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.0.0",
+    [string]$Version = "3.0.1",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,
@@ -85,6 +85,16 @@ function Get-Payload([string]$Url, [string]$Asset, [string]$ExpectedSha, [int64]
     Move-Item -LiteralPath $part -Destination $dest -Force
 }
 
+function Assert-MicrosoftSigned([string]$Path) {
+    # The hash pin already fixes the exact file; this also catches a pin that was
+    # copied from somewhere other than Microsoft's own download.
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notlike '*O=Microsoft Corporation*') {
+        throw "$Path is not validly signed by Microsoft (status $($sig.Status))."
+    }
+    Write-Host "  $(Split-Path -Leaf $Path) is signed by Microsoft"
+}
+
 Write-Host "== Airglow $Version build =="
 $repoAbs = (Resolve-Path -LiteralPath $RepoRoot).Path
 $workspaceCargo = Get-Content -Raw -LiteralPath (Join-Path $repoAbs "Cargo.toml")
@@ -146,7 +156,9 @@ Write-Host "Fetching and verifying bundled payloads..."
 Get-Payload -Url $lock.lhm.url -Asset $lock.lhm.asset -ExpectedSha $lock.lhm.sha256 -ExpectedSize $lock.lhm.size
 Get-Payload -Url $lock.openrgb.url -Asset $lock.openrgb.asset -ExpectedSha $lock.openrgb.sha256 -ExpectedSize $lock.openrgb.size
 Get-Payload -Url $lock.pawnio.url -Asset $lock.pawnio.asset -ExpectedSha $lock.pawnio.sha256 -ExpectedSize $lock.pawnio.size
-$payloadAssets = @($lock.lhm.asset, $lock.openrgb.asset, $lock.pawnio.asset)
+Get-Payload -Url $lock.vcredist.url -Asset $lock.vcredist.asset -ExpectedSha $lock.vcredist.sha256 -ExpectedSize $lock.vcredist.size
+Assert-MicrosoftSigned (Join-Path $payloadCache $lock.vcredist.asset)
+$payloadAssets = @($lock.lhm.asset, $lock.openrgb.asset, $lock.pawnio.asset, $lock.vcredist.asset)
 foreach ($asset in $payloadAssets) {
     Copy-Item -LiteralPath (Join-Path $payloadCache $asset) -Destination (Join-Path $payloadDir $asset) -Force
 }

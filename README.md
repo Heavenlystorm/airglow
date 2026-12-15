@@ -30,7 +30,7 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v3.0.0.md">Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v3.0.1.md">Release Notes</a>
   &nbsp;·&nbsp;
   <a href="docs/FULL_INSTALL.md">Full Install</a>
   &nbsp;·&nbsp;
@@ -63,11 +63,17 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 3.0.0
+## What's new in 3.0.1
+
+3.0.1 fixes two gaps in the one-click install. OpenRGB needs Microsoft's Visual C++ runtime, so setup now installs it when it's missing instead of leaving OpenRGB unable to start. Setup also turns off the start-with-Windows entries of any other LibreHardwareMonitor or OpenRGB copy, so only one of each runs after a restart, and the uninstaller turns them back on. The installer's finish page now lists what setup had to tell you instead of always saying everything is running.
+
+[Release notes for 3.0.1](docs/RELEASE_NOTES_v3.0.1.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+
+### 3.0.0
 
 3.0.0 is the one-click release. A new full installer sets up Airglow together with LibreHardwareMonitor 0.9.6, PawnIO 2.2.0 and OpenRGB 1.1: one UAC prompt, no manual "run as Administrator" steps, and two sign-in tasks (`Airglow Sensors` and `Airglow OpenRGB`) that keep sensors, fans and OpenRGB lighting running. Portable copies get the same managed backend with **Install everything** in Settings → Sensors and devices → Full install (or **Set up automatically** on the Fans page): Airglow downloads the helper pack for its release, checks its SHA-256 and runs the same elevated setup. The same card offers **Repair full install** and **Update backend** when needed. The uninstaller now cleans up both tasks and the managed backend in one go.
 
-[Release notes for 3.0.0](docs/RELEASE_NOTES_v3.0.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 3.0.0](docs/RELEASE_NOTES_v3.0.0.md)
 
 <details>
 <summary>Earlier releases</summary>
@@ -219,8 +225,8 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ## Getting started
 
-1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.0.0-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend`. It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and adds Airglow itself to sign-in (ticked by default; the desktop shortcut is optional). Some systems need a reboot before PawnIO works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
-2. **Or use the portable exe.** Download `Airglow.exe` (also available as `Airglow-3.0.0-windows-x64-portable.zip`) and run it from any folder. Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when LibreHardwareMonitor isn't connected, the same action is **Set up automatically**): Airglow downloads the helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. There's no other runtime to install. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
+1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.0.1-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend`. It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and adds Airglow itself to sign-in (ticked by default; the desktop shortcut is optional). Some systems need a reboot before PawnIO works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
+2. **Or use the portable exe.** Download `Airglow.exe` (also available as `Airglow-3.0.1-windows-x64-portable.zip`) and run it from any folder. Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when LibreHardwareMonitor isn't connected, the same action is **Set up automatically**): Airglow downloads the helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. There's no other runtime to install. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
 3. **No manual backend setup.** You no longer need to start [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on, or start [OpenRGB](https://openrgb.org/) with its SDK server on; the installer and **Install everything** do both. If you prefer your own copies, point Airglow at them under **Settings → Sensors and devices** (LHM on port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`; OpenRGB SDK on port 6742).
 4. **Updates and uninstall.** Later versions can be installed from **Settings → Updates and about**. To remove Airglow, use **Start Menu → Airglow → Uninstall Airglow** (or Settings → Apps → Installed apps → Airglow → Uninstall); it removes the app, both sign-in tasks and the managed backend, and leaves the PawnIO driver installed by default because other tools can share it (see [Uninstall](docs/FULL_INSTALL.md#uninstall)). Windows may warn you on first run because the executables aren't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
 

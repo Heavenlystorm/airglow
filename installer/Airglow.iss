@@ -6,11 +6,11 @@
 ; and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.0.0"
+  #define AppVersion "3.0.1"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.0.0.0"
+  #define NumericVersion "3.0.1.0"
 #endif
 
 #ifndef StageDir
@@ -100,7 +100,9 @@ Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows
 var
   BackendOutcome: String;
   BackendExitCode: Integer;
+  BackendNotes: String;
   UninstallRebootRequired: Boolean;
+  NotesMemo: TNewMemo;
 
 function HasCmdSwitch(const SwitchName: String): Boolean;
 var
@@ -199,6 +201,72 @@ begin
     Result := BackendExitCode;
 end;
 
+procedure InitializeWizard;
+begin
+  // Notes from the backend helper (for example, which other LibreHardwareMonitor/OpenRGB
+  // autostarts were turned off) are shown here on the finish page.
+  NotesMemo := TNewMemo.Create(WizardForm);
+  NotesMemo.Parent := WizardForm.FinishedPage;
+  NotesMemo.ReadOnly := True;
+  NotesMemo.ScrollBars := ssVertical;
+  NotesMemo.WordWrap := True;
+  NotesMemo.Visible := False;
+end;
+
+// Reads the helper's summary file: line 1 status, line 2 message, then one note per line.
+function ReadBackendNotes(const FileName: String): String;
+var
+  Lines: TArrayOfString;
+  I, StartAt: Integer;
+begin
+  Result := '';
+  if not LoadStringsFromFile(FileName, Lines) then
+    Exit;
+  // After a failure the message line says what went wrong, so show it too.
+  StartAt := 2;
+  if (GetArrayLength(Lines) > 1) and (Pos('failed', Lines[0]) > 0) then
+    StartAt := 1;
+  for I := StartAt to GetArrayLength(Lines) - 1 do
+  begin
+    if Trim(Lines[I]) <> '' then
+    begin
+      if Result <> '' then
+        Result := Result + #13#10;
+      Result := Result + '- ' + Trim(Lines[I]);
+    end;
+  end;
+end;
+
+// Airglow 1.x was a Squirrel install in %LOCALAPPDATA%\Airglow with its own Installed apps
+// entry and start-with-Windows value. Once this install is in place both only point at
+// the old copy, so remove them. Its files stay on disk.
+procedure RemoveLegacySquirrelEntry;
+var
+  Key, UninstallString, DisplayVersion, RunValue: String;
+begin
+  // With "Start Airglow when I sign in" ticked, [Registry] has already replaced this
+  // value; unticked, a 1.x value would keep starting the old app next to this one.
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', RunValue) and
+     (Pos(Lowercase(ExpandConstant('{localappdata}\Airglow\')), Lowercase(RunValue)) > 0) then
+  begin
+    if RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow') then
+      Log('Removed the Airglow 1.x start-with-Windows value: ' + RunValue);
+  end;
+
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Airglow';
+  if not RegQueryStringValue(HKCU, Key, 'UninstallString', UninstallString) then
+    Exit;
+  if not RegQueryStringValue(HKCU, Key, 'DisplayVersion', DisplayVersion) then
+    Exit;
+  if (Pos(Lowercase('\Airglow\Update.exe'), Lowercase(UninstallString)) = 0) or
+     (Copy(DisplayVersion, 1, 2) <> '1.') then
+    Exit;
+  if RegDeleteKeyIncludingSubkeys(HKCU, Key) then
+    Log('Removed the Airglow ' + DisplayVersion + ' (1.x) Installed apps entry; its files were left in place.')
+  else
+    Log('Could not remove the Airglow ' + DisplayVersion + ' (1.x) Installed apps entry.');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -243,11 +311,14 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
   Params: String;
+  SummaryFile: String;
 begin
   if CurStep = ssPostInstall then
   begin
     BackendOutcome := 'skipped';
     BackendExitCode := 0;
+    BackendNotes := '';
+    RemoveLegacySquirrelEntry;
 #ifndef NoBackend
     if HasCmdSwitch('NOBACKEND') then
     begin
@@ -262,8 +333,11 @@ begin
       WizardForm.StatusLabel.Caption := 'Setting up Airglow backends...';
     WizardForm.Refresh;
 
+    SummaryFile := ExpandConstant('{tmp}\airglow-backend-summary.txt');
+    DeleteFile(SummaryFile);
     Params := '--install --payload-dir "' + ExpandConstant('{app}\backend\payload') +
-      '" --app-dir "' + ExpandConstant('{app}') + '" --user "' + GetTaskUser('') + '"';
+      '" --app-dir "' + ExpandConstant('{app}') + '" --user "' + GetTaskUser('') +
+      '" --summary-file "' + SummaryFile + '"';
     try
       if not Exec(ExpandConstant('{app}\AirglowSetup.exe'), Params,
         ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
@@ -304,20 +378,28 @@ begin
       BackendOutcome := 'failed';
       BackendExitCode := 1;
     end;
+    BackendNotes := ReadBackendNotes(SummaryFile);
+    if BackendNotes <> '' then
+      Log('Backend setup notes:' + #13#10 + BackendNotes);
 #endif
   end;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
+var
+  Top: Integer;
 begin
   if CurPageID = wpFinished then
   begin
-    if BackendOutcome = 'ok' then
+    if (BackendOutcome = 'ok') and (BackendNotes = '') then
       WizardForm.FinishedLabel.Caption :=
         'Airglow is installed. Sensors, fan control and OpenRGB are installed and running.'
+    else if BackendOutcome = 'ok' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed. Setup finished with these notes:'
     else if BackendOutcome = 'reboot' then
       WizardForm.FinishedLabel.Caption :=
-        'Airglow is installed. Restart Windows to finish activating the PawnIO driver.'
+        'Airglow is installed. Restart Windows to finish setting up sensors, fan control and lighting.'
     else if BackendOutcome = 'cancelled' then
       WizardForm.FinishedLabel.Caption :=
         'Airglow is installed, but the sensor and fan backend was not set up because administrator permission was declined.' + #13#10 +
@@ -336,6 +418,23 @@ begin
     else
       WizardForm.FinishedLabel.Caption :=
         'Airglow is installed.';
+
+    // Re-flow the page: the caption may now be taller, and the notes go below it.
+    WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
+    Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12);
+    if BackendNotes <> '' then
+    begin
+      NotesMemo.Left := WizardForm.FinishedLabel.Left;
+      NotesMemo.Width := WizardForm.FinishedLabel.Width;
+      NotesMemo.Top := Top;
+      NotesMemo.Height := ScaleY(130);
+      NotesMemo.Text := BackendNotes;
+      NotesMemo.Visible := True;
+      Top := NotesMemo.Top + NotesMemo.Height + ScaleY(12);
+    end;
+    WizardForm.RunList.Top := Top;
+    WizardForm.YesRadio.Top := Top;
+    WizardForm.NoRadio.Top := WizardForm.YesRadio.Top + WizardForm.YesRadio.Height + ScaleY(8);
   end;
 end;
 

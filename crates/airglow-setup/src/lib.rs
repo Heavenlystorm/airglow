@@ -10,6 +10,7 @@
 //! the helper always agree about where the managed backend lives.
 
 pub mod args;
+pub mod autostart;
 pub mod config_xml;
 pub mod install;
 pub mod log;
@@ -19,11 +20,13 @@ pub mod pawnio;
 pub mod payload;
 pub mod result;
 pub mod tasks;
+pub mod vcredist;
 pub mod win;
 pub mod zip_extract;
 
 pub use manifest::{
-    BackendManifest, InstalledComponent, InstalledComponents, InstalledPawnio, InstalledTasks,
+    AutostartKind, BackendManifest, DisabledAutostart, InstalledComponent, InstalledComponents,
+    InstalledPawnio, InstalledTasks,
 };
 pub use payload::{ComponentLock, PayloadLock, payload_lock};
 pub use result::{SetupResult, SetupStatus};
@@ -43,6 +46,12 @@ pub const BACKEND_MANIFEST_NAME: &str = "backend.json";
 pub const LHM_ASSET: &str = "LibreHardwareMonitor.zip";
 pub const OPENRGB_ASSET: &str = "OpenRGB.zip";
 pub const PAWNIO_ASSET: &str = "PawnIO_setup.exe";
+pub const VCREDIST_ASSET: &str = "vc_redist.x64.exe";
+
+/// Oldest Microsoft Visual C++ v14 runtime the bundled OpenRGB can load. OpenRGB 1.1's
+/// `OpenRGB.exe` was linked with MSVC 14.44 (checked 2026-12-15), and Microsoft requires
+/// the installed runtime to be the same as or newer than the build tools.
+pub const VCRUNTIME_MIN: &str = "14.44";
 
 pub const LHM_DIR_NAME: &str = "LibreHardwareMonitor";
 pub const OPENRGB_DIR_NAME: &str = "OpenRGB";

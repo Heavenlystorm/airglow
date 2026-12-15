@@ -42,6 +42,8 @@ pub struct Args {
     pub user: Option<String>,
     pub result_file: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
+    /// Plain-text summary for the installer's finish page.
+    pub summary_file: Option<PathBuf>,
     pub components: Components,
     pub dry_run: bool,
     pub elevated: bool,
@@ -61,6 +63,7 @@ impl Default for Args {
             user: None,
             result_file: None,
             log_file: None,
+            summary_file: None,
             components: Components::default(),
             dry_run: false,
             elevated: false,
@@ -120,6 +123,7 @@ impl Args {
                 "--user" => args.user = Some(take_value(arg)?),
                 "--result-file" => args.result_file = Some(PathBuf::from(take_value(arg)?)),
                 "--log-file" => args.log_file = Some(PathBuf::from(take_value(arg)?)),
+                "--summary-file" => args.summary_file = Some(PathBuf::from(take_value(arg)?)),
                 "--components" => {
                     let value = take_value(arg)?;
                     args.components = parse_components(&value)?;
@@ -176,6 +180,7 @@ Options:\n\
   --user DOMAIN\\User    Account that runs the sign-in tasks (default: current account)\n\
   --result-file FILE    Write the JSON setup result here (default: %LOCALAPPDATA%\\Airglow\\setup-result.json)\n\
   --log-file FILE       Write the setup log here (default: %LOCALAPPDATA%\\Airglow\\setup.log)\n\
+  --summary-file FILE   Also write a short plain-text summary here (used by the installer)\n\
   --components LIST     Comma-separated components to install: lhm,openrgb (default: both)\n\
   --dry-run             Extract and verify the payloads without touching the driver, tasks or processes\n\
   --no-elevate          Do not relaunch elevated (used by dry runs and tests)\n\
@@ -226,6 +231,12 @@ mod tests {
             Some(std::path::Path::new("C:\\p"))
         );
         assert!(a.dry_run);
+        assert_eq!(a.summary_file, None);
+        let a = Args::parse(["--install", "--summary-file", "C:\\t\\s.txt"]).unwrap();
+        assert_eq!(
+            a.summary_file.as_deref(),
+            Some(std::path::Path::new("C:\\t\\s.txt"))
+        );
         assert_eq!(
             a.components,
             Components {

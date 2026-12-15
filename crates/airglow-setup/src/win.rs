@@ -1499,6 +1499,297 @@ pub fn wait_for_backends(
     }
 }
 
+/// Registry root used by the autostart helpers. User keys are reached through
+/// `HKEY_USERS\<SID>` so an elevated helper edits the signed-in user's own settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegRoot {
+    LocalMachine,
+    Users,
+}
+
+#[cfg(windows)]
+mod reg {
+    use super::{RegRoot, to_wide};
+    use std::ffi::OsStr;
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_64KEY, KEY_WRITE,
+        REG_BINARY, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+        RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+
+    pub struct Key(pub HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: The handle came from a successful RegOpenKeyExW/RegCreateKeyExW.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn root_handle(root: RegRoot) -> HKEY {
+        match root {
+            RegRoot::LocalMachine => HKEY_LOCAL_MACHINE,
+            RegRoot::Users => HKEY_USERS,
+        }
+    }
+
+    pub fn open(root: RegRoot, subkey: &str, write: bool) -> Option<Key> {
+        let wide = to_wide(OsStr::new(subkey));
+        let access = KEY_WOW64_64KEY | if write { KEY_READ | KEY_WRITE } else { KEY_READ };
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; the handle is wrapped so it is always closed.
+        let rc = unsafe { RegOpenKeyExW(root_handle(root), wide.as_ptr(), 0, access, &mut hkey) };
+        (rc == ERROR_SUCCESS).then_some(Key(hkey))
+    }
+
+    pub fn create(root: RegRoot, subkey: &str) -> Result<Key, u32> {
+        let wide = to_wide(OsStr::new(subkey));
+        let mut hkey: HKEY = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; optional pointers are null as the API allows.
+        let rc = unsafe {
+            RegCreateKeyExW(
+                root_handle(root),
+                wide.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE | KEY_WOW64_64KEY,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc == ERROR_SUCCESS { Ok(Key(hkey)) } else { Err(rc) }
+    }
+
+    /// Reads a value's raw bytes and type.
+    pub fn query(key: &Key, name: &str) -> Option<(u32, Vec<u8>)> {
+        let wide = to_wide(OsStr::new(name));
+        let mut kind = 0u32;
+        let mut size = 0u32;
+        // SAFETY: Two-phase query; the buffer is allocated with the size Windows returned.
+        unsafe {
+            if RegQueryValueExW(
+                key.0,
+                wide.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if RegQueryValueExW(
+                key.0,
+                wide.as_ptr(),
+                std::ptr::null(),
+                &mut kind,
+                buf.as_mut_ptr(),
+                &mut size,
+            ) != ERROR_SUCCESS
+            {
+                return None;
+            }
+            buf.truncate(size as usize);
+            Some((kind, buf))
+        }
+    }
+
+    pub fn utf16_bytes_to_string(bytes: &[u8]) -> String {
+        let mut units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Lists `REG_SZ` / `REG_EXPAND_SZ` values as `(name, data)`.
+    pub fn string_values(key: &Key) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut index = 0u32;
+        loop {
+            let mut name = vec![0u16; 16_384];
+            let mut name_len = name.len() as u32;
+            let mut kind = 0u32;
+            let mut data = vec![0u8; 64 * 1024];
+            let mut data_len = data.len() as u32;
+            // SAFETY: Buffers are sized as declared; lengths are updated by the call.
+            let rc = unsafe {
+                RegEnumValueW(
+                    key.0,
+                    index,
+                    name.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null(),
+                    &mut kind,
+                    data.as_mut_ptr(),
+                    &mut data_len,
+                )
+            };
+            if rc == ERROR_MORE_DATA {
+                // A value bigger than any command line; not one we look for.
+                index += 1;
+                continue;
+            }
+            if rc != ERROR_SUCCESS {
+                break;
+            }
+            index += 1;
+            if kind == REG_SZ || kind == REG_EXPAND_SZ {
+                name.truncate(name_len as usize);
+                data.truncate(data_len as usize);
+                out.push((String::from_utf16_lossy(&name), utf16_bytes_to_string(&data)));
+            }
+        }
+        out
+    }
+
+    pub fn set_binary(key: &Key, name: &str, data: &[u8]) -> u32 {
+        let wide = to_wide(OsStr::new(name));
+        // SAFETY: `wide` is NUL-terminated and `data` is valid for its length.
+        unsafe {
+            RegSetValueExW(
+                key.0,
+                wide.as_ptr(),
+                0,
+                REG_BINARY,
+                data.as_ptr(),
+                data.len() as u32,
+            )
+        }
+    }
+
+    pub fn delete_value(key: &Key, name: &str) -> u32 {
+        let wide = to_wide(OsStr::new(name));
+        // SAFETY: `wide` is NUL-terminated.
+        let rc = unsafe { RegDeleteValueW(key.0, wide.as_ptr()) };
+        if rc == ERROR_FILE_NOT_FOUND { ERROR_SUCCESS } else { rc }
+    }
+}
+
+/// Reads a string value (`REG_SZ` or `REG_EXPAND_SZ`, not expanded).
+#[cfg(windows)]
+pub fn reg_read_string(root: RegRoot, subkey: &str, name: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
+    let key = reg::open(root, subkey, false)?;
+    let (kind, bytes) = reg::query(&key, name)?;
+    (kind == REG_SZ || kind == REG_EXPAND_SZ).then(|| reg::utf16_bytes_to_string(&bytes))
+}
+
+#[cfg(not(windows))]
+pub fn reg_read_string(_root: RegRoot, _subkey: &str, _name: &str) -> Option<String> {
+    None
+}
+
+/// Reads a value's raw bytes whatever its type.
+#[cfg(windows)]
+pub fn reg_read_binary(root: RegRoot, subkey: &str, name: &str) -> Option<Vec<u8>> {
+    let key = reg::open(root, subkey, false)?;
+    reg::query(&key, name).map(|(_, bytes)| bytes)
+}
+
+#[cfg(not(windows))]
+pub fn reg_read_binary(_root: RegRoot, _subkey: &str, _name: &str) -> Option<Vec<u8>> {
+    None
+}
+
+/// Lists the string values of a key as `(name, data)`. A missing key gives an empty list.
+#[cfg(windows)]
+pub fn reg_string_values(root: RegRoot, subkey: &str) -> Vec<(String, String)> {
+    reg::open(root, subkey, false)
+        .map(|key| reg::string_values(&key))
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+pub fn reg_string_values(_root: RegRoot, _subkey: &str) -> Vec<(String, String)> {
+    Vec::new()
+}
+
+/// Writes a `REG_BINARY` value, creating the key when needed.
+#[cfg(windows)]
+pub fn reg_write_binary(root: RegRoot, subkey: &str, name: &str, data: &[u8]) -> anyhow::Result<()> {
+    let key = reg::create(root, subkey)
+        .map_err(|rc| anyhow::anyhow!("open registry key {subkey} for writing (error {rc})"))?;
+    match reg::set_binary(&key, name, data) {
+        0 => Ok(()),
+        rc => anyhow::bail!("write registry value {subkey}\\{name} (error {rc})"),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reg_write_binary(_root: RegRoot, _subkey: &str, _name: &str, _data: &[u8]) -> anyhow::Result<()> {
+    anyhow::bail!("registry writes are only supported on Windows")
+}
+
+/// Deletes a value. A missing key or value counts as success.
+#[cfg(windows)]
+pub fn reg_delete_value(root: RegRoot, subkey: &str, name: &str) -> anyhow::Result<()> {
+    let Some(key) = reg::open(root, subkey, true) else {
+        return Ok(());
+    };
+    match reg::delete_value(&key, name) {
+        0 => Ok(()),
+        rc => anyhow::bail!("delete registry value {subkey}\\{name} (error {rc})"),
+    }
+}
+
+#[cfg(not(windows))]
+pub fn reg_delete_value(_root: RegRoot, _subkey: &str, _name: &str) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Current time as a Windows FILETIME (100 ns intervals since 1601-01-01).
+pub fn filetime_now() -> u64 {
+    const UNIX_EPOCH_AS_FILETIME: u64 = 116_444_736_000_000_000;
+    let since_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    UNIX_EPOCH_AS_FILETIME + since_unix.as_nanos() as u64 / 100
+}
+
+/// Expands `%NAME%` references with this process's environment. Unknown names are
+/// kept as written.
+pub fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                match std::env::var(name) {
+                    Ok(value) => out.push_str(&value),
+                    Err(_) => {
+                        out.push('%');
+                        out.push_str(name);
+                        out.push('%');
+                    }
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

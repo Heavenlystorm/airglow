@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET};
+use crate::{LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET, VCREDIST_ASSET};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComponentLock {
@@ -31,6 +31,7 @@ pub struct PayloadLock {
     pub lhm: ComponentLock,
     pub openrgb: ComponentLock,
     pub pawnio: ComponentLock,
+    pub vcredist: ComponentLock,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +39,8 @@ pub enum PayloadKind {
     Lhm,
     OpenRgb,
     PawnIo,
+    /// Microsoft Visual C++ v14 Redistributable (x64), needed by OpenRGB.
+    VcRedist,
 }
 
 impl PayloadKind {
@@ -46,6 +49,7 @@ impl PayloadKind {
             Self::Lhm => LHM_ASSET,
             Self::OpenRgb => OPENRGB_ASSET,
             Self::PawnIo => PAWNIO_ASSET,
+            Self::VcRedist => VCREDIST_ASSET,
         }
     }
 
@@ -54,6 +58,7 @@ impl PayloadKind {
             Self::Lhm => &lock.lhm,
             Self::OpenRgb => &lock.openrgb,
             Self::PawnIo => &lock.pawnio,
+            Self::VcRedist => &lock.vcredist,
         }
     }
 }
@@ -292,7 +297,12 @@ mod tests {
     fn embedded_lock_is_valid_and_pinned() {
         let lock = payload_lock();
         assert_eq!(lock.schema, 1);
-        for kind in [PayloadKind::Lhm, PayloadKind::OpenRgb, PayloadKind::PawnIo] {
+        for kind in [
+            PayloadKind::Lhm,
+            PayloadKind::OpenRgb,
+            PayloadKind::PawnIo,
+            PayloadKind::VcRedist,
+        ] {
             let pin = lock_for(kind);
             assert_eq!(pin.sha256.len(), 64, "{:?}", kind);
             assert!(pin.sha256.chars().all(|c| c.is_ascii_hexdigit()));

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::args::Components;
+use crate::autostart;
 use crate::config_xml::merge_lhm_config;
 use crate::log::Log;
 use crate::manifest::{
@@ -21,6 +22,7 @@ use crate::result::{ComponentStatus, SetupResult, SetupStatus, TaskStatus, now_u
 use crate::tasks::{
     TaskSpec, delete_task, install_task_in_dir, run_task, stop_task, task_exists,
 };
+use crate::vcredist;
 use crate::win::{
     account_is_local_admin, http_ready, is_elevated, kill_processes, process_snapshot,
     processes_running, random_hex, resolve_user_sid, run_hidden, schtasks_exe, tcp_ready,
@@ -215,6 +217,46 @@ fn openrgb_task(backend_dir: &Path, exe: &Path, user: &str) -> TaskSpec {
     }
 }
 
+/// Whether the bundled OpenRGB can load its Visual C++ runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenRgbRuntime {
+    Ready,
+    /// The runtime was installed but files in use are replaced at the next restart:
+    /// register the sign-in task, but don't start OpenRGB before the restart.
+    PendingReboot,
+    /// The runtime is still missing: don't register or start OpenRGB, so Windows does
+    /// not show a "DLL was not found" error at every sign-in.
+    Missing,
+}
+
+fn openrgb_runtime_after(
+    outcome: &vcredist::EnsureOutcome,
+    warnings: &mut Vec<String>,
+    log: &Log,
+) -> OpenRgbRuntime {
+    if outcome.check.ok() {
+        return OpenRgbRuntime::Ready;
+    }
+    if outcome.reboot_required {
+        let note = "Restart Windows to finish installing the Visual C++ runtime that OpenRGB needs. OpenRGB starts at the next sign-in.".to_string();
+        log.warn(&note);
+        warnings.push(note);
+        return OpenRgbRuntime::PendingReboot;
+    }
+    let reason = match outcome.exit_code {
+        None => "its installer could not be started".to_string(),
+        Some(code) if !outcome.ran_ok => format!("its installer exited with code {code}"),
+        Some(_) => outcome.check.problems.join("; "),
+    };
+    let note = format!(
+        "OpenRGB needs the Microsoft Visual C++ runtime {} or newer, which could not be installed ({reason}). OpenRGB stays off until it is; click Repair full install to try again.",
+        crate::VCRUNTIME_MIN
+    );
+    log.warn(&note);
+    warnings.push(note);
+    OpenRgbRuntime::Missing
+}
+
 /// Installs or repairs the managed backend. In `dry_run` mode the payloads are verified
 /// and extracted and the manifest is written, but no driver, tasks, processes or ports
 /// are touched.
@@ -261,8 +303,27 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         None
     };
     let pawnio_setup = copy_payload_verified(&opts.payload_dir, PayloadKind::PawnIo, &staging_root)?;
+
+    // OpenRGB needs the Microsoft Visual C++ runtime. Check the DLLs first and stage the
+    // bundled redistributable only when it will run (dry runs always verify it).
+    let vc_before = opts.components.openrgb.then(vcredist::detect);
+    if let Some(check) = &vc_before {
+        log.info(check.describe());
+    }
+    let vc_needed = vc_before
+        .as_ref()
+        .is_some_and(|check| !check.ok() || vcredist::forced());
+    let vcredist_setup = if vc_needed || (opts.dry_run && opts.components.openrgb) {
+        Some(copy_payload_verified(
+            &opts.payload_dir,
+            PayloadKind::VcRedist,
+            &staging_root,
+        )?)
+    } else {
+        None
+    };
     log.info(format!(
-        "Staged and verified payloads: PawnIO {}, LibreHardwareMonitor {}, OpenRGB {}",
+        "Staged and verified payloads: PawnIO {}, LibreHardwareMonitor {}, OpenRGB {}, Visual C++ runtime {}",
         pawnio_pin.version,
         if opts.components.lhm {
             &lhm_pin.version
@@ -273,6 +334,11 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             &openrgb_pin.version
         } else {
             "(skipped)"
+        },
+        if vcredist_setup.is_some() {
+            &lock_for(PayloadKind::VcRedist).version
+        } else {
+            "(not needed)"
         }
     ));
 
@@ -356,6 +422,38 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         warnings.push(note);
     }
 
+    // 2b. Microsoft Visual C++ runtime for OpenRGB. A failure here never blocks the
+    //     sensor backend; OpenRGB just stays off until a repair installs the runtime.
+    let mut vc_reboot = false;
+    let openrgb_runtime = match (&vc_before, &vcredist_setup) {
+        (None, _) => OpenRgbRuntime::Ready,
+        (Some(check), _) if opts.dry_run => {
+            if vc_needed {
+                log.info(format!(
+                    "Dry run: a real run would install the bundled Visual C++ runtime {}.",
+                    lock_for(PayloadKind::VcRedist).version
+                ));
+            } else {
+                log.info(format!(
+                    "Dry run: Visual C++ runtime already present ({}).",
+                    check.lowest.as_deref().unwrap_or("?")
+                ));
+            }
+            OpenRgbRuntime::Ready
+        }
+        (Some(_), Some(setup)) if vc_needed => {
+            let log_dir = log
+                .path()
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| opts.backend_dir.clone());
+            let outcome = vcredist::ensure_from_verified(setup, &log_dir, log);
+            vc_reboot = outcome.reboot_required;
+            openrgb_runtime_after(&outcome, &mut warnings, log)
+        }
+        (Some(_), _) => OpenRgbRuntime::Ready,
+    };
+
     // 3. Unpack the selected components from the admin-staged verified archives.
     let lhm_exe = if let Some(zip) = &lhm_zip {
         Some(extract_lhm(zip, &opts.backend_dir, log)?)
@@ -384,24 +482,80 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         } else {
             delete_task(LHM_TASK_NAME)?;
         }
-        if let Some(exe) = &openrgb_exe {
-            install_task_in_dir(
-                &openrgb_task(&opts.backend_dir, exe, &task_user),
-                Some(&staging_root),
-            )?;
-            log.info(format!(
-                "Registered sign-in task \"{OPENRGB_TASK_NAME}\" for {} ({task_user})",
-                opts.user
-            ));
-            tasks.openrgb = Some(OPENRGB_TASK_NAME.to_string());
-        } else {
-            delete_task(OPENRGB_TASK_NAME)?;
+        match &openrgb_exe {
+            Some(exe) if openrgb_runtime != OpenRgbRuntime::Missing => {
+                install_task_in_dir(
+                    &openrgb_task(&opts.backend_dir, exe, &task_user),
+                    Some(&staging_root),
+                )?;
+                log.info(format!(
+                    "Registered sign-in task \"{OPENRGB_TASK_NAME}\" for {} ({task_user})",
+                    opts.user
+                ));
+                tasks.openrgb = Some(OPENRGB_TASK_NAME.to_string());
+            }
+            Some(_) => {
+                stop_task(OPENRGB_TASK_NAME);
+                delete_task(OPENRGB_TASK_NAME)?;
+                log.warn(format!(
+                    "Did not register \"{OPENRGB_TASK_NAME}\" because the Visual C++ runtime is missing."
+                ));
+            }
+            None => delete_task(OPENRGB_TASK_NAME)?,
         }
     } else {
         tasks.sensors = lhm_exe.as_ref().map(|_| LHM_TASK_NAME.to_string());
         tasks.openrgb = openrgb_exe.as_ref().map(|_| OPENRGB_TASK_NAME.to_string());
         log.info("Dry run: skipped task registration.");
     }
+
+    // 4b. Now that Airglow's own tasks are registered, turn off other copies'
+    //     start-with-Windows entries for the same programs so they don't start twice.
+    //     A failed install never gets here, so the user's own setup stays untouched then.
+    let previous_disabled = old_manifest
+        .as_ref()
+        .map(|m| m.disabled_autostarts.clone())
+        .unwrap_or_default();
+    let mut newly_disabled = Vec::new();
+    if opts.no_stop_existing {
+        log.info("Leaving other LibreHardwareMonitor/OpenRGB start-with-Windows entries alone (--no-stop-existing).");
+    } else {
+        let programs = autostart::programs_for(tasks.sensors.is_some(), tasks.openrgb.is_some());
+        let user_sid = resolve_user_sid(&opts.user);
+        if user_sid.is_none() {
+            log.warn(format!(
+                "Could not resolve {} to a SID; only machine-wide start-with-Windows entries are checked.",
+                opts.user
+            ));
+        }
+        for entry in autostart::scan(&programs, &opts.backend_dir, user_sid.as_deref(), log) {
+            if opts.dry_run {
+                log.info(format!(
+                    "Dry run: would turn off {:?} \"{}\" ({}), which starts another copy of {}.",
+                    entry.kind, entry.name, entry.command, entry.program
+                ));
+                continue;
+            }
+            match autostart::disable(&entry) {
+                Ok(done) => {
+                    let note = autostart::describe_disabled(&done);
+                    log.info(&note);
+                    warnings.push(note);
+                    newly_disabled.push(done);
+                }
+                Err(e) => {
+                    let note = format!(
+                        "Could not turn off \"{}\", which starts another copy of {}: {e:#}. Both copies may start at sign-in.",
+                        entry.name.trim_start_matches('\\'),
+                        entry.program
+                    );
+                    log.warn(&note);
+                    warnings.push(note);
+                }
+            }
+        }
+    }
+    let disabled_autostarts = autostart::merge(&previous_disabled, newly_disabled);
 
     // 5. Write the manifest before starting, so a crash still leaves a repair anchor.
     let app_dir = opts
@@ -443,15 +597,19 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         tasks,
         lhm_url: LHM_URL.to_string(),
         openrgb_endpoint: format!("127.0.0.1:{OPENRGB_PORT}"),
+        disabled_autostarts,
     };
     manifest
         .save(&manifest_path)
         .with_context(|| format!("write {}", manifest_path.display()))?;
-    let _ = old_manifest;
 
-    // 6. Start the backends and verify both loopback servers.
+    // 6. Start the backends and verify both loopback servers. OpenRGB only starts now when
+    //    its Visual C++ runtime is ready.
+    let openrgb_start = openrgb_exe
+        .as_ref()
+        .filter(|_| openrgb_runtime == OpenRgbRuntime::Ready);
     let mut lhm_ready = lhm_exe.is_none();
-    let mut openrgb_ready = openrgb_exe.is_none();
+    let mut openrgb_ready = openrgb_start.is_none();
     if !opts.dry_run {
         let mut start_notes = Vec::new();
         if lhm_exe.is_some()
@@ -461,7 +619,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 "Could not launch \"{LHM_TASK_NAME}\" via Task Scheduler: {e}"
             ));
         }
-        if openrgb_exe.is_some()
+        if openrgb_start.is_some()
             && let Err(e) = run_task(OPENRGB_TASK_NAME)
         {
             start_notes.push(format!(
@@ -475,7 +633,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
 
         let (lr, or) = wait_for_backends(
             lhm_exe.is_some(),
-            openrgb_exe.is_some(),
+            openrgb_start.is_some(),
             Duration::from_secs(25),
         );
         lhm_ready = lr;
@@ -504,7 +662,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                     Err(e) => return Err(e.context("LibreHardwareMonitor did not start")),
                 }
             }
-            if let Some(exe) = &openrgb_exe
+            if let Some(exe) = &openrgb_start
                 && !openrgb_ready
                 && !processes_running(&[OPENRGB_EXE], Some(&opts.backend_dir))
             {
@@ -527,7 +685,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             if lhm_fallback || openrgb_fallback {
                 let (lr, or) = wait_for_backends(
                     lhm_exe.is_some() && !lhm_ready,
-                    openrgb_exe.is_some() && !openrgb_ready,
+                    openrgb_start.is_some() && !openrgb_ready,
                     Duration::from_secs(15),
                 );
                 lhm_ready |= lr;
@@ -562,7 +720,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 );
             }
         }
-        if let Some(_exe) = &openrgb_exe
+        if let Some(_exe) = &openrgb_start
             && !openrgb_ready
         {
             let running = processes_running(&[OPENRGB_EXE], Some(&opts.backend_dir));
@@ -598,10 +756,13 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             });
         }
         if openrgb_exe.is_some() {
-            text.push_str(if openrgb_ready {
-                " OpenRGB is running."
-            } else {
-                " OpenRGB is installed and starting."
+            text.push_str(match openrgb_runtime {
+                OpenRgbRuntime::Missing => {
+                    " OpenRGB is installed but stays off until the Visual C++ runtime is installed."
+                }
+                OpenRgbRuntime::PendingReboot => " OpenRGB starts after Windows restarts.",
+                OpenRgbRuntime::Ready if openrgb_ready => " OpenRGB is running.",
+                OpenRgbRuntime::Ready => " OpenRGB is installed and starting.",
             });
         }
         text
@@ -613,10 +774,13 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         ));
     } else if reboot_required {
         message.push_str(" Restart Windows to finish activating PawnIO.");
+    } else if vc_reboot {
+        message.push_str(" Restart Windows to finish installing the Visual C++ runtime.");
     }
-    let exit_code = if reboot_required { 3010 } else { 0 };
+    let any_reboot = reboot_required || vc_reboot;
+    let exit_code = if any_reboot { 3010 } else { 0 };
     let mut result = SetupResult::ok(message, exit_code);
-    result.reboot_required = reboot_required;
+    result.reboot_required = any_reboot;
     result.warnings = warnings;
     result.backend_dir = Some(opts.backend_dir.display().to_string());
     Ok(InstallOutcome { result, manifest })
@@ -628,6 +792,20 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
 pub fn uninstall_backend(opts: &UninstallOptions, log: &Log) -> Result<SetupResult> {
     validate_uninstall_backend_dir(&opts.backend_dir)?;
     let mut warnings = Vec::new();
+    // Read the list of turned-off autostart entries before the backend folder (and the
+    // manifest in it) is deleted.
+    let to_restore = match BackendManifest::load(&backend_manifest_path(&opts.backend_dir)) {
+        Ok(Some(manifest)) => manifest.disabled_autostarts,
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            let note = format!(
+                "Could not read the backend manifest, so start-with-Windows entries setup turned off can't be turned back on automatically: {e:#}"
+            );
+            log.warn(&note);
+            warnings.push(note);
+            Vec::new()
+        }
+    };
     for task in [LHM_TASK_NAME, OPENRGB_TASK_NAME] {
         stop_task(task);
         if let Err(e) = delete_task(task) {
@@ -637,6 +815,22 @@ pub fn uninstall_backend(opts: &UninstallOptions, log: &Log) -> Result<SetupResu
         }
     }
     kill_processes(&[LHM_EXE, OPENRGB_EXE], Some(&opts.backend_dir), log);
+    let mut restored = Vec::new();
+    for entry in &to_restore {
+        match autostart::restore(entry, log) {
+            Ok(true) => restored.push(entry.name.trim_start_matches('\\').to_string()),
+            Ok(false) => {}
+            Err(e) => {
+                let note = format!(
+                    "Could not turn \"{}\" ({}) back on: {e:#}. Turn it on in Task Manager > Startup apps or Task Scheduler.",
+                    entry.name.trim_start_matches('\\'),
+                    entry.program
+                );
+                log.warn(&note);
+                warnings.push(note);
+            }
+        }
+    }
     if opts.backend_dir.exists() {
         remove_dir_all_retry(&opts.backend_dir, 10)
             .with_context(|| format!("remove {}", opts.backend_dir.display()))?;
@@ -661,6 +855,12 @@ pub fn uninstall_backend(opts: &UninstallOptions, log: &Log) -> Result<SetupResu
     }
 
     let mut text = String::from("Airglow's managed sensors and lighting backends were removed.");
+    if !restored.is_empty() {
+        text.push_str(&format!(
+            " Turned these start-with-Windows entries back on: {}.",
+            restored.join(", ")
+        ));
+    }
     let mut reboot_required = false;
     if opts.remove_pawnio {
         match crate::pawnio::uninstall(opts.payload_dir.as_deref(), log) {
