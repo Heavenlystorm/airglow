@@ -112,6 +112,10 @@ jobs:
           Get-ChildItem $dist -File | Format-Table Name, Length -AutoSize
           Get-Content (Join-Path $dist "SHA256SUMS.txt")
 
+      - name: Smoke-test the installer
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:RELEASE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
+
       - name: Publish GitHub Release
         shell: pwsh
         env:

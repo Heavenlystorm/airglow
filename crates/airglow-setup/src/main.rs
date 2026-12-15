@@ -133,6 +133,10 @@ fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> V
     child.push(target.log_file.display().to_string());
     child.push("--result-file".to_string());
     child.push(target.result_file.display().to_string());
+    if let Some(summary) = &args.summary_file {
+        child.push("--summary-file".to_string());
+        child.push(summary.display().to_string());
+    }
     if let Some(dir) = target.app_dir {
         child.push("--app-dir".to_string());
         child.push(dir.display().to_string());
@@ -157,6 +161,19 @@ fn write_result(result: &SetupResult, path: &Path) {
     }
 }
 
+/// Writes the JSON result and, when asked for, the installer's plain-text summary.
+fn write_outputs(args: &Args, result: &SetupResult, result_file: &Path) {
+    write_result(result, result_file);
+    if let Some(summary) = &args.summary_file
+        && let Err(e) = result.save_summary(summary)
+    {
+        eprintln!(
+            "AirglowSetup: could not write summary file {}: {e}",
+            summary.display()
+        );
+    }
+}
+
 fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
     let log_file = log_path(args);
     let result_file = result_path(args);
@@ -174,6 +191,12 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             eprintln!("AirglowSetup: {e}");
             return 1;
         }
+        if let Some(summary) = &args.summary_file
+            && let Err(e) = validate_elevated_output_file(summary)
+        {
+            eprintln!("AirglowSetup: {e}");
+            return 1;
+        }
     }
     let payload_dir = match resolve_payload_dir(args, !uninstall) {
         Ok(dir) => (!dir.as_os_str().is_empty()).then_some(dir),
@@ -183,7 +206,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(e, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_result(&result, &result_file);
+            write_outputs(args, &result, &result_file);
             return 1;
         }
     };
@@ -214,7 +237,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 let result = SetupResult::error(message, 1)
                     .with_backend_dir(&backend_dir)
                     .with_log_file(&log_file);
-                write_result(&result, &result_file);
+                write_outputs(args, &result, &result_file);
                 return 1;
             }
         };
@@ -231,7 +254,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 let result = SetupResult::error(message, exit_code)
                     .with_backend_dir(&backend_dir)
                     .with_log_file(&log_file);
-                write_result(&result, &result_file);
+                write_outputs(args, &result, &result_file);
                 return exit_code;
             }
         }
@@ -244,7 +267,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
         let result = SetupResult::error(message, 5)
             .with_backend_dir(&backend_dir)
             .with_log_file(&log_file);
-        write_result(&result, &result_file);
+        write_outputs(args, &result, &result_file);
         return 5;
     }
 
@@ -278,7 +301,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(message, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_result(&result, &result_file);
+            write_outputs(args, &result, &result_file);
             return 1;
         };
         let opts = InstallOptions {
@@ -307,7 +330,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             for warning in &result.warnings {
                 log.warn(warning);
             }
-            write_result(&result, &result_file);
+            write_outputs(args, &result, &result_file);
             println!("{}", result.message);
             result.exit_code
         }
@@ -316,7 +339,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(message, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_result(&result, &result_file);
+            write_outputs(args, &result, &result_file);
             eprintln!(
                 "AirglowSetup: {result_message}",
                 result_message = result.message

@@ -288,7 +288,12 @@ pub fn extract_helper_pack(zip_path: &Path) -> Result<HelperLocation, String> {
     // When the helper pack matches this Airglow release, validate its bundled payloads
     // against our compiled payload lock right away.
     if staged_version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
-        for kind in [PayloadKind::Lhm, PayloadKind::OpenRgb, PayloadKind::PawnIo] {
+        for kind in [
+            PayloadKind::Lhm,
+            PayloadKind::OpenRgb,
+            PayloadKind::PawnIo,
+            PayloadKind::VcRedist,
+        ] {
             verify_payload(&payload_in_staging, kind)
                 .map_err(|e| format!("Helper pack payload check failed: {e}"))?;
         }

@@ -47,6 +47,57 @@ pub struct InstalledComponents {
     pub pawnio: Option<InstalledPawnio>,
 }
 
+/// Where a start-with-Windows entry lives.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutostartKind {
+    /// A Task Scheduler task.
+    Task,
+    /// A value under a `...\CurrentVersion\Run` key.
+    RunValue,
+    /// A shortcut in a Startup folder.
+    StartupShortcut,
+}
+
+/// A start-with-Windows entry for another copy of LibreHardwareMonitor or OpenRGB that
+/// setup turned off, kept so the uninstaller can turn it back on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DisabledAutostart {
+    pub kind: AutostartKind,
+    /// Task path (`\LibreHardwareMonitor`), Run value name, or shortcut file name.
+    pub name: String,
+    /// Which program it starts: `LibreHardwareMonitor` or `OpenRGB`.
+    pub program: String,
+    /// What the entry runs, for the log and the user.
+    #[serde(default)]
+    pub command: String,
+    /// SID of the account whose registry or Startup folder holds the entry; `None` for
+    /// machine-wide entries and tasks.
+    #[serde(default)]
+    pub user_sid: Option<String>,
+    /// `StartupApproved` subkey (`Run`, `Run32` or `StartupFolder`) for Run values and
+    /// Startup shortcuts.
+    #[serde(default)]
+    pub approved_key: Option<String>,
+    /// `StartupApproved` bytes (hex) before setup changed them; `None` when there was no value.
+    #[serde(default)]
+    pub previous_approved: Option<String>,
+    /// `StartupApproved` bytes (hex) setup wrote, so a restore never undoes a later change
+    /// the user made themselves.
+    #[serde(default)]
+    pub written_approved: Option<String>,
+}
+
+impl DisabledAutostart {
+    /// True when both records describe the same entry.
+    pub fn same_entry(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.name.eq_ignore_ascii_case(&other.name)
+            && self.user_sid == other.user_sid
+            && self.approved_key == other.approved_key
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BackendManifest {
     #[serde(default = "default_schema")]
@@ -73,6 +124,9 @@ pub struct BackendManifest {
     pub lhm_url: String,
     #[serde(default = "default_openrgb_endpoint")]
     pub openrgb_endpoint: String,
+    /// Other copies' autostart entries that setup turned off.
+    #[serde(default)]
+    pub disabled_autostarts: Vec<DisabledAutostart>,
 }
 
 impl Default for BackendManifest {
@@ -90,6 +144,7 @@ impl Default for BackendManifest {
             tasks: InstalledTasks::default(),
             lhm_url: default_lhm_url(),
             openrgb_endpoint: default_openrgb_endpoint(),
+            disabled_autostarts: Vec::new(),
         }
     }
 }
@@ -146,10 +201,28 @@ mod tests {
             sha256: "abc".to_string(),
         });
         m.tasks.sensors = Some("Airglow Sensors".to_string());
+        m.disabled_autostarts.push(DisabledAutostart {
+            kind: AutostartKind::RunValue,
+            name: "OpenRGB".to_string(),
+            program: "OpenRGB".to_string(),
+            command: r#""C:\Tools\OpenRGB\OpenRGB.exe" --startminimized"#.to_string(),
+            user_sid: Some("S-1-5-21-1-2-3-1001".to_string()),
+            approved_key: Some("Run".to_string()),
+            previous_approved: None,
+            written_approved: Some("030000000000000000000000".to_string()),
+        });
         m.save(&path).unwrap();
         let loaded = BackendManifest::load(&path).unwrap().unwrap();
         assert_eq!(loaded, m);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manifest_from_3_0_0_loads_without_autostart_list() {
+        let json = r#"{"schema":1,"app_version":"3.0.0","backend_dir":"C:\\Program Files\\Airglow\\Backend"}"#;
+        let m: BackendManifest = serde_json::from_str(json).unwrap();
+        assert_eq!(m.app_version, "3.0.0");
+        assert!(m.disabled_autostarts.is_empty());
     }
 
     #[test]

@@ -36,6 +36,9 @@ Not every component that ships inside an upstream archive has a standalone text 
 
 - `dxcompiler.dll` and `dxil.dll` in the OpenRGB archive are Microsoft components. See
   the "Microsoft components" note in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+- The Microsoft Visual C++ Redistributable (`vc_redist.x64.exe`) is closed-source
+  Microsoft software under Microsoft's own license terms, which the installer carries.
+  See the bundled payloads table in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 - OpenRGB's other vendored dependencies (NVFC, Qt-Plus ColorWheel, AMD display-library,
   mdns) keep their own upstream terms; see OpenRGB's `README.md` and its `dependencies/`
   folder at tag `release_1.1`.

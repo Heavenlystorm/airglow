@@ -23,3 +23,65 @@ jobs:
         run: cargo test --locked --workspace
       - name: Build release binary
         run: cargo build --locked --release -p airglow-ui -p airglow-setup
+      - name: Keep release binaries for the installer smoke test
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binaries
+          path: |
+            target/release/airglow-ui.exe
+            target/release/airglow-setup.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  installer-smoke:
+    # Builds the full installer from the binaries above, installs it silently on a
+    # throwaway runner, checks the backend, uninstalls it and checks the cleanup.
+    needs: windows-build-and-test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get release binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binaries
+          path: target/release
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+          $expected = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.7.3.exe"
+          $innoDir = Join-Path $env:RUNNER_TEMP "InnoSetup-6.7.3"
+          Invoke-WebRequest -Uri $url -OutFile $setup -UseBasicParsing
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "Inno Setup hash mismatch: $actual" }
+          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/ALLUSERS","/DIR=""$innoDir""" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($p.ExitCode)" }
+          $iscc = Join-Path $innoDir "ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc after Inno Setup installation" }
+          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Build the installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw "Could not read the workspace version from Cargo.toml" }
+          $ver = $Matches[1]
+          "SMOKE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          pwsh -NoProfile -File installer/build.ps1 -Version $ver -IsccPath $env:ISCC_PATH -NoBuild
+          if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+      - name: Install, check, uninstall
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:SMOKE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
+      - name: Keep setup logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-logs
+          path: |
+            ${{ runner.temp }}/airglow-smoke/*.log
+            ~/AppData/Local/Airglow/*.log
+            ~/AppData/Local/Airglow/*.json
+          if-no-files-found: ignore
+          retention-days: 7

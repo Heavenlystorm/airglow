@@ -87,6 +87,51 @@ impl SetupResult {
         let text = std::fs::read_to_string(path).ok()?;
         serde_json::from_str(&text).ok()
     }
+
+    /// Plain-text summary for the installer's finish page: line 1 is `ok`, `reboot`,
+    /// `cancelled` or `failed`, line 2 the message, then up to [`SUMMARY_MAX_NOTES`]
+    /// notes. Every entry is one line.
+    pub fn summary_text(&self) -> String {
+        let status = if !self.ok {
+            if self.exit_code == 5 { "cancelled" } else { "failed" }
+        } else if self.reboot_required {
+            "reboot"
+        } else {
+            "ok"
+        };
+        let mut lines = vec![status.to_string(), one_line(&self.message)];
+        lines.extend(self.warnings.iter().take(SUMMARY_MAX_NOTES).map(|w| one_line(w)));
+        if self.warnings.len() > SUMMARY_MAX_NOTES {
+            lines.push(format!(
+                "{} more notes are in the setup log.",
+                self.warnings.len() - SUMMARY_MAX_NOTES
+            ));
+        }
+        let mut text = lines.join("\r\n");
+        text.push_str("\r\n");
+        text
+    }
+
+    /// Writes [`Self::summary_text`] as UTF-8 with a byte order mark, which Inno Setup's
+    /// `LoadStringsFromFile` reads as Unicode.
+    pub fn save_summary(&self, path: &Path) -> Result<()> {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(self.summary_text().as_bytes());
+        crate::win::write_atomic_no_reparse(path, &bytes)
+    }
+}
+
+/// Notes shown on the installer's finish page; the rest stay in the log.
+pub const SUMMARY_MAX_NOTES: usize = 6;
+
+fn one_line(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.chars().count() > 400 {
+        let cut: String = joined.chars().take(397).collect();
+        format!("{cut}...")
+    } else {
+        joined
+    }
 }
 
 fn default_schema() -> u32 {
@@ -125,6 +170,35 @@ pub struct SetupStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summary_lists_status_message_and_notes() {
+        let mut r = SetupResult::ok("Airglow full install finished.\nSensors are running.", 0);
+        r.warnings.push("Turned off the sign-in task \"LibreHardwareMonitor\".".to_string());
+        let text = r.summary_text();
+        let lines: Vec<&str> = text.trim_end().split("\r\n").collect();
+        assert_eq!(lines[0], "ok");
+        assert_eq!(lines[1], "Airglow full install finished. Sensors are running.");
+        assert_eq!(lines[2], "Turned off the sign-in task \"LibreHardwareMonitor\".");
+        assert_eq!(lines.len(), 3);
+
+        r.reboot_required = true;
+        assert!(r.summary_text().starts_with("reboot\r\n"));
+        assert!(SetupResult::error("declined", 5).summary_text().starts_with("cancelled\r\n"));
+        assert!(SetupResult::error("boom", 1).summary_text().starts_with("failed\r\n"));
+    }
+
+    #[test]
+    fn summary_caps_notes() {
+        let mut r = SetupResult::ok("done", 0);
+        for i in 0..9 {
+            r.warnings.push(format!("note {i}"));
+        }
+        let text = r.summary_text();
+        let lines: Vec<&str> = text.trim_end().split("\r\n").collect();
+        assert_eq!(lines.len(), 2 + SUMMARY_MAX_NOTES + 1);
+        assert_eq!(lines.last().copied(), Some("3 more notes are in the setup log."));
+    }
 
     #[test]
     fn result_roundtrip() {
