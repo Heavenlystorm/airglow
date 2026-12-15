@@ -30,7 +30,9 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v2.10.0.md">Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v3.0.0.md">Release Notes</a>
+  &nbsp;·&nbsp;
+  <a href="docs/FULL_INSTALL.md">Full Install</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -57,15 +59,15 @@
 
 <br />
 
-Airglow is a Windows app for RGB lighting and fan control. It runs from the tray and drives NZXT and ASUS Aura controllers directly over USB. Other devices, like my GPU and keyboard, go through OpenRGB, and temperatures and fan control come from LibreHardwareMonitor. It's free, MIT licensed and doesn't need an account.
+Airglow is a Windows app for RGB lighting and fan control. It runs from the tray and drives NZXT and ASUS Aura controllers directly over USB. Other devices, like my GPU and keyboard, go through OpenRGB, and temperatures and fan control come from LibreHardwareMonitor. Since 3.0.0 the full installer sets those up for you, though you can still run them yourself. It's free, MIT licensed and doesn't need an account.
 
 ---
 
-## What's new in 2.10.0
+## What's new in 3.0.0
 
-2.10.0 makes Airglow work cleanly out of the box on a much wider range of Windows PCs: no Visual C++ Redistributable needed, an embedded app icon and Windows manifest, automatic hardware zone discovery for NZXT/ASUS/OpenRGB, Fahrenheit and GPU-hotspot-safe fan control, smoother HiDPI and multi-monitor window sizing, and safer in-place updates.
+3.0.0 is the one-click release. A new full installer sets up Airglow together with LibreHardwareMonitor 0.9.6, PawnIO 2.2.0 and OpenRGB 1.1: one UAC prompt, no manual "run as Administrator" steps, and two sign-in tasks (`Airglow Sensors` and `Airglow OpenRGB`) that keep sensors, fans and OpenRGB lighting running. Portable copies get the same managed backend with **Install everything** in Settings → Sensors and devices → Full install (or **Set up automatically** on the Fans page): Airglow downloads the helper pack for its release, checks its SHA-256 and runs the same elevated setup. The same card offers **Repair full install** and **Update backend** when needed. The uninstaller now cleans up both tasks and the managed backend in one go.
 
-[Release notes for 2.10.0](docs/RELEASE_NOTES_v2.10.0.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+[Release notes for 3.0.0](docs/RELEASE_NOTES_v3.0.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
 
 <details>
 <summary>Earlier releases</summary>
@@ -74,6 +76,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [2.10.0](docs/RELEASE_NOTES_v2.10.0.md) | Clean-machine install, auto zones, fan safety and HiDPI fixes |
 | [2.9.5](docs/RELEASE_NOTES_v2.9.5.md) | No window flash when opening maximized from the tray |
 | [2.9.4](docs/RELEASE_NOTES_v2.9.4.md) | Only one window opens from the tray |
 | [2.9.3](docs/RELEASE_NOTES_v2.9.3.md) | Dismiss button per app on the other RGB software warning |
@@ -166,7 +169,7 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ### Fans and sensors
 
-- Fan control per channel through LibreHardwareMonitor, set to Curve, Steady or Auto.
+- Fan control per channel through LibreHardwareMonitor, set to Curve, Steady or Auto. The full installer (or **Install everything**) sets up LibreHardwareMonitor and PawnIO for you.
 - Curves can follow the CPU, the GPU, the coolant or the hotter of CPU and GPU, with 0 to 8 °C of hysteresis.
 - Auto-tune, which stops at 85 °C or when a sensor is lost and always restores your curve.
 - A 20 % minimum, full speed above 90 °C, fans that hold their speed if sensors disappear, and hub fans set to a safe speed when Airglow exits.
@@ -176,7 +179,7 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 ### Hardware
 
 - NZXT HUE 2 and Control Hub, and ASUS Aura, over USB HID without extra drivers. *(Note: NZXT RGB & Fan Controller revisions `0x2011`, `0x2019`, and `0x201F` support USB fan control only — their lighting uses a newer protocol outside HUE 2.)*
-- Anything OpenRGB supports, through the OpenRGB SDK server.
+- Anything OpenRGB supports, through the OpenRGB SDK server — bundled and started at sign-in by the full installer.
 - A check for other RGB software that would conflict.
 
 ### Everything else
@@ -216,11 +219,12 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ## Getting started
 
-1. Download `Airglow.exe` from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). The same program is also there as a portable `.zip` archive (`Airglow-<version>-windows-x64-portable.zip`), with `SHA256SUMS.txt` if you want to check the download.
-2. Run it. There's no installer or extra runtime to install. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts. Windows may warn you because the exe isn't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
-3. For fan control and most temperatures, run [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on (port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`). For devices Airglow doesn't drive itself, such as most GPUs and keyboards, run [OpenRGB](https://openrgb.org/) with its SDK server on.
+1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.0.0-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend`. It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and adds Airglow itself to sign-in (ticked by default; the desktop shortcut is optional). Some systems need a reboot before PawnIO works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
+2. **Or use the portable exe.** Download `Airglow.exe` (also available as `Airglow-3.0.0-windows-x64-portable.zip`) and run it from any folder. Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when LibreHardwareMonitor isn't connected, the same action is **Set up automatically**): Airglow downloads the helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. There's no other runtime to install. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
+3. **No manual backend setup.** You no longer need to start [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on, or start [OpenRGB](https://openrgb.org/) with its SDK server on; the installer and **Install everything** do both. If you prefer your own copies, point Airglow at them under **Settings → Sensors and devices** (LHM on port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`; OpenRGB SDK on port 6742).
+4. **Updates and uninstall.** Later versions can be installed from **Settings → Updates and about**. To remove Airglow, use **Start Menu → Airglow → Uninstall Airglow** (or Settings → Apps → Installed apps → Airglow → Uninstall); it removes the app, both sign-in tasks and the managed backend, and leaves the PawnIO driver installed by default because other tools can share it (see [Uninstall](docs/FULL_INSTALL.md#uninstall)). Windows may warn you on first run because the executables aren't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
 
-Later versions can be installed from **Settings → Updates and about**.
+`SHA256SUMS.txt` on the release page covers every download if you want to check it.
 
 ---
 
@@ -248,7 +252,7 @@ Later versions can be installed from **Settings → Updates and about**.
 
 <br />
 
-Two crates: `airglow-core` does the hardware, sensors, effects, fans and rules without any UI, and `airglow-ui` is the Iced window and the tray.
+Three crates: `airglow-core` does the hardware, sensors, effects, fans and rules without any UI; `airglow-setup` is the full-install helper that installs and manages the bundled backends, sign-in tasks and driver; and `airglow-ui` is the Iced window and the tray.
 
 ```text
 crates/
@@ -271,8 +275,25 @@ crates/
 │       ├── cooling.rs      # Thermal session recorder
 │       ├── engine.rs       # Non-blocking hardware & animation controller loop
 │       ├── migrate.rs      # Automatic legacy Airglow config migrator
+│       ├── setup.rs        # One-click setup: helper-pack download/verify, elevated install & backend state
 │       ├── updates.rs      # GitHub Releases auto-updater with SHA-256 verification & self-swap
 │       └── system.rs       # Win11 DWM titlebar tinting, autostart, RGB conflict detection & diagnostics
+├── airglow-setup/  # Full-install helper: PawnIO driver, managed backends & sign-in tasks
+│   └── src/
+│       ├── lib.rs          # Shared constants, manifest & setup crate exports
+│       ├── main.rs         # CLI entry, UAC self-elevation, --install / --uninstall / --status
+│       ├── args.rs         # Hand-rolled CLI option & component list parser
+│       ├── install.rs      # Verify, extract, register tasks, start & probe the loopback backends
+│       ├── payload.rs      # payload.lock.json pins compiled in & SHA-256 verification
+│       ├── tasks.rs        # "Airglow Sensors" / "Airglow OpenRGB" Task Scheduler XML
+│       ├── pawnio.rs       # PawnIO detection, silent install & optional removal
+│       ├── config_xml.rs   # Non-destructive merge of LibreHardwareMonitor.config
+│       ├── manifest.rs     # backend.json manifest shared with Airglow
+│       ├── paths.rs        # %ProgramFiles%\Airglow\Backend and %LOCALAPPDATA%\Airglow paths
+│       ├── result.rs       # setup-result.json and status payloads
+│       ├── log.rs          # setup.log writer with rotation
+│       ├── win.rs          # UAC, process control, version metadata & loopback readiness probes
+│       └── zip_extract.rs  # Payload archive extraction
 └── airglow-ui/     # Native Iced 0.14 GPU desktop shell & system tray
     ├── assets/             # Firefly artworks and the Geist / Geist Mono fonts (OFL, assets/fonts)
     └── src/
@@ -292,6 +313,7 @@ crates/
         ├── views.rs            # Overview Bento dashboard, Tile Catalog & Workspace switcher
         ├── views_lighting.rs   # Lighting Atelier, Studio workbench, Fans Cooling Cockpit & Theater Rig
         ├── views_system.rs     # Automations, Devices, Sensor Explorer & Settings (incl. Auto-Updater)
+        ├── setup_ui.rs         # In-app full install: status card, labels and one-click progress state
         ├── views_palette.rs    # Command Palette (Ctrl+K), Keyboard Shortcuts sheet & Compact Mini-Mode
         └── tray.rs             # Dynamic live-tinted Windows system tray (tray-icon + muda)
 ```
@@ -317,6 +339,8 @@ cargo build --release -p airglow-ui
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.
 
+The release assets (full installer, helper pack, portable zip and `SHA256SUMS.txt`) are built by [`installer/build.ps1`](installer/build.ps1), which also builds `AirglowSetup.exe` (`cargo build --release -p airglow-setup`). It needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.7+ for the installer and downloads the payloads pinned in `crates/airglow-setup/payload.lock.json` into `dist\installer\stage`.
+
 ### Localhost API
 
 Airglow listens on `127.0.0.1:17421` so scripts on your own PC can read its status and change the preset, palette or mode: `GET /status`, `POST /preset`, `POST /palette` and `POST /mode`, all JSON.
@@ -333,10 +357,14 @@ Set `AIRGLOW_NO_HARDWARE=1` (any value except `0` works) to start Airglow withou
 
 MIT. See [LICENSE](LICENSE).
 
+The bundled backends keep their own licenses: LibreHardwareMonitor 0.9.6 (MPL-2.0), PawnIO 2.2.0 (GPL-2.0-or-later with the PawnIO special exception; official signed `PawnIO_setup.exe` redistributed unmodified) and OpenRGB 1.1 (GPL-2.0-or-later; its Windows archive also bundles Qt 6.8.3 under LGPL-3.0 and other upstream components). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [licenses/](licenses/) for versions, upstream sources, SHA-256 hashes, license texts and our written offer for corresponding source. The installer copies both into the app folder. Install, repair and uninstall details are in the [Full install guide](docs/FULL_INSTALL.md).
+
 <div align="center">
   <br />
   <sub>
     <a href="https://airglowrgb.com/">airglowrgb.com</a>
+    &nbsp;·&nbsp;
+    <a href="docs/FULL_INSTALL.md">Full Install Guide</a>
     &nbsp;·&nbsp;
     <a href="https://airglowrgb.com/supported-hardware/">Supported Hardware</a>
     &nbsp;·&nbsp;
@@ -345,6 +373,8 @@ MIT. See [LICENSE](LICENSE).
     <a href="https://airglowrgb.com/download/">Download</a>
     &nbsp;·&nbsp;
     <a href="https://github.com/Heavenlystorm/airglow/releases">Releases</a>
+    &nbsp;·&nbsp;
+    <a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a>
     &nbsp;·&nbsp;
     <a href="LICENSE">MIT License</a>
   </sub>

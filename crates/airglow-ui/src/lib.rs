@@ -12,6 +12,7 @@ mod dev_snapshot;
 pub mod live_accent;
 pub mod motion;
 pub mod platform;
+pub mod setup_ui;
 pub mod shell;
 pub mod stage_smooth;
 pub mod theme;
@@ -36,6 +37,7 @@ use airglow_core::effects::{
 };
 use airglow_core::engine::{EngineCommand, EngineHandle, EngineSnapshot};
 use airglow_core::sensors;
+use airglow_core::setup;
 use airglow_core::updates::UpdateStatus;
 use iced::futures::SinkExt;
 use iced::widget::{
@@ -470,7 +472,7 @@ impl SettingsSection {
             Self::Updates => "Version, updates and keyboard shortcuts",
             Self::General => "Units, energy price, startup and history",
             Self::LightingCooling => "Sleep and lock behaviour, fan safety",
-            Self::SensorsDevices => "LibreHardwareMonitor, OpenRGB and conflicts",
+            Self::SensorsDevices => "Full install, sensors, OpenRGB and conflicts",
             Self::BackupDiagnostics => "Back up your rig, open the data folder, reset",
         }
     }
@@ -712,6 +714,11 @@ pub enum Message {
     RescanHardware,
     RediscoverZones,
     RemoveZone(String),
+
+    // Full install (one-click sensors, fan control and OpenRGB backend)
+    RunFullSetup,
+    RefreshSetupState,
+    SetupFinished(crate::setup_ui::SetupOutcome),
 
     // Settings
     SelectSettingsSection(SettingsSection),
@@ -1043,6 +1050,9 @@ pub struct AirglowApp {
     pub openrgb_port_draft: String,
     pub tariff_draft: String,
     sync_drafts_pending: bool,
+
+    // One-click full install (managed sensors, fan control and OpenRGB backend)
+    pub setup: setup_ui::SetupUiState,
 
     // Internal UI performance caches (private)
     backdrop_ready: bool,
@@ -1604,6 +1614,7 @@ impl AirglowApp {
             openrgb_port_draft,
             tariff_draft,
             sync_drafts_pending: false,
+            setup: setup_ui::SetupUiState::load(),
             backdrop_ready,
             clock_key,
             cached_title,
@@ -1825,6 +1836,7 @@ impl AirglowApp {
             openrgb_port_draft,
             tariff_draft,
             sync_drafts_pending: false,
+            setup: setup_ui::SetupUiState::load(),
             backdrop_ready: true,
             clock_key,
             cached_title,
@@ -2136,6 +2148,7 @@ impl AirglowApp {
             || self.toast.is_some()
             || self.window_state_dirty_at.is_some()
             || self.tray_retry_at.is_some()
+            || self.setup.busy
             || (window_active && self.has_desk_display_tile());
 
         // The frame ticker drains `engine.rx` on every tick. When it runs at the fps cap that is
@@ -2765,6 +2778,9 @@ impl AirglowApp {
                 Task::none()
             }
             Message::HousekeepingTick => {
+                if self.setup.busy {
+                    self.setup.sync_phase();
+                }
                 if !self.engine_dead && !self.engine.is_alive() {
                     self.mark_engine_dead("Background hardware engine stopped unexpectedly");
                 }
@@ -4920,6 +4936,150 @@ impl AirglowApp {
                 Task::none()
             }
 
+            // Full install (sensors, fan control and OpenRGB backend)
+            Message::RunFullSetup => {
+                if self.setup.busy {
+                    return Task::none();
+                }
+                let require_current = self
+                    .setup
+                    .backend
+                    .as_ref()
+                    .is_some_and(|backend| backend.needs_update);
+                let backend_dir = self
+                    .setup
+                    .backend
+                    .as_ref()
+                    .map(|backend| backend.backend_dir.clone())
+                    .unwrap_or_else(setup::install_dir);
+                let user = setup::current_user();
+                let app_dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
+                self.setup.begin_run("Preparing the full install…");
+                let phase = Arc::clone(&self.setup.phase);
+                Task::perform(
+                    async move {
+                        // `ensure_helper_available_for_mode`'s streaming SHA-256 hasher holds raw
+                        // CNG handles, so that future is not `Send` and cannot sit inside
+                        // `Task::perform`. Drive it (and the blocking helper) on a
+                        // dedicated thread and await only a `Send` oneshot here.
+                        let runtime = tokio::runtime::Handle::current();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::thread::Builder::new()
+                            .name("airglow-full-install".to_string())
+                            .spawn(move || {
+                                let outcome = runtime.block_on(async move {
+                                    let progress_phase = Arc::clone(&phase);
+                                    let helper = setup::ensure_helper_available_for_mode(
+                                        require_current,
+                                        move |text, pct| {
+                                            if let Ok(mut shared) = progress_phase.lock() {
+                                                *shared =
+                                                    setup_ui::format_phase(text, pct);
+                                            }
+                                        },
+                                    )
+                                    .await?;
+                                    if let Ok(mut shared) = phase.lock() {
+                                        *shared = "Installing the backend…".to_string();
+                                    }
+                                    let worker_phase = Arc::clone(&phase);
+                                    tokio::task::spawn_blocking(move || {
+                                        let outcome = setup::run_helper_install(
+                                            &helper,
+                                            &backend_dir,
+                                            &user,
+                                            app_dir.as_deref(),
+                                        );
+                                        if let Ok(mut shared) = worker_phase.lock() {
+                                            *shared = if matches!(&outcome, Ok(result) if result.ok) {
+                                                "Finishing up…".to_string()
+                                            } else {
+                                                "Setup needs attention.".to_string()
+                                            };
+                                        }
+                                        outcome
+                                    })
+                                    .await
+                                    .map_err(|error| {
+                                        format!(
+                                            "The setup worker stopped unexpectedly: {error}"
+                                        )
+                                    })?
+                                });
+                                let _ = tx.send(outcome);
+                            })
+                            .map_err(|error| {
+                                format!("Could not start the setup worker: {error}")
+                            })?;
+                        rx.await
+                            .map_err(|_| "The setup worker stopped unexpectedly.".to_string())?
+                    },
+                    Message::SetupFinished,
+                )
+            }
+            Message::RefreshSetupState => {
+                if self.setup.busy {
+                    return Task::none();
+                }
+                self.setup.refresh_from_disk();
+                let _ = self.send_engine(EngineCommand::RescanHardware);
+                self.show_toast("Setup status refreshed", self.current_accent_hex());
+                Task::none()
+            }
+            Message::SetupFinished(outcome) => {
+                let palette = self.tokens().p;
+                let (toast, color, ok) = match &outcome {
+                    Ok(result) if result.ok && result.reboot_required => (
+                        "Full install finished — restart Windows to finish",
+                        palette.warm,
+                        true,
+                    ),
+                    Ok(result) if result.ok => ("Full install finished", palette.ok, true),
+                    Ok(_) => (
+                        "Full install needs attention — see Sensors and devices",
+                        palette.warm,
+                        false,
+                    ),
+                    Err(_) => (
+                        "Full install failed — see Sensors and devices",
+                        palette.warm,
+                        false,
+                    ),
+                };
+                self.setup.finish(outcome);
+                self.setup.reload_backend();
+                self.show_toast(toast, color);
+                if ok {
+                    let mut settings = self.snapshot.config.settings.clone();
+                    let mut restored_endpoints = false;
+                    if settings.lhm_url.trim().is_empty() {
+                        settings.lhm_url = "http://127.0.0.1:8085".to_string();
+                        self.lhm_url_draft = settings.lhm_url.clone();
+                        restored_endpoints = true;
+                    }
+                    if settings.openrgb_host.trim().is_empty() {
+                        settings.openrgb_host = "127.0.0.1".to_string();
+                        self.openrgb_host_draft = settings.openrgb_host.clone();
+                        restored_endpoints = true;
+                    }
+                    if settings.openrgb_port == 0 {
+                        settings.openrgb_port = 6742;
+                        self.openrgb_port_draft = settings.openrgb_port.to_string();
+                        restored_endpoints = true;
+                    }
+                    if restored_endpoints {
+                        Arc::make_mut(&mut self.snapshot.config).settings = settings.clone();
+                        let _ = self.send_engine(EngineCommand::UpdateSettings(settings));
+                    }
+                    // The engine's LHM/OpenRGB workers reconnect on their own, but rescanning
+                    // picks up the fresh endpoints immediately.
+                    let _ = self.send_engine(EngineCommand::RescanHardware);
+                }
+                Task::none()
+            }
+
             // Settings
             Message::SelectSettingsSection(sec) => {
                 self.settings_section = sec;
@@ -6798,7 +6958,7 @@ mod tests {
 
         // Non-error statuses (e.g. ReadyToRestart) remain intact when dismissing a stale error note.
         let mut ready = UpdateStatus::ReadyToRestart {
-            latest: "2.11.0".to_string(),
+            latest: "3.0.0".to_string(),
             staged_exe: "C:\\staged\\Airglow.exe".to_string(),
         };
         let mut stale_err = Some("old error".to_string());

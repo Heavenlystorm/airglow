@@ -1,0 +1,367 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::path::{Path, PathBuf};
+
+use airglow_setup::args::{Args, Components, Mode};
+use airglow_setup::install::{
+    InstallOptions, UninstallOptions, backend_status, install_backend, stop_app, uninstall_backend,
+};
+use airglow_setup::log::Log;
+use airglow_setup::paths::{
+    current_exe_dir, default_backend_dir, default_log_file, default_result_file, default_user,
+    user_airglow_dir, validate_elevated_output_file,
+};
+use airglow_setup::result::SetupResult;
+use airglow_setup::win::{
+    ElevationError, attach_parent_console, is_elevated, reject_reparse_points_for_write,
+    self_elevate_and_wait_status, write_atomic_no_reparse,
+};
+use airglow_setup::{SETUP_EXE_NAME, VERSION};
+
+fn main() {
+    std::process::exit(run());
+}
+
+fn run() -> i32 {
+    attach_parent_console();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let args = match Args::parse(raw_args) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("AirglowSetup: {e}\n\n{}", Args::help_text());
+            return 2;
+        }
+    };
+    match args.mode {
+        Mode::Help => {
+            print!("{}", Args::help_text());
+            0
+        }
+        Mode::Version => {
+            println!("AirglowSetup {VERSION}");
+            0
+        }
+        Mode::Status => run_status(&args),
+        Mode::StopApp => run_stop_app(&args),
+        Mode::Install => run_install_or_uninstall(&args, false),
+        Mode::Uninstall => run_install_or_uninstall(&args, true),
+    }
+}
+
+fn log_path(args: &Args) -> PathBuf {
+    args.log_file.clone().unwrap_or_else(default_log_file)
+}
+
+fn result_path(args: &Args) -> PathBuf {
+    args.result_file.clone().unwrap_or_else(default_result_file)
+}
+
+fn resolve_payload_dir(args: &Args, required: bool) -> Result<PathBuf, String> {
+    if let Some(dir) = &args.payload_dir {
+        return Ok(dir.clone());
+    }
+    if let Some(dir) = airglow_setup::paths::env_path("AIRGLOW_HELPER_PAYLOAD_DIR") {
+        return Ok(dir);
+    }
+    if let Some(exe_dir) = current_exe_dir() {
+        for candidate in [
+            exe_dir.join("backend").join("payload"),
+            exe_dir.join("payload"),
+            exe_dir.join("..").join("payload"),
+        ] {
+            if candidate.join(airglow_setup::LHM_ASSET).is_file()
+                || candidate.join(airglow_setup::OPENRGB_ASSET).is_file()
+                || candidate.join(airglow_setup::PAWNIO_ASSET).is_file()
+            {
+                return Ok(candidate);
+            }
+        }
+    }
+    if required {
+        Err(format!(
+            "Could not find the bundled setup payloads. Expected a payload folder next to {SETUP_EXE_NAME} (or pass --payload-dir)."
+        ))
+    } else {
+        Ok(PathBuf::new())
+    }
+}
+
+fn resolve_app_dir(args: &Args) -> Option<PathBuf> {
+    args.app_dir.clone().or_else(current_exe_dir)
+}
+
+fn components_arg(components: Components) -> String {
+    let mut parts = Vec::new();
+    if components.lhm {
+        parts.push("lhm");
+    }
+    if components.openrgb {
+        parts.push("openrgb");
+    }
+    if parts.is_empty() {
+        "all".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+struct ChildTarget<'a> {
+    backend_dir: &'a Path,
+    payload_dir: Option<&'a Path>,
+    log_file: &'a Path,
+    result_file: &'a Path,
+    user: &'a str,
+    app_dir: Option<&'a Path>,
+}
+
+fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> Vec<String> {
+    let mut child = vec![if uninstall {
+        "--uninstall".to_string()
+    } else {
+        "--install".to_string()
+    }];
+    child.push("--elevated".to_string());
+    child.push("--backend-dir".to_string());
+    child.push(target.backend_dir.display().to_string());
+    if let Some(payload) = target.payload_dir {
+        child.push("--payload-dir".to_string());
+        child.push(payload.display().to_string());
+    }
+    child.push("--user".to_string());
+    child.push(target.user.to_string());
+    child.push("--log-file".to_string());
+    child.push(target.log_file.display().to_string());
+    child.push("--result-file".to_string());
+    child.push(target.result_file.display().to_string());
+    if let Some(dir) = target.app_dir {
+        child.push("--app-dir".to_string());
+        child.push(dir.display().to_string());
+    }
+    child.push("--components".to_string());
+    child.push(components_arg(args.components));
+    if args.no_stop_existing {
+        child.push("--no-stop-existing".to_string());
+    }
+    if args.remove_pawnio {
+        child.push("--remove-pawnio".to_string());
+    }
+    child
+}
+
+fn write_result(result: &SetupResult, path: &Path) {
+    if let Err(e) = result.save(path) {
+        eprintln!(
+            "AirglowSetup: could not write result file {}: {e}",
+            path.display()
+        );
+    }
+}
+
+fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
+    let log_file = log_path(args);
+    let result_file = result_path(args);
+    let backend_dir = args.backend_dir.clone().unwrap_or_else(default_backend_dir);
+    let user = args.user.clone().unwrap_or_else(default_user);
+    let app_dir = resolve_app_dir(args);
+
+    // Reject system/Program Files/reparse-point output paths before touching disk when elevated.
+    if !args.dry_run && (args.elevated || is_elevated()) {
+        if let Err(e) = validate_elevated_output_file(&log_file) {
+            eprintln!("AirglowSetup: {e}");
+            return 1;
+        }
+        if let Err(e) = validate_elevated_output_file(&result_file) {
+            eprintln!("AirglowSetup: {e}");
+            return 1;
+        }
+    }
+    let payload_dir = match resolve_payload_dir(args, !uninstall) {
+        Ok(dir) => (!dir.as_os_str().is_empty()).then_some(dir),
+        Err(e) => {
+            let log = Log::new(log_file.clone());
+            log.error(&e);
+            let result = SetupResult::error(e, 1)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            write_result(&result, &result_file);
+            return 1;
+        }
+    };
+
+    // Self-elevate through UAC for real installs/uninstalls. Dry runs and tests stay
+    // in the current token.
+    let needs_elevation = !args.elevated && !args.dry_run && !args.no_elevate && !is_elevated();
+    if needs_elevation {
+        // Clear any stale result from an earlier run before spawning the elevated child.
+        if reject_reparse_points_for_write(&result_file).is_ok() {
+            let _ = std::fs::remove_file(&result_file);
+        }
+        let target = ChildTarget {
+            backend_dir: &backend_dir,
+            payload_dir: payload_dir.as_deref(),
+            log_file: &log_file,
+            result_file: &result_file,
+            user: &user,
+            app_dir: app_dir.as_deref(),
+        };
+        let child_args = build_child_args(args, uninstall, &target);
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => {
+                let log = Log::new(log_file.clone());
+                let message = format!("Could not locate the setup helper executable: {e}");
+                log.error(&message);
+                let result = SetupResult::error(message, 1)
+                    .with_backend_dir(&backend_dir)
+                    .with_log_file(&log_file);
+                write_result(&result, &result_file);
+                return 1;
+            }
+        };
+        let log = Log::new(log_file.clone());
+        log.info("Requesting administrator permission via UAC...");
+        match self_elevate_and_wait_status(&exe, &child_args) {
+            Ok(code) => return code,
+            Err(err) => {
+                let (exit_code, message) = match err {
+                    ElevationError::Cancelled(msg) => (5, msg),
+                    ElevationError::Failed(msg) => (1, msg),
+                };
+                log.error(&message);
+                let result = SetupResult::error(message, exit_code)
+                    .with_backend_dir(&backend_dir)
+                    .with_log_file(&log_file);
+                write_result(&result, &result_file);
+                return exit_code;
+            }
+        }
+    }
+
+    if args.elevated && !args.dry_run && !args.no_elevate && !is_elevated() {
+        let log = Log::new(log_file.clone());
+        let message = "Administrator permission is required for the full install, but the helper is not elevated.".to_string();
+        log.error(&message);
+        let result = SetupResult::error(message, 5)
+            .with_backend_dir(&backend_dir)
+            .with_log_file(&log_file);
+        write_result(&result, &result_file);
+        return 5;
+    }
+
+    let log = Log::new(log_file.clone());
+    log.info(format!(
+        "AirglowSetup {VERSION} starting {} (elevated={}, dry_run={}, backend={})",
+        if uninstall { "uninstall" } else { "install" },
+        is_elevated(),
+        args.dry_run,
+        backend_dir.display()
+    ));
+    if let Some(payload) = &payload_dir {
+        log.info(format!("Payload folder: {}", payload.display()));
+    }
+    log.info(format!("Target account for sign-in tasks: {user}"));
+    if let Some(dir) = &app_dir {
+        log.info(format!("Airglow program folder: {}", dir.display()));
+    }
+
+    let outcome: Result<SetupResult, String> = if uninstall {
+        let opts = UninstallOptions {
+            backend_dir: backend_dir.clone(),
+            payload_dir: payload_dir.clone(),
+            remove_pawnio: args.remove_pawnio,
+        };
+        uninstall_backend(&opts, &log).map_err(|e| format!("{e:#}"))
+    } else {
+        let Some(payload_dir) = payload_dir.clone() else {
+            let message = "Missing payload folder for install.".to_string();
+            log.error(&message);
+            let result = SetupResult::error(message, 1)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            write_result(&result, &result_file);
+            return 1;
+        };
+        let opts = InstallOptions {
+            backend_dir: backend_dir.clone(),
+            payload_dir,
+            app_dir: app_dir.clone(),
+            user: user.clone(),
+            components: args.components,
+            dry_run: args.dry_run,
+            no_stop_existing: args.no_stop_existing,
+        };
+        install_backend(&opts, &log)
+            .map(|outcome| outcome.result)
+            .map_err(|e| format!("{e:#}"))
+    };
+
+    match outcome {
+        Ok(mut result) => {
+            result.backend_dir = Some(backend_dir.display().to_string());
+            result.log_file = Some(log_file.display().to_string());
+            if result.ok {
+                log.info(&result.message);
+            } else {
+                log.error(&result.message);
+            }
+            for warning in &result.warnings {
+                log.warn(warning);
+            }
+            write_result(&result, &result_file);
+            println!("{}", result.message);
+            result.exit_code
+        }
+        Err(message) => {
+            log.error(&message);
+            let result = SetupResult::error(message, 1)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            write_result(&result, &result_file);
+            eprintln!(
+                "AirglowSetup: {result_message}",
+                result_message = result.message
+            );
+            1
+        }
+    }
+}
+
+fn run_stop_app(args: &Args) -> i32 {
+    let log = Log::new(log_path(args));
+    let app_dir = args.app_dir.clone().or_else(current_exe_dir);
+    let Some(app_dir) = app_dir else {
+        eprintln!("AirglowSetup: could not determine the Airglow program folder.");
+        return 1;
+    };
+    let result = stop_app(&app_dir, &log);
+    if let Some(path) = &args.result_file {
+        write_result(&result, path);
+    }
+    println!("{}", result.message);
+    0
+}
+
+fn run_status(args: &Args) -> i32 {
+    let backend_dir = args.backend_dir.clone().unwrap_or_else(default_backend_dir);
+    let log = Log::new(log_path(args));
+    let status = backend_status(&backend_dir, &log);
+    let json = match serde_json::to_string_pretty(&status) {
+        Ok(json) => format!("{json}\n"),
+        Err(e) => {
+            eprintln!("AirglowSetup: could not serialize status: {e}");
+            return 1;
+        }
+    };
+    let status_path = args
+        .result_file
+        .clone()
+        .unwrap_or_else(|| user_airglow_dir().join("status.json"));
+    if let Err(e) = write_atomic_no_reparse(&status_path, json.as_bytes()) {
+        eprintln!(
+            "AirglowSetup: could not write status file {}: {e}",
+            status_path.display()
+        );
+    }
+    print!("{json}");
+    0
+}

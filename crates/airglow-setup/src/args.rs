@@ -1,0 +1,278 @@
+//! Hand-rolled command-line parser for the setup helper.
+
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Install,
+    Uninstall,
+    Status,
+    StopApp,
+    Help,
+    Version,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Components {
+    pub lhm: bool,
+    pub openrgb: bool,
+}
+
+impl Default for Components {
+    fn default() -> Self {
+        Self {
+            lhm: true,
+            openrgb: true,
+        }
+    }
+}
+
+impl Components {
+    pub fn any(self) -> bool {
+        self.lhm || self.openrgb
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Args {
+    pub mode: Mode,
+    pub backend_dir: Option<PathBuf>,
+    pub payload_dir: Option<PathBuf>,
+    pub app_dir: Option<PathBuf>,
+    pub user: Option<String>,
+    pub result_file: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
+    pub components: Components,
+    pub dry_run: bool,
+    pub elevated: bool,
+    pub no_elevate: bool,
+    pub no_stop_existing: bool,
+    pub remove_pawnio: bool,
+    pub json: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            mode: Mode::Help,
+            backend_dir: None,
+            payload_dir: None,
+            app_dir: None,
+            user: None,
+            result_file: None,
+            log_file: None,
+            components: Components::default(),
+            dry_run: false,
+            elevated: false,
+            no_elevate: false,
+            no_stop_existing: false,
+            remove_pawnio: false,
+            json: false,
+        }
+    }
+}
+
+impl Args {
+    pub fn parse<I, S>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut args = Args::default();
+        let mut saw_mode = false;
+        let mut components_set = false;
+        let mut iter = iter.into_iter().map(Into::into).peekable();
+
+        while let Some(raw) = iter.next() {
+            let arg = raw.as_str();
+            let mut take_value = |flag: &str| -> Result<String, String> {
+                iter.next()
+                    .ok_or_else(|| format!("Missing value for {flag}"))
+            };
+            match arg {
+                "--install" => {
+                    args.mode = Mode::Install;
+                    saw_mode = true;
+                }
+                "--uninstall" => {
+                    args.mode = Mode::Uninstall;
+                    saw_mode = true;
+                }
+                "--status" => {
+                    args.mode = Mode::Status;
+                    saw_mode = true;
+                }
+                "--stop-app" => {
+                    args.mode = Mode::StopApp;
+                    saw_mode = true;
+                }
+                "--help" | "-h" | "/?" => {
+                    args.mode = Mode::Help;
+                    saw_mode = true;
+                }
+                "--version" | "-V" => {
+                    args.mode = Mode::Version;
+                    saw_mode = true;
+                }
+                "--backend-dir" => args.backend_dir = Some(PathBuf::from(take_value(arg)?)),
+                "--payload-dir" => args.payload_dir = Some(PathBuf::from(take_value(arg)?)),
+                "--app-dir" => args.app_dir = Some(PathBuf::from(take_value(arg)?)),
+                "--user" => args.user = Some(take_value(arg)?),
+                "--result-file" => args.result_file = Some(PathBuf::from(take_value(arg)?)),
+                "--log-file" => args.log_file = Some(PathBuf::from(take_value(arg)?)),
+                "--components" => {
+                    let value = take_value(arg)?;
+                    args.components = parse_components(&value)?;
+                    components_set = true;
+                }
+                "--dry-run" => args.dry_run = true,
+                "--elevated" => args.elevated = true,
+                "--no-elevate" => args.no_elevate = true,
+                "--no-stop-existing" => args.no_stop_existing = true,
+                "--remove-pawnio" => args.remove_pawnio = true,
+                "--json" => args.json = true,
+                "--skip-lhm" => {
+                    args.components.lhm = false;
+                    components_set = true;
+                }
+                "--skip-openrgb" => {
+                    args.components.openrgb = false;
+                    components_set = true;
+                }
+                other if other.starts_with("--") => {
+                    return Err(format!("Unknown option: {other}"));
+                }
+                other => {
+                    return Err(format!("Unexpected argument: {other}"));
+                }
+            }
+        }
+
+        if !saw_mode {
+            args.mode = Mode::Help;
+        }
+        if !components_set {
+            args.components = Components::default();
+        }
+        if args.mode == Mode::Install && !args.components.any() {
+            return Err("No components selected (use --components lhm,openrgb)".to_string());
+        }
+        Ok(args)
+    }
+
+    pub fn help_text() -> &'static str {
+        "AirglowSetup - Airglow full-install helper\n\
+\n\
+Usage:\n\
+  AirglowSetup.exe --install [options]\n\
+  AirglowSetup.exe --uninstall [options]\n\
+  AirglowSetup.exe --status [--json] [options]\n\
+  AirglowSetup.exe --stop-app [--app-dir DIR]\n\
+\n\
+Options:\n\
+  --backend-dir DIR     Managed backend folder (default: %ProgramFiles%\\Airglow\\Backend)\n\
+  --payload-dir DIR     Folder containing LibreHardwareMonitor.zip, OpenRGB.zip and PawnIO_setup.exe\n\
+  --app-dir DIR         Airglow program folder (recorded in the manifest)\n\
+  --user DOMAIN\\User    Account that runs the sign-in tasks (default: current account)\n\
+  --result-file FILE    Write the JSON setup result here (default: %LOCALAPPDATA%\\Airglow\\setup-result.json)\n\
+  --log-file FILE       Write the setup log here (default: %LOCALAPPDATA%\\Airglow\\setup.log)\n\
+  --components LIST     Comma-separated components to install: lhm,openrgb (default: both)\n\
+  --dry-run             Extract and verify the payloads without touching the driver, tasks or processes\n\
+  --no-elevate          Do not relaunch elevated (used by dry runs and tests)\n\
+  --no-stop-existing    Do not stop already-running LibreHardwareMonitor/OpenRGB processes\n\
+  --remove-pawnio       With --uninstall, also uninstall the PawnIO driver\n\
+  --json                Print machine-readable output where supported\n\
+  -h, --help            Show this help\n\
+  -V, --version         Show the helper version\n"
+    }
+}
+
+fn parse_components(raw: &str) -> Result<Components, String> {
+    let mut out = Components {
+        lhm: false,
+        openrgb: false,
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+        return Ok(Components::default());
+    }
+    for item in trimmed.split(',') {
+        match item.trim().to_ascii_lowercase().as_str() {
+            "" => {}
+            "all" | "*" => return Ok(Components::default()),
+            "lhm" | "sensors" | "sensor" | "fan" | "fans" | "librehardwaremonitor" => {
+                out.lhm = true;
+            }
+            "openrgb" | "rgb" | "lighting" => out.openrgb = true,
+            other => return Err(format!("Unknown component: {other}")),
+        }
+    }
+    if !out.lhm && !out.openrgb {
+        return Err("No components selected".to_string());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_install_and_defaults() {
+        let a = Args::parse(["--install", "--payload-dir", "C:\\p", "--dry-run"]).unwrap();
+        assert_eq!(a.mode, Mode::Install);
+        assert_eq!(
+            a.payload_dir.as_deref(),
+            Some(std::path::Path::new("C:\\p"))
+        );
+        assert!(a.dry_run);
+        assert_eq!(
+            a.components,
+            Components {
+                lhm: true,
+                openrgb: true
+            }
+        );
+    }
+
+    #[test]
+    fn parses_component_lists() {
+        let a = Args::parse(["--install", "--components", "lhm"]).unwrap();
+        assert_eq!(
+            a.components,
+            Components {
+                lhm: true,
+                openrgb: false
+            }
+        );
+        let a = Args::parse(["--install", "--skip-openrgb"]).unwrap();
+        assert_eq!(
+            a.components,
+            Components {
+                lhm: true,
+                openrgb: false
+            }
+        );
+        let a = Args::parse(["--install", "--components", "all"]).unwrap();
+        assert_eq!(
+            a.components,
+            Components {
+                lhm: true,
+                openrgb: true
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_options_and_missing_values() {
+        assert!(Args::parse(["--install", "--bogus"]).is_err());
+        assert!(Args::parse(["--install", "--payload-dir"]).is_err());
+        assert!(Args::parse(["--install", "--components", "nope"]).is_err());
+        assert!(Args::parse(["--install", "--components", "lhm", "--skip-lhm"]).is_err());
+    }
+
+    #[test]
+    fn no_args_shows_help() {
+        assert_eq!(Args::parse(Vec::<String>::new()).unwrap().mode, Mode::Help);
+    }
+}
