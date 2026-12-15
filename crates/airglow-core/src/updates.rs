@@ -285,6 +285,8 @@ fn select_release_for_channel(
             rel.assets.iter().find(|a| {
                 ends_with_ascii_icase(&a.name, b".exe")
                     && contains_ascii_icase(&a.name, b"airglow")
+                    && !contains_ascii_icase(&a.name, b"setup")
+                    && !contains_ascii_icase(&a.name, b"installer")
             })
         })
         .map(|a| a.browser_download_url.clone());
@@ -327,12 +329,13 @@ fn select_release_for_channel(
     }
 }
 
-fn shared_http_client() -> Result<&'static reqwest::Client> {
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(format!("Airglow/{}", current_version()))
+                .https_only(true)
                 // Each check/download runs on its own short-lived runtime. Pooled connections
                 // would belong to a runtime that is already gone, so don't keep any.
                 .pool_max_idle_per_host(0)
@@ -548,10 +551,11 @@ pub fn check_current_exe_writable() -> Result<()> {
 }
 
 /// Parses a `SHA256SUMS.txt` file and returns the lowercase 64-hex-char SHA-256 hash matching
-/// `target_filename` (case-insensitive), or a sole standalone 64-hex-char hash if only one exists.
+/// `target_filename` (case-insensitive), or a sole standalone 64-hex-char hash (with no filename
+/// token) if only one hash line exists.
 pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String> {
     let target_lower = target_filename.trim().to_ascii_lowercase();
-    let mut single_hash: Option<String> = None;
+    let mut bare_single_hash: Option<String> = None;
     let mut hash_count = 0usize;
 
     for raw_line in contents.lines() {
@@ -569,7 +573,6 @@ pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String
         }
         let digest = first.to_ascii_lowercase();
         hash_count += 1;
-        single_hash = Some(digest.clone());
 
         if let Some(rest) = tokens.next() {
             let file_token = rest
@@ -581,11 +584,13 @@ pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String
             if file_token == target_lower {
                 return Some(digest);
             }
+        } else {
+            bare_single_hash = Some(digest);
         }
     }
 
     if hash_count == 1 {
-        single_hash
+        bare_single_hash
     } else {
         None
     }
@@ -608,7 +613,7 @@ fn ps_single_quote(s: &str) -> String {
     out
 }
 
-fn encode_sha256_hex_lower(digest: &[u8; 32]) -> String {
+pub(crate) fn encode_sha256_hex_lower(digest: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for &b in digest {
@@ -886,7 +891,7 @@ mod sha256_impl {
     }
 }
 
-use sha256_impl::StreamingSha256;
+pub(crate) use sha256_impl::StreamingSha256;
 
 /// Downloads `exe_url` to `%LOCALAPPDATA%\Airglow\Airglow.new.exe`, requires and verifies
 /// SHA-256 via `sha256_url`, and returns `UpdateStatus::ReadyToRestart` or `UpdateStatus::Error`.
@@ -1159,6 +1164,21 @@ Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
     )
 }
 
+/// Resolves Windows PowerShell via `GetSystemDirectoryW` so the swapper never executes
+/// a search-order-hijacked `powershell.exe` from the app folder.
+#[cfg(windows)]
+fn system_powershell_exe() -> PathBuf {
+    let ps = airglow_setup::win::system_directory()
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+    if ps.is_file() {
+        ps
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
 /// Spawns a detached PowerShell swap script that waits for the current Airglow process to exit,
 /// replaces `current_exe()` with `staged_exe`, and relaunches Airglow cleanly.
 pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
@@ -1180,7 +1200,7 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
         let script = build_swap_script(pid, &staged, &current, &script_path, &err_log_path);
 
         fs::write(&script_path, swap_script_bytes(&script)).context("write update swap script")?;
-        std::process::Command::new("powershell.exe")
+        std::process::Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1348,8 +1368,35 @@ mod tests {
             parse_sha256_sums(&manifest, "Airglow.exe"),
             Some(hash_b.clone())
         );
-        assert_eq!(parse_sha256_sums(&hash_a, "Airglow.exe"), Some(hash_a));
+        assert_eq!(parse_sha256_sums(&hash_a, "Airglow.exe"), Some(hash_a.clone()));
+        // Single line naming a DIFFERENT file must NOT match an unrelated target.
+        let single_other = format!("{hash_a}  Airglow.exe\n");
+        assert_eq!(
+            parse_sha256_sums(&single_other, "Airglow-Helper-windows-x64.zip"),
+            None
+        );
         assert_eq!(parse_sha256_sums("invalid line", "Airglow.exe"), None);
+    }
+
+    #[test]
+    fn release_selection_does_not_pick_setup_installer_as_self_update_exe() {
+        let releases = vec![GitHubRelease {
+            tag_name: "v3.1.0".to_string(),
+            body: None,
+            html_url: "https://example.com/v3.1.0".to_string(),
+            draft: false,
+            prerelease: false,
+            assets: vec![GitHubAsset {
+                name: "Airglow-Setup-3.1.0-windows-x64.exe".to_string(),
+                browser_download_url: "https://example.com/Airglow-Setup-3.1.0-windows-x64.exe"
+                    .to_string(),
+            }],
+        }];
+        match select_release_for_channel(&releases, "3.0.0", UpdateChannel::Stable, "12:00".into())
+        {
+            UpdateStatus::Available { exe_url, .. } => assert_eq!(exe_url, None),
+            other => panic!("expected Available, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1385,7 +1432,7 @@ mod tests {
             "DETACHED_PROCESS must never be combined with CREATE_NO_WINDOW"
         );
 
-        let status = std::process::Command::new("powershell.exe")
+        let status = std::process::Command::new(system_powershell_exe())
             .args(["-NoProfile", "-NonInteractive", "-Command", "exit 0"])
             .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
             .status()

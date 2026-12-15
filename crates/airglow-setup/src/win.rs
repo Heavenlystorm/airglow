@@ -1,0 +1,1604 @@
+//! Windows-specific plumbing: elevation, process control, version metadata,
+//! registry/account queries, and loopback readiness probes.
+
+use std::cmp::Ordering;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Structured elevation failure so callers can distinguish UAC cancellation from
+/// policy/antivirus/launch errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElevationError {
+    Cancelled(String),
+    Failed(String),
+}
+
+impl ElevationError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Cancelled(msg) | Self::Failed(msg) => msg,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled(msg) | Self::Failed(msg) => msg,
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled(_))
+    }
+}
+
+/// Attaches to the parent console on Windows so GUI-subsystem CLI invocations
+/// (`--help`, `--version`, `--status`) still print to PowerShell / cmd.exe.
+pub fn attach_parent_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: Best-effort console attachment; failure is harmless when launched without a console.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// Resolves the Windows `System32` directory via `GetSystemDirectoryW` so elevated
+/// helpers never execute search-order-hijacked system utilities from a user-writable folder.
+pub fn system_directory() -> PathBuf {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buf = vec![0u16; 260];
+        // SAFETY: Buffer length matches `buf.len()`; if truncated, we resize to the required length.
+        unsafe {
+            let len = GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) as usize;
+            if len > 0 && len < buf.len() {
+                return PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+            }
+            if len >= buf.len() {
+                buf.resize(len + 1, 0);
+                let len2 = GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) as usize;
+                if len2 > 0 && len2 < buf.len() {
+                    return PathBuf::from(String::from_utf16_lossy(&buf[..len2]));
+                }
+            }
+        }
+    }
+    if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+        let p = PathBuf::from(root);
+        if !p.as_os_str().is_empty() {
+            return p.join("System32");
+        }
+    }
+    PathBuf::from(r"C:\Windows\System32")
+}
+
+/// Resolves the Windows directory (`C:\Windows`) from `GetSystemDirectoryW`'s parent
+/// so elevated staging paths cannot be redirected via `%SystemRoot%` / `%WINDIR%`.
+pub fn windows_directory() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(parent) = system_directory().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            return parent.to_path_buf();
+        }
+        PathBuf::from(r"C:\Windows")
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(root) = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")) {
+            let p = PathBuf::from(root);
+            if !p.as_os_str().is_empty() {
+                return p;
+            }
+        }
+        PathBuf::from(r"C:\Windows")
+    }
+}
+
+/// Resolves the 64-bit Program Files directory from HKLM (immune to `%ProgramFiles%`
+/// env-var spoofing on Windows).
+pub fn program_files_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(dir) = read_hklm_string(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion",
+            "ProgramFilesDir",
+            false,
+        ) {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        PathBuf::from(r"C:\Program Files")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("ProgramFiles")
+            .or_else(|| std::env::var_os("ProgramW6432"))
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"))
+    }
+}
+
+/// Resolves the 32-bit Program Files (x86) directory from HKLM (immune to env-var spoofing).
+pub fn program_files_x86_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        read_hklm_string(
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion",
+            "ProgramFilesDir (x86)",
+            false,
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+}
+
+/// Resolves a system executable under `%SystemRoot%\System32`.
+pub fn system_exe(name: &str) -> PathBuf {
+    system_directory().join(name)
+}
+
+/// Canonical fully qualified path to `schtasks.exe`.
+pub fn schtasks_exe() -> PathBuf {
+    system_exe("schtasks.exe")
+}
+
+/// Generates `byte_len` cryptographically random bytes encoded as lowercase hex.
+pub fn random_hex(byte_len: usize) -> String {
+    let mut bytes = vec![0u8; byte_len.max(1)];
+    #[cfg(windows)]
+    let filled = {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+        // SAFETY: `bytes` is a valid mutable slice of length `bytes.len()`.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                bytes.as_mut_ptr(),
+                bytes.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status >= 0
+    };
+    #[cfg(not(windows))]
+    let filled = false;
+    if !filled {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = u64::from(std::process::id());
+        let seq = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut state = nanos ^ (pid.rotate_left(17)) ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for slot in &mut bytes {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *slot = (state & 0xff) as u8;
+        }
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Returns true when `path` exists on disk and carries `FILE_ATTRIBUTE_REPARSE_POINT`
+/// (NTFS junction, mount point, or symlink).
+pub fn is_reparse_point(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_REPARSE_POINT, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+        };
+        let wide = to_wide(path.as_os_str());
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    }
+}
+
+/// Returns true when `path` or any of its existing non-root ancestors is a reparse point
+/// (NTFS junction, mount point, or symlink).
+pub fn has_any_reparse_point(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            continue;
+        }
+        if is_reparse_point(ancestor) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Rejects writing to `path` if the file itself or any existing ancestor directory is a
+/// reparse point (NTFS junction or symlink).
+pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+            continue;
+        }
+        if is_reparse_point(ancestor) {
+            anyhow::bail!(
+                "Refusing to write through reparse point / symlink path: {}",
+                ancestor.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolves `path` to an absolute DOS path with 8.3 short names expanded (without
+/// following NTFS junctions/symlinks).
+#[cfg(windows)]
+fn full_long_path(path: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFullPathNameW, GetLongPathNameW};
+    let wide = to_wide(path.as_os_str());
+    // SAFETY: Buffer sizes are checked and grown when the Win32 API requests more space.
+    unsafe {
+        let mut full_buf = vec![0u16; 512];
+        let mut len = GetFullPathNameW(
+            wide.as_ptr(),
+            full_buf.len() as u32,
+            full_buf.as_mut_ptr(),
+            std::ptr::null_mut(),
+        ) as usize;
+        if len == 0 {
+            return None;
+        }
+        if len >= full_buf.len() {
+            full_buf.resize(len + 1, 0);
+            len = GetFullPathNameW(
+                wide.as_ptr(),
+                full_buf.len() as u32,
+                full_buf.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) as usize;
+            if len == 0 || len >= full_buf.len() {
+                return None;
+            }
+        }
+        full_buf.truncate(len);
+        full_buf.push(0);
+
+        let mut long_buf = vec![0u16; 512];
+        let mut long_len =
+            GetLongPathNameW(full_buf.as_ptr(), long_buf.as_mut_ptr(), long_buf.len() as u32)
+                as usize;
+        if long_len >= long_buf.len() {
+            long_buf.resize(long_len + 1, 0);
+            long_len = GetLongPathNameW(
+                full_buf.as_ptr(),
+                long_buf.as_mut_ptr(),
+                long_buf.len() as u32,
+            ) as usize;
+        }
+        if long_len > 0 && long_len < long_buf.len() {
+            Some(String::from_utf16_lossy(&long_buf[..long_len]))
+        } else {
+            Some(String::from_utf16_lossy(&full_buf[..len]))
+        }
+    }
+}
+
+/// Verifies that an already-opened file handle is not itself a reparse point and resolves
+/// to the expected non-redirected path, closing the `GetFileAttributesW` -> `CreateFile`
+/// TOCTOU gap.
+#[cfg(windows)]
+fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyhow::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_NAME_NORMALIZED,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+
+    let handle = file.as_raw_handle();
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is plain data and `handle` is owned by `file`.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(handle, &mut info) == 0 {
+            anyhow::bail!(
+                "Could not verify file handle metadata for {}",
+                expected_path.display()
+            );
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            anyhow::bail!(
+                "Refusing to write to reparse point handle: {}",
+                expected_path.display()
+            );
+        }
+        let mut final_buf = vec![0u16; 512];
+        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+        let mut len = GetFinalPathNameByHandleW(
+            handle,
+            final_buf.as_mut_ptr(),
+            final_buf.len() as u32,
+            flags,
+        ) as usize;
+        if len >= final_buf.len() {
+            final_buf.resize(len + 1, 0);
+            len = GetFinalPathNameByHandleW(
+                handle,
+                final_buf.as_mut_ptr(),
+                final_buf.len() as u32,
+                flags,
+            ) as usize;
+        }
+        if len == 0 || len >= final_buf.len() {
+            anyhow::bail!(
+                "Could not verify final path for {}",
+                expected_path.display()
+            );
+        }
+        let final_path = String::from_utf16_lossy(&final_buf[..len]);
+        let Some(expected_long) = full_long_path(expected_path) else {
+            anyhow::bail!(
+                "Could not resolve expected path for {}",
+                expected_path.display()
+            );
+        };
+        if normalize_windows_path(&final_path) != normalize_windows_path(&expected_long) {
+            anyhow::bail!(
+                "Refusing to write through redirected path {} (resolved to {})",
+                expected_path.display(),
+                final_path
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Opens a file for writing with `FILE_FLAG_OPEN_REPARSE_POINT` (on Windows) and verifies
+/// the opened handle's attributes and resolved final path before returning it.
+pub fn open_file_no_reparse(
+    path: &Path,
+    create_new: bool,
+    append: bool,
+) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    reject_reparse_points_for_write(path)?;
+    let mut opts = std::fs::OpenOptions::new();
+    if create_new {
+        opts.write(true).create_new(true);
+    } else if append {
+        opts.create(true).append(true);
+    } else {
+        opts.write(true).create(true).truncate(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    #[cfg(windows)]
+    if let Err(e) = verify_handle_no_reparse(&file, path) {
+        drop(file);
+        if create_new {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(e);
+    }
+    Ok(file)
+}
+
+/// Atomically writes `content` to `path` using a CSPRNG sibling temp file opened with
+/// `create_new(true)` + `FILE_FLAG_OPEN_REPARSE_POINT` and verified via handle inspection.
+pub fn write_atomic_no_reparse(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    reject_reparse_points_for_write(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create {}", parent.display()))?;
+        reject_reparse_points_for_write(path)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), random_hex(8)));
+    let mut file = open_file_no_reparse(&tmp, true, false)?;
+    let write_res = file
+        .write_all(content)
+        .and_then(|()| file.flush())
+        .with_context(|| format!("write {}", tmp.display()));
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = reject_reparse_points_for_write(path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = crate::zip_extract::rename_retry(&tmp, path, 5) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.context(format!("replace {}", path.display())));
+    }
+    Ok(())
+}
+
+/// Runs a helper process without opening a console window.
+pub fn run_hidden<P, I, S>(program: P, args: I) -> std::io::Result<Output>
+where
+    P: AsRef<OsStr>,
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.output()
+}
+
+/// Quotes one argument using the Microsoft C runtime / `CommandLineToArgvW` rules.
+pub fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                out.push_str(&"\\".repeat(backslashes));
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    out.push_str(&"\\".repeat(backslashes * 2));
+    out.push('"');
+    out
+}
+
+pub fn command_line(exe: &Path, args: &[String]) -> String {
+    let mut line = quote_arg(&exe.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_arg(arg));
+    }
+    line
+}
+
+#[cfg(windows)]
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: All pointers point to valid stack locals for the duration of each call.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(windows))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// Returns the current process token user's SID string (e.g. `S-1-5-21-...`).
+#[cfg(windows)]
+pub fn current_user_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Buffer lengths are queried before use and every Win32 allocation/handle is released.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+        if needed == 0 {
+            CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
+        let mut wide_sid: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut wide_sid) == 0 || wide_sid.is_null() {
+            return None;
+        }
+        let sid_str = wide_ptr_to_string(wide_sid);
+        LocalFree(wide_sid.cast());
+        (!sid_str.is_empty()).then_some(sid_str)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_user_sid() -> Option<String> {
+    None
+}
+
+/// Resolves a Windows account name (`DOMAIN\User`, UPN, or SID string) to its
+/// canonical SID string (`S-1-5-21-...`), falling back to the current token user
+/// when `account` matches the current `USERDOMAIN\USERNAME`.
+#[cfg(windows)]
+pub fn resolve_user_sid(account: &str) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSidToSidW,
+    };
+    use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+
+    let trimmed = account.trim();
+    if trimmed.is_empty() {
+        return current_user_sid();
+    }
+    if trimmed.starts_with("S-1-") || trimmed.starts_with("s-1-") {
+        let wide = to_wide(OsStr::new(trimmed));
+        let mut sid = std::ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated; returned SID is freed via `LocalFree`.
+        let valid = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) != 0 };
+        if valid && !sid.is_null() {
+            unsafe { LocalFree(sid) };
+            return Some(trimmed.to_ascii_uppercase());
+        }
+    }
+
+    let account_wide = to_wide(OsStr::new(trimmed));
+    let mut sid_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut use_kind: SID_NAME_USE = 0;
+    // SAFETY: Two-phase `LookupAccountNameW` sizes buffers before filling them.
+    unsafe {
+        LookupAccountNameW(
+            std::ptr::null(),
+            account_wide.as_ptr(),
+            std::ptr::null_mut(),
+            &mut sid_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut use_kind,
+        );
+        if sid_len > 0 {
+            let mut sid_buf = vec![0u8; sid_len as usize];
+            let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+            let mut dlen = domain_buf.len() as u32;
+            let ok = LookupAccountNameW(
+                std::ptr::null(),
+                account_wide.as_ptr(),
+                sid_buf.as_mut_ptr().cast(),
+                &mut sid_len,
+                domain_buf.as_mut_ptr(),
+                &mut dlen,
+                &mut use_kind,
+            );
+            if ok != 0 {
+                let mut wide_sid: *mut u16 = std::ptr::null_mut();
+                if ConvertSidToStringSidW(sid_buf.as_mut_ptr().cast(), &mut wide_sid) != 0
+                    && !wide_sid.is_null()
+                {
+                    let sid_str = wide_ptr_to_string(wide_sid);
+                    LocalFree(wide_sid.cast());
+                    if !sid_str.is_empty() {
+                        return Some(sid_str);
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: if `account` matches the current process's user name, return its token SID.
+    let current = crate::paths::default_user();
+    if trimmed.eq_ignore_ascii_case(&current) {
+        return current_user_sid();
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn resolve_user_sid(_account: &str) -> Option<String> {
+    None
+}
+
+/// Checks whether the current process's user has administrator capability (either already
+/// elevated, or holding a split-token `TokenElevationTypeLimited` admin token).
+#[cfg(windows)]
+pub fn current_user_can_elevate() -> Option<bool> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevationType,
+        TokenElevationTypeDefault, TokenElevationTypeFull, TokenElevationTypeLimited,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: Stack local `elev_type` has the exact size expected for `TokenElevationType`.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        if elev_type == TokenElevationTypeFull || elev_type == TokenElevationTypeLimited {
+            Some(true)
+        } else if elev_type == TokenElevationTypeDefault {
+            Some(is_elevated())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_user_can_elevate() -> Option<bool> {
+    None
+}
+
+/// Checks whether `account_or_sid` is a member of the local `BUILTIN\Administrators`
+/// (`S-1-5-32-544`) group. Returns `Some(true)` for administrators, `Some(false)` for
+/// standard (non-admin) accounts, and `None` when membership cannot be determined.
+#[cfg(windows)]
+pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, LocalFree};
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LOCALGROUP_MEMBERS_INFO_0, MAX_PREFERRED_LENGTH, NERR_Success, NetApiBufferFree,
+        NetLocalGroupGetMembers,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{EqualSid, LookupAccountSidW, SID_NAME_USE};
+
+    let target_sid_str = resolve_user_sid(account_or_sid)?;
+    if current_user_sid().is_some_and(|cur| cur.eq_ignore_ascii_case(&target_sid_str))
+        && let Some(can) = current_user_can_elevate()
+    {
+        return Some(can);
+    }
+
+    // SAFETY: Every SID and NetAPI buffer allocated by Win32 is freed before returning.
+    unsafe {
+        let target_wide = to_wide(OsStr::new(&target_sid_str));
+        let mut target_sid = std::ptr::null_mut();
+        if ConvertStringSidToSidW(target_wide.as_ptr(), &mut target_sid) == 0
+            || target_sid.is_null()
+        {
+            return None;
+        }
+
+        // Resolve localized name for BUILTIN\Administrators (S-1-5-32-544).
+        let admins_sid_wide = to_wide(OsStr::new("S-1-5-32-544"));
+        let mut admins_sid = std::ptr::null_mut();
+        if ConvertStringSidToSidW(admins_sid_wide.as_ptr(), &mut admins_sid) == 0
+            || admins_sid.is_null()
+        {
+            LocalFree(target_sid);
+            return None;
+        }
+        let mut name_len = 0u32;
+        let mut domain_len = 0u32;
+        let mut use_kind: SID_NAME_USE = 0;
+        LookupAccountSidW(
+            std::ptr::null(),
+            admins_sid,
+            std::ptr::null_mut(),
+            &mut name_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut use_kind,
+        );
+        if name_len == 0 {
+            LocalFree(admins_sid);
+            LocalFree(target_sid);
+            return None;
+        }
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+        let mut dlen = domain_buf.len() as u32;
+        let ok = LookupAccountSidW(
+            std::ptr::null(),
+            admins_sid,
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            domain_buf.as_mut_ptr(),
+            &mut dlen,
+            &mut use_kind,
+        );
+        LocalFree(admins_sid);
+        if ok == 0 {
+            LocalFree(target_sid);
+            return None;
+        }
+        if name_buf.last() != Some(&0) {
+            name_buf.push(0);
+        }
+
+        let mut found = false;
+        let mut resume_handle: usize = 0;
+        let mut completed = false;
+        loop {
+            let mut buf: *mut u8 = std::ptr::null_mut();
+            let mut entries_read = 0u32;
+            let mut total_entries = 0u32;
+            let status = NetLocalGroupGetMembers(
+                std::ptr::null(),
+                name_buf.as_ptr(),
+                0,
+                &mut buf,
+                MAX_PREFERRED_LENGTH,
+                &mut entries_read,
+                &mut total_entries,
+                &mut resume_handle,
+            );
+            if (status == NERR_Success || status == ERROR_MORE_DATA) && !buf.is_null() {
+                let slice = std::slice::from_raw_parts(
+                    buf.cast::<LOCALGROUP_MEMBERS_INFO_0>(),
+                    entries_read as usize,
+                );
+                for member in slice {
+                    if !member.lgrmi0_sid.is_null() && EqualSid(member.lgrmi0_sid, target_sid) != 0
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                NetApiBufferFree(buf.cast());
+                if found || status == NERR_Success {
+                    completed = true;
+                    break;
+                }
+            } else {
+                if !buf.is_null() {
+                    NetApiBufferFree(buf.cast());
+                }
+                break;
+            }
+        }
+        LocalFree(target_sid);
+        completed.then_some(found)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn account_is_local_admin(_account_or_sid: &str) -> Option<bool> {
+    None
+}
+
+/// Checks whether an `HKEY_LOCAL_MACHINE` subkey exists in the 64-bit (`wow64_32 = false`)
+/// or 32-bit (`wow64_32 = true`) registry view.
+#[cfg(windows)]
+pub fn hklm_key_exists(subkey: &str, wow64_32: bool) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, RegCloseKey,
+        RegOpenKeyExW,
+    };
+    let subkey_wide = to_wide(OsStr::new(subkey));
+    let flags = KEY_READ | if wow64_32 { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey_wide` is NUL-terminated; handle is closed when open succeeds.
+    unsafe {
+        let rc = RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_wide.as_ptr(), 0, flags, &mut hkey);
+        if rc == ERROR_SUCCESS {
+            RegCloseKey(hkey);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn hklm_key_exists(_subkey: &str, _wow64_32: bool) -> bool {
+    false
+}
+
+/// Reads a `REG_SZ` / `REG_EXPAND_SZ` string value from `HKEY_LOCAL_MACHINE`.
+#[cfg(windows)]
+pub fn read_hklm_string(subkey: &str, value_name: &str, wow64_32: bool) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_EXPAND_SZ,
+        REG_SZ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey_wide = to_wide(OsStr::new(subkey));
+    let value_wide = to_wide(OsStr::new(value_name));
+    let flags = KEY_READ | if wow64_32 { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: Two-phase `RegQueryValueExW` allocates the exact returned size and closes `hkey`.
+    unsafe {
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_wide.as_ptr(), 0, flags, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut size_bytes = 0u32;
+        let rc_len = RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            std::ptr::null_mut(),
+            &mut size_bytes,
+        );
+        if rc_len != ERROR_SUCCESS
+            || size_bytes < 2
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+        {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (size_bytes as usize).div_ceil(2)];
+        let rc_val = RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr().cast(),
+            &mut size_bytes,
+        );
+        RegCloseKey(hkey);
+        if rc_val != ERROR_SUCCESS {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        Some(String::from_utf16_lossy(&buf))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_hklm_string(_subkey: &str, _value_name: &str, _wow64_32: bool) -> Option<String> {
+    None
+}
+
+/// Relaunches the helper elevated via the UAC prompt and waits for it, distinguishing
+/// user cancellation (`ERROR_CANCELLED`) from other ShellExecute errors.
+#[cfg(windows)]
+pub fn self_elevate_and_wait_status(
+    exe: &Path,
+    args: &[String],
+) -> Result<i32, ElevationError> {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+    };
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    let exe_wide = to_wide(exe.as_os_str());
+    let params = args
+        .iter()
+        .map(|a| quote_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let params_wide = to_wide(OsStr::new(&params));
+    let verb_wide = to_wide(OsStr::new("runas"));
+    let dir_wide = to_wide(exe.parent().unwrap_or(exe).as_os_str());
+
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb_wide.as_ptr(),
+        lpFile: exe_wide.as_ptr(),
+        lpParameters: if params.is_empty() {
+            std::ptr::null()
+        } else {
+            params_wide.as_ptr()
+        },
+        lpDirectory: dir_wide.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+
+    // SAFETY: The SHELLEXECUTEINFOW struct and all wide strings are valid and
+    // NUL-terminated for the duration of the call.
+    unsafe {
+        let hr = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let com_inited = hr == S_OK || hr == S_FALSE;
+        let launched = ShellExecuteExW(&mut info) != 0;
+        let last_err = if launched { 0 } else { GetLastError() };
+        if com_inited {
+            CoUninitialize();
+        }
+        if !launched {
+            if last_err == 1223 {
+                return Err(ElevationError::Cancelled(
+                    "Administrator permission was declined.".to_string(),
+                ));
+            }
+            return Err(ElevationError::Failed(format!(
+                "Could not start the elevated setup helper (Windows error {last_err})."
+            )));
+        }
+        if info.hProcess.is_null() || info.hProcess == INVALID_HANDLE_VALUE {
+            return Err(ElevationError::Failed(
+                "The elevated setup helper did not return a process handle.".to_string(),
+            ));
+        }
+        let wait = WaitForSingleObject(info.hProcess, INFINITE);
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        if wait != 0 {
+            return Err(ElevationError::Failed(
+                "Waiting for the elevated setup helper failed.".to_string(),
+            ));
+        }
+        if ok == 0 {
+            return Err(ElevationError::Failed(
+                "Could not read the elevated setup helper's exit code.".to_string(),
+            ));
+        }
+        Ok(code as i32)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn self_elevate_and_wait_status(
+    _exe: &Path,
+    _args: &[String],
+) -> Result<i32, ElevationError> {
+    Err(ElevationError::Failed(
+        "Elevation is only supported on Windows.".to_string(),
+    ))
+}
+
+/// Relaunches the helper elevated via the UAC prompt and waits for it. Returns the
+/// child's exit code.
+pub fn self_elevate_and_wait(exe: &Path, args: &[String]) -> Result<i32, String> {
+    self_elevate_and_wait_status(exe, args).map_err(ElevationError::into_message)
+}
+
+#[cfg(windows)]
+fn to_wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    // SAFETY: Caller guarantees `ptr` points to a NUL-terminated UTF-16 string.
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+}
+
+#[cfg(windows)]
+pub fn process_snapshot() -> Vec<ProcessInfo> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let mut out = Vec::new();
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: The snapshot handle is checked and always closed; PROCESSENTRY32W is
+    // initialized with its required size before iteration.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return out;
+        }
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snapshot, &mut entry) != 0 {
+            loop {
+                let name = wide_to_string(&entry.szExeFile);
+                let mut path = None;
+                let process =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID);
+                if !process.is_null() {
+                    let mut len = buf.len() as u32;
+                    if QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0 {
+                        path = Some(String::from_utf16_lossy(&buf[..len as usize]));
+                    }
+                    CloseHandle(process);
+                }
+                out.push(ProcessInfo {
+                    pid: entry.th32ProcessID,
+                    name,
+                    path,
+                });
+                if Process32NextW(snapshot, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snapshot);
+    }
+    out
+}
+
+#[cfg(windows)]
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
+}
+
+#[cfg(not(windows))]
+#[derive(Debug, Clone)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub path: Option<String>,
+}
+
+#[cfg(not(windows))]
+pub fn process_snapshot() -> Vec<ProcessInfo> {
+    Vec::new()
+}
+
+/// Normalizes a Windows path for prefix/equality comparisons: strips `\\?\`, converts `/`
+/// to `\`, trims trailing separators, and folds ASCII case.
+pub fn normalize_windows_path(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.trim().strip_prefix("//?/"))
+        .unwrap_or(raw.trim());
+    stripped
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+pub fn path_matches(path: Option<&str>, prefix: Option<&Path>) -> bool {
+    match (path, prefix) {
+        (_, None) => true,
+        (Some(path), Some(prefix)) => {
+            let path_norm = normalize_windows_path(path);
+            let prefix_norm = normalize_windows_path(&prefix.to_string_lossy());
+            if prefix_norm.is_empty() {
+                return false;
+            }
+            path_norm == prefix_norm || path_norm.starts_with(&format!("{prefix_norm}\\"))
+        }
+        (None, Some(_)) => false,
+    }
+}
+
+/// Terminates matching processes by image name and optional path prefix.
+/// Returns the names of processes successfully asked to terminate.
+pub fn kill_processes(
+    names: &[&str],
+    path_prefix: Option<&Path>,
+    log: &crate::log::Log,
+) -> Vec<String> {
+    let mut killed = Vec::new();
+    let wanted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    for proc in process_snapshot() {
+        let name_lower = proc.name.to_ascii_lowercase();
+        if !wanted.contains(&name_lower) {
+            continue;
+        }
+        if !path_matches(proc.path.as_deref(), path_prefix) {
+            continue;
+        }
+        if terminate_pid(proc.pid) {
+            log.info(format!("Stopped {} (PID {})", proc.name, proc.pid));
+            killed.push(proc.name);
+        } else {
+            log.warn(format!("Could not stop {} (PID {})", proc.name, proc.pid));
+        }
+    }
+    if !killed.is_empty() {
+        wait_for_processes_to_exit(names, path_prefix, Duration::from_secs(3));
+    }
+    killed
+}
+
+pub fn wait_for_processes_to_exit(names: &[&str], path_prefix: Option<&Path>, timeout: Duration) {
+    let wanted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let deadline = Instant::now() + timeout;
+    loop {
+        let alive = process_snapshot().into_iter().any(|proc| {
+            wanted.iter().any(|w| proc.name.to_ascii_lowercase() == *w)
+                && path_matches(proc.path.as_deref(), path_prefix)
+        });
+        if !alive || Instant::now() >= deadline {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn processes_running(names: &[&str], path_prefix: Option<&Path>) -> bool {
+    let wanted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    process_snapshot().into_iter().any(|proc| {
+        wanted.iter().any(|w| proc.name.to_ascii_lowercase() == *w)
+            && path_matches(proc.path.as_deref(), path_prefix)
+    })
+}
+
+#[cfg(windows)]
+fn terminate_pid(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    };
+    // SAFETY: The process handle is checked and closed. TerminateProcess is called
+    // only on a process matched by image name and optional path prefix.
+    unsafe {
+        let handle = OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(handle, 1) != 0;
+        CloseHandle(handle);
+        ok
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_pid(_pid: u32) -> bool {
+    false
+}
+
+/// Reads the fixed file version (`a.b.c.d`) from a Windows PE's version resource.
+pub fn file_version(path: &Path) -> Option<(u16, u16, u16, u16)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+        };
+        let wide = to_wide(path.as_os_str());
+        // SAFETY: All buffers are owned locals with the sizes the API requires; the
+        // returned VS_FIXEDFILEINFO pointer is only read while `buf` is alive.
+        unsafe {
+            let mut handle = 0u32;
+            let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+            if size == 0 {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            let mut value: *mut std::ffi::c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            let query = to_wide(OsStr::new("\\"));
+            if VerQueryValueW(buf.as_ptr().cast(), query.as_ptr(), &mut value, &mut len) == 0
+                || value.is_null()
+                || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
+            {
+                return None;
+            }
+            let info = std::ptr::read_unaligned(value.cast::<VS_FIXEDFILEINFO>());
+            Some((
+                (info.dwFileVersionMS >> 16) as u16,
+                (info.dwFileVersionMS & 0xffff) as u16,
+                (info.dwFileVersionLS >> 16) as u16,
+                (info.dwFileVersionLS & 0xffff) as u16,
+            ))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Alpha(String),
+}
+
+impl Ord for PreIdent {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Alpha(a), Self::Alpha(b)) => a.cmp(b),
+            // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+            (Self::Num(_), Self::Alpha(_)) => Ordering::Less,
+            (Self::Alpha(_), Self::Num(_)) => Ordering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreIdent {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedVersion {
+    core: Vec<u64>,
+    prerelease: Vec<PreIdent>,
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    if without_v.is_empty() {
+        return None;
+    }
+    let without_build = without_v.split('+').next().unwrap_or(without_v);
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let mut core = Vec::new();
+    for part in core_str.split('.') {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        core.push(part.parse::<u64>().ok()?);
+    }
+    if core.is_empty() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre_str {
+        if pre.is_empty() {
+            return None;
+        }
+        for seg in pre.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = seg.parse::<u64>() {
+                    prerelease.push(PreIdent::Num(n));
+                } else {
+                    prerelease.push(PreIdent::Alpha(seg.to_ascii_lowercase()));
+                }
+            } else {
+                prerelease.push(PreIdent::Alpha(seg.to_ascii_lowercase()));
+            }
+        }
+    }
+    Some(ParsedVersion { core, prerelease })
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let len = self.core.len().max(other.core.len());
+        for i in 0..len {
+            let av = self.core.get(i).copied().unwrap_or(0);
+            let bv = other.core.get(i).copied().unwrap_or(0);
+            let ord = av.cmp(&bv);
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+            (true, true) => Ordering::Equal,
+            // Stable release has higher precedence than a pre-release of the same core version.
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => {
+                for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                    let ord = a.cmp(b);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                self.prerelease.len().cmp(&other.prerelease.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Compares dotted numeric / SemVer 2.0.0 versions (handling optional leading `v`/`V`,
+/// 4-part Windows file versions like `2.2.0.0`, build metadata, and pre-release precedence).
+pub fn version_at_least(actual: &str, required: &str) -> bool {
+    let Some(a) = parse_version(actual) else {
+        return false;
+    };
+    let Some(b) = parse_version(required) else {
+        return false;
+    };
+    a >= b
+}
+
+pub fn tcp_ready(host: &str, port: u16, timeout: Duration) -> bool {
+    let addr = format!("{host}:{port}");
+    let Ok(stream) = std::net::TcpStream::connect_timeout(
+        &match addr.parse() {
+            Ok(addr) => addr,
+            Err(_) => return false,
+        },
+        timeout,
+    ) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    true
+}
+
+/// Checks that LHM's `/data.json` answers with an HTTP 2xx status.
+pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool {
+    use std::io::{Read, Write};
+    let Ok(addr) = format!("{host}:{port}").parse() else {
+        return false;
+    };
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(req.as_bytes()).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 256];
+    match stream.read(&mut buf) {
+        Ok(n) if n > 0 => {
+            let head = String::from_utf8_lossy(&buf[..n]);
+            let mut parts = head.split_whitespace();
+            let _proto = parts.next();
+            let Some(code) = parts.next() else {
+                return false;
+            };
+            matches!(code, "200" | "201" | "202" | "204")
+        }
+        _ => false,
+    }
+}
+
+/// Waits for LHM and OpenRGB independently until `deadline`, returning which ports
+/// became ready. Polling both in one loop keeps worst-case setup waiting bounded.
+pub fn wait_for_backends(
+    lhm_wanted: bool,
+    openrgb_wanted: bool,
+    timeout: Duration,
+) -> (bool, bool) {
+    let start = Instant::now();
+    let mut lhm = !lhm_wanted;
+    let mut openrgb = !openrgb_wanted;
+    loop {
+        if !lhm {
+            lhm = http_ready(
+                "127.0.0.1",
+                crate::LHM_PORT,
+                "/data.json",
+                Duration::from_millis(700),
+            );
+        }
+        if !openrgb {
+            openrgb = tcp_ready("127.0.0.1", crate::OPENRGB_PORT, Duration::from_millis(700));
+        }
+        if (lhm && openrgb) || start.elapsed() >= timeout {
+            return (lhm, openrgb);
+        }
+        std::thread::sleep(Duration::from_millis(350));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_arguments_like_windows() {
+        assert_eq!(quote_arg("abc"), "abc");
+        assert_eq!(quote_arg("a b"), "\"a b\"");
+        assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");
+        assert_eq!(quote_arg("a\\"), "a\\");
+        assert_eq!(quote_arg("a b\\"), "\"a b\\\\\"");
+    }
+
+    #[test]
+    fn version_comparison_handles_missing_parts_prereleases_and_v_prefix() {
+        assert!(version_at_least("2.2.0.0", "2.2.0"));
+        assert!(version_at_least("2.2.1", "2.2.0"));
+        assert!(version_at_least("2.10.0", "2.2.0"));
+        assert!(!version_at_least("2.1.0", "2.2.0"));
+        assert!(!version_at_least("2.2.0", "2.2.1"));
+        assert!(version_at_least("2.2.0.0", "2.2.0.0"));
+
+        // Leading v/V prefix and build metadata
+        assert!(version_at_least("v3.0.0", "3.0.0"));
+        assert!(version_at_least("V3.0.1", "v3.0.0"));
+        assert!(version_at_least("3.0.0+build.1", "3.0.0"));
+
+        // SemVer 2.0.0 prerelease precedence
+        assert!(!version_at_least("3.0.0-beta.1", "3.0.0"));
+        assert!(!version_at_least("3.0.0-rc.1", "3.0.0"));
+        assert!(version_at_least("3.0.0", "3.0.0-beta.1"));
+        assert!(version_at_least("3.0.0-beta.10", "3.0.0-beta.2"));
+        assert!(!version_at_least("3.0.0-alpha.1", "3.0.0-beta.1"));
+        assert!(version_at_least("3.0.0-beta.1", "3.0.0-beta.1"));
+
+        // Invalid versions fail closed
+        assert!(!version_at_least("", "2.2.0"));
+        assert!(!version_at_least("not-a-version", "0.0.0"));
+    }
+
+    #[test]
+    fn path_matches_normalizes_slashes_extended_prefix_and_boundaries() {
+        let prefix = Path::new(r"C:\Program Files\Airglow\Backend");
+        assert!(path_matches(
+            Some(r"C:\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe"),
+            Some(prefix)
+        ));
+        assert!(path_matches(
+            Some(r"\\?\C:\Program Files\Airglow\Backend\LibreHardwareMonitor\LibreHardwareMonitor.exe"),
+            Some(Path::new("C:/Program Files/Airglow/Backend/"))
+        ));
+        // Must not match sibling directory with shared string prefix.
+        assert!(!path_matches(
+            Some(r"C:\Program Files\Airglow\Backend2\OpenRGB.exe"),
+            Some(prefix)
+        ));
+        assert!(!path_matches(None, Some(prefix)));
+        assert!(path_matches(None, None));
+    }
+
+    #[test]
+    fn schtasks_path_is_qualified_under_system32() {
+        let p = schtasks_exe();
+        assert!(p.is_absolute());
+        assert_eq!(
+            p.file_name().and_then(|s| s.to_str()).map(str::to_ascii_lowercase),
+            Some("schtasks.exe".to_string())
+        );
+    }
+
+    #[test]
+    fn random_hex_returns_expected_length_and_uniqueness() {
+        let a = random_hex(16);
+        let b = random_hex(16);
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn system_and_program_files_roots_are_absolute() {
+        assert!(windows_directory().is_absolute());
+        assert!(program_files_dir().is_absolute());
+    }
+
+    #[test]
+    fn write_atomic_and_open_no_reparse_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_atomic_write_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let path = dir.join("nested").join("file.json");
+        write_atomic_no_reparse(&path, b"{\"ok\":true}\n").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"ok\":true}\n");
+        let mut f = open_file_no_reparse(&path, false, true).unwrap();
+        use std::io::Write;
+        f.write_all(b"more\n").unwrap();
+        drop(f);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"ok\":true}\nmore\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

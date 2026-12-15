@@ -22,4 +22,4 @@ jobs:
       - name: Run workspace tests
         run: cargo test --locked --workspace
       - name: Build release binary
-        run: cargo build --locked --release -p airglow-ui
+        run: cargo build --locked --release -p airglow-ui -p airglow-setup

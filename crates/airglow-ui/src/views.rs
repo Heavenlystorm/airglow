@@ -6570,7 +6570,7 @@ mod tests {
 
         let avail = UpdateStatus::Available {
             current: "2.10.0".to_string(),
-            latest: "2.11.0".to_string(),
+            latest: "3.0.0".to_string(),
             notes: String::new(),
             html_url: String::new(),
             exe_url: Some("https://example.invalid/Airglow.exe".to_string()),
@@ -6578,11 +6578,11 @@ mod tests {
             is_prerelease: false,
         };
         let ready = UpdateStatus::ReadyToRestart {
-            latest: "2.11.0".to_string(),
+            latest: "3.0.0".to_string(),
             staged_exe: "C:\\staged\\Airglow.exe".to_string(),
         };
-        assert_eq!(update_banner_key(&avail).as_deref(), Some("avail:2.11.0"));
-        assert_eq!(update_banner_key(&ready).as_deref(), Some("ready:2.11.0"));
+        assert_eq!(update_banner_key(&avail).as_deref(), Some("avail:3.0.0"));
+        assert_eq!(update_banner_key(&ready).as_deref(), Some("ready:3.0.0"));
         assert_ne!(update_banner_key(&avail), update_banner_key(&ready));
     }
 }

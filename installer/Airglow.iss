@@ -1,0 +1,416 @@
+; Airglow one-click full installer (Inno Setup 6.7+).
+;
+; The installer itself is per-user and runs without elevation. After copying the app,
+; it launches AirglowSetup.exe, which asks for administrator permission once to install
+; PawnIO, unpack the managed LibreHardwareMonitor/OpenRGB backends to Program Files,
+; and register their sign-in tasks.
+
+#ifndef AppVersion
+  #define AppVersion "3.0.0"
+#endif
+
+#ifndef NumericVersion
+  #define NumericVersion "3.0.0.0"
+#endif
+
+#ifndef StageDir
+  #define StageDir "..\dist\installer\stage"
+#endif
+
+#define AppName "Airglow"
+#define AppPublisher "Heavenlystorm"
+#define AppURL "https://airglowrgb.com/"
+#define AppId "{{7C3F2A64-8F1D-4A7C-9B2E-5D9F3C1A8E42}"
+
+[Setup]
+AppId={#AppId}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher={#AppPublisher}
+AppPublisherURL={#AppURL}
+AppSupportURL=https://github.com/Heavenlystorm/airglow/issues
+AppUpdatesURL=https://github.com/Heavenlystorm/airglow/releases
+AppCopyright=Copyright (c) 2026 Heavenlystorm. MIT licensed.
+VersionInfoCompany={#AppPublisher}
+VersionInfoDescription=Airglow RGB, fan curves & telemetry - full installer
+VersionInfoOriginalFileName=Airglow-Setup-{#AppVersion}-windows-x64.exe
+VersionInfoProductName={#AppName}
+VersionInfoVersion={#NumericVersion}
+VersionInfoTextVersion={#AppVersion}
+DefaultDirName={localappdata}\Programs\Airglow
+DefaultGroupName=Airglow
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+AllowNoIcons=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+OutputBaseFilename=Airglow-Setup-{#AppVersion}-windows-x64
+SetupIconFile=..\airglow.ico
+UninstallDisplayIcon={app}\Airglow.exe
+UninstallDisplayName=Airglow
+Compression=lzma2/ultra64
+SolidCompression=yes
+LZMAUseSeparateProcess=yes
+WizardStyle=modern
+UsePreviousAppDir=yes
+UsePreviousTasks=yes
+RestartApplications=no
+CloseApplications=yes
+SetupLogging=yes
+
+[Tasks]
+Name: "autostart"; Description: "Start Airglow when I sign in (recommended)"; GroupDescription: "Startup:"; Flags: checkedonce
+Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
+
+[Files]
+Source: "{#StageDir}\Airglow.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\AirglowSetup.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\airglow.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\FULL_INSTALL.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\backend\payload\*"; DestDir: "{app}\backend\payload"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\Airglow\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Comment: "RGB lighting, fan control and hardware telemetry"
+Name: "{userprograms}\Airglow\Full install guide"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\FULL_INSTALL.md"""; WorkingDir: "{app}"; Comment: "Read the Airglow full install guide"
+Name: "{userprograms}\Airglow\Uninstall Airglow"; Filename: "{uninstallexe}"
+Name: "{userdesktop}\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Tasks: desktopicon
+
+[Registry]
+; Preserve an existing Run value (for example when Airglow is already set to start at
+; sign-in or was moved by the updater). On a fresh install, add it and clear any stale
+; Task Manager StartupApproved disabled override.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Airglow"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldInstallAutostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Airglow"; ValueData: """{app}\Airglow.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldInstallAutostart
+
+[Run]
+Filename: "{app}\Airglow.exe"; Description: "Launch Airglow"; Flags: nowait postinstall skipifsilent; Check: ShouldOfferLaunch
+
+[UninstallRun]
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Run"" /v Airglow /f"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAirglowAutostart"
+Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"" /v Airglow /f"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveAirglowAutostartApproved"
+
+[Code]
+var
+  BackendOutcome: String;
+  BackendExitCode: Integer;
+  UninstallRebootRequired: Boolean;
+
+function HasCmdSwitch(const SwitchName: String): Boolean;
+var
+  I: Integer;
+  Arg, Target: String;
+begin
+  Result := False;
+  Target := Uppercase(SwitchName);
+  for I := 1 to ParamCount do
+  begin
+    Arg := Uppercase(ParamStr(I));
+    if (Arg = '/' + Target) or (Arg = '-' + Target) or (Arg = '--' + Target) then
+    begin
+      Result := True;
+      Exit;
+    end;
+  end;
+end;
+
+function GetTaskUser(Param: String): String;
+var
+  UserName, UserDomain: String;
+begin
+  UserName := ExpandConstant('{username}');
+  UserDomain := GetEnv('USERDOMAIN');
+  if UserDomain <> '' then
+    Result := UserDomain + '\' + UserName
+  else
+    Result := UserName;
+end;
+
+function IsFileLocked(const FileName: String): Boolean;
+var
+  Stream: TFileStream;
+begin
+  Result := False;
+  if not FileExists(FileName) then
+    Exit;
+  try
+    // $0002 = fmOpenReadWrite, $0010 = fmShareExclusive
+    Stream := TFileStream.Create(FileName, $0002 or $0010);
+    Stream.Free;
+  except
+    Result := True;
+  end;
+end;
+
+function WaitForFileUnlocked(const FileName: String; MaxWaitMs: Integer): Boolean;
+var
+  Waited: Integer;
+begin
+  Waited := 0;
+  while IsFileLocked(FileName) and (Waited < MaxWaitMs) do
+  begin
+    Sleep(150);
+    Waited := Waited + 150;
+  end;
+  Result := not IsFileLocked(FileName);
+end;
+
+function ShouldInstallAutostart: Boolean;
+var
+  Existing: String;
+  Expected: String;
+begin
+  Result := WizardIsTaskSelected('autostart');
+  if Result and RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', Existing) then
+  begin
+    Expected := '"' + ExpandConstant('{app}\Airglow.exe') + '"';
+    // Keep an existing entry for this exact install (and any StartupApproved disabled
+    // override the user set). Update a stale entry that points at a moved or portable copy.
+    if Pos(Lowercase(Expected), Lowercase(Existing)) > 0 then
+      Result := False;
+  end;
+end;
+
+function ShouldOfferLaunch: Boolean;
+begin
+  Result := (BackendOutcome <> 'reboot');
+end;
+
+function NeedRestart: Boolean;
+begin
+  Result := (BackendOutcome = 'reboot');
+end;
+
+function UninstallNeedRestart: Boolean;
+begin
+  Result := UninstallRebootRequired;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if WizardSilent and (BackendExitCode <> 0) and (BackendOutcome <> 'reboot') then
+    Result := BackendExitCode;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ResultCode: Integer;
+  AppDir: String;
+  LegacyDir: String;
+  Helper: String;
+  TargetExe: String;
+begin
+  Result := '';
+  AppDir := ExpandConstant('{app}');
+  LegacyDir := ExpandConstant('{localappdata}\Airglow');
+  Helper := AppDir + '\AirglowSetup.exe';
+  TargetExe := AppDir + '\Airglow.exe';
+
+  // Stop any running tray copy before replacing the executable. When the helper is present,
+  // stop both the target install folder and any legacy %LOCALAPPDATA%\Airglow copy. On upgrades
+  // from a build that predates the helper, fall back to System32 taskkill.exe.
+  if FileExists(Helper) then
+  begin
+    Exec(Helper, '--stop-app --app-dir "' + AppDir + '"',
+      AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if (CompareText(AppDir, LegacyDir) <> 0) and FileExists(LegacyDir + '\Airglow.exe') then
+      Exec(Helper, '--stop-app --app-dir "' + LegacyDir + '"',
+        AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end
+  else
+  begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Airglow.exe /F', '',
+      SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(350);
+  end;
+
+  if FileExists(TargetExe) and (not WaitForFileUnlocked(TargetExe, 2500)) then
+  begin
+    Result :=
+      'Airglow is still running (it may be running as Administrator) and its executable could not be replaced.' + #13#10 +
+      'Quit Airglow from the system tray (or Task Manager), then run the installer again.';
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+  Params: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    BackendOutcome := 'skipped';
+    BackendExitCode := 0;
+#ifndef NoBackend
+    if HasCmdSwitch('NOBACKEND') then
+    begin
+      Log('Skipping managed backend setup because /NOBACKEND was specified.');
+      Exit;
+    end;
+
+    if not WizardSilent then
+      WizardForm.StatusLabel.Caption :=
+        'Setting up sensors, fan control and OpenRGB... approve the Windows permission prompt.'
+    else
+      WizardForm.StatusLabel.Caption := 'Setting up Airglow backends...';
+    WizardForm.Refresh;
+
+    Params := '--install --payload-dir "' + ExpandConstant('{app}\backend\payload') +
+      '" --app-dir "' + ExpandConstant('{app}') + '" --user "' + GetTaskUser('') + '"';
+    try
+      if not Exec(ExpandConstant('{app}\AirglowSetup.exe'), Params,
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      begin
+        Log('Failed to launch AirglowSetup.exe: ' + SysErrorMessage(ResultCode));
+        BackendOutcome := 'exec_failed';
+        BackendExitCode := 1;
+      end
+      else
+      begin
+        Log('AirglowSetup.exe --install exited with code ' + IntToStr(ResultCode));
+        if ResultCode = 0 then
+        begin
+          BackendOutcome := 'ok';
+          BackendExitCode := 0;
+        end
+        else if ResultCode = 3010 then
+        begin
+          BackendOutcome := 'reboot';
+          BackendExitCode := 3010;
+        end
+        else if ResultCode = 5 then
+        begin
+          BackendOutcome := 'cancelled';
+          BackendExitCode := 5;
+        end
+        else
+        begin
+          BackendOutcome := 'failed';
+          if ResultCode <> 0 then
+            BackendExitCode := ResultCode
+          else
+            BackendExitCode := 1;
+        end;
+      end;
+    except
+      Log('Exception while running AirglowSetup.exe --install.');
+      BackendOutcome := 'failed';
+      BackendExitCode := 1;
+    end;
+#endif
+  end;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID = wpFinished then
+  begin
+    if BackendOutcome = 'ok' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed. Sensors, fan control and OpenRGB are installed and running.'
+    else if BackendOutcome = 'reboot' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed. Restart Windows to finish activating the PawnIO driver.'
+    else if BackendOutcome = 'cancelled' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed, but the sensor and fan backend was not set up because administrator permission was declined.' + #13#10 +
+        'Open Settings > Sensors and devices in Airglow and click Install everything (or Repair full install if shown) when you are ready.'
+    else if BackendOutcome = 'failed' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed, but the sensor and fan backend setup did not finish.' + #13#10 +
+        'Open Settings > Sensors and devices in Airglow and click Install everything or Repair full install. See %LOCALAPPDATA%\Airglow\setup.log for details.'
+    else if BackendOutcome = 'exec_failed' then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed, but the setup helper could not be started.' + #13#10 +
+        'Open Settings > Sensors and devices in Airglow and click Install everything.'
+    else if HasCmdSwitch('NOBACKEND') then
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed. Backend setup was skipped (/NOBACKEND).'
+    else
+      WizardForm.FinishedLabel.Caption :=
+        'Airglow is installed.';
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  AppDir: String;
+  Helper: String;
+  Params: String;
+  Msg: String;
+  ResultCode: Integer;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    UninstallRebootRequired := False;
+    AppDir := ExpandConstant('{app}');
+    Helper := AppDir + '\AirglowSetup.exe';
+
+    // Stop the installed Airglow instance first (scoped to {app} when the helper is present)
+    // so separate portable/dev copies are not killed unnecessarily.
+    if FileExists(Helper) then
+    begin
+      Exec(Helper, '--stop-app --app-dir "' + AppDir + '"',
+        AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    end
+    else
+    begin
+      Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Airglow.exe /F', '',
+        SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      Sleep(350);
+    end;
+
+#ifndef NoBackend
+    // Run the elevated backend uninstaller BEFORE Inno removes {app}, AirglowSetup.exe,
+    // and unins000.exe. If the user declines UAC or removal fails, allow Retry or Abort
+    // cleanly so the uninstaller remains intact instead of stranding elevated tasks.
+    if FileExists(Helper) then
+    begin
+      Params := '--uninstall --user "' + GetTaskUser('') + '"';
+      if HasCmdSwitch('REMOVEPAWNIO') or HasCmdSwitch('REMOVE-PAWNIO') then
+        Params := Params + ' --remove-pawnio';
+
+      while True do
+      begin
+        if Exec(Helper, Params, AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+        begin
+          Log('AirglowSetup.exe ' + Params + ' exited with code ' + IntToStr(ResultCode));
+          if (ResultCode = 0) or (ResultCode = 3010) then
+          begin
+            if ResultCode = 3010 then
+              UninstallRebootRequired := True;
+            Break;
+          end;
+        end
+        else
+        begin
+          Log('Failed to launch AirglowSetup.exe --uninstall: ' + SysErrorMessage(ResultCode));
+          ResultCode := 1;
+        end;
+
+        if UninstallSilent then
+          Abort;
+
+        if ResultCode = 5 then
+          Msg :=
+            'Administrator permission is required to remove the Airglow Sensors and Airglow OpenRGB sign-in tasks and %ProgramFiles%\Airglow\Backend.' + #13#10 + #13#10 +
+            'Click Retry to approve the Windows permission prompt, or Cancel to abort uninstall (Airglow and its uninstaller will stay intact so you can try again later).'
+        else
+          Msg :=
+            'Airglow could not remove the managed backend (exit code ' + IntToStr(ResultCode) + '). See %LOCALAPPDATA%\Airglow\setup.log for details.' + #13#10 + #13#10 +
+            'Click Retry to try again, or Cancel to abort uninstall without removing Airglow''s uninstaller.';
+
+        if SuppressibleMsgBox(Msg, mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+          Abort;
+      end;
+    end;
+#endif
+  end;
+end;

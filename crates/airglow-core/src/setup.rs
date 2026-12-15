@@ -1,0 +1,793 @@
+//! In-app one-click full-install support.
+//!
+//! Airglow's installer ships the setup helper and payloads next to the app, so an
+//! installed copy already has everything. Portable copies use this module to find or
+//! download the helper pack, verify it, run the elevated helper, and report the state
+//! of the managed sensor/fan/OpenRGB backend.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use airglow_setup::manifest::BackendManifest;
+use airglow_setup::paths::{
+    backend_manifest_path, default_backend_dir, default_log_file, default_result_file,
+    default_user, helper_pack_dir, helper_pack_zip_path,
+};
+use airglow_setup::payload::{PayloadKind, payload_path, sha256_file, verify_payload};
+use airglow_setup::result::SetupResult;
+use airglow_setup::win::{random_hex, version_at_least};
+use airglow_setup::zip_extract::{extract_zip, find_file, remove_dir_all_retry, rename_retry};
+use airglow_setup::{
+    BACKEND_MANIFEST_NAME, HELPER_PACK_ASSET, LHM_ASSET, LHM_DIR_NAME, LHM_EXE, OPENRGB_ASSET,
+    OPENRGB_DIR_NAME, OPENRGB_EXE, PAWNIO_ASSET, SETUP_EXE_NAME,
+};
+
+pub use airglow_setup::manifest::BackendManifest as InstalledBackendManifest;
+pub use airglow_setup::result::{SetupResult as BackendSetupResult, SetupStatus};
+
+/// Fixed-name helper pack asset in the latest GitHub release. The app downloads this
+/// and `SHA256SUMS.txt` from `/releases/latest/download/`.
+pub const HELPER_PACK_URL: &str = "https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Helper-windows-x64.zip";
+pub const HELPER_PACK_SUMS_URL: &str =
+    "https://github.com/Heavenlystorm/airglow/releases/latest/download/SHA256SUMS.txt";
+
+const HELPER_PACK_DIR: &str = "extracted";
+
+/// Removes a temporary staging folder on drop so failed extractions leave no junk behind.
+struct StagingGuard(PathBuf);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        let _ = remove_dir_all_retry(&self.0, 2);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HelperLocation {
+    pub helper_exe: PathBuf,
+    pub payload_dir: PathBuf,
+    /// File version of the helper executable, when its PE metadata is readable.
+    pub version: Option<String>,
+    /// True when the helper came from the Airglow install folder (bundled) rather than
+    /// the downloaded helper-pack cache.
+    pub bundled: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendState {
+    pub backend_dir: PathBuf,
+    pub manifest: Option<BackendManifest>,
+    pub helper: Option<HelperLocation>,
+    pub helper_pack_zip: PathBuf,
+    pub helper_pack_zip_cached: bool,
+    pub helper_current: bool,
+    pub last_result: Option<SetupResult>,
+    pub installed: bool,
+    pub lhm_installed: bool,
+    pub openrgb_installed: bool,
+    pub pawnio_installed: bool,
+    pub tasks_installed: bool,
+    pub needs_update: bool,
+    pub bundled_helper: bool,
+}
+
+pub fn install_dir() -> PathBuf {
+    default_backend_dir()
+}
+
+pub fn log_file() -> PathBuf {
+    default_log_file()
+}
+
+pub fn result_file() -> PathBuf {
+    default_result_file()
+}
+
+pub fn current_user() -> String {
+    default_user()
+}
+
+pub fn helper_pack_zip_file() -> PathBuf {
+    helper_pack_zip_path()
+}
+
+fn helper_pack_sha256_sidecar(zip_path: &Path) -> PathBuf {
+    zip_path.with_extension("zip.sha256")
+}
+
+pub fn helper_pack_extract_dir() -> PathBuf {
+    helper_pack_dir().join(HELPER_PACK_DIR)
+}
+
+pub fn last_result() -> Option<SetupResult> {
+    SetupResult::load(&result_file())
+}
+
+fn payload_complete(dir: &Path) -> bool {
+    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET].iter().all(|name| {
+        std::fs::metadata(dir.join(name))
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
+fn candidate(helper_exe: &Path, payload_dir: &Path, bundled: bool) -> Option<HelperLocation> {
+    if helper_exe.is_file() && payload_complete(payload_dir) {
+        let version =
+            airglow_setup::win::file_version(helper_exe).map(|(a, b, c, _)| format!("{a}.{b}.{c}"));
+        Some(HelperLocation {
+            helper_exe: helper_exe.to_path_buf(),
+            payload_dir: payload_dir.to_path_buf(),
+            version,
+            bundled,
+        })
+    } else {
+        None
+    }
+}
+
+fn is_current_helper(helper: &HelperLocation) -> bool {
+    helper
+        .version
+        .as_deref()
+        .is_some_and(|v| version_at_least(v, env!("CARGO_PKG_VERSION")))
+}
+
+/// Locates an already-present helper executable and payload folder. Checked in order:
+/// bundled with the app (installer), an explicit `AIRGLOW_HELPER_DIR`, then the
+/// downloaded helper-pack cache.
+pub fn helper_location() -> Option<HelperLocation> {
+    let all = helper_locations();
+    all.iter()
+        .find(|helper| is_current_helper(helper))
+        .cloned()
+        .or_else(|| all.into_iter().next())
+}
+
+/// All available helper/payload locations, in preference order.
+pub fn helper_locations() -> Vec<HelperLocation> {
+    let mut out = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for (helper, payload) in [
+            (
+                dir.join(SETUP_EXE_NAME),
+                dir.join("backend").join("payload"),
+            ),
+            (dir.join(SETUP_EXE_NAME), dir.join("payload")),
+            (
+                dir.join("backend").join(SETUP_EXE_NAME),
+                dir.join("backend").join("payload"),
+            ),
+        ] {
+            if let Some(found) = candidate(&helper, &payload, true) {
+                out.push(found);
+            }
+        }
+    }
+    if let Some(dir) = std::env::var_os("AIRGLOW_HELPER_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        for (helper, payload) in [
+            (dir.join(SETUP_EXE_NAME), dir.join("payload")),
+            (
+                dir.join(SETUP_EXE_NAME),
+                dir.join("backend").join("payload"),
+            ),
+        ] {
+            if let Some(found) = candidate(&helper, &payload, false) {
+                out.push(found);
+            }
+        }
+    }
+    let extracted = helper_pack_extract_dir();
+    if let Some(found) = candidate(
+        &extracted.join(SETUP_EXE_NAME),
+        &extracted.join("payload"),
+        false,
+    ) {
+        out.push(found);
+    }
+    out
+}
+
+/// Reads the current backend state without touching the network or spawning subprocesses.
+/// Component presence is derived from live disk/driver checks rather than trusting a
+/// stale manifest alone, and `tasks_installed` requires both sign-in tasks.
+pub fn backend_state() -> BackendState {
+    let backend_dir = install_dir();
+    let manifest = BackendManifest::load(&backend_manifest_path(&backend_dir))
+        .ok()
+        .flatten();
+    let lhm_exe = backend_dir.join(LHM_DIR_NAME).join(LHM_EXE);
+    let openrgb_exe = backend_dir.join(OPENRGB_DIR_NAME).join(OPENRGB_EXE);
+    let lhm_installed = lhm_exe.is_file();
+    let openrgb_installed = openrgb_exe.is_file();
+    let pawnio_installed = airglow_setup::pawnio::detect().is_some_and(|p| p.service_present);
+    let tasks_installed = manifest
+        .as_ref()
+        .is_some_and(|m| m.tasks.sensors.is_some() && m.tasks.openrgb.is_some());
+    let helper = helper_location();
+    let helper_current = helper.as_ref().is_some_and(is_current_helper);
+    let bundled_helper = helper.as_ref().is_some_and(|h| h.bundled);
+    let helper_pack_zip = helper_pack_zip_file();
+    let helper_pack_zip_cached = helper_pack_zip.is_file();
+    let needs_update = manifest.as_ref().is_some_and(|m| {
+        !m.helper_version.is_empty()
+            && !version_at_least(&m.helper_version, env!("CARGO_PKG_VERSION"))
+    });
+    BackendState {
+        installed: manifest.is_some() || lhm_installed || openrgb_installed,
+        lhm_installed,
+        openrgb_installed,
+        pawnio_installed,
+        tasks_installed,
+        needs_update,
+        bundled_helper,
+        helper,
+        helper_pack_zip,
+        helper_pack_zip_cached,
+        helper_current,
+        last_result: last_result(),
+        manifest,
+        backend_dir,
+    }
+}
+
+/// Verifies a cached helper-pack zip against its persisted `.sha256` sidecar.
+fn verify_cached_helper_pack(zip_path: &Path) -> bool {
+    let sidecar = helper_pack_sha256_sidecar(zip_path);
+    let Ok(expected) = std::fs::read_to_string(&sidecar) else {
+        return false;
+    };
+    let expected = expected.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    sha256_file(zip_path)
+        .map(|actual| actual.eq_ignore_ascii_case(expected))
+        .unwrap_or(false)
+}
+
+/// Extracts a helper pack into the local cache and validates its layout (and payload
+/// hashes when the extracted helper matches this release's version).
+pub fn extract_helper_pack(zip_path: &Path) -> Result<HelperLocation, String> {
+    if !zip_path.is_file() {
+        return Err(format!(
+            "Helper pack not found at {}. Download it from GitHub Releases or use the installer.",
+            zip_path.display()
+        ));
+    }
+    let base = helper_pack_dir();
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("Could not create {}: {e}", base.display()))?;
+    let tag = format!("{}-{}", std::process::id(), random_hex(8));
+    let staging = base.join(format!("extracted.new-{tag}"));
+    let backup = base.join(format!("extracted.old-{tag}"));
+    let _guard = StagingGuard(staging.clone());
+    let _ = remove_dir_all_retry(&staging, 2);
+    extract_zip(zip_path, &staging)
+        .map_err(|e| format!("Could not unpack {}: {e}", zip_path.display()))?;
+    let helper_in_staging = find_file(&staging, SETUP_EXE_NAME)
+        .ok_or_else(|| format!("{} did not contain {SETUP_EXE_NAME}.", zip_path.display()))?;
+    let payload_in_staging = helper_in_staging
+        .parent()
+        .map(|p| p.join("payload"))
+        .unwrap_or_else(|| staging.join("payload"));
+    if !payload_complete(&payload_in_staging) {
+        return Err(format!(
+            "{} is missing the bundled backend payloads. Download it again from GitHub Releases.",
+            zip_path.display()
+        ));
+    }
+    let staged_version = airglow_setup::win::file_version(&helper_in_staging)
+        .map(|(a, b, c, _)| format!("{a}.{b}.{c}"));
+    // When the helper pack matches this Airglow release, validate its bundled payloads
+    // against our compiled payload lock right away.
+    if staged_version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+        for kind in [PayloadKind::Lhm, PayloadKind::OpenRgb, PayloadKind::PawnIo] {
+            verify_payload(&payload_in_staging, kind)
+                .map_err(|e| format!("Helper pack payload check failed: {e}"))?;
+        }
+    }
+
+    let extracted = helper_pack_extract_dir();
+    let mut moved_to_backup = false;
+    if extracted.exists() {
+        let _ = remove_dir_all_retry(&backup, 2);
+        if rename_retry(&extracted, &backup, 6).is_ok() {
+            moved_to_backup = true;
+        } else {
+            remove_dir_all_retry(&extracted, 8)
+                .map_err(|e| format!("Could not replace {}: {e}", extracted.display()))?;
+        }
+    }
+    if let Err(e) = rename_retry(&staging, &extracted, 8) {
+        if moved_to_backup {
+            let _ = rename_retry(&backup, &extracted, 4);
+        }
+        return Err(format!("Could not move the helper pack into place: {e}"));
+    }
+    if moved_to_backup {
+        let _ = remove_dir_all_retry(&backup, 4);
+    }
+
+    let helper_exe = find_file(&extracted, SETUP_EXE_NAME)
+        .ok_or_else(|| "Helper executable missing after extraction.".to_string())?;
+    let payload_dir = helper_exe
+        .parent()
+        .map(|p| p.join("payload"))
+        .unwrap_or_else(|| extracted.join("payload"));
+    if !payload_complete(&payload_dir) {
+        return Err("Helper payloads are incomplete after extraction.".to_string());
+    }
+    Ok(HelperLocation {
+        version: airglow_setup::win::file_version(&helper_exe)
+            .map(|(a, b, c, _)| format!("{a}.{b}.{c}")),
+        helper_exe,
+        payload_dir,
+        bundled: false,
+    })
+}
+
+/// Candidate (zip, sums) URLs. The helper pack for the app's own release is preferred
+/// so a self-updated app does not fetch an older backend; the latest release is a
+/// fallback for builds whose tag does not exist yet.
+pub fn helper_pack_url_candidates() -> Vec<(String, String)> {
+    let tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let mut out = Vec::new();
+    out.push((
+        format!(
+            "https://github.com/Heavenlystorm/airglow/releases/download/{tag}/{HELPER_PACK_ASSET}"
+        ),
+        format!("https://github.com/Heavenlystorm/airglow/releases/download/{tag}/SHA256SUMS.txt"),
+    ));
+    out.push((
+        HELPER_PACK_URL.to_string(),
+        HELPER_PACK_SUMS_URL.to_string(),
+    ));
+    out
+}
+
+/// Downloads the latest helper pack, verifies its SHA-256 and caches the zip.
+pub async fn download_helper_pack_async<F>(mut on_progress: F) -> Result<PathBuf, String>
+where
+    F: FnMut(u8),
+{
+    use crate::updates::{
+        StreamingSha256, encode_sha256_hex_lower, parse_sha256_sums, shared_http_client,
+    };
+    use std::io::Write;
+
+    let client = shared_http_client().map_err(|e| format!("Update client error: {e}"))?;
+
+    let mut chosen = None;
+    let mut last_error = String::new();
+    for (zip_url, sums_url) in helper_pack_url_candidates() {
+        let sums = match client
+            .get(&sums_url)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                last_error = format!(
+                    "SHA256SUMS.txt returned HTTP {} at {}",
+                    resp.status().as_u16(),
+                    sums_url
+                );
+                continue;
+            }
+            Err(e) => {
+                last_error = format!("Could not fetch SHA256SUMS.txt: {e}");
+                continue;
+            }
+        };
+        let sums_text = match sums.text().await {
+            Ok(text) => text,
+            Err(e) => {
+                last_error = format!("Could not read SHA256SUMS.txt: {e}");
+                continue;
+            }
+        };
+        let Some(expected) = parse_sha256_sums(&sums_text, HELPER_PACK_ASSET) else {
+            last_error =
+                "SHA256SUMS.txt did not contain a hash for the Airglow helper pack.".to_string();
+            continue;
+        };
+        let resp = match client
+            .get(&zip_url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => resp,
+            Ok(resp) => {
+                last_error = format!(
+                    "Setup helper download returned HTTP {} at {}",
+                    resp.status().as_u16(),
+                    zip_url
+                );
+                continue;
+            }
+            Err(e) => {
+                last_error = format!("Could not download the setup helper: {e}");
+                continue;
+            }
+        };
+        chosen = Some((resp, expected));
+        break;
+    }
+    let Some((mut resp, expected)) = chosen else {
+        return Err(if last_error.is_empty() {
+            "Could not download the setup helper from GitHub Releases.".to_string()
+        } else {
+            last_error
+        });
+    };
+
+    on_progress(0);
+    let total = resp.content_length();
+    let dest = helper_pack_zip_file();
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not prepare {}: {e}", parent.display()))?;
+    }
+    let part = dest.with_extension("zip.part");
+    let mut file = std::fs::File::create(&part)
+        .map_err(|e| format!("Could not create {}: {e}", part.display()))?;
+    let mut hasher = StreamingSha256::new().map_err(|e| format!("SHA-256 init failed: {e}"))?;
+    let mut downloaded: u64 = 0;
+    let mut last_pct = 0u8;
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                hasher
+                    .update(&chunk)
+                    .map_err(|e| format!("SHA-256 failed: {e}"))?;
+                file.write_all(&chunk)
+                    .map_err(|e| format!("Could not write helper pack: {e}"))?;
+                downloaded += chunk.len() as u64;
+                if let Some(total) = total
+                    && total > 0
+                {
+                    let pct = ((downloaded.saturating_mul(100)) / total).min(99) as u8;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_progress(pct);
+                    }
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                return Err(format!("Setup helper download interrupted: {e}"));
+            }
+        }
+    }
+    file.flush()
+        .map_err(|e| format!("Could not flush helper pack: {e}"))?;
+    drop(file);
+    if downloaded < 1024 {
+        let _ = std::fs::remove_file(&part);
+        return Err("Downloaded helper pack was unexpectedly small.".to_string());
+    }
+    let digest = hasher
+        .finish()
+        .map_err(|e| format!("SHA-256 verification failed: {e}"))?;
+    let actual = encode_sha256_hex_lower(&digest);
+    if actual != expected {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "Helper pack SHA-256 mismatch (expected {expected}, got {actual})."
+        ));
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&part, &dest).map_err(|e| format!("Could not cache the helper pack: {e}"))?;
+    let _ = std::fs::write(helper_pack_sha256_sidecar(&dest), format!("{actual}\n"));
+    on_progress(100);
+    Ok(dest)
+}
+
+/// Finds or obtains a usable helper and payload folder.
+///
+/// When `require_current` is `true` (e.g. "Update backend" after a self-update), this
+/// NEVER silently falls back to an older helper on download/extract failure or if the
+/// downloaded pack is still older than the running Airglow build.
+pub async fn ensure_helper_available_for_mode<F>(
+    require_current: bool,
+    mut progress: F,
+) -> Result<HelperLocation, String>
+where
+    F: FnMut(&str, Option<u8>),
+{
+    if let Some(zip) = std::env::var_os("AIRGLOW_HELPER_PACK")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        if let Some(expected_sha) = std::env::var_os("AIRGLOW_HELPER_PACK_SHA256")
+            .and_then(|v| v.into_string().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            let actual = sha256_file(&zip)
+                .map_err(|e| format!("Could not hash {}: {e}", zip.display()))?;
+            if !actual.eq_ignore_ascii_case(&expected_sha) {
+                return Err(format!(
+                    "Local helper pack SHA-256 mismatch (expected {expected_sha}, got {actual})."
+                ));
+            }
+        }
+        progress("Unpacking the setup helper…", Some(80));
+        let location = extract_helper_pack(&zip)?;
+        if require_current && !is_current_helper(&location) {
+            return Err(format!(
+                "Local helper pack ({}) is older than Airglow {}.",
+                location.version.as_deref().unwrap_or("unknown version"),
+                env!("CARGO_PKG_VERSION")
+            ));
+        }
+        return Ok(location);
+    }
+
+    let existing = helper_locations();
+    if let Some(location) = existing.iter().find(|h| is_current_helper(h)) {
+        progress("Setup helper is ready.", Some(100));
+        return Ok(location.clone());
+    }
+
+    let mut fallback = existing.first().cloned();
+    let cached = helper_pack_zip_file();
+    if cached.is_file() {
+        if verify_cached_helper_pack(&cached) {
+            progress("Unpacking the cached setup helper…", Some(50));
+            match extract_helper_pack(&cached) {
+                Ok(location) if is_current_helper(&location) => {
+                    progress("Setup helper is ready.", Some(100));
+                    return Ok(location);
+                }
+                Ok(location) => {
+                    // Keep the valid cached pack as fallback without deleting it in a loop
+                    // if the latest published release is still older than this build.
+                    if fallback.is_none() {
+                        fallback = Some(location);
+                    }
+                }
+                Err(_) => {
+                    let _ = std::fs::remove_file(&cached);
+                    let _ = std::fs::remove_file(helper_pack_sha256_sidecar(&cached));
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&cached);
+            let _ = std::fs::remove_file(helper_pack_sha256_sidecar(&cached));
+        }
+    }
+
+    progress("Downloading the full-install helper pack…", Some(0));
+    let downloaded = download_helper_pack_async(|pct| {
+        progress(
+            "Downloading the full-install helper pack…",
+            Some(pct.min(90)),
+        );
+    })
+    .await;
+    let zip = match downloaded {
+        Ok(zip) => zip,
+        Err(e) => {
+            if !require_current
+                && let Some(old) = fallback
+            {
+                progress("Using the existing setup helper…", Some(100));
+                return Ok(old);
+            }
+            return Err(e);
+        }
+    };
+    progress("Verifying and unpacking the setup helper…", Some(92));
+    match extract_helper_pack(&zip) {
+        Ok(location) => {
+            if require_current && !is_current_helper(&location) {
+                return Err(format!(
+                    "The published helper pack ({}) is older than Airglow {}. Try again once the v{} release finishes publishing.",
+                    location.version.as_deref().unwrap_or("unknown version"),
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_VERSION")
+                ));
+            }
+            progress("Setup helper is ready.", Some(100));
+            Ok(location)
+        }
+        Err(e) => {
+            // Offline/fallback: an older bundled helper can still repair an existing
+            // install when an update is not explicitly required.
+            if !require_current
+                && let Some(old) = fallback
+            {
+                progress("Using the existing setup helper…", Some(100));
+                Ok(old)
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Finds or obtains a usable helper and payload folder. Installed copies return
+/// immediately; portable copies use the cached pack, then download and verify it.
+pub async fn ensure_helper_available<F>(progress: F) -> Result<HelperLocation, String>
+where
+    F: FnMut(&str, Option<u8>),
+{
+    ensure_helper_available_for_mode(false, progress).await
+}
+
+/// Runs the helper's elevated install and returns its structured result. Call from a
+/// blocking worker thread: this waits for the UAC prompt and the backend setup.
+pub fn run_helper_install(
+    helper: &HelperLocation,
+    backend_dir: &Path,
+    user: &str,
+    app_dir: Option<&Path>,
+) -> Result<SetupResult, String> {
+    let result_path = result_file();
+    if let Some(parent) = result_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::remove_file(&result_path);
+    let log_path = log_file();
+    let mut args: Vec<String> = vec![
+        "--install".to_string(),
+        "--backend-dir".to_string(),
+        backend_dir.display().to_string(),
+        "--payload-dir".to_string(),
+        helper.payload_dir.display().to_string(),
+        "--user".to_string(),
+        user.to_string(),
+        "--log-file".to_string(),
+        log_path.display().to_string(),
+        "--result-file".to_string(),
+        result_path.display().to_string(),
+    ];
+    if let Some(dir) = app_dir {
+        args.push("--app-dir".to_string());
+        args.push(dir.display().to_string());
+    }
+    let mut cmd = Command::new(&helper.helper_exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(airglow_setup::win::CREATE_NO_WINDOW);
+    }
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Could not start {}: {e}", helper.helper_exe.display()))?;
+    let code = status.code().unwrap_or(-1);
+    if let Some(result) = SetupResult::load(&result_path) {
+        return Ok(result);
+    }
+    if status.success() {
+        Ok(SetupResult::ok("Airglow setup finished.", 0))
+    } else if code == 5 {
+        Err("Administrator permission was declined. Airglow's full install needs it once to install the driver and managed backend.".to_string())
+    } else {
+        Err(format!(
+            "Airglow setup exited with code {code}. See {} for details.",
+            log_path.display()
+        ))
+    }
+}
+
+/// Human-readable status rows for diagnostics and the setup card.
+pub fn helper_pack_zip_exists() -> bool {
+    helper_pack_zip_file().is_file()
+}
+
+/// Returns whether a backend manifest is present in the default backend folder.
+pub fn manifest_exists() -> bool {
+    backend_manifest_path(&install_dir()).is_file()
+}
+
+/// Exposes the manifest filename for diagnostics and support docs.
+pub fn manifest_name() -> &'static str {
+    BACKEND_MANIFEST_NAME
+}
+
+/// Exposes the payload-file names for checks elsewhere in the UI.
+pub fn payload_file_names() -> [&'static str; 3] {
+    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET]
+}
+
+/// For tests/diagnostics: resolves a payload path from a helper location.
+pub fn payload_file(helper: &HelperLocation, kind: PayloadKind) -> PathBuf {
+    payload_path(&helper.payload_dir, kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helper_pack_urls_are_https_and_fixed_name() {
+        assert!(HELPER_PACK_URL.starts_with("https://"));
+        assert!(HELPER_PACK_URL.ends_with(HELPER_PACK_ASSET));
+        assert!(HELPER_PACK_SUMS_URL.ends_with("SHA256SUMS.txt"));
+    }
+
+    #[test]
+    fn helper_pack_prefers_the_current_release_and_falls_back_to_latest() {
+        let candidates = helper_pack_url_candidates();
+        assert_eq!(candidates.len(), 2);
+        let version = env!("CARGO_PKG_VERSION");
+        assert!(
+            candidates[0]
+                .0
+                .contains(&format!("/releases/download/v{version}/"))
+        );
+        assert!(candidates[0].1.ends_with("SHA256SUMS.txt"));
+        assert_eq!(candidates[1].0, HELPER_PACK_URL);
+        assert_eq!(candidates[1].1, HELPER_PACK_SUMS_URL);
+    }
+
+    #[test]
+    fn payload_complete_requires_all_non_empty_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_setup_payload_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!payload_complete(&dir));
+        for name in [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET] {
+            std::fs::write(dir.join(name), b"").unwrap();
+        }
+        // Empty placeholder files must not count as complete.
+        assert!(!payload_complete(&dir));
+        for name in [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert!(payload_complete(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_cached_helper_pack_requires_matching_sidecar_hash() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_cached_pack_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join(HELPER_PACK_ASSET);
+        std::fs::write(&zip, b"abc").unwrap();
+
+        // Missing sidecar fails verification.
+        assert!(!verify_cached_helper_pack(&zip));
+
+        // Wrong sidecar fails verification.
+        std::fs::write(helper_pack_sha256_sidecar(&zip), format!("{}\n", "0".repeat(64))).unwrap();
+        assert!(!verify_cached_helper_pack(&zip));
+
+        // Exact SHA-256 of "abc" passes verification.
+        std::fs::write(
+            helper_pack_sha256_sidecar(&zip),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n",
+        )
+        .unwrap();
+        assert!(verify_cached_helper_pack(&zip));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

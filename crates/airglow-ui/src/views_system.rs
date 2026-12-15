@@ -33,6 +33,10 @@ use crate::views::{
     view_conflict_banner,
 };
 use crate::views_palette::{ascii_contains_ignore_case, watch_text_input};
+use crate::setup_ui::{
+    SetupRow, SetupTone, card_intro, custom_endpoint_note, fans_setup_label, helper_row,
+    openrgb_row, primary_is_emphasized, primary_label, sensors_row, summarize, tasks_row,
+};
 use crate::{
     AirglowApp, AutoActionDraft, AutoTriggerDraft, Message, PulseSpan, SettingsSection, StarterIdea,
 };
@@ -1376,7 +1380,11 @@ pub fn view_fans<'a>(
                             .size(12.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink)),
-                        text("Connect a supported USB fan controller or run LibreHardwareMonitor as Administrator to control motherboard PWM headers.")
+                        text(if s.lhm_connected {
+                            "LibreHardwareMonitor is connected, but no controllable motherboard PWM fan headers were reported yet."
+                        } else {
+                            "Connect a supported USB fan controller, or set up the bundled sensors and motherboard PWM backend automatically."
+                        })
                             .size(11.5)
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
@@ -1392,25 +1400,126 @@ pub fn view_fans<'a>(
         if t.glass {
             channels_list = channels_list.push(hairline());
         }
-        let mut lhm_hint_col = column![
+        let mut lhm_hint_col = column![].spacing(6);
+        let setup_busy = app.setup.busy;
+        let setup_state = app.setup.backend.as_ref();
+        let reboot_note = app.setup.reboot_note_visible(s.lhm_connected);
+        let stacked = fans_setup_actions_stacked(app);
+        let action_label = fans_setup_label(setup_state, setup_busy, reboot_note);
+        let headline = if s.lhm_connected {
+            if reboot_note {
+                "LibreHardwareMonitor is connected, but PawnIO needs a Windows restart to finish activating motherboard fan headers."
+            } else {
+                "LibreHardwareMonitor is connected, but no controllable motherboard PWM headers were detected. Repair the setup or check Sensors & devices."
+            }
+        } else if reboot_note {
+            "Full install finished, but Windows needs a restart before PawnIO can activate LibreHardwareMonitor sensors and fan control."
+        } else {
+            "LibreHardwareMonitor isn't connected. Airglow can install everything — sensors, fan control and OpenRGB — in one click."
+        };
+        lhm_hint_col = lhm_hint_col.push(
             row![
                 status_dot(p.warm, 7.0),
-                text("Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run to unlock per-header PWM control and Steady/Auto overrides.")
+                text(headline)
                     .size(11)
                     .font(font)
                     .color(theme::rgb(p.ink_3))
                     .width(Length::Fill),
-                button(text("Sensors & devices").size(11).font(theme::ui_semibold(t.design)))
-                    .padding([4, 10])
-                    .style(quiet_btn(t, false))
-                    .on_press(Message::JumpSettingsSection(
-                        SettingsSection::SensorsDevices
-                    )),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6);
+            .align_y(Alignment::Start),
+        );
+        let action_emphasized = !reboot_note && !s.lhm_connected;
+        let setup_actions: Element<'a, Message> = if stacked {
+            column![
+                setup_primary_action(t, action_label, setup_busy, true, action_emphasized),
+                button(
+                    container(
+                        text("Sensors & devices")
+                            .size(11.5)
+                            .font(theme::ui_semibold(t.design)),
+                    )
+                    .center_x(Length::Fill),
+                )
+                .padding([8, 12])
+                .width(Length::Fill)
+                .style(theme::btn_secondary(t, false))
+                .on_press(Message::JumpSettingsSection(
+                    SettingsSection::SensorsDevices
+                )),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            row![
+                setup_primary_action(t, action_label, setup_busy, false, action_emphasized),
+                button(
+                    text("Sensors & devices")
+                        .size(11)
+                        .font(theme::ui_semibold(t.design)),
+                )
+                .padding([6, 11])
+                .style(quiet_btn(t, false))
+                .on_press(Message::JumpSettingsSection(
+                    SettingsSection::SensorsDevices
+                )),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into()
+        };
+        lhm_hint_col = lhm_hint_col.push(setup_actions);
+        if setup_busy {
+            lhm_hint_col = lhm_hint_col.push(
+                text(app.setup.phase_text().to_string())
+                    .size(10.5)
+                    .font(mono)
+                    .color(theme::rgb(p.brass_hi))
+                    .width(Length::Fill),
+            );
+            lhm_hint_col = lhm_hint_col.push(
+                text("Windows will ask for administrator permission once; the UAC prompt may appear behind other windows.")
+                    .size(10.5)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3))
+                    .width(Length::Fill),
+            );
+        } else if let Some(err) = app.setup.error_message() {
+            lhm_hint_col = lhm_hint_col.push(
+                row![
+                    status_dot(p.warm, 5.5),
+                    text(format!("{}: {err}", app.setup.result_title()))
+                        .size(10.5)
+                        .font(font)
+                        .color(theme::rgb(p.warm))
+                        .width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Start),
+            );
+        } else if reboot_note {
+            lhm_hint_col = lhm_hint_col.push(
+                row![
+                    status_dot(p.warm, 5.5),
+                    text("Restart Windows to finish — PawnIO activates after the restart.")
+                        .size(10.5)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.warm))
+                        .width(Length::Fill),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Start),
+            );
+        }
+        if !s.lhm_connected {
+            lhm_hint_col = lhm_hint_col.push(
+                text("Prefer manual setup? Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run, or configure it in Settings → Sensors and devices.")
+                    .size(10.5)
+                    .font(font)
+                    .color(theme::rgb(p.ink_3))
+                    .width(Length::Fill),
+            );
+        }
         if let Some(err) = app.snapshot.lhm_last_error.as_deref() {
             lhm_hint_col = lhm_hint_col.push(
                 text(format!("LHM status: {err}"))
@@ -4750,6 +4859,482 @@ fn zone_setup_editor<'a>(
 // 4. SETTINGS — FULL-WIDTH BALANCED 2-PANE ATELIER
 // ===========================================================================
 
+/// Below this logical window width the full-install card stacks its header, actions
+/// and row statuses so the copy stays readable at 390 px.
+const SETUP_STACK_BELOW_WIDTH: f32 = 600.0;
+
+fn setup_actions_stacked(app: &AirglowApp) -> bool {
+    app.window_size.width < SETUP_STACK_BELOW_WIDTH
+}
+
+/// The Fans hint lives in a narrower column, so it stacks as soon as the sidebar
+/// folds to its rail.
+fn fans_setup_actions_stacked(app: &AirglowApp) -> bool {
+    crate::shell::is_narrow(app) || setup_actions_stacked(app)
+}
+
+fn setup_tone_color(t: DesignTokens, tone: SetupTone) -> u32 {
+    match tone {
+        SetupTone::Ok => t.p.ok,
+        SetupTone::Info => t.p.brass_hi,
+        SetupTone::Warm => t.p.warm,
+        SetupTone::Neutral => t.p.ink_3,
+    }
+}
+
+/// Primary full-install button used by the Settings card and Fans entry point.
+/// Demotes to secondary styling when `emphasized` is false (e.g. healthy repair state).
+fn setup_primary_action<'a>(
+    t: DesignTokens,
+    label: &'static str,
+    busy: bool,
+    full_width: bool,
+    emphasized: bool,
+) -> Element<'a, Message> {
+    let icon_color = match (emphasized, busy) {
+        (true, true) => theme::rgba(t.primary_ink, 0.55),
+        (true, false) => theme::rgb(t.primary_ink),
+        (false, true) => theme::rgba(t.p.ink_3, 0.45),
+        (false, false) => theme::rgb(t.p.ink),
+    };
+    let label_row = row![
+        icon_canvas(UiIcon::Sparkle, icon_color, 13.0),
+        text(label)
+            .size(12.5)
+            .font(theme::ui_semibold(t.design)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let content: Element<'a, Message> = if full_width {
+        container(label_row).center_x(Length::Fill).into()
+    } else {
+        label_row.into()
+    };
+    let button = button(content)
+        .padding(if full_width { [9, 14] } else { [8, 16] })
+        .style(move |th, st| {
+            if emphasized {
+                theme::btn_primary(t)(th, st)
+            } else {
+                theme::btn_secondary(t, false)(th, st)
+            }
+        });
+    let button = if full_width {
+        button.width(Length::Fill)
+    } else {
+        button
+    };
+    let button = if busy {
+        button
+    } else {
+        button.on_press(Message::RunFullSetup)
+    };
+    button.into()
+}
+
+fn setup_check_action<'a>(t: DesignTokens, busy: bool, full_width: bool) -> Element<'a, Message> {
+    let icon_color = if busy {
+        theme::rgba(t.p.ink_3, 0.45)
+    } else {
+        theme::rgb(t.p.ink)
+    };
+    let label_row = row![
+        icon_canvas(UiIcon::Refresh, icon_color, 12.5),
+        text("Check again")
+            .size(12.0)
+            .font(theme::ui_semibold(t.design)),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    let content: Element<'a, Message> = if full_width {
+        container(label_row).center_x(Length::Fill).into()
+    } else {
+        label_row.into()
+    };
+    let button = button(content)
+        .padding(if full_width { [9, 14] } else { [8, 14] })
+        .style(theme::btn_secondary(t, false));
+    let button = if full_width {
+        button.width(Length::Fill)
+    } else {
+        button
+    };
+    let button = if busy {
+        button
+    } else {
+        button.on_press(Message::RefreshSetupState)
+    };
+    button.into()
+}
+
+fn setup_warning_row<'a>(
+    t: DesignTokens,
+    warning: &'a str,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    row![
+        status_dot(t.p.warm, 5.5),
+        text(warning)
+            .size(if t.glass { 11.5 } else { 11.0 })
+            .font(font)
+            .color(theme::rgb(t.p.ink_3))
+            .width(Length::Fill),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn setup_row_view<'a>(
+    t: DesignTokens,
+    row: SetupRow,
+    font: iced::Font,
+    stacked: bool,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let status_color = setup_tone_color(t, row.tone);
+    let status: Element<'a, Message> = if t.glass {
+        row![
+            status_dot(status_color, 6.0),
+            text(row.status)
+                .size(11.5)
+                .font(font)
+                .color(theme::rgb(status_color)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        container(
+            text(row.status)
+                .size(10.0)
+                .font(theme::mono_font())
+                .color(theme::rgb(status_color)),
+        )
+        .padding([2, 7])
+        .style(theme::chip_style(t, Some(status_color)))
+        .into()
+    };
+    let body = column![
+        text(row.title)
+            .size(if t.glass { 13.0 } else { 12.5 })
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(p.ink)),
+        text(row.detail)
+            .size(if t.glass { 11.5 } else { 11.0 })
+            .font(font)
+            .color(theme::rgb(p.ink_3)),
+    ]
+    .spacing(2)
+    .width(Length::Fill);
+    let content: Element<'a, Message> = if stacked {
+        column![body, status]
+            .spacing(6)
+            .align_x(Alignment::Start)
+            .into()
+    } else {
+        row![body, status]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    container(content)
+        .padding(if t.glass {
+            [10, 2]
+        } else if stacked {
+            [9, 8]
+        } else {
+            [9, 11]
+        })
+        .width(Length::Fill)
+        .style(list_row_style(t))
+        .into()
+}
+
+fn view_full_install_card<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let mono = theme::mono_font();
+    let setup = &app.setup;
+    let state = setup.backend.as_ref();
+    let settings = &app.snapshot.config.settings;
+    let lhm_connected = app.snapshot.sensors.lhm_connected;
+    let openrgb_connected = app.snapshot.openrgb.connected;
+    let openrgb_enabled = settings.openrgb_enabled;
+    let reboot_note = setup.reboot_note_visible(lhm_connected);
+    let stacked = setup_actions_stacked(app);
+    let summary = summarize(
+        state,
+        setup.busy,
+        lhm_connected,
+        openrgb_connected,
+        openrgb_enabled,
+        reboot_note,
+    );
+    let summary_color = setup_tone_color(t, summary.tone);
+    let primary_emphasized = primary_is_emphasized(summary);
+    let endpoint_note = state.and_then(|st| {
+        custom_endpoint_note(
+            st.installed,
+            &settings.lhm_url,
+            openrgb_enabled,
+            &settings.openrgb_host,
+            settings.openrgb_port,
+        )
+    });
+
+    let header: Element<'a, Message> = if stacked {
+        column![
+            row![
+                card_header(t, UiIcon::Sparkle, p.brass_hi, "Full install"),
+                Space::new().width(Length::Fill),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                status_dot(summary_color, if t.glass { 6.5 } else { 8.0 }),
+                text(summary.headline)
+                    .size(if t.glass { 12.5 } else { 11.5 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(summary_color)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        row![
+            card_header(t, UiIcon::Sparkle, p.brass_hi, "Full install"),
+            Space::new().width(Length::Fill),
+            status_dot(summary_color, if t.glass { 6.5 } else { 8.0 }),
+            text(summary.headline)
+                .size(if t.glass { 12.5 } else { 11.5 })
+                .font(if t.glass { font } else { mono })
+                .color(theme::rgb(summary_color)),
+        ]
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let intro = text(card_intro(state))
+        .size(if t.glass { 12.5 } else { 11.5 })
+        .font(font)
+        .color(theme::rgb(p.ink_2))
+        .width(Length::Fill);
+
+    let buttons: Element<'a, Message> = if stacked {
+        column![
+            setup_primary_action(
+                t,
+                primary_label(state, setup.busy),
+                setup.busy,
+                true,
+                primary_emphasized,
+            ),
+            setup_check_action(t, setup.busy, true),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        row![
+            setup_primary_action(
+                t,
+                primary_label(state, setup.busy),
+                setup.busy,
+                false,
+                primary_emphasized,
+            ),
+            setup_check_action(t, setup.busy, false),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+
+    let feedback: Option<Element<'a, Message>> = if setup.busy {
+        Some(
+            container(
+                column![
+                    row![
+                        status_dot(p.brass_hi, 7.5),
+                        text(setup.phase_text().to_string())
+                            .size(if t.glass { 12.5 } else { 11.5 })
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.brass_hi))
+                            .width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                    text("Windows will ask for administrator permission once. Keep Airglow open; the UAC prompt may appear behind other windows.")
+                        .size(if t.glass { 11.5 } else { 11.0 })
+                        .font(font)
+                        .color(theme::rgb(p.ink_3))
+                        .width(Length::Fill),
+                ]
+                .spacing(6),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.brass))
+            .into(),
+        )
+    } else if let Some(error) = setup.error_message() {
+        let mut body = column![
+            row![
+                status_dot(p.warm, 7.5),
+                text(setup.result_title())
+                    .size(if t.glass { 12.5 } else { 11.5 })
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.warm)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(error.to_string())
+                .size(if t.glass { 12.0 } else { 11.5 })
+                .font(font)
+                .color(theme::rgb(p.ink_2))
+                .width(Length::Fill),
+        ]
+        .spacing(4);
+        for warning in setup.displayed_warnings() {
+            body = body.push(setup_warning_row(t, warning, font));
+        }
+        if setup.has_helper_error_log() {
+            body = body.push(
+                text(format!("Setup log: {}", setup.log_path().display()))
+                    .size(if t.glass { 11.0 } else { 10.5 })
+                    .font(mono)
+                    .color(theme::rgb(p.ink_3))
+                    .width(Length::Fill),
+            );
+        }
+        Some(
+            container(body)
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(theme::banner_style(t, p.warm))
+                .into(),
+        )
+    } else if setup.show_success_banner(reboot_note) {
+        let tone = if reboot_note { p.warm } else { p.ok };
+        let mut body = column![
+            row![
+                status_dot(tone, 7.5),
+                text(setup.result_title())
+                    .size(if t.glass { 12.5 } else { 11.5 })
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(tone)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(setup.success_notice_message())
+                .size(if t.glass { 12.0 } else { 11.5 })
+                .font(font)
+                .color(theme::rgb(p.ink_2))
+                .width(Length::Fill),
+        ]
+        .spacing(4);
+        if reboot_note {
+            body = body.push(
+                row![
+                    status_dot(p.warm, 6.5),
+                    column![
+                        text("Restart Windows to finish")
+                            .size(if t.glass { 12.0 } else { 11.5 })
+                            .font(theme::ui_semibold(t.design))
+                            .color(theme::rgb(p.warm)),
+                        text("PawnIO finishes activating after the restart.")
+                            .size(if t.glass { 11.5 } else { 11.0 })
+                            .font(font)
+                            .color(theme::rgb(p.ink_3)),
+                    ]
+                    .spacing(1)
+                    .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        for warning in setup.displayed_warnings() {
+            body = body.push(setup_warning_row(t, warning, font));
+        }
+        Some(
+            container(body)
+                .padding([10, 12])
+                .width(Length::Fill)
+                .style(theme::banner_style(
+                    t,
+                    if reboot_note { p.warm } else { p.ok },
+                ))
+                .into(),
+        )
+    } else {
+        None
+    };
+
+    let mut rows = Vec::with_capacity(4);
+    if let Some(state) = state {
+        rows.push(sensors_row(state, lhm_connected, reboot_note));
+        rows.push(openrgb_row(state, openrgb_connected, openrgb_enabled));
+        rows.push(tasks_row(state));
+        rows.push(helper_row(state));
+    }
+    let has_rows = !rows.is_empty();
+    let mut rows_col = column![].spacing(list_gap(t, 8));
+    for (index, row) in rows.into_iter().enumerate() {
+        rows_col = list_push(t, rows_col, index, setup_row_view(t, row, font, stacked));
+    }
+    if t.glass && has_rows {
+        rows_col = rows_col.push(hairline());
+    }
+
+    let mut body = column![header, intro, buttons];
+    if let Some(panel) = feedback {
+        body = body.push(panel);
+    }
+    if let Some(note) = endpoint_note {
+        body = body.push(
+            container(
+                row![
+                    status_dot(p.warm, 6.0),
+                    text(note)
+                        .size(if t.glass { 11.5 } else { 11.0 })
+                        .font(font)
+                        .color(theme::rgb(p.ink_2))
+                        .width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .padding([8, 11])
+            .width(Length::Fill)
+            .style(theme::banner_style(t, p.warm)),
+        );
+    }
+    if has_rows {
+        body = body.push(rows_col);
+    }
+    if let Some(state) = state {
+        body = body.push(
+            text(format!("Backend folder: {}", state.backend_dir.display()))
+                .size(if t.glass { 11.0 } else { 10.5 })
+                .font(mono)
+                .color(theme::rgb(p.ink_3))
+                .width(Length::Fill),
+        );
+    }
+
+    container(body.spacing(if t.glass { 14 } else { 12 }))
+        .padding(if stacked { 14 } else { gpad(t, 18, 20) })
+        .width(Length::Fill)
+        .style(theme::hero_panel_style(t))
+        .into()
+}
+
 pub fn view_settings<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -7013,7 +7598,11 @@ fn view_settings_sensors_devices<'a>(
                 .font(if t.glass { font } else { mono })
                 .color(theme::rgb(if t.glass { p.ink_2 } else { lhm_col })),
             ),
-        text("Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run for 200+ sensors and motherboard PWM fan headers.")
+        text(if s.lhm_connected {
+            "Connected for 200+ sensors and motherboard PWM fan headers. Use the endpoint below to point Airglow at another LibreHardwareMonitor server."
+        } else {
+            "Prefer manual setup? Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run for 200+ sensors and motherboard PWM fan headers."
+        })
             .size(if t.glass { 12.0 } else { 11.5 })
             .font(font)
             .color(theme::rgb(p.ink_3)),
@@ -7269,13 +7858,15 @@ fn view_settings_sensors_devices<'a>(
         false,
     ));
 
+    let full_install_card = view_full_install_card(app, t, font);
     let gap = t.sp(if t.glass { 16 } else { 14 });
     column![
         settings_heading(
             t,
             "Sensors and devices",
-            "Where Airglow reads temperatures and how it reaches your RGB hardware.",
+            "Install the bundled sensors, fan control and OpenRGB backend in one click, or connect your own.",
         ),
+        full_install_card,
         row![lhm_card, orgb_card].spacing(gap),
         ipc_card,
         conflict_card,

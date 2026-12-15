@@ -8257,7 +8257,7 @@ mod tests {
         let mut last_err = Some("Stale error".to_string());
         let mut status = UpdateStatus::Available {
             current: "2.10.0".to_string(),
-            latest: "2.11.0".to_string(),
+            latest: "3.0.0".to_string(),
             notes: "Release notes".to_string(),
             html_url: "https://example.invalid/release".to_string(),
             exe_url: Some("https://example.invalid/Airglow.exe".to_string()),
@@ -8512,7 +8512,7 @@ mod tests {
             UpdateStatus::Checking,
             UpdateStatus::Available {
                 current: "2.10.0".to_string(),
-                latest: "2.11.0".to_string(),
+                latest: "3.0.0".to_string(),
                 notes: String::new(),
                 html_url: String::new(),
                 exe_url: None,
@@ -8520,11 +8520,11 @@ mod tests {
                 is_prerelease: false,
             },
             UpdateStatus::Downloading {
-                latest: "2.11.0".to_string(),
+                latest: "3.0.0".to_string(),
                 progress_pct: 50,
             },
             UpdateStatus::ReadyToRestart {
-                latest: "2.11.0".to_string(),
+                latest: "3.0.0".to_string(),
                 staged_exe: "Airglow.exe".to_string(),
             },
             UpdateStatus::Error("offline".to_string()),
