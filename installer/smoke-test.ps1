@@ -173,6 +173,13 @@ try {
     Check ($null -eq (Get-ApprovedBytes $approvedRun "OpenRGB")) "Run value 'OpenRGB' StartupApproved override is removed"
     Check ($null -eq (Get-ApprovedBytes $approvedStartup "OpenRGB.lnk")) "Startup shortcut 'OpenRGB.lnk' StartupApproved override is removed"
 } finally {
+    # Keep the helper's own records next to the installer logs so CI can upload one folder.
+    foreach ($name in @("setup.log", "setup-result.json", "vcredist.log")) {
+        $src = Join-Path $userDir $name
+        if (Test-Path -LiteralPath $src) {
+            Copy-Item -LiteralPath $src -Destination (Join-Path $WorkDir "helper-$name") -Force
+        }
+    }
     foreach ($log in @($installLog, (Join-Path $userDir "setup.log"), $uninstallLog)) {
         if (Test-Path -LiteralPath $log) {
             Write-Host ""

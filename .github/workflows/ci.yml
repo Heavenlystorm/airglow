@@ -80,8 +80,7 @@ jobs:
         with:
           name: installer-smoke-logs
           path: |
-            ${{ runner.temp }}/airglow-smoke/*.log
-            ~/AppData/Local/Airglow/*.log
-            ~/AppData/Local/Airglow/*.json
+            ${{ runner.temp }}/airglow-smoke/
+            !${{ runner.temp }}/airglow-smoke/other-copies/
           if-no-files-found: ignore
           retention-days: 7
