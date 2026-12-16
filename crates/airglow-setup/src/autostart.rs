@@ -29,6 +29,8 @@ const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer
 const USER_SHELL_FOLDERS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
 const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
+const DEFAULT_USER_STARTUP: &str =
+    r"%USERPROFILE%\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
 
 /// Which programs to look for, from the components being installed.
 pub fn programs_for(lhm: bool, openrgb: bool) -> Vec<&'static str> {
@@ -394,14 +396,28 @@ fn user_startup_dir(sid: &str) -> Option<PathBuf> {
     {
         return Some(PathBuf::from(dir.trim()));
     }
-    let raw = reg_read_string(RegRoot::Users, &format!(r"{sid}\{USER_SHELL_FOLDERS}"), "Startup")?;
+    // A profile that never had Explorer's folders written (a fresh or service-style
+    // account) has no Shell Folders value; fall back to the Windows default location.
+    let raw = reg_read_string(RegRoot::Users, &format!(r"{sid}\{USER_SHELL_FOLDERS}"), "Startup")
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_USER_STARTUP.to_string());
     let profile = reg_read_string(
         RegRoot::LocalMachine,
         &format!(r"{PROFILE_LIST}\{sid}"),
         "ProfileImagePath",
     )?;
-    let with_profile = raw.replace("%USERPROFILE%", profile.trim());
+    let with_profile = replace_user_profile(raw.trim(), &expand_env_vars(profile.trim()));
     Some(PathBuf::from(expand_env_vars(&with_profile)))
+}
+
+/// Replaces `%USERPROFILE%` (any case) with the target account's profile folder, so an
+/// elevated process running as another account still finds the right Startup folder.
+fn replace_user_profile(raw: &str, profile: &str) -> String {
+    const TOKEN: &str = "%userprofile%";
+    match raw.to_ascii_lowercase().find(TOKEN) {
+        Some(pos) => format!("{}{profile}{}", &raw[..pos], &raw[pos + TOKEN.len()..]),
+        None => raw.to_string(),
+    }
 }
 
 fn common_startup_dir() -> Option<PathBuf> {
@@ -735,6 +751,19 @@ mod tests {
 
         assert!(shortcut_target(b"no target here", BOTH).is_none());
         assert!(shortcut_target(br"C:\x\NotOpenRGB.exe", BOTH).is_none());
+    }
+
+    #[test]
+    fn replaces_user_profile_in_any_case() {
+        assert_eq!(
+            replace_user_profile(DEFAULT_USER_STARTUP, r"C:\Users\me"),
+            r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+        );
+        assert_eq!(
+            replace_user_profile(r"%UserProfile%\Startup", r"D:\P"),
+            r"D:\P\Startup"
+        );
+        assert_eq!(replace_user_profile(r"E:\Startup", r"D:\P"), r"E:\Startup");
     }
 
     #[test]
