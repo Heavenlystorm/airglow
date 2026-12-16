@@ -49,6 +49,7 @@ $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 $approvedRun = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 $approvedStartup = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
 $startupDir = [Environment]::GetFolderPath("Startup")
+if (-not $startupDir) { $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup" }
 $fakeDir = Join-Path $WorkDir "other-copies"
 $installLog = Join-Path $WorkDir "install.log"
 $uninstallLog = Join-Path $WorkDir "uninstall.log"
@@ -63,6 +64,9 @@ try {
     $action = New-ScheduledTaskAction -Execute $fakeLhm
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     Register-ScheduledTask -TaskName "LibreHardwareMonitor" -Action $action -Trigger $trigger -Force | Out-Null
+    # A fresh runner profile may have neither the Run key nor a Startup folder yet.
+    if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
     New-ItemProperty -Path $runKey -Name "OpenRGB" -Value "`"$fakeOrgb`" --startminimized" -PropertyType String -Force | Out-Null
     $shell = New-Object -ComObject WScript.Shell
     $lnk = $shell.CreateShortcut((Join-Path $startupDir "OpenRGB.lnk"))
