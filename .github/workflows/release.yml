@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   build-and-release:
@@ -115,6 +117,18 @@ jobs:
       - name: Smoke-test the installer
         shell: pwsh
         run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:RELEASE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
+
+      # Airglow-Setup-windows-x64.exe is byte-identical to the versioned installer;
+      # attesting unique digests avoids duplicate subjects (gh attestation verify matches by SHA-256).
+      - name: Attest build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/Airglow.exe
+            dist/Airglow-Setup-${{ env.RELEASE_VER }}-windows-x64.exe
+            dist/Airglow-Helper-windows-x64.zip
+            dist/Airglow-${{ env.RELEASE_VER }}-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         shell: pwsh

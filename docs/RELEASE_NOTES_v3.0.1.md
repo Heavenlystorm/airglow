@@ -22,10 +22,12 @@ The 3.0.0 notes said no Visual C++ Redistributable was needed. That was wrong. O
 
 ## Installer
 
+- The wizard skips the Welcome, folder and Tasks pages (going straight to Install), enables starting Airglow at sign-in by default on fresh installs (toggleable in Settings → General), and launches Airglow automatically when setup finishes cleanly.
 - The finish page only says sensors, fan control and OpenRGB are running when setup had nothing to report. Otherwise it lists the notes, such as an entry it turned off or a backend that did not start.
-- The restart message on the finish page no longer blames PawnIO when the Visual C++ runtime asked for the restart.
+- The restart message on the finish page and in the app no longer blames PawnIO when the Visual C++ runtime asked for the restart.
+- On the Fans page, detected motherboard fan headers show a one-click **Enable Airglow curve** banner while leaving AIO pumps safely on BIOS Auto.
 - Installing over Airglow 1.x removes the old "Airglow 1.x" entry from Installed apps and the old app's start-with-Windows entry, since both only pointed at the old copy. The 1.x files in `%LOCALAPPDATA%\Airglow` stay where they are.
-- Every installer build is now installed, checked and uninstalled on a clean Windows runner before a release is published.
+- Every installer build is now installed, checked and uninstalled on a clean Windows runner before a release is published, and GitHub Actions attaches build provenance attestations (`gh attestation verify <file> --owner Heavenlystorm`) to every release asset.
 
 ## Upgrading from 3.0.0
 

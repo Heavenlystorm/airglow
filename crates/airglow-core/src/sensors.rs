@@ -593,7 +593,7 @@ impl LhmKeepAliveClient {
 fn classify_connect_error(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::ConnectionRefused => {
-            "Connection refused — start LibreHardwareMonitor as Admin with Remote Web Server enabled"
+            "Sensor backend offline — run Full install under Settings → Sensors and devices, or start LibreHardwareMonitor"
                 .to_string()
         }
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {

@@ -999,6 +999,83 @@ pub fn view_fans<'a>(
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
     let mut channels_list = column![].spacing(list_gap(t, 9));
     if !app.snapshot.lhm_channels.is_empty() {
+        let fan_count = app
+            .snapshot
+            .lhm_channels
+            .iter()
+            .filter(|ch| !ch.is_pump)
+            .count();
+        let pump_count = app
+            .snapshot
+            .lhm_channels
+            .iter()
+            .filter(|ch| ch.is_pump)
+            .count();
+        let any_fan_controlled = app
+            .snapshot
+            .lhm_channels
+            .iter()
+            .any(|ch| !ch.is_pump && !matches!(ch.mode, FanChannelMode::Auto));
+        if fan_count > 0 && !any_fan_controlled {
+            let opt_title = format!(
+                "{fan_count} motherboard fan {} currently on BIOS Auto",
+                if fan_count == 1 { "header is" } else { "headers are" }
+            );
+            let opt_sub = if pump_count > 0 {
+                format!(
+                    "Switch {} to your Airglow curve in one click ({pump_count} {} left safely on Auto).",
+                    if fan_count == 1 { "it" } else { "them" },
+                    if pump_count == 1 { "pump" } else { "pumps" }
+                )
+            } else {
+                format!(
+                    "Switch {} to your Airglow fan curve in one click, or pick Curve / Steady / Auto per header below.",
+                    if fan_count == 1 { "it" } else { "them" }
+                )
+            };
+            let stacked = fans_setup_actions_stacked(app);
+            let opt_copy = column![
+                text(opt_title)
+                    .size(12.5)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(p.ink)),
+                text(opt_sub)
+                    .size(11.5)
+                    .font(font)
+                    .color(theme::rgb(p.ink_2))
+                    .width(Length::Fill),
+            ]
+            .spacing(3);
+            let opt_btn_label = text("Enable Airglow curve")
+                .size(12)
+                .font(theme::ui_semibold(t.design));
+            let opt_btn = if stacked {
+                button(container(opt_btn_label).center_x(Length::Fill))
+                    .padding([8, 14])
+                    .width(Length::Fill)
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::ToggleLhmFanControl(true))
+            } else {
+                button(opt_btn_label)
+                    .padding([7, 14])
+                    .style(theme::btn_primary(t))
+                    .on_press(Message::ToggleLhmFanControl(true))
+            };
+            let opt_content: Element<'a, Message> = if stacked {
+                column![opt_copy, opt_btn].spacing(8).into()
+            } else {
+                row![opt_copy.width(Length::Fill), opt_btn]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+            };
+            channels_list = channels_list.push(
+                container(opt_content)
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .style(theme::banner_style(t, t.data_primary)),
+            );
+        }
         for (ch_idx, ch) in app.snapshot.lhm_channels.iter().enumerate() {
             let is_auto = matches!(ch.mode, FanChannelMode::Auto);
             let is_curve = matches!(ch.mode, FanChannelMode::Curve);
@@ -1381,7 +1458,7 @@ pub fn view_fans<'a>(
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ink)),
                         text(if s.lhm_connected {
-                            "LibreHardwareMonitor is connected, but no controllable motherboard PWM fan headers were reported yet."
+                            "Hardware sensors are connected, but no controllable motherboard PWM fan headers were reported yet."
                         } else {
                             "Connect a supported USB fan controller, or set up the bundled sensors and motherboard PWM backend automatically."
                         })
@@ -1403,19 +1480,23 @@ pub fn view_fans<'a>(
         let mut lhm_hint_col = column![].spacing(6);
         let setup_busy = app.setup.busy;
         let setup_state = app.setup.backend.as_ref();
-        let reboot_note = app.setup.reboot_note_visible(s.lhm_connected);
+        let reboot_note = app.setup.reboot_note_visible_for(
+            s.lhm_connected,
+            app.snapshot.openrgb.connected,
+            app.snapshot.config.settings.openrgb_enabled,
+        );
         let stacked = fans_setup_actions_stacked(app);
         let action_label = fans_setup_label(setup_state, setup_busy, reboot_note);
         let headline = if s.lhm_connected {
             if reboot_note {
-                "LibreHardwareMonitor is connected, but PawnIO needs a Windows restart to finish activating motherboard fan headers."
+                "Hardware sensors are connected, but Windows still needs a restart before all motherboard headers and lighting finish activating."
             } else {
-                "LibreHardwareMonitor is connected, but no controllable motherboard PWM headers were detected. Repair the setup or check Sensors & devices."
+                "Hardware sensors are connected, but no controllable motherboard PWM headers were detected. Repair the setup or check Sensors & devices."
             }
         } else if reboot_note {
-            "Full install finished, but Windows needs a restart before PawnIO can activate LibreHardwareMonitor sensors and fan control."
+            "Full install finished, and Windows needs a restart before the sensor and fan backend can activate."
         } else {
-            "LibreHardwareMonitor isn't connected. Airglow can install everything — sensors, fan control and OpenRGB — in one click."
+            "Sensor and fan backend isn't connected yet. Airglow can set up sensors, fan control and OpenRGB automatically."
         };
         lhm_hint_col = lhm_hint_col.push(
             row![
@@ -1501,7 +1582,10 @@ pub fn view_fans<'a>(
             lhm_hint_col = lhm_hint_col.push(
                 row![
                     status_dot(p.warm, 5.5),
-                    text("Restart Windows to finish — PawnIO activates after the restart.")
+                    text(format!(
+                        "Restart Windows to finish — {}",
+                        app.setup.reboot_detail_text()
+                    ))
                         .size(10.5)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.warm))
@@ -1511,7 +1595,7 @@ pub fn view_fans<'a>(
                 .align_y(Alignment::Start),
             );
         }
-        if !s.lhm_connected {
+        if !s.lhm_connected && !setup_state.is_some_and(|st| st.installed) {
             lhm_hint_col = lhm_hint_col.push(
                 text("Prefer manual setup? Start LibreHardwareMonitor as Administrator → Options → Remote Web Server → Run, or configure it in Settings → Sensors and devices.")
                     .size(10.5)
@@ -1522,7 +1606,7 @@ pub fn view_fans<'a>(
         }
         if let Some(err) = app.snapshot.lhm_last_error.as_deref() {
             lhm_hint_col = lhm_hint_col.push(
-                text(format!("LHM status: {err}"))
+                text(format!("Sensor backend status: {err}"))
                     .size(10.5)
                     .font(font)
                     .color(theme::rgb(p.warm)),
@@ -1548,7 +1632,7 @@ pub fn view_fans<'a>(
                     Space::new().width(Length::Fill),
                     status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, if t.glass { 6.0 } else { 7.0 }),
                     text(if s.lhm_connected {
-                        format!("{} LHM headers", app.snapshot.lhm_channels.len())
+                        format!("{} board headers", app.snapshot.lhm_channels.len())
                     } else {
                         format!("{} rig channels", app.snapshot.fan_rpms.len())
                     })
@@ -5064,7 +5148,11 @@ fn view_full_install_card<'a>(
     let lhm_connected = app.snapshot.sensors.lhm_connected;
     let openrgb_connected = app.snapshot.openrgb.connected;
     let openrgb_enabled = settings.openrgb_enabled;
-    let reboot_note = setup.reboot_note_visible(lhm_connected);
+    let reboot_note = setup.reboot_note_visible_for(
+        lhm_connected,
+        openrgb_connected,
+        openrgb_enabled,
+    );
     let stacked = setup_actions_stacked(app);
     let summary = summarize(
         state,
@@ -5247,7 +5335,7 @@ fn view_full_install_card<'a>(
                             .size(if t.glass { 12.0 } else { 11.5 })
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.warm)),
-                        text("PawnIO finishes activating after the restart.")
+                        text(setup.reboot_detail_text())
                             .size(if t.glass { 11.5 } else { 11.0 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
@@ -5278,7 +5366,11 @@ fn view_full_install_card<'a>(
 
     let mut rows = Vec::with_capacity(4);
     if let Some(state) = state {
-        rows.push(sensors_row(state, lhm_connected, reboot_note));
+        rows.push(sensors_row(
+            state,
+            lhm_connected,
+            reboot_note && setup.pawnio_reboot_pending(),
+        ));
         rows.push(openrgb_row(state, openrgb_connected, openrgb_enabled));
         rows.push(tasks_row(state));
         rows.push(helper_row(state));
@@ -7471,9 +7563,14 @@ fn view_settings_lighting_cooling<'a>(
         font,
         lhm_any_controlled,
         Message::ToggleLhmFanControl(!lhm_any_controlled),
-        "Motherboard and AIO header control via LHM",
+        "Motherboard and AIO fan header control",
         if app.snapshot.lhm_channels.is_empty() {
-            "Enable LHM Remote Web Server to manage board fan headers.".to_string()
+            if app.setup.backend.as_ref().is_some_and(|b| b.installed) {
+                "Waiting for the sensor backend to report board fan headers.".to_string()
+            } else {
+                "Run Full install under Sensors and devices to manage board fan headers."
+                    .to_string()
+            }
         } else {
             format!("{} detected header(s) ready.", app.snapshot.lhm_channels.len())
         },

@@ -1687,7 +1687,7 @@ fn view_add_tile_catalog<'a>(
                 list = list.push(
                     container(
                         text(if lhm_count == 0 {
-                            "No live LHM readings yet — start LibreHardwareMonitor Remote Web Server to browse all 200+ sensors."
+                            "No live hardware sensors yet — run Full install under Settings → Sensors and devices (or connect LibreHardwareMonitor) to browse 200+ sensors."
                         } else {
                             "No live sensors match your search query."
                         })
