@@ -40,6 +40,9 @@ VersionInfoVersion={#NumericVersion}
 VersionInfoTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\Airglow
 DefaultGroupName=Airglow
+; Skip Welcome, Dir, Program Group, and Tasks so only the single Ready to Install
+; confirmation screen appears before installation starts.
+DisableWelcomePage=yes
 DisableDirPage=yes
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
@@ -56,14 +59,9 @@ SolidCompression=yes
 LZMAUseSeparateProcess=yes
 WizardStyle=modern
 UsePreviousAppDir=yes
-UsePreviousTasks=yes
 RestartApplications=no
 CloseApplications=yes
 SetupLogging=yes
-
-[Tasks]
-Name: "autostart"; Description: "Start Airglow when I sign in (recommended)"; GroupDescription: "Startup:"; Flags: checkedonce
-Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"; Flags: unchecked
 
 [Files]
 Source: "{#StageDir}\Airglow.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -80,14 +78,14 @@ Source: "{#StageDir}\backend\payload\*"; DestDir: "{app}\backend\payload"; Flags
 Name: "{userprograms}\Airglow\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Comment: "RGB lighting, fan control and hardware telemetry"
 Name: "{userprograms}\Airglow\Full install guide"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\FULL_INSTALL.md"""; WorkingDir: "{app}"; Comment: "Read the Airglow full install guide"
 Name: "{userprograms}\Airglow\Uninstall Airglow"; Filename: "{uninstallexe}"
-Name: "{userdesktop}\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Tasks: desktopicon
+Name: "{userdesktop}\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Check: HasCmdSwitch('DESKTOPICON')
 
 [Registry]
 ; Preserve an existing Run value (for example when Airglow is already set to start at
 ; sign-in or was moved by the updater). On a fresh install, add it and clear any stale
 ; Task Manager StartupApproved disabled override.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Airglow"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldInstallAutostart
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Airglow"; ValueData: """{app}\Airglow.exe"" --background"; Flags: uninsdeletevalue; Tasks: autostart; Check: ShouldInstallAutostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Airglow"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Flags: uninsdeletevalue; Check: ShouldInstallAutostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Airglow"; ValueData: """{app}\Airglow.exe"" --background"; Flags: uninsdeletevalue; Check: ShouldInstallAutostart
 
 [Run]
 Filename: "{app}\Airglow.exe"; Description: "Launch Airglow"; Flags: nowait postinstall skipifsilent; Check: ShouldOfferLaunch
@@ -102,6 +100,7 @@ var
   BackendExitCode: Integer;
   BackendNotes: String;
   UninstallRebootRequired: Boolean;
+  WasAlreadyInstalled: Boolean;
   NotesMemo: TNewMemo;
 
 function HasCmdSwitch(const SwitchName: String): Boolean;
@@ -168,20 +167,39 @@ var
   Existing: String;
   Expected: String;
 begin
-  Result := WizardIsTaskSelected('autostart');
-  if Result and RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', Existing) then
+  if HasCmdSwitch('NOAUTOSTART') then
   begin
-    Expected := '"' + ExpandConstant('{app}\Airglow.exe') + '"';
+    Result := False;
+    Exit;
+  end;
+  Expected := '"' + ExpandConstant('{app}\Airglow.exe') + '"';
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', Existing) then
+  begin
     // Keep an existing entry for this exact install (and any StartupApproved disabled
     // override the user set). Update a stale entry that points at a moved or portable copy.
-    if Pos(Lowercase(Expected), Lowercase(Existing)) > 0 then
-      Result := False;
+    Result := Pos(Lowercase(Expected), Lowercase(Existing)) = 0;
+  end
+  else
+  begin
+    // Fresh install: enable autostart by default (toggleable in Settings -> General).
+    // Upgrade where the user turned off autostart in Settings: respect their choice.
+    Result := not WasAlreadyInstalled;
   end;
+end;
+
+function IsCleanFinish: Boolean;
+begin
+  Result := (BackendOutcome = 'ok') and (BackendNotes = '') and (not HasCmdSwitch('NOBACKEND'));
 end;
 
 function ShouldOfferLaunch: Boolean;
 begin
-  Result := (BackendOutcome <> 'reboot');
+  Result := (BackendOutcome <> 'reboot') and (not IsCleanFinish);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := (PageID = wpFinished) and IsCleanFinish;
 end;
 
 function NeedRestart: Boolean;
@@ -203,6 +221,7 @@ end;
 
 procedure InitializeWizard;
 begin
+  WasAlreadyInstalled := False;
   // Notes from the backend helper (for example, which other LibreHardwareMonitor/OpenRGB
   // autostarts were turned off) are shown here on the finish page.
   NotesMemo := TNewMemo.Create(WizardForm);
@@ -244,8 +263,8 @@ procedure RemoveLegacySquirrelEntry;
 var
   Key, UninstallString, DisplayVersion, RunValue: String;
 begin
-  // With "Start Airglow when I sign in" ticked, [Registry] has already replaced this
-  // value; unticked, a 1.x value would keep starting the old app next to this one.
+  // When autostart is being written, [Registry] replaces this value; otherwise,
+  // a 1.x value would keep starting the old app next to this one.
   if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', RunValue) and
      (Pos(Lowercase(ExpandConstant('{localappdata}\Airglow\')), Lowercase(RunValue)) > 0) then
   begin
@@ -280,6 +299,7 @@ begin
   LegacyDir := ExpandConstant('{localappdata}\Airglow');
   Helper := AppDir + '\AirglowSetup.exe';
   TargetExe := AppDir + '\Airglow.exe';
+  WasAlreadyInstalled := FileExists(TargetExe);
 
   // Stop any running tray copy before replacing the executable. When the helper is present,
   // stop both the target install folder and any legacy %LOCALAPPDATA%\Airglow copy. On upgrades
@@ -382,6 +402,12 @@ begin
     if BackendNotes <> '' then
       Log('Backend setup notes:' + #13#10 + BackendNotes);
 #endif
+  end;
+  if (CurStep = ssDone) and IsCleanFinish and (not WizardSilent) and (not HasCmdSwitch('NOLAUNCH')) then
+  begin
+    if not Exec(ExpandConstant('{app}\Airglow.exe'), '', ExpandConstant('{app}'),
+      SW_SHOWNORMAL, ewNoWait, ResultCode) then
+      Log('Failed to auto-launch Airglow.exe: ' + SysErrorMessage(ResultCode));
   end;
 end;
 

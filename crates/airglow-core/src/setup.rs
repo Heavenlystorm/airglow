@@ -20,7 +20,7 @@ use airglow_setup::win::{random_hex, version_at_least};
 use airglow_setup::zip_extract::{extract_zip, find_file, remove_dir_all_retry, rename_retry};
 use airglow_setup::{
     BACKEND_MANIFEST_NAME, HELPER_PACK_ASSET, LHM_ASSET, LHM_DIR_NAME, LHM_EXE, OPENRGB_ASSET,
-    OPENRGB_DIR_NAME, OPENRGB_EXE, PAWNIO_ASSET, SETUP_EXE_NAME,
+    OPENRGB_DIR_NAME, OPENRGB_EXE, PAWNIO_ASSET, SETUP_EXE_NAME, VCREDIST_ASSET,
 };
 
 pub use airglow_setup::manifest::BackendManifest as InstalledBackendManifest;
@@ -105,11 +105,13 @@ pub fn last_result() -> Option<SetupResult> {
 }
 
 fn payload_complete(dir: &Path) -> bool {
-    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET].iter().all(|name| {
-        std::fs::metadata(dir.join(name))
-            .map(|m| m.is_file() && m.len() > 0)
-            .unwrap_or(false)
-    })
+    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET, VCREDIST_ASSET]
+        .iter()
+        .all(|name| {
+            std::fs::metadata(dir.join(name))
+                .map(|m| m.is_file() && m.len() > 0)
+                .unwrap_or(false)
+        })
 }
 
 fn candidate(helper_exe: &Path, payload_dir: &Path, bundled: bool) -> Option<HelperLocation> {
@@ -709,8 +711,8 @@ pub fn manifest_name() -> &'static str {
 }
 
 /// Exposes the payload-file names for checks elsewhere in the UI.
-pub fn payload_file_names() -> [&'static str; 3] {
-    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET]
+pub fn payload_file_names() -> [&'static str; 4] {
+    [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET, VCREDIST_ASSET]
 }
 
 /// For tests/diagnostics: resolves a payload path from a helper location.
@@ -754,7 +756,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert!(!payload_complete(&dir));
-        for name in [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET] {
+        for name in [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET, VCREDIST_ASSET] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
         // Empty placeholder files must not count as complete.
@@ -762,6 +764,9 @@ mod tests {
         for name in [LHM_ASSET, OPENRGB_ASSET, PAWNIO_ASSET] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }
+        // Missing or empty Visual C++ redistributable still fails completeness.
+        assert!(!payload_complete(&dir));
+        std::fs::write(dir.join(VCREDIST_ASSET), b"x").unwrap();
         assert!(payload_complete(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }

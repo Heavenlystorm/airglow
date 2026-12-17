@@ -36,9 +36,9 @@ All files are on the [latest release page](https://github.com/Heavenlystorm/airg
 
 | Asset | What it is |
 | --- | --- |
-| `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1. Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
+| `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
 | `Airglow-Setup-3.0.1-windows-x64.exe` | Versioned copy of the same 3.0.1 full installer. |
-| `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 50 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
+| `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
 | `Airglow-3.0.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
@@ -49,24 +49,25 @@ To check a download in PowerShell:
 Get-FileHash .\Airglow-Setup-windows-x64.exe -Algorithm SHA256
 ```
 
-Compare the result with the line for that file in `SHA256SUMS.txt`. The setup helper
-also checks the bundled payloads against the hashes pinned in `payload.lock.json`
-(compiled into `AirglowSetup.exe`) before it installs anything.
+Compare the result with the line for that file in `SHA256SUMS.txt`. Releases also include GitHub Actions build provenance attestations you can verify with `gh attestation verify .\Airglow-Setup-windows-x64.exe --owner Heavenlystorm`. The setup helper also checks the bundled payloads against the hashes pinned in `payload.lock.json` (compiled into `AirglowSetup.exe`) before it installs anything.
 
 Airglow is not code-signed yet, so Windows SmartScreen may warn about an unrecognized
 app. The release binaries are built by GitHub Actions from the MIT-licensed repository;
-verify the hash above, then choose **More info → Run anyway** if you trust the download.
+verify the hash or attestation above, then choose **More info → Run anyway** if you trust the download.
 See [the Windows warning note](https://airglowrgb.com/download/#windows-warning).
 
 ## What the installer does
 
 1. **Installs Airglow per user.** The app goes into `%LOCALAPPDATA%\Programs\Airglow`
    with a Start Menu folder (**Airglow**, **Full install guide**, **Uninstall Airglow**).
-   This part does not need administrator rights. The installer's **Start Airglow when I
-   sign in** task is ticked by default (you can untick it) so Airglow starts in the tray
-   at sign-in; **Create a desktop shortcut** is optional and off by default. The
-   installer also places `README.md`, `LICENSE`, `FULL_INSTALL.md`,
-   `THIRD_PARTY_NOTICES.md` and `licenses\` in the app folder.
+   This part does not need administrator rights. To keep setup streamlined, the installer
+   skips the Welcome, folder and Tasks pages (showing only the single **Ready to Install →
+   Install** screen): on a fresh install it enables starting Airglow in the tray at sign-in
+   automatically (you can toggle that anytime under **Settings → General**, or pass
+   `/NOAUTOSTART` to the installer; pass `/DESKTOPICON` if you want a desktop shortcut). On
+   upgrades where you previously turned off autostart in Settings, your choice is kept. The
+   installer also places `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md`
+   and `licenses\` in the app folder.
 2. **Asks for administrator rights once.** After copying the app, the installer launches
    `AirglowSetup.exe`, which shows a single UAC prompt for the backend setup: installing
    the PawnIO driver, unpacking the managed backend into `%ProgramFiles%`, and
@@ -117,10 +118,12 @@ update, the card may fetch the matching helper pack for the new version.)
 
 If the backend setup fails for another reason, the installer's finish page points you to
 `%LOCALAPPDATA%\Airglow\setup.log` and tells you to use **Install everything** or
-**Repair full install** in the app under **Settings → Sensors and devices**. When setup
-does not need a restart, the finish page also offers to launch Airglow; when PawnIO
-requests a restart, the finish page prompts to restart Windows instead. (Pass
-`/NOBACKEND` to the installer if you want to skip the elevated backend step.)
+**Repair full install** in the app under **Settings → Sensors and devices**. When backend
+setup completes cleanly with no notes, the installer skips the finish page and launches
+Airglow automatically (pass `/NOLAUNCH` to skip auto-launch). When there are setup notes,
+an error, or PawnIO or the Visual C++ runtime requests a restart, the finish page is shown
+to display the notes or prompt to restart Windows instead. (Pass `/NOBACKEND` to the
+installer if you want to skip the elevated backend step.)
 
 ### What runs as administrator, and what does not
 
@@ -133,9 +136,9 @@ requests a restart, the finish page prompts to restart Windows instead. (Pass
 
 ## What starts at sign-in
 
-- **Airglow** — if you leave **Start Airglow when I sign in** ticked in the installer
-  (it is on by default), or turn on **Launch Airglow automatically with Windows** under
-  **Settings → General**. It starts in the tray.
+- **Airglow** — enabled at sign-in by default on fresh installs (pass `/NOAUTOSTART` to
+  skip), or toggle **Launch Airglow automatically with Windows** under **Settings →
+  General**. It starts in the tray.
 - **Airglow Sensors** — starts `LibreHardwareMonitor.exe` 5 seconds after you sign in.
   The task runs in your interactive session with the highest available privileges, has
   no execution time limit, does not stop on battery power, and restarts up to three
@@ -144,10 +147,10 @@ requests a restart, the finish page prompts to restart Windows instead. (Pass
   in, bound to `127.0.0.1:6742` with `--noautoconnect`, with the same Task Scheduler
   settings as the sensors task.
 
-The sign-in tasks are registered for the account that ran setup. If an administrator
-approves the UAC prompt for a standard user, the tasks still belong to the signed-in
-user who started setup. On a shared PC, run setup while signed in as each account that
-should have the backends at sign-in; the installed backend files are shared.
+The sign-in tasks are registered for the account that ran setup. On a shared PC with
+multiple administrator accounts, run setup while signed in as each account that should
+have the backends at sign-in; the installed backend files are shared. Standard (non-admin)
+accounts cannot auto-elevate `LibreHardwareMonitor.exe` through Task Scheduler.
 
 You do not need to open Task Scheduler to use Airglow. The tasks are visible there under
 the names `Airglow Sensors` and `Airglow OpenRGB` if you want to check or restart them.
@@ -160,21 +163,22 @@ off is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
 ## Installing step by step
 
 1. Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.0.1-windows-x64.exe`) and
-   run it. If SmartScreen warns, verify the SHA-256 and choose **More info → Run
-   anyway**. If Airglow is already running, the installer stops it before replacing
-   files, so you do not need to close it first.
-2. Review the optional tasks: **Start Airglow when I sign in** is ticked by default;
-   **Create a desktop shortcut** is off by default.
-3. Approve the UAC prompt for the backend setup. If setup needs to install PawnIO, the
-   driver installer runs silently. If you decline the prompt, the app is installed but
-   the backend is not; you can run **Install everything** from the app later.
+   run it. If SmartScreen warns, verify the SHA-256 or build provenance and choose **More
+   info → Run anyway**. If Airglow is already running, the installer stops it before
+   replacing files, so you do not need to close it first.
+2. Click **Install** on the Ready to Install screen (Welcome, folder and Tasks pages are
+   skipped; sign-in autostart is enabled by default on fresh installs and can be changed
+   under **Settings → General**).
+3. Approve the UAC prompt for the backend setup. If setup needs to install PawnIO or the
+   Visual C++ runtime, those installers run silently. If you decline the prompt, the app is
+   installed but the backend is not; you can run **Install everything** from the app later.
 4. Wait for setup to finish. It verifies the payload hashes, installs the driver and
    backends, registers the tasks and checks both loopback servers.
-5. If setup says a restart is needed to finish activating PawnIO, restart Windows.
-6. On the finish page, launch Airglow (or open it from the Start Menu or the tray).
-   Sensors and fan channels should appear without any setup, and OpenRGB-supported
-   devices should appear under **Devices** (Airglow retries the OpenRGB connection every
-   10 seconds if the server is still starting).
+5. If setup says a restart is needed for PawnIO or the Visual C++ runtime, restart Windows.
+6. Otherwise, Airglow launches automatically when setup finishes cleanly (or open it from
+   the Start Menu or the tray). Sensors and OpenRGB-supported devices should appear without
+   extra setup, and on the **Fans** page you can click **Enable Airglow curve** to switch
+   motherboard fan headers from BIOS Auto while leaving AIO pumps safely on Auto.
 
 You can change the LHM and OpenRGB endpoints under **Settings → Sensors and devices**.
 The managed backend uses the default `http://127.0.0.1:8085` and `127.0.0.1:6742`.
@@ -206,7 +210,7 @@ The shared flow is:
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
    own version (`v3.0.1`), falling back to the latest release if that tag is not
-   available, verifies the zip's SHA-256, and caches the ~32 MB pack in
+   available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and
    runs `AirglowSetup.exe --install` with a UAC prompt once.
@@ -389,13 +393,13 @@ installed for the backend until you do.
 
 - The **Full install** card notes that the UAC prompt may appear behind other windows.
   Keep Airglow open, and check the taskbar if the prompt does not come to the front.
-- **Standard (non-admin) accounts:** the app installs per user without admin, but the
-  driver, `%ProgramFiles%` backend and sign-in tasks need administrator rights. A
-  standard user can start the setup and have an administrator approve the UAC prompt;
-  the sign-in tasks are still created for the signed-in user. Windows Task Scheduler
-  cannot grant a standard account administrator rights, though, so some fan headers and
-  OpenRGB devices may stay unavailable; for full access, run setup while signed in to an
-  administrator account.
+- **Standard (non-admin) accounts:** the app itself installs per user without admin, and
+  portable direct USB lighting works without admin, but the managed backend requires an
+  administrator account. `LibreHardwareMonitor.exe` requires administrator privileges,
+  and Windows Task Scheduler cannot auto-elevate a task for a standard (non-admin) user,
+  so `AirglowSetup.exe` fails backend setup on standard accounts even if an admin
+  approves UAC once. Run setup while signed in to an administrator account to use managed
+  sensors and motherboard fan control.
 - **No administrator on the PC:** you can still use Airglow as a portable app with
   direct USB lighting (NZXT/ASUS), but without the managed backend you lose
   LibreHardwareMonitor sensors and fan control and OpenRGB lighting.
@@ -536,7 +540,7 @@ grows past 2 MB, the next run renames it to `setup.log.old` and starts a fresh l
 | `ok` | `true` when setup completed. A reboot-required result is still `ok: true`. |
 | `exit_code` | `0` success, `3010` success with a restart required, `1` error, `2` bad arguments, `5` UAC declined or helper not elevated. |
 | `message` | Human-readable outcome, for example `Airglow full install finished.` |
-| `reboot_required` | `true` when PawnIO needs a restart to finish activating. |
+| `reboot_required` | `true` when PawnIO or the Visual C++ runtime needs a restart to finish. |
 | `warnings` | Non-fatal notes, such as a backend that is starting but not ready yet. |
 | `backend_dir`, `log_file` | Where the backend and log were written. |
 

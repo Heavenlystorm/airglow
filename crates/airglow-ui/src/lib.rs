@@ -5261,9 +5261,9 @@ impl AirglowApp {
                 if all_ok {
                     self.show_toast(
                         if enable_curve {
-                            "LHM fan channels switched to Airglow Curve"
+                            "Motherboard fan headers switched to Airglow curve"
                         } else {
-                            "LHM fan channels returned to BIOS/Auto"
+                            "Motherboard fan headers returned to BIOS Auto"
                         },
                         0xa5dece,
                     );

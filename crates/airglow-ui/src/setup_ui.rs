@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use airglow_core::setup::{self, BackendSetupResult as SetupResult, BackendState};
 
 /// Approximate size of the portable helper pack, used in user-facing copy.
-pub const HELPER_PACK_SIZE_HINT: &str = "~32 MB";
+pub const HELPER_PACK_SIZE_HINT: &str = "~51 MB";
 
 /// Result delivered by the background full-install task.
 pub type SetupOutcome = Result<SetupResult, String>;
@@ -208,6 +208,14 @@ impl SetupUiState {
         let cleaned = raw
             .replace(" Restart Windows to finish activating PawnIO.", "")
             .replace("Restart Windows to finish activating PawnIO.", "")
+            .replace(
+                " Restart Windows to finish installing the Visual C++ runtime.",
+                "",
+            )
+            .replace(
+                "Restart Windows to finish installing the Visual C++ runtime.",
+                "",
+            )
             .trim()
             .to_string();
         if cleaned.is_empty() {
@@ -301,6 +309,62 @@ impl SetupUiState {
     /// again (so rebooting does not leave a permanent "restart" instruction).
     pub fn reboot_note_visible(&self, lhm_connected: bool) -> bool {
         self.reboot_pending() && (self.result_fresh || !lhm_connected)
+    }
+
+    pub fn pawnio_reboot_pending(&self) -> bool {
+        if self
+            .backend
+            .as_ref()
+            .and_then(|backend| backend.manifest.as_ref())
+            .and_then(|manifest| manifest.components.pawnio.as_ref())
+            .is_some_and(|pawnio| pawnio.reboot_required)
+        {
+            return true;
+        }
+        self.result
+            .as_ref()
+            .is_some_and(|result| result.reboot_required && result.message.contains("PawnIO"))
+    }
+
+    pub fn vcredist_reboot_pending(&self) -> bool {
+        self.result
+            .as_ref()
+            .is_some_and(|result| result.reboot_required && result.message.contains("Visual C++"))
+    }
+
+    pub fn reboot_note_visible_for(
+        &self,
+        lhm_connected: bool,
+        openrgb_connected: bool,
+        openrgb_enabled: bool,
+    ) -> bool {
+        if !self.reboot_pending() {
+            return false;
+        }
+        if self.result_fresh {
+            return true;
+        }
+        if self.pawnio_reboot_pending() {
+            !lhm_connected
+        } else if self.vcredist_reboot_pending() {
+            openrgb_enabled && !openrgb_connected
+        } else {
+            !lhm_connected
+        }
+    }
+
+    pub fn reboot_detail_text(&self) -> &'static str {
+        if self.result.as_ref().is_some_and(|result| {
+            result.reboot_required && result.message.contains("removing the previous PawnIO")
+        }) {
+            "Click Repair full install after the restart to finish installing PawnIO."
+        } else if self.pawnio_reboot_pending() {
+            "PawnIO finishes activating after the restart."
+        } else if self.vcredist_reboot_pending() {
+            "The Visual C++ runtime finishes installing after the restart (OpenRGB starts afterwards)."
+        } else {
+            "Windows needs a restart to finish activating sensors, fan control and lighting."
+        }
     }
 }
 
@@ -471,22 +535,22 @@ fn card_intro_from(
     text.push_str("The helper ");
     if needs_update {
         text.push_str(
-            "updates the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies in Program Files and restarts the sign-in tasks.",
+            "updates the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime in Program Files and restarts the sign-in tasks.",
         );
     } else if installed {
         text.push_str(
-            "reinstalls the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies into Program Files and restarts the sign-in tasks.",
+            "reinstalls the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and restarts the sign-in tasks.",
         );
     } else {
         text.push_str(
-            "installs the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies into Program Files and starts them at sign-in.",
+            "installs the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and starts them at sign-in.",
         );
     }
     text
 }
 
 /// Plain-language explanation above the row list. Installer copies keep the helper
-/// bundled; portable copies mention the ~32 MB helper-pack download.
+/// bundled; portable copies mention the ~51 MB helper-pack download.
 pub fn card_intro(state: Option<&BackendState>) -> String {
     match state {
         Some(state) => card_intro_from(
@@ -1330,12 +1394,12 @@ mod tests {
         let cached = helper_row_from(HelperSource::Cached, None, false);
         assert_eq!(cached.status, "Cached");
         assert!(cached.detail.starts_with("Helper pack cached"));
-        assert!(cached.detail.contains("~32 MB"));
+        assert!(cached.detail.contains("~51 MB"));
 
         let download = helper_row_from(HelperSource::NeedsDownload, None, false);
         assert_eq!(download.status, "Needs download");
         assert!(download.detail.starts_with("Needs download"));
-        assert!(download.detail.contains("~32 MB"));
+        assert!(download.detail.contains("~51 MB"));
         assert!(download.detail.contains("SHA-256"));
 
         let mut state = base_state();
@@ -1351,23 +1415,23 @@ mod tests {
         let base = card_intro_from(HelperSource::Bundled, false, false, false);
         assert_eq!(
             base,
-            "Windows asks for administrator permission once. The helper installs the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies into Program Files and starts them at sign-in."
+            "Windows asks for administrator permission once. The helper installs the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and starts them at sign-in."
         );
         assert_eq!(card_intro(None), base);
 
         let portable = card_intro_from(HelperSource::NeedsDownload, false, false, false);
-        assert!(portable.contains("~32 MB"));
+        assert!(portable.contains("~51 MB"));
         assert!(portable.contains("SHA-256"));
         assert!(portable.ends_with("and starts them at sign-in."));
 
         let cached = card_intro_from(HelperSource::Cached, false, false, false);
         assert!(cached.contains("unpacks the cached helper pack"));
-        assert!(!cached.contains("~32 MB"));
+        assert!(!cached.contains("~51 MB"));
 
         let repair = card_intro_from(HelperSource::Bundled, false, true, false);
         assert!(repair.contains("reinstalls the bundled"));
         assert!(repair.contains("restarts the sign-in tasks"));
-        assert!(!repair.contains("~32 MB"));
+        assert!(!repair.contains("~51 MB"));
 
         let update = card_intro_from(HelperSource::Bundled, false, true, true);
         assert!(update.contains("updates the bundled"));
@@ -1664,6 +1728,74 @@ mod tests {
         assert_eq!(
             state.success_notice_message(),
             "Airglow full install finished."
+        );
+    }
+
+    #[test]
+    fn reboot_helpers_distinguish_pawnio_from_vcredist() {
+        let mut vc_result = SetupResult::ok(
+            "Airglow full install finished. Sensors and fan control are running. OpenRGB starts after Windows restarts. Restart Windows to finish installing the Visual C++ runtime.",
+            3010,
+        );
+        vc_result.reboot_required = true;
+
+        let mut vc_state = SetupUiState {
+            result: Some(vc_result),
+            result_fresh: true,
+            ..SetupUiState::default()
+        };
+        assert!(!vc_state.pawnio_reboot_pending());
+        assert!(vc_state.vcredist_reboot_pending());
+        assert_eq!(
+            vc_state.reboot_detail_text(),
+            "The Visual C++ runtime finishes installing after the restart (OpenRGB starts afterwards)."
+        );
+        assert_eq!(
+            vc_state.success_notice_message(),
+            "Airglow full install finished. Sensors and fan control are running. OpenRGB starts after Windows restarts."
+        );
+        assert!(vc_state.reboot_note_visible_for(true, false, true));
+
+        // After restarting, once OpenRGB connects, the persisted VC++ reboot notice hides.
+        vc_state.result_fresh = false;
+        assert!(vc_state.reboot_note_visible_for(true, false, true));
+        assert!(!vc_state.reboot_note_visible_for(true, true, true));
+        assert!(!vc_state.reboot_note_visible_for(true, false, false));
+
+        // PawnIO restart stays keyed on LHM connectivity and keeps PawnIO messaging.
+        let mut pawnio_result = SetupResult::ok(
+            "Airglow full install finished. Restart Windows to finish activating PawnIO.",
+            3010,
+        );
+        pawnio_result.reboot_required = true;
+        let pawnio_state = SetupUiState {
+            result: Some(pawnio_result),
+            result_fresh: false,
+            ..SetupUiState::default()
+        };
+        assert!(pawnio_state.pawnio_reboot_pending());
+        assert!(!pawnio_state.vcredist_reboot_pending());
+        assert_eq!(
+            pawnio_state.reboot_detail_text(),
+            "PawnIO finishes activating after the restart."
+        );
+        assert!(pawnio_state.reboot_note_visible_for(false, true, true));
+        assert!(!pawnio_state.reboot_note_visible_for(true, false, true));
+
+        // PawnIO uninstall reboot instructs the user to click Repair full install after restarting.
+        let mut pawnio_uninstall_result = SetupResult::ok(
+            "Airglow full install finished. Restart Windows to finish removing the previous PawnIO driver, then run Repair full install to install PawnIO 2.2.0.",
+            3010,
+        );
+        pawnio_uninstall_result.reboot_required = true;
+        let pawnio_uninstall_state = SetupUiState {
+            result: Some(pawnio_uninstall_result),
+            result_fresh: true,
+            ..SetupUiState::default()
+        };
+        assert_eq!(
+            pawnio_uninstall_state.reboot_detail_text(),
+            "Click Repair full install after the restart to finish installing PawnIO."
         );
     }
 
