@@ -440,6 +440,34 @@ fn common_startup_dir() -> Option<PathBuf> {
         })
 }
 
+const MAX_SHORTCUT_BYTES: usize = 256 * 1024;
+
+fn read_shortcut_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).ok()?;
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.file_type().is_file() || open_meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_SHORTCUT_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
 fn scan_startup_shortcuts(
     programs: &[&'static str],
     backend_dir: &Path,
@@ -467,7 +495,7 @@ fn scan_startup_shortcuts(
             if !is_lnk {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Some(bytes) = read_shortcut_bounded(&path) else {
                 continue;
             };
             let Some((program, target)) = shortcut_target(&bytes, programs) else {
@@ -832,5 +860,26 @@ mod tests {
         assert!(text.contains("sign-in task \"Airglow - OpenRGB\""), "{text}");
         assert!(text.contains("another copy of OpenRGB"));
         assert!(text.contains("Uninstalling Airglow turns it back on"));
+    }
+
+    #[test]
+    fn read_shortcut_bounded_caps_size_and_rejects_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "airglow_lnk_bound_{}_{}",
+            std::process::id(),
+            crate::win::random_hex(6)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let big = root.join("huge.lnk");
+        std::fs::write(&big, vec![0x41u8; MAX_SHORTCUT_BYTES + 64 * 1024]).unwrap();
+        let bytes = read_shortcut_bounded(&big).unwrap();
+        assert_eq!(bytes.len(), MAX_SHORTCUT_BYTES);
+
+        let subdir = root.join("folder.lnk");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(read_shortcut_bounded(&subdir).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

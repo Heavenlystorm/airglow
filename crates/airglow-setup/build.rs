@@ -79,6 +79,10 @@ fn main() {
     } else {
         compile_with_rc(&rc_path, &res_path);
     }
+    if target_env == "msvc" {
+        // Restrict static DLL import loading to %SystemRoot%\System32 before main() runs.
+        println!("cargo:rustc-link-arg-bin=airglow-setup=/DEPENDENTLOADFLAG:0x800");
+    }
     println!(
         "cargo:rustc-link-arg-bin=airglow-setup={}",
         res_path.display()

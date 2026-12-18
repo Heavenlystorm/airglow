@@ -33,6 +33,7 @@ const MAX_CONCURRENT_CONNS: usize = 16;
 const MAX_WORKER_THREADS: usize = 4;
 const MAX_REQUESTS_PER_CONN: usize = 100;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+const REQUEST_READ_DEADLINE: Duration = IO_TIMEOUT;
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEP_ALIVE_POLL_SLICE: Duration = Duration::from_millis(250);
 const ENGINE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
@@ -743,8 +744,12 @@ fn handle_connection(
             let _ = stream.set_read_timeout(Some(KEEP_ALIVE_POLL_SLICE));
             Some(Instant::now() + KEEP_ALIVE_IDLE_TIMEOUT)
         } else {
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             None
+        };
+        let mut req_deadline = if is_keep_alive_wait && read_buf.is_empty() {
+            None
+        } else {
+            Some(Instant::now() + REQUEST_READ_DEADLINE)
         };
 
         let mut scan_from = 0usize;
@@ -754,6 +759,15 @@ fn handle_connection(
             }
             if read_buf.len() >= MAX_HEADER_BYTES {
                 break Err(HttpParseError::HeadersTooLarge);
+            }
+            if stop.load(Ordering::Acquire) {
+                break Err(HttpParseError::Empty);
+            }
+            if let Some(dl) = req_deadline {
+                let Some(timeout) = remaining_read_timeout(dl, Instant::now()) else {
+                    break Err(HttpParseError::Io("Request read deadline exceeded".to_string()));
+                };
+                let _ = stream.set_read_timeout(Some(timeout));
             }
             scan_from = read_buf.len();
             match stream.read(&mut tmp) {
@@ -766,20 +780,28 @@ fn handle_connection(
                     ));
                 }
                 Ok(n) => {
-                    if is_keep_alive_wait && read_buf.is_empty() {
-                        // First bytes of next keep-alive request arrived; switch to normal I/O timeout.
-                        let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+                    if req_deadline.is_none() {
+                        // First bytes of next keep-alive request arrived; enforce one total deadline.
+                        req_deadline = Some(Instant::now() + REQUEST_READ_DEADLINE);
                     }
                     read_buf.extend_from_slice(&tmp[..n]);
                 }
-                Err(e)
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                    if stop.load(Ordering::Acquire) {
+                        break Err(HttpParseError::Empty);
+                    }
+                    if let Some(dl) = req_deadline {
+                        if Instant::now() >= dl {
+                            break Err(HttpParseError::Io(
+                                "Request read deadline exceeded".to_string(),
+                            ));
+                        }
+                        continue;
+                    }
                     if is_keep_alive_wait
                         && read_buf.is_empty()
-                        && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
-                {
-                    if stop.load(Ordering::Acquire)
-                        || idle_deadline.is_some_and(|dl| Instant::now() >= dl)
-                        || has_queued_jobs(pool)
+                        && (idle_deadline.is_some_and(|dl| Instant::now() >= dl)
+                            || has_queued_jobs(pool))
                     {
                         break Err(HttpParseError::Empty);
                     }
@@ -789,6 +811,7 @@ fn handle_connection(
                 Err(e) => break Err(HttpParseError::Io(e.to_string())),
             }
         };
+        let req_deadline = req_deadline.unwrap_or_else(|| Instant::now() + REQUEST_READ_DEADLINE);
 
         let (head_end, body_start) = match header_res {
             Ok(pair) => pair,
@@ -829,56 +852,63 @@ fn handle_connection(
             }
         };
 
-        // Parse request line + known headers; extract framing metadata before reading body.
+        // Parse request line + known headers; validate security before sending 100 Continue
+        // or reading the body.
+        let mut rejected_security = false;
         let (is_chunked, content_length, expect_continue, client_keep_alive) = {
             match parse_fast_head(&read_buf[..head_end]) {
                 Ok((_m, _p, headers)) => {
-                    let chunked = headers
-                        .transfer_encoding
-                        .is_some_and(|v| contains_ascii_icase(v, b"chunked"));
-                    let cl = if chunked {
-                        0usize
+                    if !validate_request_security(&headers, security, false, resp_buf) {
+                        rejected_security = true;
+                        (false, 0, false, false)
                     } else {
-                        match headers.content_length {
-                            Some(raw) => match raw.trim().parse::<usize>() {
-                                Ok(n) => n,
-                                Err(_) => {
-                                    let msg = format!("Invalid Content-Length \"{raw}\"");
-                                    write_error_response(
-                                        resp_buf,
-                                        json_buf,
-                                        400,
-                                        "Bad Request",
-                                        &msg,
-                                        false,
-                                    );
-                                    let _ = stream.write_all(resp_buf);
-                                    let _ = stream.flush();
-                                    break;
-                                }
-                            },
-                            None => 0,
+                        let chunked = headers
+                            .transfer_encoding
+                            .is_some_and(|v| contains_ascii_icase(v, b"chunked"));
+                        let cl = if chunked {
+                            0usize
+                        } else {
+                            match headers.content_length {
+                                Some(raw) => match raw.trim().parse::<usize>() {
+                                    Ok(n) => n,
+                                    Err(_) => {
+                                        let msg = format!("Invalid Content-Length \"{raw}\"");
+                                        write_error_response(
+                                            resp_buf,
+                                            json_buf,
+                                            400,
+                                            "Bad Request",
+                                            &msg,
+                                            false,
+                                        );
+                                        let _ = stream.write_all(resp_buf);
+                                        let _ = stream.flush();
+                                        break;
+                                    }
+                                },
+                                None => 0,
+                            }
+                        };
+                        if cl > MAX_BODY_BYTES {
+                            write_http_json_response(
+                                resp_buf,
+                                413,
+                                "Payload Too Large",
+                                ERR_PAYLOAD_TOO_LARGE_JSON,
+                                None,
+                                None,
+                                false,
+                            );
+                            let _ = stream.write_all(resp_buf);
+                            let _ = stream.flush();
+                            break;
                         }
-                    };
-                    if cl > MAX_BODY_BYTES {
-                        write_http_json_response(
-                            resp_buf,
-                            413,
-                            "Payload Too Large",
-                            ERR_PAYLOAD_TOO_LARGE_JSON,
-                            None,
-                            None,
-                            false,
-                        );
-                        let _ = stream.write_all(resp_buf);
-                        let _ = stream.flush();
-                        break;
+                        let exp = headers
+                            .expect
+                            .is_some_and(|v| contains_ascii_icase(v, b"100-continue"));
+                        let ka = !chunked && header_requests_keep_alive(headers.connection);
+                        (chunked, cl, exp, ka)
                     }
-                    let exp = headers
-                        .expect
-                        .is_some_and(|v| contains_ascii_icase(v, b"100-continue"));
-                    let ka = !chunked && header_requests_keep_alive(headers.connection);
-                    (chunked, cl, exp, ka)
                 }
                 Err(HttpParseError::Malformed(msg)) => {
                     write_error_response(resp_buf, json_buf, 400, "Bad Request", &msg, false);
@@ -889,6 +919,11 @@ fn handle_connection(
                 Err(_) => break,
             }
         };
+        if rejected_security {
+            let _ = stream.write_all(resp_buf);
+            let _ = stream.flush();
+            break;
+        }
 
         if expect_continue {
             let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
@@ -898,7 +933,12 @@ fn handle_connection(
         let mut chunked_body: Vec<u8> = Vec::new();
         let consumed: usize;
         if is_chunked {
-            match read_chunked_body(&mut stream, &read_buf[body_start..]) {
+            match read_chunked_body_bounded(
+                &mut stream,
+                &read_buf[body_start..],
+                Some(req_deadline),
+                Some(stop),
+            ) {
                 Ok(b) => {
                     chunked_body = b;
                     consumed = read_buf.len();
@@ -930,7 +970,14 @@ fn handle_connection(
             if read_buf.len() < body_end {
                 let start = read_buf.len();
                 read_buf.resize(body_end, 0);
-                if stream.read_exact(&mut read_buf[start..body_end]).is_err() {
+                if read_fixed_body_bounded(
+                    &mut stream,
+                    &mut read_buf[start..body_end],
+                    req_deadline,
+                    stop,
+                )
+                .is_err()
+                {
                     break;
                 }
             }
@@ -1215,19 +1262,12 @@ fn write_error_response(
     write_http_json_response(resp_buf, status_code, reason, body, None, None, keep_alive);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn route_fast_request(
-    method: &str,
-    path: &str,
+fn validate_request_security(
     headers: &FastHeaders<'_>,
-    body: &[u8],
     security: &IpcSecurityConfig,
-    cmd_tx: &mpsc::Sender<EngineCommand>,
-    watch_rx: &watch::Receiver<EngineSnapshot>,
     keep_alive: bool,
     resp_buf: &mut Vec<u8>,
-    json_buf: &mut Vec<u8>,
-) {
+) -> bool {
     if !headers
         .host
         .is_some_and(|h| is_valid_loopback_host(h, security.bound_port))
@@ -1241,7 +1281,7 @@ fn route_fast_request(
             None,
             keep_alive,
         );
-        return;
+        return false;
     }
 
     if headers.has_origin {
@@ -1254,7 +1294,7 @@ fn route_fast_request(
             None,
             keep_alive,
         );
-        return;
+        return false;
     }
 
     if let Some(ref expected) = security.auth_token
@@ -1269,6 +1309,26 @@ fn route_fast_request(
             Some("WWW-Authenticate: Bearer"),
             keep_alive,
         );
+        return false;
+    }
+
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_fast_request(
+    method: &str,
+    path: &str,
+    headers: &FastHeaders<'_>,
+    body: &[u8],
+    security: &IpcSecurityConfig,
+    cmd_tx: &mpsc::Sender<EngineCommand>,
+    watch_rx: &watch::Receiver<EngineSnapshot>,
+    keep_alive: bool,
+    resp_buf: &mut Vec<u8>,
+    json_buf: &mut Vec<u8>,
+) {
+    if !validate_request_security(headers, security, keep_alive, resp_buf) {
         return;
     }
 
@@ -1705,6 +1765,151 @@ fn read_http_body<R: Read>(
             .map_err(|e| HttpParseError::Io(e.to_string()))?;
     }
     Ok(body)
+}
+
+fn remaining_read_timeout(deadline: Instant, now: Instant) -> Option<Duration> {
+    let rem = deadline.checked_duration_since(now)?;
+    if rem.is_zero() {
+        None
+    } else {
+        Some(rem.min(KEEP_ALIVE_POLL_SLICE))
+    }
+}
+
+fn read_fixed_body_bounded(
+    stream: &mut TcpStream,
+    dst: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<(), HttpParseError> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(HttpParseError::Empty);
+        }
+        let Some(timeout) = remaining_read_timeout(deadline, Instant::now()) else {
+            return Err(HttpParseError::Io("Request read deadline exceeded".to_string()));
+        };
+        let _ = stream.set_read_timeout(Some(timeout));
+        match stream.read(&mut dst[filled..]) {
+            Ok(0) => {
+                return Err(HttpParseError::Malformed(
+                    "Unexpected EOF while reading request body".to_string(),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    return Err(HttpParseError::Io("Request read deadline exceeded".to_string()));
+                }
+            }
+            Err(e) => return Err(HttpParseError::Io(e.to_string())),
+        }
+    }
+    Ok(())
+}
+
+fn read_chunked_body_bounded(
+    stream: &mut TcpStream,
+    leftover: &[u8],
+    deadline: Option<Instant>,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<u8>, HttpParseError> {
+    let mut raw = leftover.to_vec();
+    let mut decoded = Vec::new();
+    let mut cursor = 0usize;
+    let mut tmp = [0u8; 1024];
+
+    let read_next = |s: &mut TcpStream, buf: &mut [u8]| -> Result<usize, HttpParseError> {
+        loop {
+            if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(HttpParseError::Empty);
+            }
+            if let Some(dl) = deadline {
+                let Some(timeout) = remaining_read_timeout(dl, Instant::now()) else {
+                    return Err(HttpParseError::Io("Request read deadline exceeded".to_string()));
+                };
+                let _ = s.set_read_timeout(Some(timeout));
+            }
+            match s.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if deadline.is_some()
+                        && matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+                {
+                    if stop.is_some_and(|flag| flag.load(Ordering::Acquire))
+                        || deadline.is_some_and(|dl| Instant::now() >= dl)
+                    {
+                        return Err(HttpParseError::Io(
+                            "Request read deadline exceeded".to_string(),
+                        ));
+                    }
+                }
+                Err(e) => return Err(HttpParseError::Io(e.to_string())),
+            }
+        }
+    };
+
+    loop {
+        // Ensure we have a complete chunk-size line ending in '\n'
+        let line_end = loop {
+            if let Some(rel) = raw[cursor..].iter().position(|&b| b == b'\n') {
+                break cursor + rel;
+            }
+            if raw.len() > MAX_BODY_BYTES * 2 {
+                return Err(HttpParseError::PayloadTooLarge);
+            }
+            let n = read_next(stream, &mut tmp)?;
+            if n == 0 {
+                return Err(HttpParseError::Malformed(
+                    "Unexpected EOF while reading chunk size".to_string(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        };
+
+        let size_line = std::str::from_utf8(&raw[cursor..line_end])
+            .map_err(|_| HttpParseError::Malformed("Invalid chunk header UTF-8".to_string()))?
+            .trim();
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| HttpParseError::Malformed(format!("Invalid chunk size \"{size_hex}\"")))?;
+        cursor = line_end + 1;
+
+        if chunk_size == 0 {
+            break;
+        }
+        if decoded.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+            return Err(HttpParseError::PayloadTooLarge);
+        }
+
+        let needed_end = cursor + chunk_size + 2; // chunk bytes + CRLF
+        while raw.len() < needed_end {
+            let n = read_next(stream, &mut tmp)?;
+            if n == 0 {
+                if raw.len() >= cursor + chunk_size {
+                    break;
+                }
+                return Err(HttpParseError::Malformed(
+                    "Unexpected EOF while reading chunk data".to_string(),
+                ));
+            }
+            raw.extend_from_slice(&tmp[..n]);
+        }
+
+        decoded.extend_from_slice(&raw[cursor..cursor + chunk_size]);
+        cursor += chunk_size;
+        if raw.get(cursor) == Some(&b'\r') {
+            cursor += 1;
+        }
+        if raw.get(cursor) == Some(&b'\n') {
+            cursor += 1;
+        }
+    }
+
+    Ok(decoded)
 }
 
 fn read_chunked_body<R: Read>(reader: &mut R, leftover: &[u8]) -> Result<Vec<u8>, HttpParseError> {
@@ -2240,5 +2445,76 @@ mod tests {
 
         drop(held_clients);
         drop(ipc);
+    }
+
+    #[test]
+    fn expect_continue_is_rejected_before_100_continue_on_bad_auth_or_host() {
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let mut ipc = IpcServerHandle::spawn_on_with_token(
+            "127.0.0.1:0".parse().unwrap(),
+            cmd_tx,
+            watch_rx,
+            Some("secret-token".to_string()),
+        )
+        .expect("start ipc");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "POST /preset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nExpect: 100-continue\r\nContent-Length: 15\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).expect("write req");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read resp");
+        assert!(resp.starts_with("HTTP/1.1 401 Unauthorized"), "resp: {resp}");
+        assert!(!resp.contains("100 Continue"), "resp: {resp}");
+
+        ipc.shutdown();
+    }
+
+    #[test]
+    fn slow_drip_body_hits_deadline_and_shutdown_completes_promptly() {
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let mut ipc =
+            IpcServerHandle::spawn_on("127.0.0.1:0".parse().unwrap(), cmd_tx, watch_rx)
+                .expect("start ipc");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+        let head = format!(
+            "POST /preset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{{"
+        );
+        s.write_all(head.as_bytes()).expect("write partial body");
+        let t0 = Instant::now();
+        ipc.shutdown();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "shutdown stalled on incomplete request body: {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn remaining_read_timeout_rejects_zero_and_caps_slice() {
+        let now = Instant::now();
+        assert_eq!(remaining_read_timeout(now, now), None);
+        assert_eq!(remaining_read_timeout(now, now + Duration::from_millis(1)), None);
+        assert_eq!(
+            remaining_read_timeout(now + Duration::from_millis(50), now),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            remaining_read_timeout(now + KEEP_ALIVE_POLL_SLICE + Duration::from_secs(1), now),
+            Some(KEEP_ALIVE_POLL_SLICE)
+        );
     }
 }

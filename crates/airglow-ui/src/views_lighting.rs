@@ -681,8 +681,16 @@ fn lighting_studio_looks_grid<'a>(
     gallery_inner_w: f32,
 ) -> Element<'a, Message> {
     let p = t.p;
-    // Three tiles share the gallery width with two 12px gaps.
-    let looks_tile_w = (gallery_inner_w - 24.0) / 3.0;
+    let gap = if t.glass { 12 } else { 10 };
+    let look_cols: usize = if gallery_inner_w < 220.0 {
+        1
+    } else if gallery_inner_w < 420.0 {
+        2
+    } else {
+        3
+    };
+    let looks_tile_w = (gallery_inner_w - (look_cols.saturating_sub(1) as f32) * gap as f32)
+        / look_cols as f32;
     let mono = theme::mono_font();
     let scene = &app.snapshot.config.scene;
     let (active_effect, _) = app.active_lighting_target();
@@ -732,11 +740,10 @@ fn lighting_studio_looks_grid<'a>(
         };
     }
 
-    let gap = if t.glass { 12 } else { 10 };
     let pulse = lighting_pulse(app);
     let accent = theme::rgb(p.brass_hi);
     let mut grid = column![].spacing(gap);
-    for (row_idx, chunk) in looks.chunks(3).enumerate() {
+    for (row_idx, chunk) in looks.chunks(look_cols).enumerate() {
         let mut r = row![].spacing(gap);
         for (col_idx, saved) in chunk.iter().enumerate() {
             let active = active_effect == EffectId::Studio
@@ -865,7 +872,7 @@ fn lighting_studio_looks_grid<'a>(
                 if active { pulse.pop } else { 0.0 },
             ));
         }
-        for _ in chunk.len()..3 {
+        for _ in chunk.len()..look_cols {
             r = r.push(Space::new().width(Length::Fill));
         }
         grid = grid.push(r);
@@ -1110,7 +1117,7 @@ pub fn view_lighting<'a>(
         "{active_zones} zones · {total_leds} LEDs · {:.0} FPS",
         app.snapshot.fps.max(1.0)
     );
-    let mut stage_header = if t.glass {
+    let stage_title_row = if t.glass {
         // Title and a quiet caption on one baseline; no badge competing with the rig.
         row![
             icon_canvas(UiIcon::Lighting, theme::rgb(p.ink_2), 17.0),
@@ -1131,7 +1138,6 @@ pub fn view_lighting<'a>(
                 bottom: 0.0,
                 left: 0.0,
             }),
-            Space::new().width(Length::Fill),
         ]
         .spacing(10)
         .align_y(Alignment::Center)
@@ -1145,16 +1151,18 @@ pub fn view_lighting<'a>(
             container(text(stage_stats).size(10.5).font(mono).color(theme::rgb(t.data_primary)))
                 .padding([3, 9])
                 .style(theme::chip_style(t, Some(t.data_primary))),
-            Space::new().width(Length::Fill),
         ]
         .spacing(9)
         .align_y(Alignment::Center)
     };
 
+    let mut stage_actions = row![]
+        .spacing(if t.glass { 10 } else { 9 })
+        .align_y(Alignment::Center);
     if let Some(zone_cfg) = app.selected_zone_cfg() {
         let is_flashing = app.snapshot.identify_zone.as_deref() == Some(zone_cfg.id.as_str());
         let has_override = scene.zone_overrides.contains_key(&zone_cfg.id);
-        stage_header = stage_header.push(
+        stage_actions = stage_actions.push(
             button(
                 row![
                     icon_canvas(
@@ -1174,19 +1182,19 @@ pub fn view_lighting<'a>(
             .on_press(Message::IdentifyZone(zone_cfg.id.clone())),
         );
         if has_override {
-            stage_header = stage_header.push(
+            stage_actions = stage_actions.push(
                 button(
                     text("Clear override")
                         .size(if t.glass { 12.0 } else { 11.5 })
                         .font(font),
                 )
                 .padding(if t.glass { [7, 12] } else { [5, 11] })
-                    .style(theme::btn_danger(t))
-                    .on_press(Message::ClearZoneOverride(zone_cfg.id.clone())),
+                .style(theme::btn_danger(t))
+                .on_press(Message::ClearZoneOverride(zone_cfg.id.clone())),
             );
         }
     } else if !scene.zone_overrides.is_empty() {
-        stage_header = stage_header.push(
+        stage_actions = stage_actions.push(
             button(
                 row![
                     icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.5),
@@ -1202,7 +1210,24 @@ pub fn view_lighting<'a>(
             .on_press(Message::ClearAllZoneOverrides),
         );
     }
-    stage_header = stage_header.push(arrange_btn);
+    stage_actions = stage_actions.push(arrange_btn);
+    let stage_header: Element<'_, Message> = if app.window_size.width < 760.0 {
+        column![
+            stage_title_row.wrap().vertical_spacing(4),
+            stage_actions.wrap().vertical_spacing(6),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        row![
+            stage_title_row,
+            Space::new().width(Length::Fill),
+            stage_actions,
+        ]
+        .spacing(9)
+        .align_y(Alignment::Center)
+        .into()
+    };
 
     // Clickable Zone Filter Pill Strip (`Whole Rig` + compact pills for key zones with live RGB dots)
     let whole_rig_active = app.selected_zone.is_none();
@@ -1421,16 +1446,24 @@ pub fn view_lighting<'a>(
                 ((window_h - 860.0) * 0.04 + 40.0).clamp(38.0, 48.0)
             };
             let gap = if t.glass { 12 } else { 8 };
-            // Narrow tiles take a hair smaller label so two-word names stay on one line.
-            let tile_label = if (gallery_inner_w - 36.0) / 4.0 < 140.0 {
-                12.0
+            let effect_cols: usize = if gallery_inner_w < 210.0 {
+                1
+            } else if gallery_inner_w < 360.0 {
+                2
+            } else if gallery_inner_w < 500.0 {
+                3
             } else {
-                12.5
+                4
             };
+            let effect_tile_w =
+                (gallery_inner_w - (effect_cols.saturating_sub(1) as f32) * gap as f32)
+                    / (effect_cols as f32);
+            // Narrow tiles take a hair smaller label so two-word names stay on one line.
+            let tile_label = if effect_tile_w < 140.0 { 12.0 } else { 12.5 };
             let mut grid_rows: Vec<Element<'a, Message>> =
-                Vec::with_capacity(EffectId::ALL.len().div_ceil(4));
-            for (row_idx, chunk) in EffectId::ALL.chunks(4).enumerate() {
-                let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+                Vec::with_capacity(EffectId::ALL.len().div_ceil(effect_cols));
+            for (row_idx, chunk) in EffectId::ALL.chunks(effect_cols).enumerate() {
+                let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(effect_cols);
                 for (col_idx, &e) in chunk.iter().enumerate() {
                     let active = active_effect == e
                         && (e != EffectId::Studio || scene.active_studio_effect.is_none());
@@ -1508,6 +1541,9 @@ pub fn view_lighting<'a>(
                         wave,
                         pop,
                     ));
+                }
+                for _ in chunk.len()..effect_cols {
+                    r_items.push(Space::new().width(Length::Fill).into());
                 }
                 grid_rows.push(Row::with_children(r_items).spacing(gap).into());
             }
@@ -2307,6 +2343,8 @@ pub fn view_lighting<'a>(
             inspector_col = inspector_col
                 .push(color_studio_block)
                 .push(hairline_divider(t));
+            let (cool_val, hot_val) =
+                thermal_threshold_slider_values(active_params.cool_temp, active_params.hot_temp);
             controls_col = controls_col
                 .push(
                     container(src_btns)
@@ -2318,10 +2356,10 @@ pub fn view_lighting<'a>(
                     t,
                     font,
                     "Cool threshold",
-                    unit.format_temp(active_params.cool_temp as f32),
+                    unit.format_temp(cool_val as f32),
                     20,
                     75,
-                    active_params.cool_temp as u16,
+                    cool_val as u16,
                     Some(t.data_primary),
                     |v| Message::PatchSceneParams(SceneParamPatch::CoolTemp(v as u8)),
                 ))
@@ -2329,10 +2367,10 @@ pub fn view_lighting<'a>(
                     t,
                     font,
                     "Hot threshold",
-                    unit.format_temp(active_params.hot_temp as f32),
+                    unit.format_temp(hot_val as f32),
                     40,
                     100,
-                    active_params.hot_temp as u16,
+                    hot_val as u16,
                     Some(p.hot),
                     |v| Message::PatchSceneParams(SceneParamPatch::HotTemp(v as u8)),
                 ));
@@ -2714,9 +2752,15 @@ pub fn view_lighting<'a>(
         .into()
 }
 
+fn thermal_threshold_slider_values(cool_temp: u8, hot_temp: u8) -> (u8, u8) {
+    (cool_temp.clamp(20, 75), hot_temp.clamp(40, 100))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compact_zone_pill_name, pick_zone_pill_indices};
+    use super::{
+        compact_zone_pill_name, pick_zone_pill_indices, thermal_threshold_slider_values,
+    };
 
     #[test]
     fn compact_zone_pill_name_maps_hardware_zones_cleanly() {
@@ -2744,5 +2788,14 @@ mod tests {
         let picked = pick_zone_pill_indices(&zones, Some("z6"), 5);
         assert_eq!(picked.len(), 5);
         assert!(picked.contains(&6), "selected zone z6 must appear in {picked:?}");
+    }
+
+    #[test]
+    fn thermal_threshold_slider_values_clamp_to_fixed_ranges() {
+        assert_eq!(thermal_threshold_slider_values(35, 75), (35, 75));
+        assert_eq!(thermal_threshold_slider_values(10, 30), (20, 40));
+        assert_eq!(thermal_threshold_slider_values(85, 110), (75, 100));
+        assert_eq!(thermal_threshold_slider_values(50, 50), (50, 50));
+        assert_eq!(thermal_threshold_slider_values(85, 90), (75, 90));
     }
 }

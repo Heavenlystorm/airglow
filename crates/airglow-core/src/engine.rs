@@ -650,6 +650,7 @@ struct WorkerSharedConfig {
     lhm_targets_gen: u64,
     lhm_force_resend_gen: u64,
     lhm_release_gen: u64,
+    tune_running: bool,
     fan_failsafe_duty: u8,
     watched_exes_lower: Vec<String>,
     watched_exes_gen: u64,
@@ -1693,12 +1694,42 @@ fn apply_preset_to_scene(scene: &mut SceneConfig, preset: &Preset) {
     scene.on = true;
     scene.effect = preset.effect;
     scene.params = preset.params.clone();
-    scene.brightness = preset.brightness;
+    scene.params.speed = scene.params.speed.min(100);
+    scene.params.saturation = scene.params.saturation.min(100);
+    scene.brightness = preset.brightness.min(100);
     if let Some(stack) = &preset.studio_stack {
         scene.studio_stack = stack.clone();
     }
     scene.zone_overrides = preset.zone_overrides.clone();
+    for ov in scene.zone_overrides.values_mut() {
+        ov.params.speed = ov.params.speed.min(100);
+        ov.params.saturation = ov.params.saturation.min(100);
+    }
     scene.active_studio_effect = None;
+}
+
+fn nzxt_handover_duty(
+    last_requested_duty: Option<u8>,
+    fan_duty: Option<u8>,
+    last_ack_duty: Option<u8>,
+) -> u8 {
+    last_requested_duty
+        .unwrap_or(0)
+        .max(fan_duty.unwrap_or(0))
+        .max(last_ack_duty.unwrap_or(0))
+        .max(DEFAULT_DROP_FAILSAFE_DUTY)
+}
+
+fn retry_nzxt_handover(max_attempts: usize, delay: Duration, mut write_fn: impl FnMut() -> bool) -> bool {
+    for attempt in 0..max_attempts {
+        if write_fn() {
+            return true;
+        }
+        if attempt + 1 < max_attempts && !delay.is_zero() {
+            thread::sleep(delay);
+        }
+    }
+    false
 }
 
 fn spawn_update_check(channel: UpdateChannel, tx: mpsc::Sender<UpdateStatus>) {
@@ -2067,6 +2098,7 @@ fn run_engine_inner(
             lhm_targets_gen: 0,
             lhm_force_resend_gen: 0,
             lhm_release_gen: 0,
+            tune_running: false,
             fan_failsafe_duty: config.settings.fan_failsafe_duty,
             watched_exes_lower: watched_exes_lower.clone(),
             watched_exes_gen: 0,
@@ -2156,11 +2188,19 @@ fn run_engine_inner(
                         && !cfg_snap.lhm_url.trim().is_empty()
                         && (last_lhm_connected || !cfg_snap.lhm_targets.is_empty())
                     {
-                        lhm_ctrl.apply(
-                            &cfg_snap.lhm_url,
-                            cfg_snap.lhm_auth.as_deref(),
-                            &cfg_snap.lhm_targets,
-                        );
+                        if cfg_snap.tune_running {
+                            lhm_ctrl.apply_unthrottled(
+                                &cfg_snap.lhm_url,
+                                cfg_snap.lhm_auth.as_deref(),
+                                &cfg_snap.lhm_targets,
+                            );
+                        } else {
+                            lhm_ctrl.apply(
+                                &cfg_snap.lhm_url,
+                                cfg_snap.lhm_auth.as_deref(),
+                                &cfg_snap.lhm_targets,
+                            );
+                        }
                         applied_before_poll = true;
                     }
 
@@ -2192,11 +2232,19 @@ fn run_engine_inner(
                             // Read-only telemetry or explicit release: never POST fan targets.
                         } else if snap.lhm_connected {
                             if !applied_before_poll || !was_connected {
-                                lhm_ctrl.apply(
-                                    &cfg_snap.lhm_url,
-                                    cfg_snap.lhm_auth.as_deref(),
-                                    &cfg_snap.lhm_targets,
-                                );
+                                if cfg_snap.tune_running {
+                                    lhm_ctrl.apply_unthrottled(
+                                        &cfg_snap.lhm_url,
+                                        cfg_snap.lhm_auth.as_deref(),
+                                        &cfg_snap.lhm_targets,
+                                    );
+                                } else {
+                                    lhm_ctrl.apply(
+                                        &cfg_snap.lhm_url,
+                                        cfg_snap.lhm_auth.as_deref(),
+                                        &cfg_snap.lhm_targets,
+                                    );
+                                }
                             }
                         } else {
                             lhm_ctrl.resend_all();
@@ -2385,6 +2433,7 @@ fn run_engine_inner(
                 let mut scan_gen = 0u64;
                 let mut rpm_gen = 0u64;
                 let mut last_requested_duty: Option<u8> = None;
+                let mut last_seen_fan_duty: Option<u8> = None;
                 let mut fan_write_retry_at: Option<Instant> = None;
 
                 let blackout_openrgb = |client: &mut OpenRgbClient,
@@ -2493,6 +2542,7 @@ fn run_engine_inner(
                         break;
                     }
 
+                    last_seen_fan_duty = fan_duty;
                     let now = Instant::now();
                     let mut scan_dirty = false;
                     let mut rpm_dirty = false;
@@ -2670,20 +2720,12 @@ fn run_engine_inner(
                         routes_dirty = false;
                     }
 
-                    // When connected to OpenRGB with no active write routes (e.g. every OpenRGB
-                    // controller is skipped via HID dedup or unmatched), run non-blocking stream
-                    // liveness checks every 5 s so dead sockets are detected promptly.
+                    // Run the bounded non-blocking stream liveness peek every 5 s whenever
+                    // connected to OpenRGB (including while active write routes exist) so
+                    // `PKT_DEVICE_LIST_UPDATED` and dead sockets are caught promptly.
                     if cur_orgb_en && !no_hardware && openrgb_status.connected {
-                        let no_active_writes = if cached_openrgb_routes.has_openrgb_zones {
-                            cached_openrgb_routes.routes.is_empty()
-                        } else {
-                            !cached_openrgb_routes.skip_fallback.is_empty()
-                                && cached_openrgb_routes.skip_fallback.iter().all(|&s| s)
-                        };
-                        if no_active_writes {
-                            next_openrgb_scan =
-                                next_openrgb_scan.min(Instant::now() + HW_KEEPALIVE_INTERVAL);
-                        }
+                        next_openrgb_scan =
+                            next_openrgb_scan.min(Instant::now() + HW_KEEPALIVE_INTERVAL);
                     }
 
                     if openrgb_client.is_probe_in_flight() != last_published_probe_in_flight {
@@ -2820,11 +2862,15 @@ fn run_engine_inner(
                 // Handover: nothing will follow the fan curve once this thread ends, so park
                 // the hub fans at a safe floor (never below what they were already doing).
                 if !no_hardware {
-                    if let Some(requested) = last_requested_duty {
-                        let floor = requested
-                            .max(hid_mgr.last_fan_duty().unwrap_or(0))
-                            .max(DEFAULT_DROP_FAILSAFE_DUTY);
-                        hid_mgr.write_fan_duty(floor);
+                    if hid_mgr.has_fan_ports() {
+                        let floor = nzxt_handover_duty(
+                            last_requested_duty,
+                            last_seen_fan_duty,
+                            hid_mgr.last_fan_duty(),
+                        );
+                        retry_nzxt_handover(3, Duration::from_millis(25), || {
+                            !hid_mgr.has_fan_ports() || hid_mgr.write_fan_duty(floor)
+                        });
                     }
                     hid_mgr.blackout();
                     if cur_orgb_en && openrgb_client.is_connected() {
@@ -3511,7 +3557,11 @@ fn run_engine_inner(
                     dirty_save = true;
                 }
                 EngineCommand::SetFanHysteresis(hyst_c) => {
-                    config.settings.fan_hysteresis_c = hyst_c.clamp(0.0, 10.0);
+                    config.settings.fan_hysteresis_c = if hyst_c.is_finite() {
+                        hyst_c.clamp(0.0, 10.0)
+                    } else {
+                        0.0
+                    };
                     dirty_save = true;
                 }
                 EngineCommand::StartSleepTimer(minutes) => {
@@ -3690,7 +3740,11 @@ fn run_engine_inner(
                     settings.fan_failsafe_duty = settings
                         .fan_failsafe_duty
                         .clamp(crate::config::MIN_FAN_DUTY, 100);
-                    settings.fan_hysteresis_c = settings.fan_hysteresis_c.clamp(0.0, 10.0);
+                    settings.fan_hysteresis_c = if settings.fan_hysteresis_c.is_finite() {
+                        settings.fan_hysteresis_c.clamp(0.0, 10.0)
+                    } else {
+                        0.0
+                    };
                     if settings.start_with_windows != config.settings.start_with_windows
                         && let Err(e) = system::set_autostart(settings.start_with_windows)
                     {
@@ -5430,10 +5484,14 @@ fn run_engine_inner(
             {
                 let (lock, cvar) = &*shared_cfg;
                 if let Ok(mut wcfg) = lock.lock()
-                    && wcfg.lhm_targets != lhm_targets
+                    && (wcfg.lhm_targets != lhm_targets || wcfg.tune_running != tune_running)
                 {
+                    let targets_changed = wcfg.lhm_targets != lhm_targets;
                     wcfg.lhm_targets = lhm_targets;
-                    wcfg.lhm_targets_gen = wcfg.lhm_targets_gen.wrapping_add(1);
+                    wcfg.tune_running = tune_running;
+                    if targets_changed {
+                        wcfg.lhm_targets_gen = wcfg.lhm_targets_gen.wrapping_add(1);
+                    }
                     cvar.notify_one();
                 }
             }
@@ -8697,5 +8755,64 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nzxt_handover_duty_and_retry_recover_from_transient_error() {
+        assert_eq!(nzxt_handover_duty(None, None, None), DEFAULT_DROP_FAILSAFE_DUTY);
+        assert_eq!(nzxt_handover_duty(Some(40), None, None), DEFAULT_DROP_FAILSAFE_DUTY);
+        assert_eq!(nzxt_handover_duty(None, Some(75), None), 75);
+        assert_eq!(nzxt_handover_duty(None, Some(25), Some(80)), 80);
+        assert_eq!(nzxt_handover_duty(Some(40), Some(85), None), 85);
+
+        let mut attempts = 0usize;
+        let ok = retry_nzxt_handover(3, Duration::ZERO, || {
+            attempts += 1;
+            attempts >= 2
+        });
+        assert!(ok);
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn apply_preset_to_scene_clamps_out_of_range_values() {
+        let mut scene = SceneConfig::default();
+        let params = SceneParams {
+            speed: 255,
+            saturation: 255,
+            ..SceneParams::default()
+        };
+        let ov_params = SceneParams {
+            speed: 200,
+            saturation: 250,
+            ..SceneParams::default()
+        };
+        let mut zone_overrides = BTreeMap::new();
+        zone_overrides.insert(
+            "z0".to_string(),
+            crate::config::ZoneOverride {
+                effect: EffectId::Solid,
+                params: ov_params,
+                studio_stack: None,
+            },
+        );
+        let preset = Preset {
+            id: "test".to_string(),
+            name: "Test".to_string(),
+            description: String::new(),
+            effect: EffectId::Solid,
+            params,
+            brightness: 255,
+            fan_curve: String::new(),
+            studio_stack: None,
+            zone_overrides,
+        };
+        apply_preset_to_scene(&mut scene, &preset);
+        assert_eq!(scene.brightness, 100);
+        assert_eq!(scene.params.speed, 100);
+        assert_eq!(scene.params.saturation, 100);
+        let ov = scene.zone_overrides.get("z0").unwrap();
+        assert_eq!(ov.params.speed, 100);
+        assert_eq!(ov.params.saturation, 100);
     }
 }

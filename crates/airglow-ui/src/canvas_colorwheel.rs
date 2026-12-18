@@ -19,7 +19,7 @@ use iced::widget::canvas::{
     self, Action, Event, Geometry, LineCap, Path, Stroke, path::Arc,
 };
 use iced::widget::{container, image, stack};
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme, window};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Theme, keyboard, window};
 
 use crate::motion::{self, MotionLevel};
 use crate::theme::{rgb, rgba};
@@ -499,6 +499,17 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
                 state.dragging = false;
                 return Some(Action::capture());
             }
+            Event::Window(window::Event::Unfocused) if state.dragging => {
+                state.dragging = false;
+                return Some(Action::request_redraw());
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            }) if state.dragging => {
+                state.dragging = false;
+                return Some(Action::request_redraw().and_capture());
+            }
             _ => {}
         }
         None
@@ -748,5 +759,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn unfocus_and_escape_cancel_active_drag() {
+        let wheel = ColorWheelCanvas {
+            rgb: [255, 128, 64],
+            palette: DesignId::Aurora.palette(),
+            accent_override: None,
+            knob_secs: 0.0,
+            knob_overshoot: false,
+        };
+        let bounds = Rectangle::new(Point::ORIGIN, iced::Size::new(200.0, 200.0));
+        let esc = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+
+        let mut state = ColorWheelState::default();
+        assert!(
+            <ColorWheelCanvas as canvas::Program<ColorWheelMessage>>::update(
+                &wheel,
+                &mut state,
+                &esc,
+                bounds,
+                mouse::Cursor::Unavailable,
+            )
+            .is_none()
+        );
+
+        state.dragging = true;
+        let act = <ColorWheelCanvas as canvas::Program<ColorWheelMessage>>::update(
+            &wheel,
+            &mut state,
+            &Event::Window(window::Event::Unfocused),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(!state.dragging);
+        assert!(act.is_some());
+
+        state.dragging = true;
+        let act = <ColorWheelCanvas as canvas::Program<ColorWheelMessage>>::update(
+            &wheel,
+            &mut state,
+            &esc,
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(!state.dragging);
+        assert!(act.is_some());
     }
 }

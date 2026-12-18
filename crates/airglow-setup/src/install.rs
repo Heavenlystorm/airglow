@@ -88,10 +88,180 @@ fn resolve_preserved_component(
     })
 }
 
+#[derive(Debug, Clone)]
+struct DirSwapRecord {
+    target: PathBuf,
+    backup: Option<PathBuf>,
+}
+
+fn should_delete_omitted_task(has_preserved: bool, exe_exists: bool, task_present: bool) -> bool {
+    !has_preserved && !(exe_exists && task_present)
+}
+
+fn find_xml_encoding_attr(prolog: &str) -> Option<(usize, usize)> {
+    let lower = prolog.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find("encoding") {
+        let start = search_from + rel;
+        let preceded_by_ws = start > 0 && prolog.as_bytes()[start - 1].is_ascii_whitespace();
+        let after_kw = start + "encoding".len();
+        search_from = after_kw;
+        if !preceded_by_ws {
+            continue;
+        }
+        let Some(after_eq) = prolog[after_kw..].trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let mut chars = after_eq.trim_start().chars();
+        let Some(quote @ ('"' | '\'')) = chars.next() else {
+            continue;
+        };
+        let value_rest = chars.as_str();
+        let Some(close_rel) = value_rest.find(quote) else {
+            continue;
+        };
+        let attr_end = prolog.len() - value_rest.len() + close_rel + 1;
+        return Some((start, attr_end - start));
+    }
+    None
+}
+
+fn normalize_task_xml_utf16le(raw: &[u8]) -> Vec<u8> {
+    if raw.starts_with(&[0xFF, 0xFE]) {
+        return raw.to_vec();
+    }
+    if raw.len() >= 2 && raw[0] == b'<' && raw[1] == 0 {
+        let mut out = Vec::with_capacity(2 + raw.len());
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        out.extend_from_slice(raw);
+        return out;
+    }
+    let raw = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    if text.starts_with("<?xml")
+        && let Some(end) = text.find("?>")
+        && let Some((start, len)) = find_xml_encoding_attr(&text[..end])
+    {
+        text.replace_range(start..start + len, "encoding=\"UTF-16\"");
+    }
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+fn query_task_xml(name: &str) -> Option<Vec<u8>> {
+    // Prefer the exact UTF-16LE task definition file from System32\Tasks when readable
+    // (elevated) so non-ASCII characters are never transcoded through the console codepage.
+    let task_file = crate::win::system_directory().join("Tasks").join(name);
+    if let Ok(bytes) = std::fs::read(&task_file)
+        && !bytes.is_empty()
+    {
+        return Some(normalize_task_xml_utf16le(&bytes));
+    }
+    let output = run_hidden(schtasks_exe(), ["/Query", "/TN", name, "/XML"]).ok()?;
+    if output.status.success() && !output.stdout.is_empty() {
+        Some(normalize_task_xml_utf16le(&output.stdout))
+    } else {
+        None
+    }
+}
+
+fn restore_task_xml(name: &str, xml_bytes: &[u8], staging_dir: &Path) -> Result<()> {
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = staging_dir.join(format!(
+        "airglow-restore-{}-{}-{safe_name}.xml",
+        std::process::id(),
+        random_hex(12)
+    ));
+    crate::win::write_atomic_no_reparse(&path, xml_bytes)
+        .with_context(|| format!("write restore XML {}", path.display()))?;
+    let path_str = path.to_string_lossy().into_owned();
+    let result = run_hidden(
+        schtasks_exe(),
+        ["/Create", "/TN", name, "/XML", path_str.as_str(), "/F"],
+    );
+    let _ = std::fs::remove_file(&path);
+    let output = result.with_context(|| format!("run schtasks /Create restoring \"{name}\""))?;
+    if !output.status.success() {
+        bail!(
+            "schtasks /Create failed restoring \"{name}\": {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+fn restore_swapped_dir(record: DirSwapRecord, backend_dir: &Path, log: &Log) -> bool {
+    match record.backup {
+        Some(backup) => {
+            if record.target.exists() {
+                let failed = backend_dir.join(format!(
+                    ".failed-{}-{}",
+                    std::process::id(),
+                    random_hex(6)
+                ));
+                if let Err(e) = rename_retry(&record.target, &failed, 6) {
+                    log.warn(format!(
+                        "Could not move failed {} aside during rollback (backup kept at {}): {e}",
+                        record.target.display(),
+                        backup.display()
+                    ));
+                    return false;
+                }
+                match rename_retry(&backup, &record.target, 6) {
+                    Ok(()) => {
+                        let _ = remove_dir_all_retry(&failed, 4);
+                        true
+                    }
+                    Err(e) => {
+                        let _ = rename_retry(&failed, &record.target, 4);
+                        log.warn(format!(
+                            "Could not restore previous {} during rollback (backup kept at {}): {e}",
+                            record.target.display(),
+                            backup.display()
+                        ));
+                        false
+                    }
+                }
+            } else {
+                match rename_retry(&backup, &record.target, 6) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        log.warn(format!(
+                            "Could not restore previous {} during rollback (backup kept at {}): {e}",
+                            record.target.display(),
+                            backup.display()
+                        ));
+                        false
+                    }
+                }
+            }
+        }
+        None => {
+            if record.target.exists()
+                && let Err(e) = remove_dir_all_retry(&record.target, 6)
+            {
+                log.warn(format!(
+                    "Could not remove newly extracted {} during rollback: {e}",
+                    record.target.display()
+                ));
+                return false;
+            }
+            true
+        }
+    }
+}
+
 fn rollback_manifest_file(manifest_path: &Path, old_manifest_raw: Option<&[u8]>) {
     match old_manifest_raw {
         Some(bytes) => {
-            let _ = std::fs::write(manifest_path, bytes);
+            let _ = crate::win::write_atomic_no_reparse(manifest_path, bytes);
         }
         None => {
             let _ = std::fs::remove_file(manifest_path);
@@ -99,50 +269,170 @@ fn rollback_manifest_file(manifest_path: &Path, old_manifest_raw: Option<&[u8]>)
     }
 }
 
-/// Reverts newly created Task Scheduler entries, freshly started backend processes, and
+/// Reverts swapped/fresh component directories, Task Scheduler entries, processes, and
 /// `backend.json` if an installation fails before Step 6 verification succeeds.
 struct InstallRollbackGuard<'a> {
     backend_dir: &'a Path,
+    staging_root: &'a Path,
     manifest_path: &'a Path,
     log: &'a Log,
     old_manifest_raw: Option<Vec<u8>>,
     manifest_written: bool,
     had_lhm_task: bool,
     had_openrgb_task: bool,
-    registered_lhm: bool,
-    registered_openrgb: bool,
+    prev_lhm_task_xml: Option<Vec<u8>>,
+    prev_openrgb_task_xml: Option<Vec<u8>>,
+    touched_lhm_task: bool,
+    touched_openrgb_task: bool,
     started_lhm: bool,
     started_openrgb: bool,
+    stopped_lhm: bool,
+    stopped_openrgb: bool,
+    pawnio_uninstall_reboot: bool,
+    swapped_dirs: Vec<DirSwapRecord>,
     committed: bool,
+}
+
+impl InstallRollbackGuard<'_> {
+    fn cleanup_backups(&mut self) {
+        for record in self.swapped_dirs.drain(..) {
+            if let Some(backup) = record.backup {
+                let _ = remove_dir_all_retry(&backup, 4);
+            }
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+        self.cleanup_backups();
+    }
 }
 
 impl Drop for InstallRollbackGuard<'_> {
     fn drop(&mut self) {
         if self.committed {
+            self.cleanup_backups();
             return;
         }
-        if self.registered_lhm && !self.had_lhm_task {
-            stop_task(LHM_TASK_NAME);
-            let _ = delete_task(LHM_TASK_NAME);
-        }
-        if self.registered_openrgb && !self.had_openrgb_task {
-            stop_task(OPENRGB_TASK_NAME);
-            let _ = delete_task(OPENRGB_TASK_NAME);
-        }
         let mut stop_names = Vec::new();
-        if self.started_lhm && !self.had_lhm_task {
+        let lhm_swapped = self
+            .swapped_dirs
+            .iter()
+            .any(|r| r.target == lhm_dir(self.backend_dir));
+        let openrgb_swapped = self
+            .swapped_dirs
+            .iter()
+            .any(|r| r.target == openrgb_dir(self.backend_dir));
+        if self.touched_lhm_task || self.started_lhm || lhm_swapped {
+            stop_task(LHM_TASK_NAME);
             stop_names.push(LHM_EXE);
+            if self.had_lhm_task {
+                self.stopped_lhm = true;
+            }
         }
-        if self.started_openrgb && !self.had_openrgb_task {
+        if self.touched_openrgb_task || self.started_openrgb || openrgb_swapped {
+            stop_task(OPENRGB_TASK_NAME);
             stop_names.push(OPENRGB_EXE);
+            if self.had_openrgb_task {
+                self.stopped_openrgb = true;
+            }
         }
         if !stop_names.is_empty() {
             kill_processes(&stop_names, Some(self.backend_dir), self.log);
         }
+        let mut lhm_dir_ok = true;
+        let mut openrgb_dir_ok = true;
+        let lhm_target = lhm_dir(self.backend_dir);
+        let openrgb_target = openrgb_dir(self.backend_dir);
+        for record in self.swapped_dirs.drain(..).rev() {
+            let is_lhm = record.target == lhm_target;
+            let is_openrgb = record.target == openrgb_target;
+            let ok = restore_swapped_dir(record, self.backend_dir, self.log);
+            if is_lhm {
+                lhm_dir_ok = ok;
+            }
+            if is_openrgb {
+                openrgb_dir_ok = ok;
+            }
+        }
+        let mut lhm_task_restored = false;
+        if self.touched_lhm_task {
+            if let Some(xml) = &self.prev_lhm_task_xml {
+                match restore_task_xml(LHM_TASK_NAME, xml, self.staging_root) {
+                    Ok(()) => lhm_task_restored = true,
+                    Err(e) => self.log.warn(format!(
+                        "Could not restore previous task \"{LHM_TASK_NAME}\" during rollback: {e:#}"
+                    )),
+                }
+            } else if !self.had_lhm_task {
+                let _ = delete_task(LHM_TASK_NAME);
+            } else {
+                self.log.warn(format!(
+                    "Previous task \"{LHM_TASK_NAME}\" had no XML snapshot; leaving it as-is."
+                ));
+            }
+        }
+        let mut openrgb_task_restored = false;
+        if self.touched_openrgb_task {
+            if let Some(xml) = &self.prev_openrgb_task_xml {
+                match restore_task_xml(OPENRGB_TASK_NAME, xml, self.staging_root) {
+                    Ok(()) => openrgb_task_restored = true,
+                    Err(e) => self.log.warn(format!(
+                        "Could not restore previous task \"{OPENRGB_TASK_NAME}\" during rollback: {e:#}"
+                    )),
+                }
+            } else if !self.had_openrgb_task {
+                let _ = delete_task(OPENRGB_TASK_NAME);
+            } else {
+                self.log.warn(format!(
+                    "Previous task \"{OPENRGB_TASK_NAME}\" had no XML snapshot; leaving it as-is."
+                ));
+            }
+        }
         if self.manifest_written {
             rollback_manifest_file(self.manifest_path, self.old_manifest_raw.as_deref());
         }
+        if should_restart_task_after_rollback(
+            self.pawnio_uninstall_reboot,
+            lhm_dir_ok,
+            self.had_lhm_task,
+            self.stopped_lhm,
+            self.touched_lhm_task,
+            lhm_task_restored,
+        ) && let Err(e) = run_task(LHM_TASK_NAME)
+        {
+            self.log.warn(format!(
+                "Could not restart \"{LHM_TASK_NAME}\" after rollback: {e:#}"
+            ));
+        }
+        if should_restart_task_after_rollback(
+            self.pawnio_uninstall_reboot,
+            openrgb_dir_ok,
+            self.had_openrgb_task,
+            self.stopped_openrgb,
+            self.touched_openrgb_task,
+            openrgb_task_restored,
+        ) && let Err(e) = run_task(OPENRGB_TASK_NAME)
+        {
+            self.log.warn(format!(
+                "Could not restart \"{OPENRGB_TASK_NAME}\" after rollback: {e:#}"
+            ));
+        }
     }
+}
+
+fn should_restart_task_after_rollback(
+    pawnio_uninstall_reboot: bool,
+    dir_ok: bool,
+    had_task: bool,
+    stopped_task: bool,
+    touched_task: bool,
+    task_restored: bool,
+) -> bool {
+    !pawnio_uninstall_reboot
+        && dir_ok
+        && had_task
+        && ((stopped_task && !touched_task) || task_restored)
 }
 
 fn lhm_dir(backend_dir: &Path) -> PathBuf {
@@ -171,18 +461,20 @@ fn spawn_direct(exe: &Path, args: &[&str], dir: &Path) -> Result<()> {
 }
 
 /// Atomically swaps `source_dir` into `target` by moving an existing `target` aside to
-/// `backup` first, renaming `source_dir -> target` with retries, rolling back on error,
-/// and removing `backup` only after the new copy is in place.
-fn swap_directory_atomic(source_dir: &Path, target: &Path, backup: &Path) -> Result<()> {
+/// `backup` first and renaming `source_dir -> target` with retries, rolling back on error.
+/// Returns `Some(backup)` when a previous `target` was preserved so the caller can keep it
+/// until commit (never destructively deletes `target` if backing it up fails).
+fn swap_directory_atomic(
+    source_dir: &Path,
+    target: &Path,
+    backup: &Path,
+) -> Result<Option<PathBuf>> {
     let mut moved_to_backup = false;
     if target.exists() {
         let _ = remove_dir_all_retry(backup, 2);
-        if rename_retry(target, backup, 6).is_ok() {
-            moved_to_backup = true;
-        } else {
-            remove_dir_all_retry(target, 8)
-                .with_context(|| format!("replace {}", target.display()))?;
-        }
+        rename_retry(target, backup, 6)
+            .with_context(|| format!("back up {} before replacing", target.display()))?;
+        moved_to_backup = true;
     }
     if let Err(e) = rename_retry(source_dir, target, 8) {
         if moved_to_backup {
@@ -190,13 +482,15 @@ fn swap_directory_atomic(source_dir: &Path, target: &Path, backup: &Path) -> Res
         }
         return Err(e.context(format!("move into {}", target.display())));
     }
-    if moved_to_backup {
-        let _ = remove_dir_all_retry(backup, 4);
-    }
-    Ok(())
+    Ok(moved_to_backup.then(|| backup.to_path_buf()))
 }
 
-fn extract_lhm(zip: &Path, backend_dir: &Path, log: &Log) -> Result<PathBuf> {
+fn extract_lhm(
+    zip: &Path,
+    backend_dir: &Path,
+    swapped_dirs: &mut Vec<DirSwapRecord>,
+    log: &Log,
+) -> Result<PathBuf> {
     let tag = format!("{}-{}", std::process::id(), random_hex(8));
     let staging = backend_dir.join(format!(".staging-lhm-{tag}"));
     let backup = backend_dir.join(format!(".backup-lhm-{tag}"));
@@ -216,7 +510,11 @@ fn extract_lhm(zip: &Path, backend_dir: &Path, log: &Log) -> Result<PathBuf> {
         .to_path_buf();
     let target = lhm_dir(backend_dir);
     let old_config = std::fs::read_to_string(target.join(LHM_CONFIG_FILE)).ok();
-    swap_directory_atomic(&source_dir, &target, &backup)?;
+    let backup_opt = swap_directory_atomic(&source_dir, &target, &backup)?;
+    swapped_dirs.push(DirSwapRecord {
+        target: target.clone(),
+        backup: backup_opt,
+    });
     let exe = target.join(LHM_EXE);
     if !exe.is_file() {
         bail!(
@@ -236,7 +534,12 @@ fn extract_lhm(zip: &Path, backend_dir: &Path, log: &Log) -> Result<PathBuf> {
     Ok(exe)
 }
 
-fn extract_openrgb(zip: &Path, backend_dir: &Path, log: &Log) -> Result<PathBuf> {
+fn extract_openrgb(
+    zip: &Path,
+    backend_dir: &Path,
+    swapped_dirs: &mut Vec<DirSwapRecord>,
+    log: &Log,
+) -> Result<PathBuf> {
     let tag = format!("{}-{}", std::process::id(), random_hex(8));
     let staging = backend_dir.join(format!(".staging-openrgb-{tag}"));
     let backup = backend_dir.join(format!(".backup-openrgb-{tag}"));
@@ -255,7 +558,11 @@ fn extract_openrgb(zip: &Path, backend_dir: &Path, log: &Log) -> Result<PathBuf>
         .ok_or_else(|| anyhow::anyhow!("OpenRGB.exe has no parent folder"))?
         .to_path_buf();
     let target = openrgb_dir(backend_dir);
-    swap_directory_atomic(&source_dir, &target, &backup)?;
+    let backup_opt = swap_directory_atomic(&source_dir, &target, &backup)?;
+    swapped_dirs.push(DirSwapRecord {
+        target: target.clone(),
+        backup: backup_opt,
+    });
     let exe = target.join(OPENRGB_EXE);
     if !exe.is_file() {
         bail!(
@@ -453,6 +760,37 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         warnings.push(note);
     }
 
+    // Snapshot existing task state and create the rollback guard before stopping tasks,
+    // upgrading PawnIO, or swapping component directories. Declared after `_staging_guard`
+    // so rollback drops first while `staging_root` is still available for task XML restore.
+    let had_lhm_task = !opts.dry_run && task_exists(LHM_TASK_NAME);
+    let had_openrgb_task = !opts.dry_run && task_exists(OPENRGB_TASK_NAME);
+    let mut rollback = InstallRollbackGuard {
+        backend_dir: &opts.backend_dir,
+        staging_root: &staging_root,
+        manifest_path: &manifest_path,
+        log,
+        old_manifest_raw,
+        manifest_written: false,
+        had_lhm_task,
+        had_openrgb_task,
+        prev_lhm_task_xml: had_lhm_task
+            .then(|| query_task_xml(LHM_TASK_NAME))
+            .flatten(),
+        prev_openrgb_task_xml: had_openrgb_task
+            .then(|| query_task_xml(OPENRGB_TASK_NAME))
+            .flatten(),
+        touched_lhm_task: false,
+        touched_openrgb_task: false,
+        started_lhm: false,
+        started_openrgb: false,
+        stopped_lhm: false,
+        stopped_openrgb: false,
+        pawnio_uninstall_reboot: false,
+        swapped_dirs: Vec::new(),
+        committed: opts.dry_run,
+    };
+
     // 1. Stop tasks and processes that would hold files, loopback ports, or PawnIO driver
     //    handles BEFORE upgrading PawnIO or unpacking backends.
     let pawnio_needs_change = !opts.dry_run
@@ -460,10 +798,16 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     if !opts.dry_run && !opts.no_stop_existing {
         let mut names: Vec<&str> = Vec::new();
         if opts.components.lhm || pawnio_needs_change {
+            if rollback.had_lhm_task {
+                rollback.stopped_lhm = true;
+            }
             stop_task(LHM_TASK_NAME);
             names.push(LHM_EXE);
         }
         if opts.components.openrgb || pawnio_needs_change {
+            if rollback.had_openrgb_task {
+                rollback.stopped_openrgb = true;
+            }
             stop_task(OPENRGB_TASK_NAME);
             names.push(OPENRGB_EXE);
         }
@@ -492,6 +836,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         crate::pawnio::ensure_from_verified(&pawnio_setup, &pawnio_pin.version, log)?
     };
     let pawnio_uninstall_reboot = pawnio_preexisting && !pawnio_installed_now && reboot_required;
+    rollback.pawnio_uninstall_reboot = pawnio_uninstall_reboot;
     if pawnio_uninstall_reboot {
         let note = format!(
             "Restart Windows to finish removing the previous PawnIO driver, then run Repair full install to install PawnIO {}.",
@@ -535,12 +880,22 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
 
     // 3. Unpack the selected components from the admin-staged verified archives.
     let installed_lhm_exe = if let Some(zip) = &lhm_zip {
-        Some(extract_lhm(zip, &opts.backend_dir, log)?)
+        Some(extract_lhm(
+            zip,
+            &opts.backend_dir,
+            &mut rollback.swapped_dirs,
+            log,
+        )?)
     } else {
         None
     };
     let installed_openrgb_exe = if let Some(zip) = &openrgb_zip {
-        Some(extract_openrgb(zip, &opts.backend_dir, log)?)
+        Some(extract_openrgb(
+            zip,
+            &opts.backend_dir,
+            &mut rollback.swapped_dirs,
+            log,
+        )?)
     } else {
         None
     };
@@ -559,32 +914,17 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         &openrgb_dir(&opts.backend_dir).join(OPENRGB_EXE),
     );
 
-    let mut rollback = InstallRollbackGuard {
-        backend_dir: &opts.backend_dir,
-        manifest_path: &manifest_path,
-        log,
-        old_manifest_raw,
-        manifest_written: false,
-        had_lhm_task: !opts.dry_run && task_exists(LHM_TASK_NAME),
-        had_openrgb_task: !opts.dry_run && task_exists(OPENRGB_TASK_NAME),
-        registered_lhm: false,
-        registered_openrgb: false,
-        started_lhm: false,
-        started_openrgb: false,
-        committed: opts.dry_run,
-    };
-
     // 4. Register (or remove) sign-in tasks using the admin-only staging folder for XML.
     //    Omitted components on a partial `--components` install preserve their existing task
-    //    when still installed on disk.
+    //    when still installed on disk (even if backend.json was missing or corrupt).
     let mut tasks = InstalledTasks::default();
     if !opts.dry_run {
         if let Some(exe) = &installed_lhm_exe {
+            rollback.touched_lhm_task = true;
             install_task_in_dir(
                 &sensor_task(&opts.backend_dir, exe, &task_user),
                 Some(&staging_root),
             )?;
-            rollback.registered_lhm = true;
             log.info(format!(
                 "Registered sign-in task \"{LHM_TASK_NAME}\" for {} ({task_user})",
                 opts.user
@@ -592,16 +932,26 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             tasks.sensors = Some(LHM_TASK_NAME.to_string());
         } else if let Some(prev) = &preserved_lhm {
             tasks.sensors = prev.task_name.clone();
-        } else {
+        } else if !should_delete_omitted_task(
+            false,
+            lhm_dir(&opts.backend_dir).join(LHM_EXE).is_file(),
+            rollback.had_lhm_task,
+        ) {
+            tasks.sensors = Some(LHM_TASK_NAME.to_string());
+            log.warn(format!(
+                "Keeping existing sign-in task \"{LHM_TASK_NAME}\" because the backend manifest was missing or unreadable."
+            ));
+        } else if rollback.had_lhm_task {
+            rollback.touched_lhm_task = true;
             delete_task(LHM_TASK_NAME)?;
         }
         match &installed_openrgb_exe {
             Some(exe) if openrgb_runtime != OpenRgbRuntime::Missing => {
+                rollback.touched_openrgb_task = true;
                 install_task_in_dir(
                     &openrgb_task(&opts.backend_dir, exe, &task_user),
                     Some(&staging_root),
                 )?;
-                rollback.registered_openrgb = true;
                 log.info(format!(
                     "Registered sign-in task \"{OPENRGB_TASK_NAME}\" for {} ({task_user})",
                     opts.user
@@ -610,6 +960,9 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
             Some(_) => {
                 stop_task(OPENRGB_TASK_NAME);
+                if rollback.had_openrgb_task {
+                    rollback.touched_openrgb_task = true;
+                }
                 delete_task(OPENRGB_TASK_NAME)?;
                 log.warn(format!(
                     "Did not register \"{OPENRGB_TASK_NAME}\" because the Visual C++ runtime is missing."
@@ -618,7 +971,17 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             None => {
                 if let Some(prev) = &preserved_openrgb {
                     tasks.openrgb = prev.task_name.clone();
-                } else {
+                } else if !should_delete_omitted_task(
+                    false,
+                    openrgb_dir(&opts.backend_dir).join(OPENRGB_EXE).is_file(),
+                    rollback.had_openrgb_task,
+                ) {
+                    tasks.openrgb = Some(OPENRGB_TASK_NAME.to_string());
+                    log.warn(format!(
+                        "Keeping existing sign-in task \"{OPENRGB_TASK_NAME}\" because the backend manifest was missing or unreadable."
+                    ));
+                } else if rollback.had_openrgb_task {
+                    rollback.touched_openrgb_task = true;
                     delete_task(OPENRGB_TASK_NAME)?;
                 }
             }
@@ -711,9 +1074,13 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 ));
             }
         } else if pawnio_needs_change
-            && preserved_lhm.as_ref().is_some_and(|p| p.task_name.is_some())
+            && tasks.sensors.is_some()
+            && !pawnio_uninstall_reboot
+            && let Err(e) = run_task(LHM_TASK_NAME)
         {
-            let _ = run_task(LHM_TASK_NAME);
+            start_notes.push(format!(
+                "Could not restart \"{LHM_TASK_NAME}\" via Task Scheduler: {e}"
+            ));
         }
         if openrgb_start.is_some() {
             rollback.started_openrgb = true;
@@ -723,11 +1090,13 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 ));
             }
         } else if pawnio_needs_change
-            && preserved_openrgb
-                .as_ref()
-                .is_some_and(|p| p.task_name.is_some())
+            && tasks.openrgb.is_some()
+            && !pawnio_uninstall_reboot
+            && let Err(e) = run_task(OPENRGB_TASK_NAME)
         {
-            let _ = run_task(OPENRGB_TASK_NAME);
+            start_notes.push(format!(
+                "Could not restart \"{OPENRGB_TASK_NAME}\" via Task Scheduler: {e}"
+            ));
         }
         for note in &start_notes {
             log.warn(note);
@@ -846,9 +1215,9 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         warnings.push("Dry run: no driver, tasks or processes were changed.".to_string());
     }
 
-    // Verification succeeded: commit the install and only now turn off competing
-    // start-with-Windows entries so a failed install always leaves the user's setup untouched.
-    rollback.committed = true;
+    // Verification succeeded: commit the install and clean up backups, then turn off
+    // competing start-with-Windows entries (persisting each change immediately).
+    rollback.commit();
 
     let mut newly_disabled = Vec::new();
     if opts.no_stop_existing {
@@ -876,6 +1245,18 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                     log.info(&note);
                     warnings.push(note);
                     newly_disabled.push(done);
+                    manifest.disabled_autostarts =
+                        autostart::merge(&previous_disabled, newly_disabled.clone());
+                    if let Err(e) = manifest.save(&manifest_path) {
+                        let save_note = format!(
+                            "Could not save {} after turning off \"{}\": {e:#}. Stopping further autostart changes.",
+                            manifest_path.display(),
+                            entry.name.trim_start_matches('\\')
+                        );
+                        log.warn(&save_note);
+                        warnings.push(save_note);
+                        break;
+                    }
                 }
                 Err(e) => {
                     let note = format!(
@@ -888,12 +1269,6 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 }
             }
         }
-    }
-    if !newly_disabled.is_empty() {
-        manifest.disabled_autostarts = autostart::merge(&previous_disabled, newly_disabled);
-        manifest
-            .save(&manifest_path)
-            .with_context(|| format!("write {}", manifest_path.display()))?;
     }
 
     let mut message = if opts.dry_run {
@@ -1193,17 +1568,108 @@ mod tests {
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("ver.txt"), b"new").unwrap();
 
-        swap_directory_atomic(&source, &target, &backup).unwrap();
+        let kept_backup = swap_directory_atomic(&source, &target, &backup)
+            .unwrap()
+            .expect("existing target should be kept in backup until commit");
         assert_eq!(std::fs::read(target.join("ver.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(kept_backup.join("ver.txt")).unwrap(), b"old");
+
+        // Rollback restores the old directory from backup.
+        let log = Log::new(root.join("rollback.log"));
+        assert!(restore_swapped_dir(
+            DirSwapRecord {
+                target: target.clone(),
+                backup: Some(kept_backup),
+            },
+            &root,
+            &log
+        ));
+        assert_eq!(std::fs::read(target.join("ver.txt")).unwrap(), b"old");
         assert!(!backup.exists());
 
-        // Missing source triggers rollback restoring `target`.
+        // Fresh install rollback removes the newly extracted directory.
+        assert!(restore_swapped_dir(
+            DirSwapRecord {
+                target: target.clone(),
+                backup: None,
+            },
+            &root,
+            &log
+        ));
+        assert!(!target.exists());
+
+        // Recreate target and verify missing source triggers rollback restoring `target`.
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("ver.txt"), b"stay").unwrap();
         let missing = root.join(".does-not-exist");
         assert!(swap_directory_atomic(&missing, &target, &backup).is_err());
-        assert_eq!(std::fs::read(target.join("ver.txt")).unwrap(), b"new");
+        assert_eq!(std::fs::read(target.join("ver.txt")).unwrap(), b"stay");
         assert!(!backup.exists());
 
+        drop(log);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn should_delete_omitted_task_keeps_existing_when_manifest_missing() {
+        assert!(!should_delete_omitted_task(true, true, true));
+        assert!(!should_delete_omitted_task(false, true, true));
+        assert!(should_delete_omitted_task(false, false, true));
+        assert!(should_delete_omitted_task(false, true, false));
+    }
+
+    #[test]
+    fn normalize_task_xml_utf16le_converts_piped_utf8_and_preserves_utf16_bom() {
+        let piped = br#"<?xml version="1.0" encoding="UTF-16"?><Task/>"#;
+        let out = normalize_task_xml_utf16le(piped);
+        assert_eq!(&out[..2], &[0xFF, 0xFE]);
+        let decoded = crate::autostart::decode_task_xml(&out);
+        assert_eq!(decoded, r#"<?xml version="1.0" encoding="UTF-16"?><Task/>"#);
+        // Existing UTF-16LE with BOM is returned unchanged.
+        assert_eq!(normalize_task_xml_utf16le(&out), out);
+        // UTF-8 prolog gets switched to UTF-16 when re-encoded.
+        let utf8 = br#"<?xml version="1.0" encoding="UTF-8"?><Task/>"#;
+        let out2 = normalize_task_xml_utf16le(utf8);
+        assert!(crate::autostart::decode_task_xml(&out2).contains("encoding=\"UTF-16\""));
+        // UTF-8 BOM is stripped so no double BOM is emitted, and encoding= is case-insensitive.
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(br#"<?xml version="1.0" encoding='utf-8'?><Task/>"#);
+        let out3 = normalize_task_xml_utf16le(&utf8_bom);
+        assert_eq!(&out3[..2], &[0xFF, 0xFE]);
+        assert_ne!(&out3[2..4], &[0xFF, 0xFE]);
+        assert_eq!(
+            crate::autostart::decode_task_xml(&out3),
+            r#"<?xml version="1.0" encoding="UTF-16"?><Task/>"#
+        );
+    }
+
+    #[test]
+    fn should_restart_task_after_rollback_handles_step1_stops_and_guards() {
+        // Selected component stopped in Step 1, failed before Step 4.
+        assert!(should_restart_task_after_rollback(
+            false, true, true, true, false, false
+        ));
+        // Touched in Step 4 and restored.
+        assert!(should_restart_task_after_rollback(
+            false, true, true, true, true, true
+        ));
+        // Touched in Step 4, restore failed.
+        assert!(!should_restart_task_after_rollback(
+            false, true, true, true, true, false
+        ));
+        // PawnIO uninstall reboot, broken dir, missing task, or never stopped.
+        assert!(!should_restart_task_after_rollback(
+            true, true, true, true, false, false
+        ));
+        assert!(!should_restart_task_after_rollback(
+            false, false, true, true, false, false
+        ));
+        assert!(!should_restart_task_after_rollback(
+            false, true, false, true, false, false
+        ));
+        assert!(!should_restart_task_after_rollback(
+            false, true, true, false, false, false
+        ));
     }
 
     #[test]

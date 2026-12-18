@@ -1051,7 +1051,7 @@ fn render_tempest_nocturne_into(
             // Slanted silver-cyan rain streaks
             let slant_x = pos[0] * 14.0 - pos[1] * 4.5;
             let lane = slant_x.floor() as i32;
-            let lane_u = slant_x.fract();
+            let lane_u = slant_x.rem_euclid(1.0);
             let lane_h = hash2(lane, 17);
             let drop_y = (pos[1] - phase * (0.95 + lane_h * 0.55) + lane_h * 3.0).rem_euclid(1.0);
             let streak = (1.0 - (lane_u - 0.5).abs() * 2.0).clamp(0.0, 1.0).powi(3)
@@ -1489,5 +1489,57 @@ mod tests {
             assert_eq!(out.capacity(), cap);
             assert_eq!(out, render_journey(eff, &params, &geom, 45.0, 1.0).unwrap());
         }
+    }
+
+    #[test]
+    fn tempest_nocturne_act3_rain_wraps_negative_slant_x() {
+        use crate::config::{ColorOrder, ZoneConfig};
+        use crate::geometry::ZoneLayout;
+
+        let act3 = &TEMPEST_NOCTURNE_META.acts[2];
+        let base_t = (act3.start_s + act3.end_s) * 0.5;
+        let strip = ZoneConfig {
+            id: "rain-left".to_string(),
+            name: "Rain Left".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Matrix {
+                leds: 64,
+                rows: 8,
+                cols: 8,
+                x: 0.08,
+                y: 0.88,
+                angle: 0.0,
+                length: 0.12,
+                reverse: false,
+                map: (0..64).collect(),
+            },
+        };
+        let geom = ZoneGeometry::from_layout(&strip);
+        let params = SceneParams::default();
+        // Verify slant_x < 0 for every pixel in this bottom-left patch.
+        assert!(geom.norm_pos.iter().all(|p| p[0] * 14.0 - p[1] * 4.5 < 0.0));
+        // Over multiple timestamps, rain streaks should create temporal/spatial variance in cyan-blue.
+        let mut saw_bright_streak = false;
+        let first = render_journey(EffectId::TempestNocturne, &params, &geom, base_t, 1.0)
+            .unwrap();
+        for step in 1..20 {
+            let cur = render_journey(
+                EffectId::TempestNocturne,
+                &params,
+                &geom,
+                base_t + step as f32 * 0.12,
+                1.0,
+            )
+            .unwrap();
+            if cur.iter().zip(&first).any(|(a, b)| a[2].abs_diff(b[2]) > 35) {
+                saw_bright_streak = true;
+                break;
+            }
+        }
+        assert!(
+            saw_bright_streak,
+            "Act III rain streaks must appear where slant_x is negative"
+        );
     }
 }

@@ -118,6 +118,17 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:RELEASE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
 
+      - name: Keep setup logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-smoke-logs
+          path: |
+            ${{ runner.temp }}/airglow-smoke/
+            !${{ runner.temp }}/airglow-smoke/other-copies/**
+          if-no-files-found: ignore
+          retention-days: 7
+
       # Airglow-Setup-windows-x64.exe is byte-identical to the versioned installer;
       # attesting unique digests avoids duplicate subjects (gh attestation verify matches by SHA-256).
       - name: Attest build provenance for release artifacts

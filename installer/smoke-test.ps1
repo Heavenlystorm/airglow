@@ -113,6 +113,8 @@ try {
         Check ($vcCode -in @(0, 1638, 3010, 1641)) "Visual C++ runtime installer reported success (code $vcCode)"
     }
     Check ($logText -match "Visual C\+\+ runtime [0-9.]+ is present") "Visual C++ runtime check passes after setup"
+    $vcLogPath = Join-Path $userDir "vcredist.log"
+    Check ((Test-Path -LiteralPath $vcLogPath) -and ((Get-Item -LiteralPath $vcLogPath).Length -gt 0)) "Visual C++ runtime log was copied to %LOCALAPPDATA%\Airglow\vcredist.log"
 
     Write-Host "== Other copies' autostarts are turned off =="
     $lhmTask = Get-ScheduledTask -TaskName "LibreHardwareMonitor" -ErrorAction SilentlyContinue

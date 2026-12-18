@@ -1,7 +1,7 @@
 //! Fan curve math: linear interpolation, source temperature selection, acoustic hysteresis,
 //! failsafe, and ramp limiting.
 
-use crate::config::{CurvePoint, MIN_FAN_DUTY, SAFETY_TEMP, TempSource};
+use crate::config::{CurvePoint, MIN_FAN_DUTY, TempSource};
 use crate::sensors::SensorSnapshot;
 
 /// Per-component emergency 100% fan override thresholds (°C).
@@ -14,7 +14,7 @@ pub const SAFETY_LIQUID_TEMP_C: f32 = 55.0;
 
 /// Acoustic hysteresis filter for smooth, whisper-quiet fan control.
 ///
-/// - Heating up or reaching [`SAFETY_TEMP`] (≥ 90 °C) responds immediately with zero lag.
+/// - Heating up or reaching [`SAFETY_CORE_TEMP_C`] (≥ 95 °C) responds immediately with zero lag.
 /// - Cooling down holds the latched effective temperature until the measured temperature
 ///   drops at least `hysteresis_c` °C below the latched value, preventing annoying fan hunting.
 #[derive(Debug, Clone, Default)]
@@ -30,12 +30,16 @@ impl FanHysteresis {
     }
 
     pub fn update(&mut self, raw_temp: Option<f32>, hysteresis_c: f32) -> Option<f32> {
-        let Some(temp) = raw_temp else {
+        let Some(temp) = raw_temp.filter(|t| t.is_finite()) else {
             self.effective_temp = None;
             return None;
         };
-        let hyst = hysteresis_c.clamp(0.0, 15.0);
-        if temp >= SAFETY_TEMP || hyst <= 0.0 {
+        let hyst = if hysteresis_c.is_finite() {
+            hysteresis_c.clamp(0.0, 15.0)
+        } else {
+            0.0
+        };
+        if temp >= SAFETY_CORE_TEMP_C || hyst <= 0.0 {
             self.effective_temp = Some(temp);
             return Some(temp);
         }
@@ -152,7 +156,7 @@ pub fn safety_override_triggered(sensors: &SensorSnapshot) -> bool {
 pub fn target_duty(points: &[CurvePoint], temp: Option<f32>, failsafe: u8) -> f32 {
     match temp {
         None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
-        Some(t) if t >= SAFETY_TEMP => 100.0,
+        Some(t) if t >= SAFETY_CORE_TEMP_C => 100.0,
         Some(t) => curve_duty(points, t),
     }
 }
@@ -286,7 +290,8 @@ mod tests {
         assert_eq!(curve_duty(&pts, 30.0), 30.0);
         assert!((curve_duty(&pts, 50.0) - 40.0).abs() < 0.01);
         assert_eq!(target_duty(&pts, None, 35), 35.0);
-        assert_eq!(target_duty(&pts, Some(90.0), 35), 100.0);
+        assert_eq!(target_duty(&pts, Some(90.0), 35), 90.0);
+        assert_eq!(target_duty(&pts, Some(SAFETY_CORE_TEMP_C), 35), 100.0);
     }
 
     #[test]
@@ -308,10 +313,19 @@ mod tests {
         assert_eq!(hyst.update(Some(72.5), 2.0), Some(72.5));
         // Drop >= 2.0°C releases to the new cooler temperature
         assert_eq!(hyst.update(Some(70.4), 2.0), Some(70.4));
-        // Safety override >= 90°C responds immediately even if hysteresis is large
-        assert_eq!(hyst.update(Some(90.0), 8.0), Some(90.0));
+        // Below SAFETY_CORE_TEMP_C (95°C) hysteresis still holds
+        assert_eq!(hyst.update(Some(93.0), 8.0), Some(93.0));
+        assert_eq!(hyst.update(Some(90.0), 8.0), Some(93.0));
+        // Safety override >= 95°C responds immediately even if hysteresis is large
+        assert_eq!(hyst.update(Some(SAFETY_CORE_TEMP_C), 8.0), Some(SAFETY_CORE_TEMP_C));
         // Zero hysteresis passes through directly
         assert_eq!(hyst.update(Some(65.0), 0.0), Some(65.0));
+        // Non-finite inputs never poison hysteresis state
+        assert_eq!(hyst.update(Some(60.0), f32::NAN), Some(60.0));
+        assert_eq!(hyst.update(Some(f32::NAN), 2.0), None);
+        assert_eq!(hyst.current(), None);
+        assert_eq!(hyst.update(Some(70.0), f32::INFINITY), Some(70.0));
+        assert_eq!(hyst.update(Some(68.0), f32::INFINITY), Some(68.0));
         // None clears state
         assert_eq!(hyst.update(None, 2.0), None);
         assert_eq!(hyst.current(), None);
@@ -329,7 +343,8 @@ mod tests {
         assert_eq!(curve_duty(&zero_curve, 95.0), MIN_FAN_DUTY as f32);
         assert_eq!(target_duty(&zero_curve, None, 0), MIN_FAN_DUTY as f32);
         assert_eq!(target_duty(&zero_curve, Some(30.0), 0), MIN_FAN_DUTY as f32);
-        assert_eq!(target_duty(&zero_curve, Some(90.0), 0), 100.0);
+        assert_eq!(target_duty(&zero_curve, Some(90.0), 0), MIN_FAN_DUTY as f32);
+        assert_eq!(target_duty(&zero_curve, Some(SAFETY_CORE_TEMP_C), 0), 100.0);
         assert_eq!(step_toward(None, 0.0, 5), MIN_FAN_DUTY);
         assert_eq!(step_toward(Some(25), 0.0, 10), MIN_FAN_DUTY);
     }

@@ -2,11 +2,11 @@
 //! and smart `canvas::Cache` separation, all 16 live-animated effect artworks, header glow strip,
 //! and cached 13-design miniature UI previews honoring `accent_override`.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
 
-use airglow_core::config::{CurvePoint, DesignId, DesignPalette, TempUnit};
+use airglow_core::config::{CurvePoint, DesignId, DesignPalette, SAFETY_TEMP, TempUnit};
 
 /// Fast non-cryptographic 64-bit FNV-1a hasher for per-frame canvas cache keys (~6× faster than SipHash).
 struct Fnv1aHasher(u64);
@@ -353,16 +353,14 @@ pub struct Moving<P> {
 /// Remembers the last sample set a live graph drew, to tell a filling history (new samples
 /// appended, the x scale compresses) from a full one (oldest sample dropped, it scrolls), and
 /// caches sample min/max/peak_idx so steady frames skip O(N) scans.
-/// Uses an O(1) `(ptr, len, first, mid, last)` fast-path so immutable `Arc<Vec<f32>>` snapshots
-/// between 2s sensor updates skip the 150–300 float FNV-1a pass completely.
+/// Stores the previous sample slice verbatim and compares bit-for-bit so reused heap addresses
+/// (e.g. Windows LFH ABA on same-size allocations) can never serve stale stats.
 #[derive(Default)]
 struct GlideTracker {
+    initialized: Cell<bool>,
     key: Cell<u64>,
     len: Cell<usize>,
-    last_ptr: Cell<usize>,
-    last_first_bits: Cell<u32>,
-    last_mid_bits: Cell<u32>,
-    last_end_bits: Cell<u32>,
+    last_samples: RefCell<Vec<f32>>,
     growing: Cell<bool>,
     s_min: Cell<f32>,
     s_max: Cell<f32>,
@@ -382,57 +380,57 @@ fn hash_samples_fnv(samples: &[f32]) -> u64 {
 }
 
 impl GlideTracker {
-    /// Returns `(sample_key, growing, s_min, s_max, peak_idx)` — O(1) when the underlying
-    /// `Arc<Vec<f32>>` slice identity & boundary samples haven't changed.
+    /// Returns `(sample_key, growing, s_min, s_max, peak_idx)` without relying on pointer
+    /// identity (safe across in-place updates and allocator address reuse).
     fn observe_stats(&self, samples: &[f32]) -> (u64, bool, f32, f32, usize) {
         let len = samples.len();
-        let ptr = samples.as_ptr() as usize;
-        let first_bits = samples.first().copied().map(f32::to_bits).unwrap_or(0);
-        let mid_bits = samples.get(len >> 1).copied().map(f32::to_bits).unwrap_or(0);
-        let end_bits = samples.last().copied().map(f32::to_bits).unwrap_or(0);
         let cached_key = self.key.get();
-        if cached_key != 0
-            && self.last_ptr.get() == ptr
-            && self.len.get() == len
-            && self.last_first_bits.get() == first_bits
-            && self.last_mid_bits.get() == mid_bits
-            && self.last_end_bits.get() == end_bits
-        {
-            return (
-                cached_key,
-                self.growing.get(),
-                self.s_min.get(),
-                self.s_max.get(),
-                self.peak_idx.get(),
-            );
+        if self.initialized.get() && self.len.get() == len {
+            let prev = self.last_samples.borrow();
+            if prev.len() == len
+                && prev
+                    .iter()
+                    .zip(samples.iter())
+                    .all(|(&a, &b)| a.to_bits() == b.to_bits())
+            {
+                return (
+                    cached_key,
+                    self.growing.get(),
+                    self.s_min.get(),
+                    self.s_max.get(),
+                    self.peak_idx.get(),
+                );
+            }
         }
 
+        let prev_len = self.len.get();
         let key = hash_samples_fnv(samples);
-        self.last_ptr.set(ptr);
-        self.last_first_bits.set(first_bits);
-        self.last_mid_bits.set(mid_bits);
-        self.last_end_bits.set(end_bits);
-        if cached_key != key || self.len.get() != len {
-            let prev = self.len.get();
-            self.growing.set(prev != 0 && len > prev);
-            self.len.set(len);
-            self.key.set(key);
-            let mut s_min = f32::INFINITY;
-            let mut s_max = f32::NEG_INFINITY;
-            let mut peak_idx = 0usize;
-            for (i, &v) in samples.iter().enumerate() {
-                if v < s_min {
-                    s_min = v;
-                }
-                if v > s_max {
-                    s_max = v;
-                    peak_idx = i;
-                }
-            }
-            self.s_min.set(s_min);
-            self.s_max.set(s_max);
-            self.peak_idx.set(peak_idx);
+        {
+            let mut prev = self.last_samples.borrow_mut();
+            prev.clear();
+            prev.extend_from_slice(samples);
         }
+        if !self.initialized.get() || cached_key != key || prev_len != len {
+            self.growing.set(prev_len != 0 && len > prev_len);
+        }
+        self.initialized.set(true);
+        self.len.set(len);
+        self.key.set(key);
+        let mut s_min = f32::INFINITY;
+        let mut s_max = f32::NEG_INFINITY;
+        let mut peak_idx = 0usize;
+        for (i, &v) in samples.iter().enumerate() {
+            if v < s_min {
+                s_min = v;
+            }
+            if v > s_max {
+                s_max = v;
+                peak_idx = i;
+            }
+        }
+        self.s_min.set(s_min);
+        self.s_max.set(s_max);
+        self.peak_idx.set(peak_idx);
         (
             key,
             self.growing.get(),
@@ -4716,6 +4714,72 @@ impl MiniFanCurveCanvas {
     }
 }
 
+fn clip_mini_curve_pts(
+    sorted: &[(f32, f32)],
+    t_min: f32,
+    t_max: f32,
+    safety_t: f32,
+    out: &mut [(f32, f32); 20],
+) -> usize {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let cap = out.len();
+    let limit = cap.saturating_sub(3);
+    let mut len = 0usize;
+    let (first_t, first_d) = sorted[0];
+    if first_t > t_min + 0.8 && len < cap {
+        out[len] = (t_min, first_d);
+        len += 1;
+    }
+    let mut prev: Option<(f32, f32)> = None;
+    let mut last_clipped_d = first_d;
+    let mut hit_safety = false;
+    for &(t, d) in sorted {
+        if len >= limit {
+            break;
+        }
+        if t < safety_t {
+            out[len] = (t, d);
+            len += 1;
+            prev = Some((t, d));
+            last_clipped_d = d;
+        } else if (t - safety_t).abs() < f32::EPSILON {
+            out[len] = (safety_t, d);
+            len += 1;
+            last_clipped_d = d;
+            hit_safety = true;
+            break;
+        } else {
+            let safety_d = match prev {
+                Some((t0, d0)) if t > t0 => {
+                    let f = ((safety_t - t0) / (t - t0)).clamp(0.0, 1.0);
+                    d0 + (d - d0) * f
+                }
+                _ => d,
+            };
+            out[len] = (safety_t, safety_d);
+            len += 1;
+            last_clipped_d = safety_d;
+            hit_safety = true;
+            break;
+        }
+    }
+    if !hit_safety && len < cap {
+        out[len] = (safety_t, last_clipped_d);
+        len += 1;
+    }
+    if last_clipped_d < 100.0 && len < cap {
+        out[len] = (safety_t, 100.0);
+        len += 1;
+    }
+    if safety_t < t_max && len < cap {
+        out[len] = (t_max, 100.0);
+        len += 1;
+    }
+    len
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_mini_fan_curve(
     points: &[(f32, f32)],
@@ -4890,7 +4954,7 @@ fn draw_mini_fan_curve(
         } else {
             let n = points.len().min(16);
             for (dst, &(t, d)) in sorted_buf[..n].iter_mut().zip(&points[..n]) {
-                *dst = (t.clamp(T_MIN, T_MAX), d.clamp(0.0, 100.0));
+                *dst = (t.clamp(T_MIN, 100.0), d.clamp(0.0, 100.0));
             }
             n
         };
@@ -4909,31 +4973,16 @@ fn draw_mini_fan_curve(
         }
         let sorted = &sorted_buf[..sorted_len];
 
+        let safety_t = SAFETY_TEMP.min(T_MAX);
+        let mut clipped_buf = [(0.0_f32, 0.0_f32); 20];
+        let mut screen_len =
+            clip_mini_curve_pts(sorted, T_MIN, T_MAX, safety_t, &mut clipped_buf);
         let mut screen_buf = [Point::ORIGIN; 20];
-        let mut screen_len = 0usize;
-        let first_d = sorted[0].1;
-        if sorted[0].0 > T_MIN + 0.8 {
-            screen_buf[screen_len] = to_pt(T_MIN, first_d);
-            screen_len += 1;
-        }
-        for &(t_c, d_p) in sorted {
-            screen_buf[screen_len] = to_pt(t_c, d_p);
-            screen_len += 1;
-        }
-        let &(last_t, last_d) = sorted.last().unwrap_or(&(85.0, 95.0));
-        if last_t < 90.0 && screen_len + 1 < 20 {
-            screen_buf[screen_len] = to_pt(90.0, last_d);
-            screen_buf[screen_len + 1] = to_pt(90.0, 100.0);
-            screen_len += 2;
-        } else if last_t == 90.0 && last_d < 100.0 && screen_len < 20 {
-            screen_buf[screen_len] = to_pt(90.0, 100.0);
-            screen_len += 1;
-        }
-        if screen_len < 20
-            && (screen_len == 0 || screen_buf[screen_len - 1].x < pad_l + plot_w - 0.5)
+        for (dst, &(t_c, d_p)) in screen_buf[..screen_len]
+            .iter_mut()
+            .zip(&clipped_buf[..screen_len])
         {
-            screen_buf[screen_len] = to_pt(T_MAX, last_d.max(100.0));
-            screen_len += 1;
+            *dst = to_pt(t_c, d_p);
         }
         if reveal < 0.999 {
             // Draw-in: clip in-place to points left of `cut` plus the exact pen point.
@@ -5036,6 +5085,9 @@ fn draw_mini_fan_curve(
             // Crisp micro-nodes at user curve points (each pops in as the pen passes it)
             if plot_w >= 110.0 {
                 for &(t_c, d_p) in sorted {
+                    if t_c > safety_t {
+                        break;
+                    }
                     let cp = to_pt(t_c, d_p);
                     let k = if reveal >= 0.999 {
                         1.0
@@ -7480,5 +7532,40 @@ mod tests {
         .with_temp_unit(TempUnit::F);
         assert_eq!(curve.temp_unit, TempUnit::F);
         assert_eq!(curve.points_len, 2);
+    }
+
+    #[test]
+    fn glide_tracker_detects_interior_mutation_at_same_address() {
+        let tracker = GlideTracker::default();
+        let mut buf = vec![40.0_f32; 16];
+        let (k1, _, _, max1, peak1) = tracker.observe_stats(&buf);
+        assert_eq!(max1, 40.0);
+        assert_eq!(peak1, 0);
+
+        // Mutate interior index (neither 0, len/2, nor len-1) in place with identical ptr & len.
+        buf[3] = 88.0;
+        let (k2, _, _, max2, peak2) = tracker.observe_stats(&buf);
+        assert_ne!(k1, k2);
+        assert_eq!(max2, 88.0);
+        assert_eq!(peak2, 3);
+    }
+
+    #[test]
+    fn mini_curve_clip_preserves_safety_cliff_with_high_point() {
+        let mut out = [(0.0_f32, 0.0_f32); 20];
+        let safety_t = SAFETY_TEMP.min(95.0);
+        let pts = [(35.0, 25.0), (75.0, 70.0), (99.0, 40.0)];
+        let len = clip_mini_curve_pts(&pts, 25.0, 95.0, safety_t, &mut out);
+        assert!(len >= 5);
+        assert_eq!(out[len - 1], (95.0, 100.0));
+        let expected_d = 70.0 + (40.0 - 70.0) * ((safety_t - 75.0) / (99.0 - 75.0));
+        let pre_cliff = if safety_t < 95.0 {
+            out[len - 3]
+        } else {
+            out[len - 2]
+        };
+        assert!((pre_cliff.0 - safety_t).abs() < 1e-4);
+        assert!((pre_cliff.1 - expected_d).abs() < 1e-3);
+        assert!(out[..len].iter().all(|&(t, _)| t <= 95.0));
     }
 }

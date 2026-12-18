@@ -1140,8 +1140,53 @@ fn parse_overview_json(val: &Value, data: &mut MigratedData) {
         .map(str::to_string);
 }
 
+const MAX_STUDIO_EFFECT_DEPTH: usize = 8;
+const MAX_STUDIO_EFFECT_HTML_BYTES: u64 = 2 * 1024 * 1024;
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+fn read_html_bounded(path: &Path, meta: &fs::Metadata) -> Result<String, String> {
+    use std::io::Read;
+    if meta.len() > MAX_STUDIO_EFFECT_HTML_BYTES {
+        return Err(format!(
+            "file exceeds {MAX_STUDIO_EFFECT_HTML_BYTES} bytes ({} bytes)",
+            meta.len()
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_STUDIO_EFFECT_HTML_BYTES as usize));
+    file.take(MAX_STUDIO_EFFECT_HTML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_STUDIO_EFFECT_HTML_BYTES {
+        return Err(format!(
+            "file exceeded {MAX_STUDIO_EFFECT_HTML_BYTES} bytes while reading"
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
 fn collect_studio_effects(
     dir: &Path,
+    out: &mut Vec<MigratedStudioEffect>,
+    warnings: &mut Vec<String>,
+) {
+    collect_studio_effects_bounded(dir, 0, out, warnings);
+}
+
+fn collect_studio_effects_bounded(
+    dir: &Path,
+    depth: usize,
     out: &mut Vec<MigratedStudioEffect>,
     warnings: &mut Vec<String>,
 ) {
@@ -1150,8 +1195,33 @@ fn collect_studio_effects(
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
-            collect_studio_effects(&path, out, warnings);
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!("Could not inspect Studio effect {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let ft = meta.file_type();
+        if ft.is_symlink() || is_reparse_point(&meta) {
+            warnings.push(format!(
+                "Skipped symlink/reparse point in Studio effects: {}",
+                path.display()
+            ));
+            continue;
+        }
+        if ft.is_dir() {
+            if depth >= MAX_STUDIO_EFFECT_DEPTH {
+                warnings.push(format!(
+                    "Skipped Studio effects directory beyond max depth ({MAX_STUDIO_EFFECT_DEPTH}): {}",
+                    path.display()
+                ));
+                continue;
+            }
+            collect_studio_effects_bounded(&path, depth + 1, out, warnings);
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         if path
@@ -1161,7 +1231,7 @@ fn collect_studio_effects(
         {
             continue;
         }
-        match fs::read_to_string(&path) {
+        match read_html_bounded(&path, &meta) {
             Ok(html) => {
                 // `to_ascii_lowercase` preserves byte offsets 1:1 across UTF-8, so compute once per file.
                 let lower = html.to_ascii_lowercase();
@@ -1520,6 +1590,33 @@ mod tests {
         assert_eq!(migrated.active_curve, None);
         assert_eq!(migrated.warnings.len(), 1);
         assert!(migrated.presets.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_studio_effects_caps_depth_and_html_size() {
+        let dir = temp_dir("studio_bounds");
+        let effects_root = dir.join("effects");
+        let mut cur = effects_root.clone();
+        for i in 0..=MAX_STUDIO_EFFECT_DEPTH + 2 {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("too_deep.html"), "<title>Deep</title>").unwrap();
+
+        let big_path = effects_root.join("huge.html");
+        let big = vec![b'a'; MAX_STUDIO_EFFECT_HTML_BYTES as usize + 1];
+        fs::write(&big_path, &big).unwrap();
+        fs::write(effects_root.join("ok.html"), "<title>Valid</title>").unwrap();
+
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        collect_studio_effects(&effects_root, &mut out, &mut warnings);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].name, "Valid");
+        assert!(warnings.iter().any(|w| w.contains("max depth")));
+        assert!(warnings.iter().any(|w| w.contains("exceeds")));
 
         let _ = fs::remove_dir_all(&dir);
     }

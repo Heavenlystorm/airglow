@@ -510,6 +510,7 @@ pub struct HidOutputManager {
     controllers: Vec<OpenHidController>,
     last_specs: Vec<HidControllerSpec>,
     last_duty: Option<u8>,
+    last_ack_duty: Option<u8>,
     last_scan_had_offline: bool,
     ever_found_controller: bool,
 }
@@ -521,6 +522,7 @@ impl HidOutputManager {
             controllers: Vec::new(),
             last_specs: Vec::new(),
             last_duty: None,
+            last_ack_duty: None,
             last_scan_had_offline: false,
             ever_found_controller: false,
         }
@@ -866,6 +868,9 @@ impl HidOutputManager {
         if !self.controllers.is_empty() || any_offline {
             self.ever_found_controller = true;
         }
+        if !self.has_fan_ports() {
+            self.last_ack_duty = None;
+        }
         self.last_scan_had_offline = any_offline;
         self.last_specs = specs;
         discovered
@@ -1054,9 +1059,10 @@ impl HidOutputManager {
         );
     }
 
-    /// Last fan duty every hub controller acknowledged, if any.
+    /// Last fan duty acknowledged by an active hub controller, preserved across transient
+    /// write errors and periodic `last_duty` retry clears for shutdown/panic handover.
     pub fn last_fan_duty(&self) -> Option<u8> {
-        self.last_duty
+        self.last_duty.or(self.last_ack_duty)
     }
 
     /// Writes `duty` to every healthy NZXT fan hub controller, returning `true` when no write
@@ -1096,10 +1102,14 @@ impl HidOutputManager {
         }
         if any_failed {
             self.last_duty = None;
+            if any_sent {
+                self.last_ack_duty = Some(self.last_ack_duty.map_or(duty, |p| p.max(duty)));
+            }
             false
         } else {
             if any_sent {
                 self.last_duty = Some(duty);
+                self.last_ack_duty = Some(duty);
             }
             true
         }
@@ -1572,5 +1582,16 @@ mod tests {
         ));
         assert_eq!(fails, 2);
         assert_eq!(err.as_deref(), Some("err2"));
+    }
+
+    #[test]
+    fn last_fan_duty_survives_retry_cache_clear() {
+        let mut mgr = HidOutputManager::new();
+        assert_eq!(mgr.last_fan_duty(), None);
+        mgr.last_duty = Some(45);
+        mgr.last_ack_duty = Some(45);
+        // Simulate transient write error or rescan clearing `last_duty`.
+        mgr.last_duty = None;
+        assert_eq!(mgr.last_fan_duty(), Some(45));
     }
 }

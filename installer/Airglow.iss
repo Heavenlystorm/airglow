@@ -6,11 +6,11 @@
 ; and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.0.2"
+  #define AppVersion "3.0.3"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.0.2.0"
+  #define NumericVersion "3.0.3.0"
 #endif
 
 #ifndef StageDir
@@ -493,9 +493,11 @@ begin
     end;
 
 #ifndef NoBackend
-    // Run the elevated backend uninstaller BEFORE Inno removes {app}, AirglowSetup.exe,
-    // and unins000.exe. If the user declines UAC or removal fails, allow Retry or Abort
-    // cleanly so the uninstaller remains intact instead of stranding elevated tasks.
+    // Run the backend uninstaller BEFORE Inno removes {app}, AirglowSetup.exe, and
+    // unins000.exe. AirglowSetup.exe exits 0 without prompting for UAC when no elevated
+    // backend, sign-in tasks, or requested PawnIO driver exist. If UAC is needed and
+    // declined or removal fails, allow Retry or Abort cleanly so the uninstaller remains
+    // intact instead of stranding elevated tasks.
     if FileExists(Helper) then
     begin
       Params := '--uninstall --user "' + GetTaskUser('') + '"';

@@ -41,6 +41,24 @@ impl ElevationError {
     }
 }
 
+/// Restricts subsequent dynamic DLL loads (including delay-loaded and COM DLLs) to
+/// `%SystemRoot%\System32`. Combined with `/DEPENDENTLOADFLAG:0x800` for static imports,
+/// this prevents DLL search-order hijacking from user-writable folders.
+pub fn harden_dll_search_order() {
+    #[cfg(windows)]
+    {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+        }
+        // SAFETY: Constant flag, no pointers; best-effort hardening called before dynamic loads.
+        unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+}
+
 /// Attaches to the parent console on Windows so GUI-subsystem CLI invocations
 /// (`--help`, `--version`, `--status`) still print to PowerShell / cmd.exe.
 pub fn attach_parent_console() {
@@ -248,9 +266,27 @@ pub fn has_any_reparse_point(path: &Path) -> bool {
     false
 }
 
-/// Rejects writing to `path` if the file itself or any existing ancestor directory is a
-/// reparse point (NTFS junction or symlink).
+/// Returns true when `path` uses a Windows device, GLOBALROOT, volume-GUID, or verbatim UNC
+/// prefix (with either `\` or `/` separators, ASCII case-insensitive) that could bypass
+/// lexical root comparisons.
+pub fn has_forbidden_device_prefix(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let norm = raw.trim().replace('/', "\\").to_ascii_lowercase();
+    norm.starts_with(r"\\.\")
+        || norm.starts_with(r"\\?\globalroot\")
+        || norm.starts_with(r"\\?\volume{")
+        || norm.starts_with(r"\\?\unc\")
+}
+
+/// Rejects writing to `path` if it uses a forbidden device/verbatim prefix or if the file
+/// itself or any existing ancestor directory is a reparse point (NTFS junction or symlink).
 pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
+    if has_forbidden_device_prefix(path) {
+        anyhow::bail!(
+            "Refusing to write through device or verbatim namespace path: {}",
+            path.display()
+        );
+    }
     for ancestor in path.ancestors() {
         if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
             continue;
@@ -263,6 +299,82 @@ pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolves the deepest existing ancestor of `path` via `GetFinalPathNameByHandleW`
+/// (normalizing Windows 8.3 short names, `\\?\C:\`, etc. and rejecting reparse points),
+/// then re-appends any non-existent trailing path components.
+#[cfg(windows)]
+pub fn resolve_deepest_existing_final_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
+        GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    };
+
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(ancestor)
+        {
+            Ok(file) => {
+                let handle = file.as_raw_handle();
+                // SAFETY: `info` is plain data initialized to zero; `handle` is owned by `file`.
+                let final_str = unsafe {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    if GetFileInformationByHandle(handle, &mut info) == 0 {
+                        return None;
+                    }
+                    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return None;
+                    }
+                    let mut final_buf = vec![0u16; 512];
+                    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+                    let mut len = GetFinalPathNameByHandleW(
+                        handle,
+                        final_buf.as_mut_ptr(),
+                        final_buf.len() as u32,
+                        flags,
+                    ) as usize;
+                    if len >= final_buf.len() {
+                        final_buf.resize(len + 1, 0);
+                        len = GetFinalPathNameByHandleW(
+                            handle,
+                            final_buf.as_mut_ptr(),
+                            final_buf.len() as u32,
+                            flags,
+                        ) as usize;
+                    }
+                    if len == 0 || len >= final_buf.len() {
+                        return None;
+                    }
+                    String::from_utf16_lossy(&final_buf[..len])
+                };
+                let mut resolved = PathBuf::from(final_str);
+                if let Ok(suffix) = path.strip_prefix(ancestor)
+                    && !suffix.as_os_str().is_empty()
+                {
+                    resolved.push(suffix);
+                }
+                return Some(resolved);
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(2) | Some(3)) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub fn resolve_deepest_existing_final_path(path: &Path) -> Option<PathBuf> {
+    Some(path.to_path_buf())
 }
 
 /// Resolves `path` to an absolute DOS path with 8.3 short names expanded (without
@@ -345,6 +457,13 @@ fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyho
                 expected_path.display()
             );
         }
+        if info.nNumberOfLinks > 1 {
+            anyhow::bail!(
+                "Refusing to write to hard-linked file ({} links): {}",
+                info.nNumberOfLinks,
+                expected_path.display()
+            );
+        }
         let mut final_buf = vec![0u16; 512];
         let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
         let mut len = GetFinalPathNameByHandleW(
@@ -386,8 +505,29 @@ fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyho
     Ok(())
 }
 
+/// Marks an already-opened handle for deletion on close so cleanup never races on a
+/// path-based `remove_file`.
+#[cfg(windows)]
+fn dispose_handle_on_failure(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+    };
+    let disp = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `file` owns the handle and `disp` matches `FileDispositionInfo`.
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&disp as *const FILE_DISPOSITION_INFO).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        ) != 0
+    }
+}
+
 /// Opens a file for writing with `FILE_FLAG_OPEN_REPARSE_POINT` (on Windows) and verifies
-/// the opened handle's attributes and resolved final path before returning it.
+/// the opened handle's attributes, link count, and resolved final path before truncating
+/// or returning it.
 pub fn open_file_no_reparse(
     path: &Path,
     create_new: bool,
@@ -401,12 +541,19 @@ pub fn open_file_no_reparse(
     } else if append {
         opts.create(true).append(true);
     } else {
-        opts.write(true).create(true).truncate(true);
+        // Use OPEN_ALWAYS instead of CREATE_ALWAYS so existing files/hard links are not
+        // truncated before `verify_handle_no_reparse` inspects the opened handle.
+        opts.write(true).create(true);
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+        if create_new {
+            // `SetFileInformationByHandle(FileDispositionInfo)` requires the `DELETE` right.
+            opts.access_mode(GENERIC_WRITE | DELETE);
+        }
         opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = opts
@@ -414,11 +561,15 @@ pub fn open_file_no_reparse(
         .with_context(|| format!("open {}", path.display()))?;
     #[cfg(windows)]
     if let Err(e) = verify_handle_no_reparse(&file, path) {
-        drop(file);
         if create_new {
-            let _ = std::fs::remove_file(path);
+            let _ = dispose_handle_on_failure(&file);
         }
+        drop(file);
         return Err(e);
+    }
+    if !create_new && !append {
+        file.set_len(0)
+            .with_context(|| format!("truncate {}", path.display()))?;
     }
     Ok(file)
 }
@@ -442,11 +593,15 @@ pub fn write_atomic_no_reparse(path: &Path, content: &[u8]) -> anyhow::Result<()
         .write_all(content)
         .and_then(|()| file.flush())
         .with_context(|| format!("write {}", tmp.display()));
-    drop(file);
     if let Err(e) = write_res {
+        #[cfg(windows)]
+        let _ = dispose_handle_on_failure(&file);
+        drop(file);
+        #[cfg(not(windows))]
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
+    drop(file);
     if let Err(e) = reject_reparse_points_for_write(path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
@@ -719,9 +874,120 @@ pub fn current_user_can_elevate() -> Option<bool> {
     None
 }
 
+fn classify_admin_membership(
+    direct_match: bool,
+    indirect_match: Option<bool>,
+    has_unresolvable_nested: bool,
+    is_entra_sid: bool,
+) -> Option<bool> {
+    if direct_match || indirect_match == Some(true) {
+        return Some(true);
+    }
+    if is_entra_sid || indirect_match.is_none() || has_unresolvable_nested {
+        return None;
+    }
+    Some(false)
+}
+
+#[cfg(windows)]
+fn lookup_account_name_from_sid(sid: *mut std::ffi::c_void) -> Option<(String, String, u32)> {
+    use windows_sys::Win32::Security::{LookupAccountSidW, SID_NAME_USE};
+    let mut name_len = 0u32;
+    let mut domain_len = 0u32;
+    let mut use_kind: SID_NAME_USE = 0;
+    // SAFETY: Two-phase `LookupAccountSidW` sizes buffers before filling them.
+    unsafe {
+        LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            std::ptr::null_mut(),
+            &mut name_len,
+            std::ptr::null_mut(),
+            &mut domain_len,
+            &mut use_kind,
+        );
+        if name_len == 0 {
+            return None;
+        }
+        let mut name_buf = vec![0u16; name_len as usize];
+        let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
+        let mut dlen = domain_buf.len() as u32;
+        if LookupAccountSidW(
+            std::ptr::null(),
+            sid,
+            name_buf.as_mut_ptr(),
+            &mut name_len,
+            domain_buf.as_mut_ptr(),
+            &mut dlen,
+            &mut use_kind,
+        ) == 0
+        {
+            return None;
+        }
+        Some((
+            wide_to_string(&name_buf),
+            wide_to_string(&domain_buf),
+            use_kind as u32,
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn user_in_local_group_indirect(account_name: &str, group_name: &str) -> Option<bool> {
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LG_INCLUDE_INDIRECT, LOCALGROUP_USERS_INFO_0, MAX_PREFERRED_LENGTH, NERR_Success,
+        NetApiBufferFree, NetUserGetLocalGroups,
+    };
+    let user_wide = to_wide(OsStr::new(account_name));
+    let mut buf: *mut u8 = std::ptr::null_mut();
+    let mut entries_read = 0u32;
+    let mut total_entries = 0u32;
+    // SAFETY: `user_wide` is NUL-terminated; returned NetAPI buffer is freed before returning.
+    let status = unsafe {
+        NetUserGetLocalGroups(
+            std::ptr::null(),
+            user_wide.as_ptr(),
+            0,
+            LG_INCLUDE_INDIRECT,
+            &mut buf,
+            MAX_PREFERRED_LENGTH,
+            &mut entries_read,
+            &mut total_entries,
+        )
+    };
+    if status != NERR_Success {
+        if !buf.is_null() {
+            unsafe { NetApiBufferFree(buf.cast()) };
+        }
+        return None;
+    }
+    let group_lower = group_name.to_lowercase();
+    let mut found = false;
+    if !buf.is_null() {
+        // SAFETY: `entries_read` elements of `LOCALGROUP_USERS_INFO_0` are valid while `buf` lives.
+        unsafe {
+            let slice = std::slice::from_raw_parts(
+                buf.cast::<LOCALGROUP_USERS_INFO_0>(),
+                entries_read as usize,
+            );
+            for entry in slice {
+                let name = wide_ptr_to_string(entry.lgrui0_name);
+                if name.to_lowercase() == group_lower {
+                    found = true;
+                    break;
+                }
+            }
+            NetApiBufferFree(buf.cast());
+        }
+    }
+    Some(found)
+}
+
 /// Checks whether `account_or_sid` is a member of the local `BUILTIN\Administrators`
-/// (`S-1-5-32-544`) group. Returns `Some(true)` for administrators, `Some(false)` for
-/// standard (non-admin) accounts, and `None` when membership cannot be determined.
+/// (`S-1-5-32-544`) group, including indirect membership via `NetUserGetLocalGroups`.
+/// Returns `Some(true)` for administrators, `Some(false)` only when non-membership is
+/// reliably established, and `None` when indirect/domain/Entra membership cannot be
+/// determined reliably.
 #[cfg(windows)]
 pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, LocalFree};
@@ -730,7 +996,7 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
         NetLocalGroupGetMembers,
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-    use windows_sys::Win32::Security::{EqualSid, LookupAccountSidW, SID_NAME_USE};
+    use windows_sys::Win32::Security::{EqualSid, SidTypeUser};
 
     let target_sid_str = resolve_user_sid(account_or_sid)?;
     if current_user_sid().is_some_and(|cur| cur.eq_ignore_ascii_case(&target_sid_str))
@@ -738,6 +1004,9 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
     {
         return Some(can);
     }
+    let is_entra_sid = target_sid_str
+        .to_ascii_uppercase()
+        .starts_with("S-1-12-1-");
 
     // SAFETY: Every SID and NetAPI buffer allocated by Win32 is freed before returning.
     unsafe {
@@ -758,45 +1027,16 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
             LocalFree(target_sid);
             return None;
         }
-        let mut name_len = 0u32;
-        let mut domain_len = 0u32;
-        let mut use_kind: SID_NAME_USE = 0;
-        LookupAccountSidW(
-            std::ptr::null(),
-            admins_sid,
-            std::ptr::null_mut(),
-            &mut name_len,
-            std::ptr::null_mut(),
-            &mut domain_len,
-            &mut use_kind,
-        );
-        if name_len == 0 {
-            LocalFree(admins_sid);
-            LocalFree(target_sid);
-            return None;
-        }
-        let mut name_buf = vec![0u16; name_len as usize];
-        let mut domain_buf = vec![0u16; domain_len.max(1) as usize];
-        let mut dlen = domain_buf.len() as u32;
-        let ok = LookupAccountSidW(
-            std::ptr::null(),
-            admins_sid,
-            name_buf.as_mut_ptr(),
-            &mut name_len,
-            domain_buf.as_mut_ptr(),
-            &mut dlen,
-            &mut use_kind,
-        );
+        let admins_name = lookup_account_name_from_sid(admins_sid).map(|(n, _, _)| n);
         LocalFree(admins_sid);
-        if ok == 0 {
+        let Some(admins_name) = admins_name.filter(|n| !n.is_empty()) else {
             LocalFree(target_sid);
             return None;
-        }
-        if name_buf.last() != Some(&0) {
-            name_buf.push(0);
-        }
+        };
+        let admins_name_wide = to_wide(OsStr::new(&admins_name));
 
-        let mut found = false;
+        let mut direct_match = false;
+        let mut has_unresolvable_nested = false;
         let mut resume_handle: usize = 0;
         let mut completed = false;
         loop {
@@ -805,7 +1045,7 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
             let mut total_entries = 0u32;
             let status = NetLocalGroupGetMembers(
                 std::ptr::null(),
-                name_buf.as_ptr(),
+                admins_name_wide.as_ptr(),
                 0,
                 &mut buf,
                 MAX_PREFERRED_LENGTH,
@@ -819,14 +1059,21 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
                     entries_read as usize,
                 );
                 for member in slice {
-                    if !member.lgrmi0_sid.is_null() && EqualSid(member.lgrmi0_sid, target_sid) != 0
-                    {
-                        found = true;
+                    if member.lgrmi0_sid.is_null() {
+                        has_unresolvable_nested = true;
+                        continue;
+                    }
+                    if EqualSid(member.lgrmi0_sid, target_sid) != 0 {
+                        direct_match = true;
                         break;
+                    }
+                    match lookup_account_name_from_sid(member.lgrmi0_sid) {
+                        Some((_, _, use_kind)) if use_kind == SidTypeUser as u32 => {}
+                        _ => has_unresolvable_nested = true,
                     }
                 }
                 NetApiBufferFree(buf.cast());
-                if found || status == NERR_Success {
+                if direct_match || status == NERR_Success {
                     completed = true;
                     break;
                 }
@@ -837,8 +1084,40 @@ pub fn account_is_local_admin(account_or_sid: &str) -> Option<bool> {
                 break;
             }
         }
+
+        let target_account = lookup_account_name_from_sid(target_sid);
         LocalFree(target_sid);
-        completed.then_some(found)
+
+        if direct_match {
+            return Some(true);
+        }
+
+        let indirect_match = target_account.and_then(|(name, domain, _)| {
+            if !domain.is_empty() {
+                let qualified = format!("{domain}\\{name}");
+                let res = user_in_local_group_indirect(&qualified, &admins_name);
+                if res.is_none()
+                    && std::env::var("COMPUTERNAME")
+                        .is_ok_and(|c| c.eq_ignore_ascii_case(&domain))
+                {
+                    user_in_local_group_indirect(&name, &admins_name)
+                } else {
+                    res
+                }
+            } else {
+                user_in_local_group_indirect(&name, &admins_name)
+            }
+        });
+
+        if !completed && indirect_match != Some(true) {
+            return None;
+        }
+        classify_admin_membership(
+            direct_match,
+            indirect_match,
+            has_unresolvable_nested,
+            is_entra_sid,
+        )
     }
 }
 
@@ -934,6 +1213,50 @@ pub fn read_hklm_string(subkey: &str, value_name: &str, wow64_32: bool) -> Optio
 
 #[cfg(not(windows))]
 pub fn read_hklm_string(_subkey: &str, _value_name: &str, _wow64_32: bool) -> Option<String> {
+    None
+}
+
+/// Reads a `REG_DWORD` value from `HKEY_LOCAL_MACHINE`.
+#[cfg(windows)]
+pub fn read_hklm_dword(subkey: &str, value_name: &str, wow64_32: bool) -> Option<u32> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD,
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    let subkey_wide = to_wide(OsStr::new(subkey));
+    let value_wide = to_wide(OsStr::new(value_name));
+    let flags = KEY_READ | if wow64_32 { KEY_WOW64_32KEY } else { KEY_WOW64_64KEY };
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `buf` holds 4 bytes matching `REG_DWORD` and `hkey` is always closed.
+    unsafe {
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey_wide.as_ptr(), 0, flags, &mut hkey)
+            != ERROR_SUCCESS
+        {
+            return None;
+        }
+        let mut reg_type = 0u32;
+        let mut buf = [0u8; 4];
+        let mut size_bytes = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            hkey,
+            value_wide.as_ptr(),
+            std::ptr::null(),
+            &mut reg_type,
+            buf.as_mut_ptr(),
+            &mut size_bytes,
+        );
+        RegCloseKey(hkey);
+        if rc == ERROR_SUCCESS && reg_type == REG_DWORD && size_bytes == 4 {
+            Some(u32::from_le_bytes(buf))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn read_hklm_dword(_subkey: &str, _value_name: &str, _wow64_32: bool) -> Option<u32> {
     None
 }
 
@@ -1174,6 +1497,19 @@ pub fn path_matches(path: Option<&str>, prefix: Option<&Path>) -> bool {
     }
 }
 
+fn process_image_matches(
+    full_path: &str,
+    wanted_names: &[String],
+    path_prefix: Option<&Path>,
+) -> bool {
+    let image_name = full_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(full_path)
+        .to_ascii_lowercase();
+    wanted_names.iter().any(|w| w == &image_name) && path_matches(Some(full_path), path_prefix)
+}
+
 /// Terminates matching processes by image name and optional path prefix.
 /// Returns the names of processes successfully asked to terminate.
 pub fn kill_processes(
@@ -1191,7 +1527,7 @@ pub fn kill_processes(
         if !path_matches(proc.path.as_deref(), path_prefix) {
             continue;
         }
-        if terminate_pid(proc.pid) {
+        if terminate_pid(proc.pid, &wanted, path_prefix) {
             log.info(format!("Stopped {} (PID {})", proc.name, proc.pid));
             killed.push(proc.name);
         } else {
@@ -1228,13 +1564,14 @@ pub fn processes_running(names: &[&str], path_prefix: Option<&Path>) -> bool {
 }
 
 #[cfg(windows)]
-fn terminate_pid(pid: u32) -> bool {
+fn terminate_pid(pid: u32, wanted_names: &[String], path_prefix: Option<&Path>) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+        QueryFullProcessImageNameW, TerminateProcess,
     };
-    // SAFETY: The process handle is checked and closed. TerminateProcess is called
-    // only on a process matched by image name and optional path prefix.
+    // SAFETY: The process handle is checked and closed. QueryFullProcessImageNameW
+    // re-verifies the opened handle before TerminateProcess to avoid PID-reuse races.
     unsafe {
         let handle = OpenProcess(
             PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1244,14 +1581,22 @@ fn terminate_pid(pid: u32) -> bool {
         if handle.is_null() {
             return false;
         }
-        let ok = TerminateProcess(handle, 1) != 0;
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let matched = if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
+            let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+            process_image_matches(&full_path, wanted_names, path_prefix)
+        } else {
+            false
+        };
+        let ok = matched && TerminateProcess(handle, 1) != 0;
         CloseHandle(handle);
         ok
     }
 }
 
 #[cfg(not(windows))]
-fn terminate_pid(_pid: u32) -> bool {
+fn terminate_pid(_pid: u32, _wanted_names: &[String], _path_prefix: Option<&Path>) -> bool {
     false
 }
 
@@ -1537,13 +1882,13 @@ mod reg {
         }
     }
 
-    pub fn open(root: RegRoot, subkey: &str, write: bool) -> Option<Key> {
+    pub fn open(root: RegRoot, subkey: &str, write: bool) -> Result<Option<Key>, u32> {
         let wide = to_wide(OsStr::new(subkey));
         let access = KEY_WOW64_64KEY | if write { KEY_READ | KEY_WRITE } else { KEY_READ };
         let mut hkey: HKEY = std::ptr::null_mut();
         // SAFETY: `wide` is NUL-terminated; the handle is wrapped so it is always closed.
         let rc = unsafe { RegOpenKeyExW(root_handle(root), wide.as_ptr(), 0, access, &mut hkey) };
-        (rc == ERROR_SUCCESS).then_some(Key(hkey))
+        super::reg_open_status_to_option(rc).map(|opt| opt.map(|()| Key(hkey)))
     }
 
     pub fn create(root: RegRoot, subkey: &str) -> Result<Key, u32> {
@@ -1678,11 +2023,23 @@ mod reg {
     }
 }
 
+fn reg_open_status_to_option(rc: u32) -> Result<Option<()>, u32> {
+    const ERROR_SUCCESS_CODE: u32 = 0;
+    const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+    if rc == ERROR_SUCCESS_CODE {
+        Ok(Some(()))
+    } else if rc == ERROR_FILE_NOT_FOUND_CODE {
+        Ok(None)
+    } else {
+        Err(rc)
+    }
+}
+
 /// Reads a string value (`REG_SZ` or `REG_EXPAND_SZ`, not expanded).
 #[cfg(windows)]
 pub fn reg_read_string(root: RegRoot, subkey: &str, name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ};
-    let key = reg::open(root, subkey, false)?;
+    let key = reg::open(root, subkey, false).ok()??;
     let (kind, bytes) = reg::query(&key, name)?;
     (kind == REG_SZ || kind == REG_EXPAND_SZ).then(|| reg::utf16_bytes_to_string(&bytes))
 }
@@ -1695,7 +2052,7 @@ pub fn reg_read_string(_root: RegRoot, _subkey: &str, _name: &str) -> Option<Str
 /// Reads a value's raw bytes whatever its type.
 #[cfg(windows)]
 pub fn reg_read_binary(root: RegRoot, subkey: &str, name: &str) -> Option<Vec<u8>> {
-    let key = reg::open(root, subkey, false)?;
+    let key = reg::open(root, subkey, false).ok()??;
     reg::query(&key, name).map(|(_, bytes)| bytes)
 }
 
@@ -1708,6 +2065,8 @@ pub fn reg_read_binary(_root: RegRoot, _subkey: &str, _name: &str) -> Option<Vec
 #[cfg(windows)]
 pub fn reg_string_values(root: RegRoot, subkey: &str) -> Vec<(String, String)> {
     reg::open(root, subkey, false)
+        .ok()
+        .flatten()
         .map(|key| reg::string_values(&key))
         .unwrap_or_default()
 }
@@ -1733,10 +2092,12 @@ pub fn reg_write_binary(_root: RegRoot, _subkey: &str, _name: &str, _data: &[u8]
     anyhow::bail!("registry writes are only supported on Windows")
 }
 
-/// Deletes a value. A missing key or value counts as success.
+/// Deletes a value. A missing key or value counts as success; other open errors fail.
 #[cfg(windows)]
 pub fn reg_delete_value(root: RegRoot, subkey: &str, name: &str) -> anyhow::Result<()> {
-    let Some(key) = reg::open(root, subkey, true) else {
+    let Some(key) = reg::open(root, subkey, true)
+        .map_err(|rc| anyhow::anyhow!("open registry key {subkey} for writing (error {rc})"))?
+    else {
         return Ok(());
     };
     match reg::delete_value(&key, name) {
@@ -1890,6 +2251,127 @@ mod tests {
         f.write_all(b"more\n").unwrap();
         drop(f);
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"ok\":true}\nmore\n");
+
+        // Non-append, non-create_new mode truncates a single-link file after handle check.
+        let mut trunc = open_file_no_reparse(&path, false, false).unwrap();
+        trunc.write_all(b"fresh").unwrap();
+        drop(trunc);
+        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dispose_handle_on_failure_deletes_create_new_file_on_drop() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_dispose_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("temp.bin");
+        let file = open_file_no_reparse(&path, true, false).unwrap();
+        assert!(path.exists());
+        assert!(dispose_handle_on_failure(&file));
+        drop(file);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_file_no_reparse_rejects_hard_link_without_truncating() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_hardlink_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, b"preserve-me").unwrap();
+        std::fs::hard_link(&target, &link).unwrap();
+
+        assert!(open_file_no_reparse(&link, false, false).is_err());
+        assert!(open_file_no_reparse(&link, false, true).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"preserve-me");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forbidden_device_prefix_blocks_bypasses() {
+        assert!(has_forbidden_device_prefix(Path::new(r"\\.\C:\Windows\x.log")));
+        assert!(has_forbidden_device_prefix(Path::new("//./C:/Windows/x.log")));
+        assert!(has_forbidden_device_prefix(Path::new(
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\x.log"
+        )));
+        assert!(has_forbidden_device_prefix(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Windows\x.log"
+        )));
+        assert!(has_forbidden_device_prefix(Path::new(
+            r"\\?\UNC\localhost\C$\Windows\x.log"
+        )));
+        assert!(!has_forbidden_device_prefix(Path::new(
+            r"\\?\C:\Users\me\AppData\Local\Airglow\setup.log"
+        )));
+    }
+
+    #[test]
+    fn reg_open_status_distinguishes_missing_from_access_denied() {
+        assert_eq!(reg_open_status_to_option(0), Ok(Some(())));
+        assert_eq!(reg_open_status_to_option(2), Ok(None));
+        assert_eq!(reg_open_status_to_option(5), Err(5));
+    }
+
+    #[test]
+    fn classify_admin_membership_returns_none_when_indeterminate() {
+        assert_eq!(classify_admin_membership(true, None, true, true), Some(true));
+        assert_eq!(
+            classify_admin_membership(false, Some(true), true, true),
+            Some(true)
+        );
+        assert_eq!(
+            classify_admin_membership(false, None, false, false),
+            None
+        );
+        assert_eq!(
+            classify_admin_membership(false, Some(false), true, false),
+            None
+        );
+        assert_eq!(
+            classify_admin_membership(false, Some(false), false, true),
+            None
+        );
+        assert_eq!(
+            classify_admin_membership(false, Some(false), false, false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn process_image_matches_checks_name_and_prefix() {
+        let wanted = vec!["openrgb.exe".to_string()];
+        let prefix = Path::new(r"C:\Program Files\Airglow\Backend");
+        assert!(process_image_matches(
+            r"C:\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe",
+            &wanted,
+            Some(prefix)
+        ));
+        assert!(!process_image_matches(
+            r"C:\Windows\System32\notepad.exe",
+            &wanted,
+            Some(prefix)
+        ));
+        assert!(!process_image_matches(
+            r"C:\Tools\OpenRGB\OpenRGB.exe",
+            &wanted,
+            Some(prefix)
+        ));
+        assert!(process_image_matches(
+            r"C:\Tools\OpenRGB\OpenRGB.exe",
+            &wanted,
+            None
+        ));
     }
 }

@@ -177,6 +177,57 @@ fn centered_logical_pos_on_monitor(
     (px / safe_dpi, py / safe_dpi)
 }
 
+fn best_monitor_for_pos(
+    lx: f32,
+    ly: f32,
+    desired_size_logical: (f32, f32),
+    primary_dpi: f32,
+    monitors: &[MonitorWorkArea],
+) -> Option<&MonitorWorkArea> {
+    let px = lx * primary_dpi;
+    let py = ly * primary_dpi;
+    // Pick the monitor with the largest visible logical titlebar overlap so a window near the
+    // right edge of a left-hand secondary monitor stays owned by that secondary monitor.
+    monitors
+        .iter()
+        .filter_map(|m| {
+            let approx_pw = desired_size_logical.0.max(MIN_WINDOW_LOGICAL_W) * m.safe_scale();
+            titlebar_overlap_logical(px, py, approx_pw, m).map(|ov| (m, ov))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(m, _)| m)
+}
+
+/// Resolves the monitor owning `window_pos_logical` (primary-monitor OS-logical pixels), falling
+/// back to the primary monitor when unknown or off-screen.
+pub fn monitor_for_window_pos(
+    window_pos_logical: Option<(f32, f32)>,
+    desired_size_logical: (f32, f32),
+    monitors: &[MonitorWorkArea],
+) -> Option<&MonitorWorkArea> {
+    let primary = primary_monitor(monitors)?;
+    if let Some((lx, ly)) = window_pos_logical
+        && lx.is_finite()
+        && ly.is_finite()
+        && let Some(mon) =
+            best_monitor_for_pos(lx, ly, desired_size_logical, primary.safe_scale(), monitors)
+    {
+        return Some(mon);
+    }
+    Some(primary)
+}
+
+const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
+const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+const DXGI_VENDOR_MICROSOFT: u32 = 0x1414;
+
+/// Returns `true` only for real hardware GPU adapters (rejecting remote, software, and Microsoft
+/// WARP adapters even if a driver omits `DXGI_ADAPTER_FLAG_SOFTWARE`).
+fn is_hardware_adapter_desc(vendor_id: u32, flags: u32) -> bool {
+    (flags & (DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE)) == 0
+        && vendor_id != DXGI_VENDOR_MICROSOFT
+}
+
 /// Resolves safe initial/restored window geometry against currently connected monitors.
 ///
 /// - `saved_pos_logical` is in primary-monitor OS-logical pixels (`physical_px / primary_dpi`),
@@ -204,19 +255,9 @@ pub fn resolve_window_rect(
     {
         // `iced_winit` converts `Position::Specific(pt)` via `winit::dpi::LogicalPosition`,
         // which multiplies by the initial window's OS DPI (primary monitor).
-        let px = lx * primary_dpi;
-        let py = ly * primary_dpi;
-        // Pick the monitor with the largest visible logical titlebar overlap so a window near the
-        // right edge of a left-hand secondary monitor stays owned by that secondary monitor.
-        let best_mon = monitors
-            .iter()
-            .filter_map(|m| {
-                let approx_pw = desired_size_logical.0.max(MIN_WINDOW_LOGICAL_W) * m.safe_scale();
-                titlebar_overlap_logical(px, py, approx_pw, m).map(|ov| (m, ov))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(m, _)| m);
-        if let Some(mon) = best_mon {
+        if let Some(mon) =
+            best_monitor_for_pos(lx, ly, desired_size_logical, primary_dpi, monitors)
+        {
             let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(mon));
             let min_ly = mon.top as f32 / primary_dpi;
             let safe_ly = ly.max(min_ly);
@@ -427,7 +468,11 @@ mod imp {
         fn GetCurrentProcessId() -> u32;
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
-        fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn LoadLibraryExW(
+            lp_lib_file_name: *const u16,
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+        ) -> isize;
         fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const core::ffi::c_void;
     }
@@ -574,11 +619,17 @@ mod imp {
         unsafe { GetWindowLongW(hwnd, GWLP_USERDATA) as isize }
     }
 
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+
+    unsafe fn load_system_dll(name: &str) -> isize {
+        let dll = to_wide_null(name);
+        unsafe { LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) }
+    }
+
     fn get_dpi_for_monitor_fn() -> Option<GetDpiForMonitorFn> {
         static FN: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
         *FN.get_or_init(|| {
-            let dll = to_wide_null("shcore.dll");
-            let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+            let hmod = unsafe { load_system_dll("shcore.dll") };
             if hmod == 0 {
                 return None;
             }
@@ -1636,8 +1687,6 @@ mod imp {
         }
     }
 
-    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
-
     #[repr(C)]
     struct Guid {
         data1: u32,
@@ -1804,8 +1853,7 @@ mod imp {
     /// Returns `true` when DXGI adapter `0` (the adapter driving Windows' primary desktop
     /// output) is a non-software GPU with an attached display output.
     pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {
-        let dll = to_wide_null("dxgi.dll");
-        let _dxgi_lib = LoadedLibrary(unsafe { LoadLibraryW(dll.as_ptr()) });
+        let _dxgi_lib = LoadedLibrary(unsafe { load_system_dll("dxgi.dll") });
         if _dxgi_lib.0 == 0 {
             return false;
         }
@@ -1831,7 +1879,7 @@ mod imp {
         let Some(desc) = adapter.get_desc1() else {
             return false;
         };
-        if (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
+        if !super::is_hardware_adapter_desc(desc.vendor_id, desc.flags) {
             return false;
         }
         let Some(_output) = adapter.enum_outputs(0) else {
@@ -2212,6 +2260,53 @@ mod tests {
             &[primary, left_secondary],
         );
         assert_eq!(pos_left, Some((-1700.0, 80.0)));
+    }
+
+    #[test]
+    fn dxgi_hardware_adapter_filter_rejects_remote_software_and_warp() {
+        use super::{
+            DXGI_ADAPTER_FLAG_REMOTE, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_VENDOR_MICROSOFT,
+            is_hardware_adapter_desc,
+        };
+        assert!(is_hardware_adapter_desc(0x10DE, 0)); // NVIDIA
+        assert!(is_hardware_adapter_desc(0x1002, 0)); // AMD
+        assert!(is_hardware_adapter_desc(0x8086, 0)); // Intel
+        assert!(!is_hardware_adapter_desc(0x10DE, DXGI_ADAPTER_FLAG_REMOTE));
+        assert!(!is_hardware_adapter_desc(0x10DE, DXGI_ADAPTER_FLAG_SOFTWARE));
+        assert!(!is_hardware_adapter_desc(
+            0x10DE,
+            DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE
+        ));
+        assert!(!is_hardware_adapter_desc(DXGI_VENDOR_MICROSOFT, 0));
+    }
+
+    #[test]
+    fn monitor_for_window_pos_picks_active_secondary_monitor() {
+        use super::MonitorWorkArea;
+        let primary = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        let secondary = MonitorWorkArea {
+            left: 1920,
+            top: 0,
+            right: 3200,
+            bottom: 720,
+            scale_factor: 1.0,
+            is_primary: false,
+        };
+        let monitors = [primary, secondary];
+        let hit = super::monitor_for_window_pos(Some((2100.0, 80.0)), (1440.0, 900.0), &monitors)
+            .expect("secondary monitor");
+        assert_eq!(hit.left, 1920);
+        let fallback =
+            super::monitor_for_window_pos(Some((9000.0, 80.0)), (1440.0, 900.0), &monitors)
+                .expect("primary fallback");
+        assert!(fallback.is_primary);
     }
 
     #[cfg(windows)]

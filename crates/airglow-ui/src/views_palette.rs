@@ -851,7 +851,11 @@ fn has_word_start_match_from(haystack: &str, needle: &str, first_idx: usize) -> 
         {
             return true;
         }
-        let next_start = pos + 1;
+        let next_start = pos
+            + haystack[pos..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
         if next_start >= haystack.len() {
             return false;
         }
@@ -1699,8 +1703,30 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
 
     // Effects, Harmonies, Fan curves, Designs, Accents
     scan_static_slice(&mut out, &pq, &cat.effects_to_accents, scene_color);
+    push_dynamic_tuned_curve(&mut out, &pq, &app.snapshot.config.fan_curves);
 
     out.items
+}
+
+fn push_dynamic_tuned_curve(
+    out: &mut TopKPalette,
+    pq: &PreparedQuery<'_>,
+    fan_curves: &std::collections::BTreeMap<String, Vec<airglow_core::config::CurvePoint>>,
+) {
+    if fan_curves.contains_key(airglow_core::engine::TUNED_CURVE) {
+        try_push_palette(
+            out,
+            pq,
+            "Fan curve: Tuned",
+            Some("Fan curve: Tuned"),
+            "Auto-tuned acoustic and thermal curve",
+            Some("Auto-tuned acoustic and thermal curve"),
+            "Fans",
+            UiIcon::Fans,
+            Some([165, 222, 206]),
+            || Message::SelectFanCurve(airglow_core::engine::TUNED_CURVE.to_string()),
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2037,6 +2063,9 @@ pub fn view_command_palette<'a>(
         app.palette_selected.min(count - 1)
     };
     let compact = app.compact_window;
+    let avail_w = (app.window_size.width - 24.0).max(240.0);
+    let modal_w = (if compact { 404.0_f32 } else { 640.0_f32 }).min(avail_w);
+    let tight_modal = compact || modal_w < 460.0;
     // The selection plate glides between rows (with a touch of overshoot on Full); motion off
     // keeps the plate on the selected row's own button.
     let glide_secs = match app.motion.level {
@@ -2046,15 +2075,15 @@ pub fn view_command_palette<'a>(
     };
     let plate_glides = glide_secs > 0.0 && count > 0;
 
-    let top_pad = if compact {
-        16.0
+    let top_pad = if compact || app.window_size.height < 480.0 {
+        12.0
     } else {
         (app.window_size.height * 0.09).clamp(40.0, 96.0)
     };
     // Show as many rows as the window comfortably holds (search, rules, footer and margins
-    // take about 150 px).
-    let room = app.window_size.height - top_pad - 150.0 - 24.0;
-    let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(3.0) as usize).min(9);
+    // take about 160 px).
+    let room = (app.window_size.height - top_pad - 160.0 - 16.0).max(ROW_H);
+    let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(1.0) as usize).min(9);
     let visible_rows = count.clamp(1, max_rows);
 
     let search_bar = row![
@@ -2080,7 +2109,7 @@ pub fn view_command_palette<'a>(
     .spacing(12)
     .align_y(Alignment::Center);
 
-    let sub_max = if compact { 34 } else { 74 };
+    let sub_max = if tight_modal { 34 } else { 74 };
     let list_col = if count == 0 {
         column![
             container(
@@ -2139,7 +2168,7 @@ pub fn view_command_palette<'a>(
             ]
             .spacing(12)
             .align_y(Alignment::Center);
-            if !compact {
+            if !tight_modal {
                 r = r.push(
                     text(category)
                         .size(11.5)
@@ -2206,16 +2235,16 @@ pub fn view_command_palette<'a>(
         list_col.into()
     };
 
-    let modal_w = if compact { 404.0 } else { 640.0 };
     let scrolls = count > visible_rows;
     let list_height = if count == 0 {
-        76.0
+        76.0_f32.min(room)
     } else {
-        (visible_rows as f32) * ROW_H + (visible_rows.saturating_sub(1) as f32) * ROW_GAP
+        ((visible_rows as f32) * ROW_H + (visible_rows.saturating_sub(1) as f32) * ROW_GAP)
+            .min(room)
     };
 
     let hint_label = |s: &'static str| text(s).size(11.5).font(font).color(theme::rgb(p.ink_3));
-    let mut footer = row![
+    let mut footer_hints = row![
         row![keycap(t, "↑"), keycap(t, "↓"), hint_label("Navigate")]
             .spacing(4)
             .align_y(Alignment::Center),
@@ -2223,10 +2252,10 @@ pub fn view_command_palette<'a>(
             .spacing(5)
             .align_y(Alignment::Center),
     ]
-    .spacing(16)
+    .spacing(if tight_modal { 10 } else { 16 })
     .align_y(Alignment::Center);
-    if !compact {
-        footer = footer.push(
+    if !tight_modal {
+        footer_hints = footer_hints.push(
             row![keycap(t, "Esc"), hint_label("Close")]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -2256,12 +2285,15 @@ pub fn view_command_palette<'a>(
     } else {
         Cow::Owned(format!("{count} results"))
     };
-    footer = footer.push(Space::new().width(Length::Fill)).push(
+    let footer = row![
+        footer_hints.width(Length::Fill).wrap().vertical_spacing(4),
         text(result_label)
-        .size(11.5)
-        .font(font)
-        .color(theme::rgb(p.ink_3)),
-    );
+            .size(11.5)
+            .font(font)
+            .color(theme::rgb(p.ink_3)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
 
     let face = container(
         column![
@@ -2710,7 +2742,22 @@ pub fn view_customize_drawer<'a>(
     .wrap()
     .vertical_spacing(10);
 
-    container(
+    let accent_row = accent_row.wrap().vertical_spacing(6);
+    let tile_row = tile_row.wrap().vertical_spacing(6);
+    let pin_row = pin_row.wrap().vertical_spacing(6);
+    let narrow_drawer = app.window_size.width < 900.0;
+    let done_btn = button(
+        row![
+            icon_canvas(UiIcon::Check, theme::rgb(t.primary_ink), 12.0),
+            text("Done").size(12).font(theme::ui_semibold(t.design)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 13])
+    .style(theme::btn_primary(t))
+    .on_press(Message::ToggleCustomizeDrawer);
+    let header: Element<'a, Message> = if app.window_size.width < 680.0 {
         column![
             row![
                 icon_canvas(UiIcon::Sliders, theme::rgb(accent_ink(t)), 15.0),
@@ -2718,67 +2765,99 @@ pub fn view_customize_drawer<'a>(
                     .size(15)
                     .font(theme::display_semibold(t.design))
                     .color(theme::rgb(p.ink)),
-                Space::new().width(6),
-                text("Changes preview live and save automatically")
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
                 Space::new().width(Length::Fill),
-                button(
-                    row![
-                        icon_canvas(UiIcon::Check, theme::rgb(t.primary_ink), 12.0),
-                        text("Done").size(12).font(theme::ui_semibold(t.design)),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 13])
-                .style(theme::btn_primary(t))
-                .on_press(Message::ToggleCustomizeDrawer),
+                done_btn,
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            row![
-                column![label("Accent colour"), accent_row]
-                    .spacing(8)
-                    .width(Length::FillPortion(5)),
-                column![
-                    label("Interface size"),
-                    container(scale_rail)
-                        .padding(2)
-                        .style(theme::segmented_track_style(t)),
-                ]
-                .spacing(8)
-                .width(Length::FillPortion(4)),
-                column![
-                    label("Rig style and frame rate"),
-                    row![
-                        container(rig_rail)
-                            .padding(2)
-                            .style(theme::segmented_track_style(t)),
-                        container(fps_rail)
-                            .padding(2)
-                            .style(theme::segmented_track_style(t)),
-                    ]
-                    .spacing(6),
-                ]
+            text("Changes preview live and save automatically")
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        row![
+            icon_canvas(UiIcon::Sliders, theme::rgb(accent_ink(t)), 15.0),
+            text("Control center")
+                .size(15)
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+            Space::new().width(6),
+            text("Changes preview live and save automatically")
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+            Space::new().width(Length::Fill),
+            done_btn,
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let rig_and_fps = row![
+        container(rig_rail.wrap().vertical_spacing(2))
+            .padding(2)
+            .style(theme::segmented_track_style(t)),
+        container(fps_rail.wrap().vertical_spacing(2))
+            .padding(2)
+            .style(theme::segmented_track_style(t)),
+    ]
+    .spacing(6)
+    .wrap()
+    .vertical_spacing(6);
+    let scale_block = column![
+        label("Interface size"),
+        container(scale_rail.wrap().vertical_spacing(2))
+            .padding(2)
+            .style(theme::segmented_track_style(t)),
+    ]
+    .spacing(8);
+    let controls_row: Element<'a, Message> = if narrow_drawer {
+        column![
+            column![label("Accent colour"), accent_row].spacing(8),
+            scale_block,
+            column![label("Rig style and frame rate"), rig_and_fps].spacing(8),
+        ]
+        .spacing(12)
+        .into()
+    } else {
+        row![
+            column![label("Accent colour"), accent_row]
                 .spacing(8)
                 .width(Length::FillPortion(5)),
-            ]
-            .spacing(16)
-            .align_y(Alignment::End),
-            toggles_row,
-            row![
-                column![label("Overview tiles"), tile_row]
-                    .spacing(8)
-                    .width(Length::FillPortion(7)),
-                column![label("Sidebar readouts"), pin_row]
-                    .spacing(8)
-                    .width(Length::FillPortion(5)),
-            ]
-            .spacing(16),
+            scale_block.width(Length::FillPortion(4)),
+            column![label("Rig style and frame rate"), rig_and_fps]
+                .spacing(8)
+                .width(Length::FillPortion(5)),
         ]
-        .spacing(16),
+        .spacing(16)
+        .align_y(Alignment::End)
+        .into()
+    };
+    let tiles_and_pins: Element<'a, Message> = if narrow_drawer {
+        column![
+            column![label("Overview tiles"), tile_row].spacing(8),
+            column![label("Sidebar readouts"), pin_row].spacing(8),
+        ]
+        .spacing(12)
+        .into()
+    } else {
+        row![
+            column![label("Overview tiles"), tile_row]
+                .spacing(8)
+                .width(Length::FillPortion(7)),
+            column![label("Sidebar readouts"), pin_row]
+                .spacing(8)
+                .width(Length::FillPortion(5)),
+        ]
+        .spacing(16)
+        .into()
+    };
+
+    container(
+        column![header, controls_row, toggles_row, tiles_and_pins].spacing(16),
     )
     .padding(t.pad(18))
     .width(Length::Fill)
@@ -3002,5 +3081,33 @@ mod tests {
             palette_match_score("   ", "Anything", "Action", "Desc"),
             Some(100)
         );
+    }
+
+    #[test]
+    fn palette_matcher_handles_leading_multibyte_after_alphanumeric() {
+        // Previously panicked slicing mid-'×' (next_start = pos + 1).
+        assert!(palette_match_score("×", "UI scale", "Scale", "1.25×").is_some());
+        assert!(palette_match_score("×404", "Compact", "Viewport", "430×404").is_some());
+        assert!(palette_match_score("×404", "Compact", "Viewport", "12×34 56×404").is_some());
+        assert!(palette_match_score("×9", "Compact", "Viewport", "1.25×").is_none());
+    }
+
+    #[test]
+    fn palette_includes_tuned_fan_curve_only_when_present() {
+        use super::{PreparedQuery, TopKPalette, push_dynamic_tuned_curve};
+        use airglow_core::engine::TUNED_CURVE;
+        use std::collections::BTreeMap;
+
+        let pq = PreparedQuery::new("tuned");
+        let mut map = BTreeMap::new();
+        let mut out = TopKPalette::new(16);
+        push_dynamic_tuned_curve(&mut out, &pq, &map);
+        assert!(out.items.is_empty());
+
+        map.insert(TUNED_CURVE.to_string(), vec![]);
+        let mut out = TopKPalette::new(16);
+        push_dynamic_tuned_curve(&mut out, &pq, &map);
+        assert_eq!(out.items.len(), 1);
+        assert_eq!(out.items[0].title, "Fan curve: Tuned");
     }
 }

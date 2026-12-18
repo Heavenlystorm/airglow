@@ -34,6 +34,110 @@ pub const HELPER_PACK_SUMS_URL: &str =
 
 const HELPER_PACK_DIR: &str = "extracted";
 
+/// Removes a temporary file on drop unless disarmed after a successful rename.
+struct TempFileGuard(Option<PathBuf>);
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn unique_temp_path(dest: &Path, suffix: &str) -> PathBuf {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    dest.with_file_name(format!(
+        "{name}.{}.{}.{suffix}",
+        std::process::id(),
+        random_hex(6)
+    ))
+}
+
+fn write_sha256_sidecar_atomic(sidecar: &Path, actual_hex: &str) -> Result<(), String> {
+    use std::io::Write;
+    let tmp = unique_temp_path(sidecar, "tmp");
+    let mut guard = TempFileGuard::new(tmp.clone());
+    let mut file = std::fs::File::create(&tmp)
+        .map_err(|e| format!("Could not create {}: {e}", tmp.display()))?;
+    file.write_all(format!("{actual_hex}\n").as_bytes())
+        .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+    file.flush()
+        .map_err(|e| format!("Could not flush {}: {e}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not sync {}: {e}", tmp.display()))?;
+    drop(file);
+    rename_retry(&tmp, sidecar, 6)
+        .map_err(|e| format!("Could not update helper checksum sidecar: {e}"))?;
+    guard.disarm();
+    Ok(())
+}
+
+fn commit_helper_pack(
+    part: &Path,
+    dest: &Path,
+    actual_hex: &str,
+    part_guard: &mut TempFileGuard,
+) -> Result<(), String> {
+    rename_retry(part, dest, 6).map_err(|e| format!("Could not cache the helper pack: {e}"))?;
+    part_guard.disarm();
+    let sidecar = helper_pack_sha256_sidecar(dest);
+    write_sha256_sidecar_atomic(&sidecar, actual_hex)
+}
+
+fn remove_stale_result_file(result_path: &Path) -> Result<(), String> {
+    match std::fs::remove_file(result_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Could not clear previous setup result {}: {e}",
+            result_path.display()
+        )),
+    }
+}
+
+fn load_fresh_setup_result(
+    result_path: &Path,
+    exit_code: i32,
+    succeeded: bool,
+    launched_at: std::time::SystemTime,
+) -> Option<SetupResult> {
+    let meta = std::fs::metadata(result_path).ok()?;
+    if let Ok(modified) = meta.modified()
+        && launched_at
+            .duration_since(modified)
+            .is_ok_and(|age| age > Duration::from_secs(2))
+    {
+        return None;
+    }
+    let result = SetupResult::load(result_path)?;
+    let launched_unix = launched_at
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if result.finished_at_unix > 0 && result.finished_at_unix.saturating_add(2) < launched_unix {
+        return None;
+    }
+    let exit_ok = succeeded || (exit_code == 3010 && result.reboot_required);
+    if result.ok && (!exit_ok || result.exit_code != exit_code) {
+        return None;
+    }
+    Some(result)
+}
+
 /// Removes a temporary staging folder on drop so failed extractions leave no junk behind.
 struct StagingGuard(PathBuf);
 
@@ -444,7 +548,8 @@ where
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Could not prepare {}: {e}", parent.display()))?;
     }
-    let part = dest.with_extension("zip.part");
+    let part = unique_temp_path(&dest, "part");
+    let mut part_guard = TempFileGuard::new(part.clone());
     let mut file = std::fs::File::create(&part)
         .map_err(|e| format!("Could not create {}: {e}", part.display()))?;
     let mut hasher = StreamingSha256::new().map_err(|e| format!("SHA-256 init failed: {e}"))?;
@@ -471,16 +576,17 @@ where
             }
             Ok(None) => break,
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
+                drop(file);
                 return Err(format!("Setup helper download interrupted: {e}"));
             }
         }
     }
     file.flush()
         .map_err(|e| format!("Could not flush helper pack: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Could not sync helper pack: {e}"))?;
     drop(file);
     if downloaded < 1024 {
-        let _ = std::fs::remove_file(&part);
         return Err("Downloaded helper pack was unexpectedly small.".to_string());
     }
     let digest = hasher
@@ -488,16 +594,11 @@ where
         .map_err(|e| format!("SHA-256 verification failed: {e}"))?;
     let actual = encode_sha256_hex_lower(&digest);
     if actual != expected {
-        let _ = std::fs::remove_file(&part);
         return Err(format!(
             "Helper pack SHA-256 mismatch (expected {expected}, got {actual})."
         ));
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(&dest);
-    }
-    std::fs::rename(&part, &dest).map_err(|e| format!("Could not cache the helper pack: {e}"))?;
-    let _ = std::fs::write(helper_pack_sha256_sidecar(&dest), format!("{actual}\n"));
+    commit_helper_pack(&part, &dest, &actual, &mut part_guard)?;
     on_progress(100);
     Ok(dest)
 }
@@ -645,9 +746,10 @@ pub fn run_helper_install(
 ) -> Result<SetupResult, String> {
     let result_path = result_file();
     if let Some(parent) = result_path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not prepare {}: {e}", parent.display()))?;
     }
-    let _ = std::fs::remove_file(&result_path);
+    remove_stale_result_file(&result_path)?;
     let log_path = log_file();
     let mut args: Vec<String> = vec![
         "--install".to_string(),
@@ -676,11 +778,13 @@ pub fn run_helper_install(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(airglow_setup::win::CREATE_NO_WINDOW);
     }
+    let launched_at = std::time::SystemTime::now();
     let status = cmd
         .status()
         .map_err(|e| format!("Could not start {}: {e}", helper.helper_exe.display()))?;
     let code = status.code().unwrap_or(-1);
-    if let Some(result) = SetupResult::load(&result_path) {
+    if let Some(result) = load_fresh_setup_result(&result_path, code, status.success(), launched_at)
+    {
         return Ok(result);
     }
     if status.success() {
@@ -797,6 +901,122 @@ mod tests {
         )
         .unwrap();
         assert!(verify_cached_helper_pack(&zip));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_helper_pack_replaces_existing_and_cleans_temp_on_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_commit_pack_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join(HELPER_PACK_ASSET);
+        std::fs::write(&dest, b"old-zip").unwrap();
+        let sidecar = helper_pack_sha256_sidecar(&dest);
+        std::fs::write(&sidecar, format!("{}\n", "0".repeat(64))).unwrap();
+
+        let part = unique_temp_path(&dest, "part");
+        assert_ne!(part, dest.with_extension("zip.part"));
+        std::fs::write(&part, b"abc").unwrap();
+        let mut guard = TempFileGuard::new(part.clone());
+        commit_helper_pack(
+            &part,
+            &dest,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            &mut guard,
+        )
+        .expect("commit replaces dest and sidecar");
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+        assert!(verify_cached_helper_pack(&dest));
+
+        // Failure case: sidecar path is a directory -> error propagates (not ignored).
+        let bad_dir = dir.join("bad");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let bad_dest = bad_dir.join(HELPER_PACK_ASSET);
+        let bad_sidecar = helper_pack_sha256_sidecar(&bad_dest);
+        std::fs::create_dir_all(&bad_sidecar).unwrap();
+        let bad_part = unique_temp_path(&bad_dest, "part");
+        std::fs::write(&bad_part, b"abc").unwrap();
+        let mut bad_guard = TempFileGuard::new(bad_part.clone());
+        assert!(
+            commit_helper_pack(
+                &bad_part,
+                &bad_dest,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                &mut bad_guard,
+            )
+            .is_err()
+        );
+        drop(bad_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_and_freshness_checks_reject_stale_setup_results() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_stale_result_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Missing file is ok.
+        let missing = dir.join("missing.json");
+        assert!(remove_stale_result_file(&missing).is_ok());
+
+        // Non-removable path (directory) must error instead of being swallowed.
+        let locked_dir = dir.join("locked.json");
+        std::fs::create_dir_all(&locked_dir).unwrap();
+        assert!(remove_stale_result_file(&locked_dir).is_err());
+
+        // Fresh ok:true result must not mask a non-zero exit code (e.g. UAC decline = 5).
+        let res_path = dir.join("result.json");
+        SetupResult::ok("old ok", 0).save(&res_path).unwrap();
+        let now = std::time::SystemTime::now();
+        assert!(load_fresh_setup_result(&res_path, 5, false, now).is_none());
+        assert!(load_fresh_setup_result(&res_path, 0, true, now).is_some());
+
+        // Result older than launch window is rejected even if exit code is 0.
+        let future_launch = now + Duration::from_secs(30);
+        assert!(load_fresh_setup_result(&res_path, 0, true, future_launch).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_fresh_setup_result_accepts_3010_only_when_reboot_required() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_reboot_result_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let res_path = dir.join("result.json");
+        let now = std::time::SystemTime::now();
+
+        let mut reboot_ok = SetupResult::ok("reboot needed", 3010);
+        reboot_ok.reboot_required = true;
+        reboot_ok.save(&res_path).unwrap();
+        assert!(load_fresh_setup_result(&res_path, 3010, false, now).is_some());
+        // Mismatched process exit code must still be rejected even with reboot_required.
+        assert!(load_fresh_setup_result(&res_path, 5, false, now).is_none());
+
+        // Exit code 3010 without reboot_required must be rejected.
+        SetupResult::ok("unexpected 3010", 3010).save(&res_path).unwrap();
+        assert!(load_fresh_setup_result(&res_path, 3010, false, now).is_none());
+
+        // Non-3010 non-zero exit code must be rejected even if reboot_required is set.
+        let mut reboot_bad_code = SetupResult::ok("bad exit", 5);
+        reboot_bad_code.reboot_required = true;
+        reboot_bad_code.save(&res_path).unwrap();
+        assert!(load_fresh_setup_result(&res_path, 5, false, now).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
