@@ -1060,25 +1060,27 @@ pub fn render_effect_into(
             };
             let base_rate = speed_hz(params.speed, 0.24, 1.85) as f64;
 
-            // Precompute 5 diagonal meteor streaks for this frame
+            // Precompute 5 diagonal meteor streaks for this frame centered around (0.5, 0.5).
             let mut meteors = [(0.0f32, 0.0f32); 5];
             for (m, slot) in meteors.iter_mut().enumerate() {
                 let mf = m as f64;
-                let lane = -0.30 + 0.22 * m as f32;
+                let lane = (m as f32 - 2.0) * 0.22;
                 let rate = base_rate * (0.82 + 0.12 * mf);
-                let progress = (t * rate + mf * 0.41).rem_euclid(1.85) as f32;
+                let progress = (t * rate + mf * 0.41).rem_euclid(1.90) as f32;
                 let head = if params.reverse {
-                    1.60 - progress
+                    0.95 - progress
                 } else {
-                    progress - 0.25
+                    progress - 0.95
                 };
                 *slot = (head, lane);
             }
 
             for (i, &pos) in geom.norm_pos.iter().enumerate() {
                 let mut col = bg;
-                let proj = pos[0] * dx + pos[1] * dy;
-                let perp = pos[0] * px + pos[1] * py;
+                let cx = pos[0] - 0.5;
+                let cy = pos[1] - 0.5;
+                let proj = cx * dx + cy * dy;
+                let perp = cx * px + cy * py;
                 for &(head, lane) in &meteors {
                     let perp_d = (perp - lane).abs();
                     if perp_d >= width {
@@ -1649,7 +1651,7 @@ mod tests {
             layout: ZoneLayout::Strip {
                 leds: 40,
                 x: 0.8,
-                y: 0.36,
+                y: 0.72,
                 angle: 0.0,
                 length: 1.5,
                 reverse: false,
@@ -1669,8 +1671,8 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // Place the strip directly on meteor lane 3 (y=0.36) with size=0 (width=0.10) so only
-        // lane 3 hits the strip at full intensity (neighbor lanes are 0.22 away).
+        // Place the strip directly on centered meteor lane 3 (0.5 + 0.22 = 0.72) with size=0
+        // (width=0.10) so only lane 3 hits the strip at full intensity (neighbor lanes are 0.22 away).
         let fwd_params = SceneParams {
             angle: 1,
             speed: 50,
@@ -1684,7 +1686,7 @@ mod tests {
             ..fwd_params.clone()
         };
 
-        // At t=1.75 -> 2.00, lane 3 is mid-strip in both forward (0.51 -> 0.70) and reverse (0.84 -> 0.65).
+        // At t=1.75 -> 2.00, lane 3 sweeps mid-strip in both forward (-0.24 -> -0.05) and reverse (+0.24 -> +0.05).
         let f_a = render_zone(EffectId::MeteorShower, &fwd_params, &stack, &geom, 1.75, 100, true, &sensors);
         let f_b = render_zone(EffectId::MeteorShower, &fwd_params, &stack, &geom, 2.00, 100, true, &sensors);
         let r_a = render_zone(EffectId::MeteorShower, &rev_params, &stack, &geom, 1.75, 100, true, &sensors);
@@ -1756,5 +1758,65 @@ mod tests {
         assert!(f0[0] != [0, 0, 0] && f0[19] == [0, 0, 0]);
         // At angle=180, bass flips cleanly to the right end (LED 19) and left end (LED 0) is dark.
         assert!(f180[19] != [0, 0, 0] && f180[0] == [0, 0, 0]);
+    }
+
+    #[test]
+    fn meteor_shower_has_symmetric_coverage_at_rotated_angles() {
+        use crate::config::{ColorOrder, ZoneConfig};
+        use crate::geometry::ZoneLayout;
+
+        let grid = ZoneConfig {
+            id: "g".to_string(),
+            name: "Grid".to_string(),
+            enabled: true,
+            color_order: ColorOrder::Rgb,
+            layout: ZoneLayout::Matrix {
+                leds: 64,
+                rows: 8,
+                cols: 8,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 1.0,
+                reverse: false,
+                map: (0..64).collect(),
+            },
+        };
+        let geom = ZoneGeometry::from_layout(&grid);
+        let ctx = InputContext::default();
+        let sensors = SensorSnapshot::default();
+        let bg_est = [18u8, 18, 18];
+
+        for angle in [0u16, 90, 180, 270] {
+            let params = SceneParams {
+                angle,
+                color: [255, 200, 120],
+                secondary: [0, 0, 0],
+                speed: 60,
+                ..SceneParams::default()
+            };
+            let mut lit = 0usize;
+            for step in 0..16 {
+                let frame = render_zone_with_inputs(
+                    EffectId::MeteorShower,
+                    &params,
+                    &LayerStack::default(),
+                    &geom,
+                    step as f32 * 0.25,
+                    100,
+                    true,
+                    &sensors,
+                    &ctx,
+                );
+                lit += frame
+                    .iter()
+                    .filter(|c| c[0] > bg_est[0] || c[1] > bg_est[1] || c[2] > bg_est[2])
+                    .count();
+            }
+            assert!(
+                lit > 100,
+                "MeteorShower at angle {angle} should illuminate the rig symmetrically (lit={lit})"
+            );
+        }
     }
 }

@@ -7,7 +7,8 @@ use anyhow::{Result, bail};
 use crate::{
     BACKEND_MANIFEST_NAME, HELPER_PACK_ASSET, LHM_DIR_NAME, OPENRGB_DIR_NAME,
     win::{
-        has_any_reparse_point, normalize_windows_path, program_files_dir, program_files_x86_dir,
+        has_any_reparse_point, has_forbidden_device_prefix, normalize_windows_path,
+        program_files_dir, program_files_x86_dir, resolve_deepest_existing_final_path,
         windows_directory,
     },
 };
@@ -93,12 +94,26 @@ pub fn validate_elevated_backend_dir(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+fn path_is_within_forbidden_roots<'a>(norm: &str, forbidden: &'a [PathBuf]) -> Option<&'a PathBuf> {
+    forbidden.iter().find(|root| {
+        let r = normalize_windows_path(&root.to_string_lossy());
+        !r.is_empty() && (norm == r || norm.starts_with(&format!("{r}\\")))
+    })
+}
+
 /// Validates `--log-file` and `--result-file` paths in elevated non-dry-run mode so a
-/// caller cannot direct elevated writes or rotations into Windows or Program Files roots.
+/// caller cannot direct elevated writes or rotations into Windows, Program Files, device
+/// namespaces, or 8.3 short-name aliases of forbidden roots.
 pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         bail!(
             "Refusing relative output file path in elevated mode: {}",
+            path.display()
+        );
+    }
+    if has_forbidden_device_prefix(path) {
+        bail!(
+            "Refusing device or verbatim namespace output file path in elevated mode: {}",
             path.display()
         );
     }
@@ -117,20 +132,33 @@ pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    let norm = normalize_windows_path(&path.to_string_lossy());
     let mut forbidden = vec![windows_directory(), program_files_dir()];
     if let Some(x86) = program_files_x86_dir() {
         forbidden.push(x86);
     }
-    for root in forbidden {
-        let r = normalize_windows_path(&root.to_string_lossy());
-        if !r.is_empty() && (norm == r || norm.starts_with(&format!("{r}\\"))) {
-            bail!(
-                "Refusing elevated output file path inside system directory {}: {}",
-                root.display(),
-                path.display()
-            );
-        }
+    let norm = normalize_windows_path(&path.to_string_lossy());
+    if let Some(root) = path_is_within_forbidden_roots(&norm, &forbidden) {
+        bail!(
+            "Refusing elevated output file path inside system directory {}: {}",
+            root.display(),
+            path.display()
+        );
+    }
+    // Resolve the deepest existing ancestor via GetFinalPathNameByHandleW to catch
+    // Windows 8.3 short names (e.g. C:\PROGRA~1\...) and redirected volumes.
+    let Some(final_path) = resolve_deepest_existing_final_path(path) else {
+        bail!(
+            "Refusing elevated output file path whose ancestor could not be verified: {}",
+            path.display()
+        );
+    };
+    let final_norm = normalize_windows_path(&final_path.to_string_lossy());
+    if let Some(root) = path_is_within_forbidden_roots(&final_norm, &forbidden) {
+        bail!(
+            "Refusing elevated output file path resolving inside system directory {}: {}",
+            root.display(),
+            path.display()
+        );
     }
     Ok(())
 }
@@ -279,5 +307,29 @@ mod tests {
         assert!(
             validate_elevated_output_file(&user_airglow_dir().join("..").join("evil.log")).is_err()
         );
+        assert!(validate_elevated_output_file(Path::new(r"\\.\C:\Windows\sub\x.log")).is_err());
+        assert!(validate_elevated_output_file(Path::new("//./C:/Windows/sub/x.log")).is_err());
+        assert!(
+            validate_elevated_output_file(Path::new(
+                r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\x.log"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_elevated_output_file(Path::new(
+                r"\\?\Volume{00000000-0000-0000-0000-000000000000}\Windows\sub\x.log"
+            ))
+            .is_err()
+        );
+        assert!(
+            validate_elevated_output_file(Path::new(r"\\?\UNC\localhost\C$\Windows\sub\x.log"))
+                .is_err()
+        );
+        if Path::new(r"C:\PROGRA~1").exists() {
+            assert!(
+                validate_elevated_output_file(Path::new(r"C:\PROGRA~1\airglow-nonexistent\x.log"))
+                    .is_err()
+            );
+        }
     }
 }

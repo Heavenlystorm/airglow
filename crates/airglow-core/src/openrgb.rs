@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +21,28 @@ const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_SET_CUSTOM_MODE: u32 = 1100;
 const PKT_UPDATE_MODE: u32 = 1101;
 const MAX_SKIPPED_ASYNC_PACKETS: usize = 16;
+const LIVENESS_DEADLINE: Duration = Duration::from_millis(100);
+const LIVENESS_PER_READ_MAX: Duration = Duration::from_millis(50);
+const PACKET_READ_TIMEOUT: Duration = Duration::from_millis(300);
+const PACKET_READ_DEADLINE: Duration = Duration::from_secs(1);
+const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
+
+fn remaining_timeout(deadline: Instant, per_read_cap: Duration) -> Option<Duration> {
+    let rem = deadline.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        None
+    } else {
+        Some(rem.min(per_read_cap))
+    }
+}
+
+struct ResetBoolGuard(Arc<AtomicBool>);
+
+impl Drop for ResetBoolGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Largest per-channel step (out of 255) that counts as an invisible "creep" change.
 const CREEP_MAX_STEP: u8 = 2;
@@ -448,17 +471,34 @@ enum StreamLiveness {
 }
 
 fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
+    check_stream_liveness_with_deadline(stream, Instant::now() + LIVENESS_DEADLINE)
+}
+
+fn check_stream_liveness_with_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> StreamLiveness {
     if stream.set_nonblocking(true).is_err() {
         return StreamLiveness::Alive;
     }
     let mut state = StreamLiveness::Alive;
     let mut hdr = [0u8; 16];
-    let mut drain = [0u8; 256];
-    for _ in 0..MAX_SKIPPED_ASYNC_PACKETS {
+    let mut drain = [0u8; 4096];
+    let mut initial_read_done = false;
+    for pkt_idx in 0..MAX_SKIPPED_ASYNC_PACKETS {
+        if pkt_idx > 0 && Instant::now() >= deadline {
+            state = StreamLiveness::Dead;
+            break;
+        }
         let mut hdr_read = 0usize;
         let mut eof_or_err = false;
         let mut would_block_idle = false;
         while hdr_read < hdr.len() {
+            if initial_read_done && Instant::now() >= deadline {
+                eof_or_err = true;
+                break;
+            }
+            initial_read_done = true;
             match stream.read(&mut hdr[hdr_read..]) {
                 Ok(0) => {
                     eof_or_err = true;
@@ -471,15 +511,37 @@ fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
                         would_block_idle = true;
                         break;
                     }
-                    // Header arrived split across TCP segments; wait briefly to complete it cleanly.
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-                    if stream.read_exact(&mut hdr[hdr_read..]).is_err() {
+                    // Header arrived split across TCP segments; wait within the shared deadline.
+                    if stream.set_nonblocking(false).is_err() {
                         eof_or_err = true;
-                    } else {
-                        hdr_read = hdr.len();
+                        break;
                     }
-                    let _ = stream.set_nonblocking(true);
+                    while hdr_read < hdr.len() {
+                        let Some(timeout) = remaining_timeout(deadline, LIVENESS_PER_READ_MAX)
+                        else {
+                            eof_or_err = true;
+                            break;
+                        };
+                        if stream.set_read_timeout(Some(timeout)).is_err() {
+                            eof_or_err = true;
+                            break;
+                        }
+                        match stream.read(&mut hdr[hdr_read..]) {
+                            Ok(0) => {
+                                eof_or_err = true;
+                                break;
+                            }
+                            Ok(n) => hdr_read += n,
+                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(_) => {
+                                eof_or_err = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !eof_or_err && stream.set_nonblocking(true).is_err() {
+                        eof_or_err = true;
+                    }
                     break;
                 }
                 Err(_) => {
@@ -502,13 +564,25 @@ fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
             break;
         }
         if pkt_type == PKT_DEVICE_LIST_UPDATED {
+            // Caller disconnects immediately on DeviceListUpdated, so no need to drain body.
             state = StreamLiveness::DeviceListUpdated;
+            break;
         }
         if body_len > 0 {
-            let _ = stream.set_nonblocking(false);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            if stream.set_nonblocking(false).is_err() {
+                state = StreamLiveness::Dead;
+                break;
+            }
             let mut rem = body_len;
             while rem > 0 {
+                let Some(timeout) = remaining_timeout(deadline, LIVENESS_PER_READ_MAX) else {
+                    state = StreamLiveness::Dead;
+                    break;
+                };
+                if stream.set_read_timeout(Some(timeout)).is_err() {
+                    state = StreamLiveness::Dead;
+                    break;
+                }
                 let take = rem.min(drain.len());
                 match stream.read(&mut drain[..take]) {
                     Ok(0) => {
@@ -526,12 +600,17 @@ fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
             if state == StreamLiveness::Dead {
                 break;
             }
-            let _ = stream.set_nonblocking(true);
+            if stream.set_nonblocking(true).is_err() {
+                state = StreamLiveness::Dead;
+                break;
+            }
         }
     }
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    if stream.set_nonblocking(false).is_err() && state == StreamLiveness::Alive {
+        state = StreamLiveness::Dead;
+    }
+    let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
     state
 }
 
@@ -571,25 +650,30 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
     };
 
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
+    let deadline = Instant::now() + HANDSHAKE_DEADLINE;
+    let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
 
     // Negotiate protocol version (ask for 3; protocol 0 servers may not answer).
     let ver_req = encode_packet(0, PKT_REQUEST_PROTOCOL_VERSION, &3u32.to_le_bytes());
     let mut protocol = 0u32;
     if stream.write_all(&ver_req).is_ok()
         && let Some((_, pkt_type, body)) =
-            read_packet_skip_async(&mut stream, PKT_REQUEST_PROTOCOL_VERSION, None)
+            read_packet_skip_async(&mut stream, PKT_REQUEST_PROTOCOL_VERSION, None, deadline)
         && pkt_type == PKT_REQUEST_PROTOCOL_VERSION
         && body.len() >= 4
     {
         protocol = u32::from_le_bytes([body[0], body[1], body[2], body[3]]).min(3);
     }
 
+    if let Some(rem) = remaining_timeout(deadline, PACKET_READ_TIMEOUT) {
+        let _ = stream.set_write_timeout(Some(rem));
+    }
     let _ = stream.write_all(&encode_packet(0, PKT_SET_CLIENT_NAME, b"Airglow\0"));
-    if stream
-        .write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &[]))
-        .is_err()
+    if remaining_timeout(deadline, PACKET_READ_TIMEOUT).is_none()
+        || stream
+            .write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &[]))
+            .is_err()
     {
         return (
             OpenRgbStatus {
@@ -603,7 +687,7 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
     }
 
     let Some((_, PKT_REQUEST_CONTROLLER_COUNT, body)) =
-        read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_COUNT, None)
+        read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_COUNT, None, deadline)
     else {
         return (
             OpenRgbStatus {
@@ -644,6 +728,10 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
     let mut controller_meta = Vec::with_capacity(expected_count as usize);
 
     for idx in 0..expected_count {
+        let Some(write_timeout) = remaining_timeout(deadline, PACKET_READ_TIMEOUT) else {
+            break;
+        };
+        let _ = stream.set_write_timeout(Some(write_timeout));
         let req_body = protocol.to_le_bytes();
         if stream
             .write_all(&encode_packet(idx, PKT_REQUEST_CONTROLLER_DATA, &req_body))
@@ -651,8 +739,9 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
         {
             break;
         }
+        let pkt_deadline = deadline.min(Instant::now() + PACKET_READ_DEADLINE);
         let Some((_, PKT_REQUEST_CONTROLLER_DATA, body)) =
-            read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_DATA, Some(idx))
+            read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_DATA, Some(idx), pkt_deadline)
         else {
             // Abort enumeration on timeout/EOF/desync instead of shifting subsequent replies.
             break;
@@ -684,6 +773,8 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
         );
     }
 
+    let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
     let loaded_count = controllers.len() as u32;
     let status = OpenRgbStatus {
         connected: true,
@@ -718,6 +809,7 @@ pub struct OpenRgbClient {
     scratch_rgb: Vec<[u8; 3]>,
     probe_gen: u64,
     probe_in_flight: Option<(u64, Arc<Mutex<Option<ProbeOutcome>>>)>,
+    probe_thread_active: Arc<AtomicBool>,
     last_status: OpenRgbStatus,
 }
 
@@ -738,6 +830,7 @@ impl OpenRgbClient {
             scratch_rgb: Vec::with_capacity(512),
             probe_gen: 0,
             probe_in_flight: None,
+            probe_thread_active: Arc::new(AtomicBool::new(false)),
             last_status: OpenRgbStatus {
                 connected: false,
                 controller_count: 0,
@@ -846,17 +939,24 @@ impl OpenRgbClient {
                 }
             }
         }
-        if self.probe_in_flight.is_some() {
+        if self.probe_in_flight.is_some()
+            || self
+                .probe_thread_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
             return self.last_status.clone();
         }
         self.probe_gen = self.probe_gen.wrapping_add(1);
         let probe_gen = self.probe_gen;
         let slot: Arc<Mutex<Option<ProbeOutcome>>> = Arc::new(Mutex::new(None));
         let slot_bg = Arc::clone(&slot);
+        let active_bg = Arc::clone(&self.probe_thread_active);
         let host_owned = host.to_string();
         if thread::Builder::new()
             .name("airglow-orgb-probe".to_string())
             .spawn(move || {
+                let _guard = ResetBoolGuard(active_bg);
                 let (status, session) = connect_and_handshake(&host_owned, port);
                 if let Ok(mut g) = slot_bg.lock() {
                     *g = Some(ProbeOutcome {
@@ -870,6 +970,7 @@ impl OpenRgbClient {
         {
             self.probe_in_flight = Some((probe_gen, slot));
         } else {
+            self.probe_thread_active.store(false, Ordering::Release);
             return self.ensure_connected(host, port);
         }
         self.last_status.clone()
@@ -1445,9 +1546,33 @@ impl Default for OpenRgbClient {
     }
 }
 
-fn read_packet(stream: &mut TcpStream) -> Option<(u32, u32, Vec<u8>)> {
+fn read_exact_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> bool {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let Some(timeout) = remaining_timeout(deadline, PACKET_READ_TIMEOUT) else {
+            return false;
+        };
+        if stream.set_read_timeout(Some(timeout)).is_err() {
+            return false;
+        }
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => return false,
+            Ok(n) => read += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn read_packet_with_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+) -> Option<(u32, u32, Vec<u8>)> {
     let mut hdr = [0u8; 16];
-    stream.read_exact(&mut hdr).ok()?;
+    if !read_exact_deadline(stream, &mut hdr, deadline) {
+        return None;
+    }
     if &hdr[0..4] != ORGB_MAGIC {
         return None;
     }
@@ -1458,19 +1583,28 @@ fn read_packet(stream: &mut TcpStream) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     let mut body = vec![0u8; len];
-    if len > 0 {
-        stream.read_exact(&mut body).ok()?;
+    if len > 0 && !read_exact_deadline(stream, &mut body, deadline) {
+        return None;
     }
     Some((dev_idx, pkt_type, body))
+}
+
+#[cfg(test)]
+fn read_packet(stream: &mut TcpStream) -> Option<(u32, u32, Vec<u8>)> {
+    read_packet_with_deadline(stream, Instant::now() + PACKET_READ_DEADLINE)
 }
 
 fn read_packet_skip_async(
     stream: &mut TcpStream,
     expected_pkt_type: u32,
     expected_dev_idx: Option<u32>,
+    deadline: Instant,
 ) -> Option<(u32, u32, Vec<u8>)> {
     for _ in 0..MAX_SKIPPED_ASYNC_PACKETS {
-        let (dev_idx, pkt_type, body) = read_packet(stream)?;
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let (dev_idx, pkt_type, body) = read_packet_with_deadline(stream, deadline)?;
         if pkt_type == PKT_DEVICE_LIST_UPDATED {
             continue;
         }
@@ -2702,5 +2836,172 @@ mod tests {
         thread::sleep(Duration::from_millis(5));
         assert_eq!(check_stream_liveness(&mut bad_stream), StreamLiveness::Dead);
         let _keep_bad = bad_srv.join().expect("bad_srv");
+    }
+
+    #[test]
+    fn check_stream_liveness_returns_immediately_on_pkt_100_and_bounds_slow_drip() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        // Packet 100 with unsent body must return DeviceListUpdated immediately.
+        let l1 = TcpListener::bind("127.0.0.1:0").expect("bind p100");
+        let a1 = l1.local_addr().unwrap();
+        let s1 = thread::spawn(move || {
+            let (mut s, _) = l1.accept().expect("accept p100");
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(ORGB_MAGIC);
+            hdr[8..12].copy_from_slice(&PKT_DEVICE_LIST_UPDATED.to_le_bytes());
+            hdr[12..16].copy_from_slice(&4096u32.to_le_bytes());
+            s.write_all(&hdr).expect("write hdr");
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(80));
+            s
+        });
+        let mut c1 = TcpStream::connect(a1).expect("connect p100");
+        thread::sleep(Duration::from_millis(5));
+        let t1 = Instant::now();
+        assert_eq!(
+            check_stream_liveness(&mut c1),
+            StreamLiveness::DeviceListUpdated
+        );
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        let _ = s1.join();
+
+        // Non-100 packet slow-dripping 1 byte every 25ms must hit the 100ms total deadline.
+        let l2 = TcpListener::bind("127.0.0.1:0").expect("bind drip");
+        let a2 = l2.local_addr().unwrap();
+        let s2 = thread::spawn(move || {
+            let (mut s, _) = l2.accept().expect("accept drip");
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(ORGB_MAGIC);
+            hdr[8..12].copy_from_slice(&999u32.to_le_bytes());
+            hdr[12..16].copy_from_slice(&512u32.to_le_bytes());
+            let _ = s.write_all(&hdr);
+            for _ in 0..12 {
+                thread::sleep(Duration::from_millis(25));
+                if s.write_all(&[0u8]).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut c2 = TcpStream::connect(a2).expect("connect drip");
+        thread::sleep(Duration::from_millis(5));
+        let t2 = Instant::now();
+        assert_eq!(check_stream_liveness(&mut c2), StreamLiveness::Dead);
+        assert!(t2.elapsed() < Duration::from_millis(220));
+        let _ = s2.join();
+    }
+
+    #[test]
+    fn poll_connect_caps_concurrent_probe_threads_at_one() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hanging");
+        let addr = listener.local_addr().unwrap();
+        let _ = listener.set_nonblocking(true);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_bg = Arc::clone(&accepted);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Relaxed) {
+                if let Ok((s, _)) = listener.accept() {
+                    accepted_bg.fetch_add(1, Ordering::SeqCst);
+                    held.push(s);
+                } else {
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        });
+
+        let mut client = OpenRgbClient::new();
+        let _ = client.poll_connect("127.0.0.1", addr.port());
+        let wait_accept = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < wait_accept && accepted.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // Disconnect clears `probe_in_flight` but must NOT allow a second concurrent probe thread.
+        client.disconnect();
+        assert!(!client.is_probe_in_flight());
+        assert!(client.probe_thread_active.load(Ordering::Acquire));
+        let _ = client.poll_connect("127.0.0.1", addr.port());
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn read_packet_with_deadline_stops_slow_drip_within_total_deadline() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind slow pkt");
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let mut hdr = [0u8; 16];
+            hdr[0..4].copy_from_slice(ORGB_MAGIC);
+            hdr[8..12].copy_from_slice(&PKT_REQUEST_CONTROLLER_COUNT.to_le_bytes());
+            hdr[12..16].copy_from_slice(&64u32.to_le_bytes());
+            let _ = s.write_all(&hdr);
+            for _ in 0..6 {
+                thread::sleep(Duration::from_millis(80));
+                if s.write_all(&[0u8]).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let t0 = Instant::now();
+        assert!(read_packet_with_deadline(&mut client, t0 + Duration::from_millis(160)).is_none());
+        assert!(t0.elapsed() < Duration::from_millis(320));
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn check_stream_liveness_performs_initial_nonblocking_read_even_past_deadline() {
+        use std::net::TcpListener;
+
+        // Healthy idle socket must remain Alive when the deadline has already elapsed before entry.
+        let idle_listener = TcpListener::bind("127.0.0.1:0").expect("bind idle");
+        let idle_addr = idle_listener.local_addr().unwrap();
+        let idle_srv = thread::spawn(move || {
+            let (s, _) = idle_listener.accept().expect("accept idle");
+            thread::sleep(Duration::from_millis(30));
+            s
+        });
+        let mut idle_client = TcpStream::connect(idle_addr).expect("connect idle");
+        assert_eq!(
+            check_stream_liveness_with_deadline(&mut idle_client, Instant::now()),
+            StreamLiveness::Alive
+        );
+        let _ = idle_srv.join();
+
+        // A partial header must still fail when the deadline has already elapsed.
+        let split_listener = TcpListener::bind("127.0.0.1:0").expect("bind split");
+        let split_addr = split_listener.local_addr().unwrap();
+        let split_srv = thread::spawn(move || {
+            let (mut s, _) = split_listener.accept().expect("accept split");
+            let _ = s.write_all(&ORGB_MAGIC[..2]);
+            let _ = s.flush();
+            thread::sleep(Duration::from_millis(30));
+            s
+        });
+        let mut split_client = TcpStream::connect(split_addr).expect("connect split");
+        split_client
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut peek_buf = [0u8; 1];
+        assert_eq!(split_client.peek(&mut peek_buf).expect("peek partial header"), 1);
+        assert_eq!(
+            check_stream_liveness_with_deadline(&mut split_client, Instant::now()),
+            StreamLiveness::Dead
+        );
+        let _ = split_srv.join();
     }
 }

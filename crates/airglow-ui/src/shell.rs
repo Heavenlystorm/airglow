@@ -1611,6 +1611,8 @@ pub fn view_profile_menu<'a>(
     ]
     .align_y(Alignment::Center);
 
+    let max_menu_w = (app.window_size.width - left - 12.0).clamp(160.0, 264.0);
+    let max_menu_h = (app.window_size.height - (top + MENU_NUDGE) - 12.0).clamp(80.0, 520.0);
     let face = container(
         column![
             container(header).padding(Padding {
@@ -1629,8 +1631,8 @@ pub fn view_profile_menu<'a>(
         .spacing(6),
     )
     .padding(6)
-    .width(Length::Fixed(264.0))
-    .max_height(520.0)
+    .width(Length::Fixed(max_menu_w))
+    .max_height(max_menu_h)
     .style(views_palette::sheet_style(t, 14.0));
     // Glass floats on a near-opaque base so the sidebar never reads through the menu.
     let card = if t.glass {

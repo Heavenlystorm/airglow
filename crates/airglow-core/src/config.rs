@@ -23,7 +23,7 @@ use crate::migrate::{
 
 pub const APP_NAME: &str = "Airglow";
 pub const MIN_FAN_DUTY: u8 = 20;
-pub const SAFETY_TEMP: f32 = 90.0;
+pub const SAFETY_TEMP: f32 = 95.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum TempUnit {
@@ -584,6 +584,74 @@ pub struct Preset {
     pub zone_overrides: BTreeMap<String, ZoneOverride>,
 }
 
+const MAX_PRESET_STUDIO_LAYERS: usize = 32;
+const MAX_SCENE_COLORS: usize = 16;
+
+fn normalize_scene_params(p: &mut SceneParams) {
+    p.speed = p.speed.min(100);
+    p.angle %= 360;
+    p.size = p.size.min(100);
+    p.saturation = p.saturation.min(100);
+    p.tail = p.tail.min(100);
+    p.cool_temp = p.cool_temp.clamp(20, 90);
+    p.hot_temp = p.hot_temp.clamp(30, 100).max(p.cool_temp);
+    p.display = p.display.clamp(1, 16);
+    p.sensitivity = p.sensitivity.min(100);
+    p.hue_shift %= 360;
+    p.floor = p.floor.min(100);
+    if p.colors.len() > MAX_SCENE_COLORS {
+        p.colors.truncate(MAX_SCENE_COLORS);
+    }
+}
+
+fn normalize_layer_stack(stack: &mut LayerStack) {
+    stack.master_speed = stack.master_speed.clamp(10, 200);
+    if stack.layers.len() > MAX_PRESET_STUDIO_LAYERS {
+        stack.layers.truncate(MAX_PRESET_STUDIO_LAYERS);
+    }
+    let mut max_id = 0u64;
+    for layer in &mut stack.layers {
+        layer.opacity = layer.opacity.min(100);
+        layer.speed = layer.speed.min(100);
+        layer.angle %= 360;
+        layer.scale = layer.scale.min(100);
+        layer.react = layer.react.min(100);
+        max_id = max_id.max(layer.id);
+    }
+    stack.next_id = stack.next_id.max(max_id.saturating_add(1));
+}
+
+fn preset_id_from_name(name: &str) -> String {
+    let slug = slugify_id(name, "");
+    if !slug.is_empty() {
+        slug
+    } else {
+        format!("preset-{:016x}", fnv1a_64(name.trim().as_bytes()))
+    }
+}
+
+impl Preset {
+    /// Clamps imported or hand-edited preset fields into valid runtime bounds.
+    pub fn normalize(&mut self) {
+        self.name = self.name.trim().to_string();
+        self.id = self.id.trim().to_string();
+        if self.id.is_empty() {
+            self.id = preset_id_from_name(&self.name);
+        }
+        self.brightness = self.brightness.min(100);
+        normalize_scene_params(&mut self.params);
+        if let Some(stack) = &mut self.studio_stack {
+            normalize_layer_stack(stack);
+        }
+        for ov in self.zone_overrides.values_mut() {
+            normalize_scene_params(&mut ov.params);
+            if let Some(stack) = &mut ov.studio_stack {
+                normalize_layer_stack(stack);
+            }
+        }
+    }
+}
+
 /// Export a preset as formatted JSON for sharing / backup.
 pub fn export_preset_json(preset: &Preset) -> Result<String> {
     serde_json::to_string_pretty(preset).context("serialize preset to JSON")
@@ -591,7 +659,8 @@ pub fn export_preset_json(preset: &Preset) -> Result<String> {
 
 /// Import a preset from JSON (supports native `Preset` JSON and Python Airglow `airglow_profile: 1` JSON).
 pub fn import_preset_json(raw: &str) -> Result<Preset> {
-    if let Ok(preset) = serde_json::from_str::<Preset>(raw) {
+    if let Ok(mut preset) = serde_json::from_str::<Preset>(raw) {
+        preset.normalize();
         return Ok(preset);
     }
     let val: serde_json::Value = serde_json::from_str(raw).context("parse preset JSON")?;
@@ -608,12 +677,7 @@ pub fn import_preset_json(raw: &str) -> Result<Preset> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .unwrap_or_else(|| {
-            name.to_ascii_lowercase()
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect()
-        });
+        .unwrap_or_else(|| preset_id_from_name(&name));
     let lighting = val.get("lighting").unwrap_or(&val);
     let effect_str = lighting
         .get("effect")
@@ -622,7 +686,7 @@ pub fn import_preset_json(raw: &str) -> Result<Preset> {
     let effect = parse_effect_id(effect_str);
     let brightness = lighting
         .get("brightness")
-        .and_then(|v| v.as_u64())
+        .and_then(parse_json_u64)
         .unwrap_or(100)
         .min(100) as u8;
     let params = lighting
@@ -640,7 +704,7 @@ pub fn import_preset_json(raw: &str) -> Result<Preset> {
         .unwrap_or("")
         .to_string();
 
-    Ok(Preset {
+    let mut preset = Preset {
         id,
         name,
         description,
@@ -650,7 +714,9 @@ pub fn import_preset_json(raw: &str) -> Result<Preset> {
         fan_curve,
         studio_stack: None,
         zone_overrides: BTreeMap::new(),
-    })
+    };
+    preset.normalize();
+    Ok(preset)
 }
 
 pub fn parse_effect_id(s: &str) -> EffectId {
@@ -716,6 +782,30 @@ pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
+fn parse_json_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        return Some(u);
+    }
+    if let Some(i) = v.as_i64() {
+        return Some(i.max(0) as u64);
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| f.max(0.0).round().min(u64::MAX as f64) as u64)
+}
+
+fn parse_json_deg(v: &serde_json::Value) -> Option<u16> {
+    if let Some(u) = v.as_u64() {
+        return Some((u % 360) as u16);
+    }
+    if let Some(i) = v.as_i64() {
+        return Some(i.rem_euclid(360) as u16);
+    }
+    v.as_f64()
+        .filter(|f| f.is_finite())
+        .map(|f| f.round().rem_euclid(360.0) as u16)
+}
+
 pub fn parse_python_scene_params(val: &serde_json::Value) -> SceneParams {
     let mut p = SceneParams::default();
     if let Some(obj) = val.as_object() {
@@ -751,19 +841,19 @@ pub fn parse_python_scene_params(val: &serde_json::Value) -> SceneParams {
                 p.colors = parsed;
             }
         }
-        if let Some(v) = obj.get("speed").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("speed").and_then(parse_json_u64) {
             p.speed = v.min(100) as u8;
         }
-        if let Some(v) = obj.get("angle").and_then(|v| v.as_u64()) {
-            p.angle = (v % 360) as u16;
+        if let Some(v) = obj.get("angle").and_then(parse_json_deg) {
+            p.angle = v;
         }
-        if let Some(v) = obj.get("size").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("size").and_then(parse_json_u64) {
             p.size = v.min(100) as u8;
         }
-        if let Some(v) = obj.get("saturation").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("saturation").and_then(parse_json_u64) {
             p.saturation = v.min(100) as u8;
         }
-        if let Some(v) = obj.get("tail").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("tail").and_then(parse_json_u64) {
             p.tail = v.min(100) as u8;
         }
         if let Some(v) = obj.get("reverse").and_then(|v| v.as_bool()) {
@@ -772,19 +862,31 @@ pub fn parse_python_scene_params(val: &serde_json::Value) -> SceneParams {
         if let Some(v) = obj.get("mirror").and_then(|v| v.as_bool()) {
             p.mirror = v;
         }
-        if let Some(v) = obj.get("low").or_else(|| obj.get("cool_temp")).and_then(|v| v.as_u64()) {
+        if let Some(v) = obj
+            .get("low")
+            .or_else(|| obj.get("cool_temp"))
+            .and_then(parse_json_u64)
+        {
             p.cool_temp = v.clamp(20, 90) as u8;
         }
-        if let Some(v) = obj.get("high").or_else(|| obj.get("hot_temp")).and_then(|v| v.as_u64()) {
+        if let Some(v) = obj
+            .get("high")
+            .or_else(|| obj.get("hot_temp"))
+            .and_then(parse_json_u64)
+        {
             p.hot_temp = v.clamp(30, 100) as u8;
         }
-        if let Some(v) = obj.get("sensitivity").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("sensitivity").and_then(parse_json_u64) {
             p.sensitivity = v.min(100) as u8;
         }
-        if let Some(v) = obj.get("hue").or_else(|| obj.get("hue_shift")).and_then(|v| v.as_u64()) {
-            p.hue_shift = (v % 360) as u16;
+        if let Some(v) = obj
+            .get("hue")
+            .or_else(|| obj.get("hue_shift"))
+            .and_then(parse_json_deg)
+        {
+            p.hue_shift = v;
         }
-        if let Some(v) = obj.get("floor").and_then(|v| v.as_u64()) {
+        if let Some(v) = obj.get("floor").and_then(parse_json_u64) {
             p.floor = v.min(100) as u8;
         }
         if let Some(src) = obj.get("source").and_then(|v| v.as_str()) {
@@ -796,6 +898,7 @@ pub fn parse_python_scene_params(val: &serde_json::Value) -> SceneParams {
             };
         }
     }
+    normalize_scene_params(&mut p);
     p
 }
 
@@ -2112,44 +2215,8 @@ impl AppConfig {
             }
 
             let ws = &mut self.overview_workspaces[idx];
-            let is_default_ws = ws.id == "default"
-                || ws.id == "my-workspace"
-                || ws.name.eq_ignore_ascii_case("my workspace");
-            if is_default_ws && !ws.tiles.is_empty() {
-                let mut has_gpu_load = false;
-                let mut has_custom_sensor = false;
-                let mut has_legacy_tall_profiles = false;
-                let mut all_auto_style = true;
-                let mut has_power_span1 = false;
-                let mut has_fans_span2 = false;
-                for t in &ws.tiles {
-                    if t.style != TileStyle::Auto {
-                        all_auto_style = false;
-                    }
-                    match t.kind {
-                        OverviewTileKind::GpuLoad => {
-                            has_gpu_load = true;
-                            break;
-                        }
-                        OverviewTileKind::CustomSensor { .. } => {
-                            has_custom_sensor = true;
-                            break;
-                        }
-                        OverviewTileKind::Profiles if t.tall || t.rows >= 2 => {
-                            has_legacy_tall_profiles = true;
-                        }
-                        OverviewTileKind::PowerDraw if t.span == 1 => has_power_span1 = true,
-                        OverviewTileKind::Fans if t.span == 2 => has_fans_span2 = true,
-                        _ => {}
-                    }
-                }
-                let has_legacy_v21_spans = all_auto_style && has_power_span1 && has_fans_span2;
-                if !has_gpu_load
-                    && !has_custom_sensor
-                    && (has_legacy_tall_profiles || has_legacy_v21_spans)
-                {
-                    ws.tiles = OverviewWorkspace::default_workspace().tiles;
-                }
+            if is_legacy_v21_default_workspace(ws) {
+                ws.tiles = OverviewWorkspace::default_workspace().tiles;
             }
 
             for tidx in 0..ws.tiles.len() {
@@ -2733,14 +2800,79 @@ fn resolve_error_path(value: &serde_json::Value, path: &serde_path_to_error::Pat
 /// Path, user-facing text and short reason of one repair.
 type RepairNote = (Vec<JsonStep>, String, String);
 
-/// Removes the notes about entries inside `removed` (they are gone with it) and returns the
-/// first one's reason, which explains the removal better than the "missing field" it led to.
+/// Returns true only when `ws` is an unedited legacy v2.1 default workspace
+/// (`all_auto_style` plus an exact legacy tile signature), avoiding overwriting
+/// user-customized default workspaces.
+fn is_legacy_v21_default_workspace(ws: &OverviewWorkspace) -> bool {
+    let is_default_ws = ws.id == "default"
+        || ws.id == "my-workspace"
+        || ws.name.eq_ignore_ascii_case("my workspace");
+    if !is_default_ws || ws.tiles.is_empty() {
+        return false;
+    }
+    let mut has_power_span1 = false;
+    let mut has_fans_span2 = false;
+    let mut has_legacy_tall_profiles = false;
+    for (idx, t) in ws.tiles.iter().enumerate() {
+        if t.style != TileStyle::Auto {
+            return false;
+        }
+        if ws.tiles[..idx].iter().any(|prev| prev.id == t.id) {
+            return false;
+        }
+        let eff_rows = if t.rows == 0 {
+            if t.tall { 2 } else { 1 }
+        } else {
+            t.rows
+        };
+        let matches_legacy = match t.kind {
+            OverviewTileKind::Lighting => t.id == "lighting-1" && t.span == 2 && eff_rows == 2,
+            OverviewTileKind::Profiles => {
+                let ok = t.id == "profiles-1" && t.span == 2 && eff_rows == 2;
+                has_legacy_tall_profiles |= ok;
+                ok
+            }
+            OverviewTileKind::CpuTemp => t.id == "cpu-temp-1" && t.span == 1 && eff_rows == 1,
+            OverviewTileKind::GpuTemp => t.id == "gpu-temp-1" && t.span == 1 && eff_rows == 1,
+            OverviewTileKind::CpuLoad => t.id == "cpu-load-1" && t.span == 1 && eff_rows == 1,
+            OverviewTileKind::PowerDraw => {
+                let ok = t.id == "power-draw-1" && t.span == 1 && eff_rows == 1;
+                has_power_span1 |= ok;
+                ok
+            }
+            OverviewTileKind::Fans => {
+                let ok = t.id == "fans-1" && t.span == 2 && eff_rows == 1;
+                has_fans_span2 |= ok;
+                ok
+            }
+            OverviewTileKind::RamUsage => t.id == "ram-usage-1" && t.span == 1 && eff_rows == 1,
+            OverviewTileKind::DriveTemp => t.id == "drive-temp-1" && t.span == 1 && eff_rows == 1,
+            OverviewTileKind::NetDown => t.id == "net-down-1" && t.span == 1 && eff_rows == 1,
+            _ => false,
+        };
+        if !matches_legacy {
+            return false;
+        }
+    }
+    let exact_legacy_tall_3 = has_legacy_tall_profiles
+        && ws.tiles.len() == 3
+        && ws.tiles[0].id == "lighting-1"
+        && ws.tiles[1].id == "profiles-1"
+        && ws.tiles[2].id == "cpu-temp-1";
+    exact_legacy_tall_3 || (has_power_span1 && has_fans_span2)
+}
+
+/// Removes the notes about strictly deeper entries inside `removed` (they are gone with it)
+/// and returns the first one's reason, which explains the removal better than the "missing
+/// field" it led to. Sibling array elements that shift into the same index after an earlier
+/// removal keep their own notes and reasons.
 fn absorb_notes(notes: &mut Vec<RepairNote>, removed: &[JsonStep]) -> Option<String> {
+    let is_child = |p: &[JsonStep]| p.len() > removed.len() && p.starts_with(removed);
     let first = notes
         .iter()
-        .find(|(p, _, _)| p.starts_with(removed))
+        .find(|(p, _, _)| is_child(p))
         .map(|(_, _, reason)| reason.clone());
-    notes.retain(|(p, _, _)| !p.starts_with(removed));
+    notes.retain(|(p, _, _)| !is_child(p));
     first
 }
 
@@ -3058,15 +3190,15 @@ impl ConfigStore {
             && py_dir.is_dir()
             && let Ok(migrated) = import_python_airglow(&py_dir)
         {
-            apply_migrated_data(&mut cfg, &migrated);
+            let apply_warnings = apply_migrated_data_with_warnings(&mut cfg, &migrated);
+            let total_warnings = migrated.warnings.len() + apply_warnings.len();
             cfg.normalize();
             let _ = self.save(&cfg);
-            let notice = if migrated.warnings.is_empty() {
+            let notice = if total_warnings == 0 {
                 "Imported your existing settings from Python Airglow.".to_string()
             } else {
                 format!(
-                    "Imported your existing settings from Python Airglow ({} warning(s)).",
-                    migrated.warnings.len()
+                    "Imported your existing settings from Python Airglow ({total_warnings} warning(s))."
                 )
             };
             return (
@@ -3109,12 +3241,24 @@ impl ConfigStore {
             }
             self.dir_ensured.store(true, Ordering::Release);
         }
-        if self.unsaved_original.load(Ordering::SeqCst) && self.path.exists() {
-            // The real config could not be read at startup: preserve it before replacing it.
-            if backup_corrupt_config(&self.path).is_none() {
-                bail!("config.json is still unreadable; not overwriting it with defaults");
+        if self.unsaved_original.load(Ordering::SeqCst) {
+            match self.path.try_exists() {
+                Ok(true) => {
+                    // The real config could not be read at startup: preserve it before replacing it.
+                    if backup_corrupt_config(&self.path).is_none() {
+                        bail!("config.json is still unreadable; not overwriting it with defaults");
+                    }
+                    self.unsaved_original.store(false, Ordering::SeqCst);
+                }
+                Ok(false) => {
+                    self.unsaved_original.store(false, Ordering::SeqCst);
+                }
+                Err(e) => {
+                    bail!(
+                        "could not verify existing config.json ({e}); not overwriting it with defaults"
+                    );
+                }
             }
-            self.unsaved_original.store(false, Ordering::SeqCst);
         }
         buf.clear();
         serde_json::to_writer_pretty(&mut *buf, cfg)?;
@@ -3128,8 +3272,8 @@ impl ConfigStore {
             return Ok(());
         }
 
-        let tmp = self.path.with_extension("json.tmp");
-        let mut file = match fs::File::create(&tmp) {
+        let tmp = unique_config_temp_path(&self.path);
+        let file = match fs::File::create(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(parent) = self.path.parent() {
@@ -3139,10 +3283,17 @@ impl ConfigStore {
             }
             Err(e) => return Err(e).context("create temp config"),
         };
-        file.write_all(buf).context("write temp config")?;
-        file.sync_all().context("sync temp config")?;
-        drop(file);
-        fs::rename(&tmp, &self.path).context("replace config file")?;
+        let write_res = (|| -> Result<()> {
+            let mut file = file;
+            file.write_all(buf).context("write temp config")?;
+            file.sync_all().context("sync temp config")?;
+            drop(file);
+            rename_config_with_retry(&tmp, &self.path, 6)
+        })();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         if let Ok(mut guard) = self.last_saved_fingerprint.lock() {
             *guard = Some(fp);
         }
@@ -3413,9 +3564,44 @@ fn convert_migrated_params(src: &MigratedSceneParams) -> SceneParams {
     p
 }
 
+fn unique_config_temp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.json".to_string());
+    path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
+}
+
+fn rename_config_with_retry(src: &Path, dest: &Path, attempts: u32) -> Result<()> {
+    let mut last_err = None;
+    for attempt in 0..attempts.max(1) {
+        match fs::rename(src, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(40 + 40 * u64::from(attempt)));
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("replace config file")))
+    .context("replace config file")
+}
+
 /// Applies migrated Python Airglow settings, zones, presets, curves, fan channels,
 /// automations, active scene, and layered Studio effects onto `cfg`.
 pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
+    let _ = apply_migrated_data_with_warnings(cfg, data);
+}
+
+/// Same as [`apply_migrated_data`], returning non-fatal migration warnings (such as
+/// dropped unknown preset fan curves or widened `AppFocused` triggers).
+pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedData) -> Vec<String> {
+    let mut warnings = Vec::new();
     if let Some(design) = &data.design {
         cfg.settings.design = parse_design_id(design);
     }
@@ -3570,12 +3756,22 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
             .presets
             .iter()
             .map(|p| {
-                let fan_curve = p
+                let fan_curve = match p
                     .fan_curve
                     .as_deref()
-                    .filter(|c| cfg.fan_curves.contains_key(*c))
-                    .unwrap_or("balanced")
-                    .to_string();
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    None => String::new(),
+                    Some(c) if cfg.fan_curves.contains_key(c) => c.to_string(),
+                    Some(c) => {
+                        warnings.push(format!(
+                            "Preset '{}' referenced unknown fan curve '{c}'; leaving fan curve unchanged.",
+                            p.name
+                        ));
+                        String::new()
+                    }
+                };
                 Preset {
                     id: p.id.clone(),
                     name: p.name.clone(),
@@ -3621,7 +3817,12 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
                             days_mask: mask,
                         }
                     }
-                    MigratedTrigger::AppRunning { exe } | MigratedTrigger::AppFocused { exe } => {
+                    MigratedTrigger::AppRunning { exe } => Trigger::AppRunning { exe: exe.clone() },
+                    MigratedTrigger::AppFocused { exe } => {
+                        warnings.push(format!(
+                            "Automation '{}' used foreground-focus trigger for '{exe}'; widened to running-process trigger.",
+                            a.id
+                        ));
                         Trigger::AppRunning { exe: exe.clone() }
                     }
                     MigratedTrigger::Idle { minutes } => Trigger::Idle { minutes: *minutes },
@@ -3740,6 +3941,7 @@ pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
             cfg.studio_effects.push(saved);
         }
     }
+    warnings
 }
 
 #[cfg(test)]
@@ -4838,5 +5040,207 @@ mod tests {
         assert_eq!(backups.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_original_clears_when_file_absent_so_save_two_does_not_backup_valid_config() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_unsaved_orig_absent_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = ConfigStore::new(&dir);
+        let outcome = store.finish_load_with_report(Ok("{ invalid".to_string()));
+        assert!(outcome.loaded_from_corrupt);
+        assert!(store.unsaved_original.load(Ordering::SeqCst));
+
+        // File disappeared before save #1: save #1 creates a valid config and clears the flag.
+        let mut cfg1 = AppConfig::default();
+        cfg1.scene.brightness = 77;
+        store.save(&cfg1).expect("first save succeeds");
+        assert!(!store.unsaved_original.load(Ordering::SeqCst));
+
+        // Save #2 must NOT rename the valid config created by save #1 to config.json.corrupt-*.
+        let mut cfg2 = cfg1.clone();
+        cfg2.scene.brightness = 88;
+        store.save(&cfg2).expect("second save succeeds");
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("config.json.corrupt-"))
+            })
+            .collect();
+        assert!(backups.is_empty());
+        assert_eq!(store.load_or_default().scene.brightness, 88);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_preset_normalizes_bounds_non_ascii_id_and_float_params() {
+        let native = r#"{
+            "id": "  ",
+            "name": "  Overdrive  ",
+            "description": "",
+            "effect": "comet",
+            "brightness": 255,
+            "fan_curve": "balanced",
+            "params": {
+                "color": [255, 0, 0],
+                "secondary": [0, 0, 0],
+                "colors": [],
+                "speed": 255,
+                "angle": 400,
+                "size": 200,
+                "saturation": 255,
+                "tail": 255,
+                "reverse": false,
+                "cool_temp": 5,
+                "hot_temp": 200,
+                "display": 0,
+                "sensitivity": 200,
+                "hue_shift": 725,
+                "floor": 200
+            },
+            "studio_stack": {
+                "name": "big",
+                "master_speed": 255,
+                "layers": [],
+                "next_id": 0
+            }
+        }"#;
+        let mut parsed = import_preset_json(native).expect("native import");
+        assert_eq!(parsed.id, "overdrive");
+        assert_eq!(parsed.brightness, 100);
+        assert_eq!(parsed.params.speed, 100);
+        assert_eq!(parsed.params.angle, 40);
+        assert_eq!(parsed.params.saturation, 100);
+        assert_eq!(parsed.params.cool_temp, 20);
+        assert_eq!(parsed.params.hot_temp, 100);
+        assert_eq!(parsed.params.display, 1);
+        assert_eq!(parsed.params.hue_shift, 5);
+        assert_eq!(parsed.studio_stack.as_ref().unwrap().master_speed, 200);
+        assert_eq!(parsed.studio_stack.as_ref().unwrap().next_id, 1);
+
+        // Unbounded studio_stack layers are capped.
+        parsed.studio_stack.as_mut().unwrap().layers =
+            (0..50).map(|i| Layer::preset(i, LayerKind::Solid)).collect();
+        parsed.normalize();
+        assert_eq!(
+            parsed.studio_stack.as_ref().unwrap().layers.len(),
+            MAX_PRESET_STUDIO_LAYERS
+        );
+
+        let py_a = r#"{"name":"東京ネオン","lighting":{"effect":"solid","brightness":80.0,"params":{"speed":30.0,"angle":90.0}}}"#;
+        let py_b = r#"{"name":"京都ネオン","lighting":{"effect":"solid","brightness":80,"params":{"speed":30,"angle":90}}}"#;
+        let a = import_preset_json(py_a).expect("non-ascii preset a");
+        let b = import_preset_json(py_b).expect("non-ascii preset b");
+        assert!(a.id.starts_with("preset-"));
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.params.speed, 30);
+        assert_eq!(a.params.angle, 90);
+    }
+
+    #[test]
+    fn customized_default_workspace_is_not_overwritten_by_normalize() {
+        let mut cfg = AppConfig::default();
+        // Remove GpuLoad and make Profiles tall while keeping modern styles.
+        cfg.overview_workspaces[0]
+            .tiles
+            .retain(|t| !matches!(t.kind, OverviewTileKind::GpuLoad));
+        let prof = cfg.overview_workspaces[0]
+            .tiles
+            .iter_mut()
+            .find(|t| matches!(t.kind, OverviewTileKind::Profiles))
+            .unwrap();
+        prof.rows = 2;
+        prof.tall = true;
+        let expected_tiles = cfg.overview_workspaces[0].tiles.clone();
+        cfg.normalize();
+        assert_eq!(cfg.overview_workspaces[0].tiles, expected_tiles);
+
+        // Even with all Auto styles, a customized PowerDraw(span=2)/Fans(span=1) layout stays put.
+        for t in &mut cfg.overview_workspaces[0].tiles {
+            t.style = TileStyle::Auto;
+        }
+        let expected_auto = cfg.overview_workspaces[0].tiles.clone();
+        cfg.normalize();
+        assert_eq!(cfg.overview_workspaces[0].tiles, expected_auto);
+    }
+
+    #[test]
+    fn migrated_preset_none_curve_stays_empty_and_warnings_are_emitted() {
+        use crate::migrate::{MigratedAutomation, MigratedPreset};
+        let mut cfg = AppConfig::default();
+        let data = MigratedData {
+            presets: vec![
+                MigratedPreset {
+                    id: "light-only".to_string(),
+                    name: "Light Only".to_string(),
+                    description: None,
+                    effect: "solid".to_string(),
+                    params: MigratedSceneParams::default(),
+                    brightness: 80,
+                    fan_curve: None,
+                },
+                MigratedPreset {
+                    id: "bad-curve".to_string(),
+                    name: "Bad Curve".to_string(),
+                    description: None,
+                    effect: "solid".to_string(),
+                    params: MigratedSceneParams::default(),
+                    brightness: 80,
+                    fan_curve: Some("nonexistent".to_string()),
+                },
+            ],
+            automations: vec![MigratedAutomation {
+                id: "focus-rule".to_string(),
+                enabled: true,
+                trigger: MigratedTrigger::AppFocused {
+                    exe: "game.exe".to_string(),
+                },
+                action: MigratedAction::LightsOff,
+            }],
+            ..MigratedData::default()
+        };
+        let warnings = apply_migrated_data_with_warnings(&mut cfg, &data);
+        assert_eq!(cfg.presets[0].fan_curve, "");
+        assert_eq!(cfg.presets[1].fan_curve, "");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("nonexistent"));
+        assert!(warnings[1].contains("foreground-focus"));
+    }
+
+    #[test]
+    fn absorb_notes_preserves_sibling_array_removal_reasons() {
+        let mut notes = vec![
+            (
+                vec![JsonStep::Key("zones".to_string()), JsonStep::Index(0)],
+                "removed zones[0] (first)".to_string(),
+                "first".to_string(),
+            ),
+            (
+                vec![
+                    JsonStep::Key("zones".to_string()),
+                    JsonStep::Index(0),
+                    JsonStep::Key("layout".to_string()),
+                ],
+                "reset zones[0].layout (nested)".to_string(),
+                "nested".to_string(),
+            ),
+        ];
+        let absorbed = absorb_notes(
+            &mut notes,
+            &[JsonStep::Key("zones".to_string()), JsonStep::Index(0)],
+        );
+        assert_eq!(absorbed.as_deref(), Some("nested"));
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].2, "first");
+        assert!((SAFETY_TEMP - 95.0).abs() < f32::EPSILON);
     }
 }

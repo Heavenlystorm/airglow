@@ -81,3 +81,15 @@ impl Log {
         self.line("ERROR", message.as_ref());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_new_skips_device_prefix_without_panic() {
+        let log = Log::new(PathBuf::from(r"\\.\C:\airglow_should_not_exist\setup.log"));
+        log.info("ignored");
+        assert!(log.file.lock().unwrap().is_none());
+    }
+}

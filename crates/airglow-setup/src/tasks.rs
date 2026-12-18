@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 
-use crate::win::{is_elevated, quote_arg, random_hex, run_hidden, schtasks_exe, windows_directory};
+use crate::win::{
+    is_elevated, quote_arg, random_hex, run_hidden, schtasks_exe, system_directory,
+    windows_directory,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskSpec {
@@ -212,11 +215,202 @@ pub fn install_task(spec: &TaskSpec) -> Result<()> {
     install_task_in_dir(spec, None)
 }
 
+/// Result of querying Task Scheduler for a task by name. Distinguishes a confirmed
+/// missing task from access-denied or unexpected query failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskQueryState {
+    Present,
+    Missing,
+    Unknown,
+}
+
+#[cfg(windows)]
+fn system_error_message(code: u32) -> Option<String> {
+    const FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
+    const FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FormatMessageW(
+            dw_flags: u32,
+            lp_source: *const std::ffi::c_void,
+            dw_message_id: u32,
+            dw_language_id: u32,
+            lp_buffer: *mut u16,
+            n_size: u32,
+            arguments: *const std::ffi::c_void,
+        ) -> u32;
+    }
+    let mut buf = [0u16; 512];
+    // SAFETY: `buf` is valid for `buf.len()` UTF-16 units and `dw_flags` does not allocate.
+    let len = unsafe {
+        FormatMessageW(
+            FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+            std::ptr::null(),
+            code,
+            0,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null(),
+        )
+    } as usize;
+    if len == 0 || len > buf.len() {
+        return None;
+    }
+    let msg = String::from_utf16_lossy(&buf[..len])
+        .trim()
+        .trim_end_matches('.')
+        .to_lowercase();
+    (!msg.is_empty()).then_some(msg)
+}
+
+#[cfg(not(windows))]
+fn system_error_message(_code: u32) -> Option<String> {
+    None
+}
+
+#[cfg(windows)]
+fn decode_codepage_bytes(codepage: u32, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return Some(String::new());
+    }
+    let src_len = i32::try_from(bytes.len()).ok()?;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    // SAFETY: Query call writes nothing; `bytes` is valid for `src_len` bytes.
+    let needed = unsafe {
+        MultiByteToWideChar(codepage, 0, bytes.as_ptr(), src_len, std::ptr::null_mut(), 0)
+    };
+    if needed <= 0 {
+        return None;
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: `bytes` is valid for `src_len` bytes and `wide` holds `needed` UTF-16 units.
+    let written = unsafe {
+        MultiByteToWideChar(
+            codepage,
+            0,
+            bytes.as_ptr(),
+            src_len,
+            wide.as_mut_ptr(),
+            needed,
+        )
+    };
+    if written <= 0 || written > needed {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&wide[..written as usize]))
+}
+
+#[cfg(windows)]
+fn decode_oem_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetOEMCP() -> u32;
+    }
+    // SAFETY: `GetOEMCP` takes no arguments and has no preconditions.
+    let cp = unsafe { GetOEMCP() };
+    if cp != 0
+        && let Some(decoded) = decode_codepage_bytes(cp, bytes)
+    {
+        return decoded;
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(windows))]
+fn decode_oem_bytes(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn classify_task_query(
+    exit_success: bool,
+    stdout: &str,
+    stderr: &str,
+    task_file_present: Option<bool>,
+    missing_hints: &[&str],
+    denied_hints: &[&str],
+) -> TaskQueryState {
+    if exit_success || task_file_present == Some(true) {
+        return TaskQueryState::Present;
+    }
+    if task_file_present.is_none() {
+        return TaskQueryState::Unknown;
+    }
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if denied_hints
+        .iter()
+        .any(|hint| !hint.is_empty() && combined.contains(hint))
+    {
+        return TaskQueryState::Unknown;
+    }
+    if missing_hints
+        .iter()
+        .any(|hint| !hint.is_empty() && combined.contains(hint))
+    {
+        return TaskQueryState::Missing;
+    }
+    TaskQueryState::Unknown
+}
+
+/// Queries Task Scheduler for an exact task name, returning `Missing` only when the task
+/// is confirmed absent and `Unknown` on access-denied or unexpected errors.
+pub fn task_query_state(name: &str) -> TaskQueryState {
+    let Ok(output) = run_hidden(schtasks_exe(), ["/Query", "/TN", name]) else {
+        return TaskQueryState::Unknown;
+    };
+    if output.status.success() {
+        return TaskQueryState::Present;
+    }
+    let task_file = system_directory().join("Tasks").join(name);
+    let task_file_present = match std::fs::symlink_metadata(&task_file) {
+        Ok(_) => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    let stdout = decode_oem_bytes(&output.stdout);
+    let stderr = decode_oem_bytes(&output.stderr);
+    let localized_missing_file = system_error_message(2);
+    let localized_missing_path = system_error_message(3);
+    let localized_denied = system_error_message(5);
+    let mut missing_hints = vec![
+        "cannot find the file specified",
+        "cannot find the path specified",
+    ];
+    if let Some(msg) = localized_missing_file.as_deref() {
+        missing_hints.push(msg);
+    }
+    if let Some(msg) = localized_missing_path.as_deref() {
+        missing_hints.push(msg);
+    }
+    let mut denied_hints = vec!["access is denied"];
+    if let Some(msg) = localized_denied.as_deref() {
+        denied_hints.push(msg);
+    }
+    classify_task_query(
+        false,
+        &stdout,
+        &stderr,
+        task_file_present,
+        &missing_hints,
+        &denied_hints,
+    )
+}
+
 /// Returns true when a task with this exact name is registered.
 pub fn task_exists(name: &str) -> bool {
-    run_hidden(schtasks_exe(), ["/Query", "/TN", name])
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    task_query_state(name) == TaskQueryState::Present
 }
 
 /// Requests an immediate run of a registered task.
@@ -265,8 +459,8 @@ pub fn settle(duration: Duration) {
 }
 
 fn command_error(output: &std::process::Output) -> String {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = decode_oem_bytes(&output.stdout);
+    let stderr = decode_oem_bytes(&output.stderr);
     let text = format!("{stdout} {stderr}");
     let last = text
         .lines()
@@ -353,5 +547,79 @@ mod tests {
     fn quotes_commands_for_display() {
         let spec = sample();
         assert!(quoted_display(&spec).starts_with("\"C:\\Program Files"));
+    }
+
+    #[test]
+    fn classify_task_query_treats_errors_as_unknown() {
+        let missing = ["cannot find the file specified", "cannot find the path specified"];
+        let denied = ["access is denied"];
+        assert_eq!(
+            classify_task_query(true, "", "", Some(false), &missing, &denied),
+            TaskQueryState::Present
+        );
+        assert_eq!(
+            classify_task_query(false, "", "", Some(true), &missing, &denied),
+            TaskQueryState::Present
+        );
+        assert_eq!(
+            classify_task_query(
+                false,
+                "",
+                "ERROR: The system cannot find the file specified.",
+                Some(false),
+                &missing,
+                &denied
+            ),
+            TaskQueryState::Missing
+        );
+        assert_eq!(
+            classify_task_query(
+                false,
+                "",
+                "ERROR: Access is denied.",
+                Some(false),
+                &missing,
+                &denied
+            ),
+            TaskQueryState::Unknown
+        );
+        assert_eq!(
+            classify_task_query(
+                false,
+                "",
+                "ERROR: The system cannot find the file specified.",
+                None,
+                &missing,
+                &denied
+            ),
+            TaskQueryState::Unknown
+        );
+        assert_eq!(
+            classify_task_query(false, "", "unexpected failure", Some(false), &missing, &denied),
+            TaskQueryState::Unknown
+        );
+    }
+
+    #[test]
+    fn decode_oem_bytes_handles_empty_and_ascii() {
+        assert_eq!(decode_oem_bytes(b""), "");
+        assert_eq!(
+            decode_oem_bytes(b"ERROR: Access is denied."),
+            "ERROR: Access is denied."
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn decode_codepage_bytes_decodes_non_ascii_and_rejects_invalid_cp() {
+        assert_eq!(
+            decode_codepage_bytes(850, b"introuv\x82"),
+            Some("introuvé".to_string())
+        );
+        assert_eq!(
+            decode_codepage_bytes(1252, b"acc\xe8s refus\xe9"),
+            Some("accès refusé".to_string())
+        );
+        assert_eq!(decode_codepage_bytes(u32::MAX, b"abc"), None);
     }
 }

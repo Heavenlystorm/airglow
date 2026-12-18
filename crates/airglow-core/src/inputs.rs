@@ -27,6 +27,40 @@ const AUDIO_SILENCE_DECAY_AFTER: Duration = Duration::from_millis(80);
 const AUDIO_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(80);
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
+const MAX_EVENT_MODE_FALLBACK_IDS: usize = 32;
+const AUDCLNT_E_DEVICE_INVALIDATED_CODE: i32 = 0x8889_0004u32 as i32;
+
+/// Bounded per-endpoint cache of audio devices that rejected event-driven loopback.
+/// Transient errors such as `AUDCLNT_E_DEVICE_INVALIDATED` are never cached.
+#[derive(Default)]
+struct EventModeFallbackCache {
+    failed_ids: std::collections::VecDeque<String>,
+}
+
+impl EventModeFallbackCache {
+    fn is_failed(&self, device_id: Option<&str>) -> bool {
+        device_id
+            .filter(|id| !id.is_empty())
+            .is_some_and(|id| self.failed_ids.iter().any(|cur| cur == id))
+    }
+
+    fn record_failure(&mut self, device_id: Option<&str>, hr: i32) {
+        if hr == AUDCLNT_E_DEVICE_INVALIDATED_CODE {
+            return;
+        }
+        let Some(id) = device_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.failed_ids.iter().any(|cur| cur == id) {
+            return;
+        }
+        if self.failed_ids.len() >= MAX_EVENT_MODE_FALLBACK_IDS {
+            self.failed_ids.pop_front();
+        }
+        self.failed_ids.push_back(id.to_string());
+    }
+}
+
 /// Capped exponential backoff for repeated GDI capture failures (e.g. Windows lock screen or UAC
 /// secure desktop) so `airglow-screen` never thrashes GDI object creation/destruction at 20 Hz.
 fn screen_error_backoff(consecutive_errors: u32) -> Duration {
@@ -2415,6 +2449,9 @@ mod win_audio {
         };
         let active_id = device_id_string(device.as_ptr());
 
+        // Declare `event_guard` before `audio_client` so reverse drop order always runs
+        // `IAudioClient::Release()` before `CloseHandle(raw_ev)` (MSDN SetEventHandle contract).
+        let mut event_guard: Option<WinHandleGuard> = None;
         let mut audio_client = activate_audio_client(device.as_ptr())?;
 
         let mix_ptr = unsafe {
@@ -2432,15 +2469,22 @@ mod win_audio {
 
         // Prefer event-driven WASAPI loopback to avoid 100 Hz polling during silence;
         // fall back cleanly to standard loopback polling if the driver rejects EVENTCALLBACK.
-        // Once a driver accepts EVENTCALLBACK but rejects SetEventHandle, the client can't be
-        // re-initialised; remember that and use polling from the next attempt on.
-        static EVENT_MODE_FAILED: AtomicBool = AtomicBool::new(false);
-        let mut event_guard: Option<WinHandleGuard> = None;
-        let raw_ev = if EVENT_MODE_FAILED.load(Ordering::Relaxed) {
+        // Scope fallback per endpoint device ID and never cache transient invalidation errors.
+        static EVENT_MODE_FAILED: std::sync::OnceLock<
+            Mutex<super::EventModeFallbackCache>,
+        > = std::sync::OnceLock::new();
+        let fallback_cache = EVENT_MODE_FAILED
+            .get_or_init(|| Mutex::new(super::EventModeFallbackCache::default()));
+        let skip_event_mode = fallback_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_failed(active_id.as_deref());
+        let raw_ev = if skip_event_mode {
             null_mut()
         } else {
             unsafe { CreateEventW(null_mut(), 0, 0, null()) }
         };
+        let mut failed_stage = "IAudioClient::Initialize(LOOPBACK)";
         let hr = if !raw_ev.is_null() {
             let hr_ev = unsafe {
                 ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
@@ -2465,12 +2509,19 @@ mod win_audio {
                     hr_ev
                 } else {
                     unsafe { CloseHandle(raw_ev) };
-                    EVENT_MODE_FAILED.store(true, Ordering::Relaxed);
+                    fallback_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record_failure(active_id.as_deref(), hr_set);
+                    failed_stage = "IAudioClient::SetEventHandle";
                     hr_set
                 }
             } else {
                 unsafe { CloseHandle(raw_ev) };
-                EVENT_MODE_FAILED.store(true, Ordering::Relaxed);
+                fallback_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_failure(active_id.as_deref(), hr_ev);
                 // Re-activate a fresh IAudioClient before polling initialization because a
                 // failed Initialize call can leave the previous instance rejecting reuse.
                 audio_client = activate_audio_client(device.as_ptr())?;
@@ -2500,10 +2551,7 @@ mod win_audio {
             }
         };
         if hr < 0 {
-            return Err(format!(
-                "IAudioClient::Initialize(LOOPBACK) failed: 0x{:08X}",
-                hr as u32
-            ));
+            return Err(format!("{failed_stage} failed: 0x{:08X}", hr as u32));
         }
 
         let capture_client = unsafe {
@@ -2960,5 +3008,26 @@ mod tests {
         let t0 = Instant::now();
         analyzer.stop();
         assert!(t0.elapsed() < Duration::from_millis(20));
+    }
+
+    #[test]
+    fn event_mode_fallback_cache_is_scoped_bounded_and_skips_transient_errors() {
+        let mut cache = EventModeFallbackCache::default();
+        // Transient device-invalidated errors must never disable event mode.
+        cache.record_failure(Some("dev-a"), AUDCLNT_E_DEVICE_INVALIDATED_CODE);
+        assert!(!cache.is_failed(Some("dev-a")));
+
+        // Permanent error only affects that endpoint, not others.
+        cache.record_failure(Some("dev-a"), -2004287480);
+        assert!(cache.is_failed(Some("dev-a")));
+        assert!(!cache.is_failed(Some("dev-b")));
+        assert!(!cache.is_failed(None));
+
+        // Cache is bounded and evicts the oldest entry.
+        for i in 0..MAX_EVENT_MODE_FALLBACK_IDS {
+            cache.record_failure(Some(&format!("dev-{i}")), -2004287480);
+        }
+        assert!(!cache.is_failed(Some("dev-a")));
+        assert!(cache.is_failed(Some(&format!("dev-{}", MAX_EVENT_MODE_FALLBACK_IDS - 1))));
     }
 }

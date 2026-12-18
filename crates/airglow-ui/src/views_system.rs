@@ -12,6 +12,7 @@ use airglow_core::config::{
     ACCENT_SWATCHES, ColorOrder, DesignId, FanChannelMode, MIN_FAN_DUTY, OverviewTileKind,
     RigStyle, SAFETY_TEMP, TempSource, TempUnit, UI_SCALE_PRESETS, UpdateChannel, ZoneConfig,
 };
+use airglow_core::fans::{SAFETY_HOTSPOT_TEMP_C, SAFETY_LIQUID_TEMP_C};
 use airglow_core::geometry::ZoneLayout;
 use airglow_core::sensors;
 use airglow_core::updates::{GITHUB_RELEASES_WEB, UpdateStatus, current_version};
@@ -692,14 +693,20 @@ pub fn view_fans<'a>(
                     .into()
                 } else {
                     row![
-                        text("Sensor source:")
-                            .size(12)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.ink_2)),
-                        container(src_pills)
-                            .padding(3)
-                            .style(theme::segmented_track_style(t)),
-                        Space::new().width(Length::Fill),
+                        row![
+                            text("Sensor source:")
+                                .size(12)
+                                .font(theme::ui_semibold(t.design))
+                                .color(theme::rgb(p.ink_2)),
+                            container(src_pills)
+                                .padding(3)
+                                .style(theme::segmented_track_style(t)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .wrap()
+                        .vertical_spacing(6),
                         reset_btn,
                     ]
                     .spacing(8)
@@ -862,24 +869,33 @@ pub fn view_fans<'a>(
         .width(Length::Fill)
         .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
+    let stacked_fans = app.window_size.width < 960.0;
     let tune_card = fan_tune_card(app, t, font);
-    let left_col = theme::styled_scrollable(
-        container(
-            column![curve_hero_card, tune_card, recorder_card]
-                .spacing(t.sp(14))
-                .width(Length::Fill),
+    let left_col: Element<'a, Message> = if stacked_fans {
+        column![curve_hero_card, tune_card, recorder_card]
+            .spacing(t.sp(14))
+            .width(Length::Fill)
+            .into()
+    } else {
+        theme::styled_scrollable(
+            container(
+                column![curve_hero_card, tune_card, recorder_card]
+                    .spacing(t.sp(14))
+                    .width(Length::Fill),
+            )
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill),
+            t,
         )
-        .padding(iced::Padding {
-            top: 0.0,
-            right: 10.0,
-            bottom: 0.0,
-            left: 0.0,
-        })
-        .width(Length::Fill),
-        t,
-    )
-    .width(Length::FillPortion(7))
-    .height(Length::Fill);
+        .width(Length::FillPortion(7))
+        .height(Length::Fill)
+        .into()
+    };
 
     // -----------------------------------------------------------------------
     // RIGHT COLUMN (`FillPortion(5)`): Telemetry Strip + Tactile Channel Cards + Hysteresis
@@ -954,47 +970,54 @@ pub fn view_fans<'a>(
         .map(|w| Cow::Owned(format!("{w:.0} W")))
         .unwrap_or(Cow::Borrowed("— W"));
 
-    let telemetry_strip = row![
-        mini_thermal_pill(
-            Cow::Borrowed(short_hw_str(&s.cpu_name)),
-            cpu_str,
-            s.cpu_power_w
-                .map(|w| Cow::Owned(format!("{w:.0}W")))
-                .unwrap_or(Cow::Borrowed("CPU")),
-            &app.snapshot.cpu_temp_history,
-            25.0,
-            95.0,
-            t.data_primary,
-            thermal_temp_color(s.cpu_temp, t, p.ink),
-        ),
-        mini_thermal_pill(
-            Cow::Borrowed(short_hw_str(&s.gpu_name)),
-            gpu_str,
-            s.gpu_power_w
-                .map(|w| Cow::Owned(format!("{w:.0}W")))
-                .unwrap_or(Cow::Borrowed("GPU")),
-            &app.snapshot.gpu_temp_history,
-            25.0,
-            95.0,
-            t.data_secondary,
-            thermal_temp_color(s.gpu_temp, t, p.ink),
-        ),
-        mini_thermal_pill(
-            Cow::Borrowed("System Power"),
-            pwr_str,
-            if app.snapshot.power_peak_w > 0.0 {
-                Cow::Owned(format!("Pk {:.0}W", app.snapshot.power_peak_w))
-            } else {
-                Cow::Borrowed("CPU+GPU")
-            },
-            &app.snapshot.cpu_power_history,
-            0.0,
-            240.0,
-            p.brass_hi,
-            p.ink,
-        ),
-    ]
-    .spacing(t.sp(10));
+    let cpu_pill = mini_thermal_pill(
+        Cow::Borrowed(short_hw_str(&s.cpu_name)),
+        cpu_str,
+        s.cpu_power_w
+            .map(|w| Cow::Owned(format!("{w:.0}W")))
+            .unwrap_or(Cow::Borrowed("CPU")),
+        &app.snapshot.cpu_temp_history,
+        25.0,
+        95.0,
+        t.data_primary,
+        thermal_temp_color(s.cpu_temp, t, p.ink),
+    );
+    let gpu_pill = mini_thermal_pill(
+        Cow::Borrowed(short_hw_str(&s.gpu_name)),
+        gpu_str,
+        s.gpu_power_w
+            .map(|w| Cow::Owned(format!("{w:.0}W")))
+            .unwrap_or(Cow::Borrowed("GPU")),
+        &app.snapshot.gpu_temp_history,
+        25.0,
+        95.0,
+        t.data_secondary,
+        thermal_temp_color(s.gpu_temp, t, p.ink),
+    );
+    let pwr_pill = mini_thermal_pill(
+        Cow::Borrowed("System Power"),
+        pwr_str,
+        if app.snapshot.power_peak_w > 0.0 {
+            Cow::Owned(format!("Pk {:.0}W", app.snapshot.power_peak_w))
+        } else {
+            Cow::Borrowed("CPU+GPU")
+        },
+        &app.snapshot.cpu_power_history,
+        0.0,
+        240.0,
+        p.brass_hi,
+        p.ink,
+    );
+    let telemetry_strip: Element<'a, Message> = if app.window_size.width < 580.0 {
+        column![cpu_pill, gpu_pill, pwr_pill]
+            .spacing(t.sp(8))
+            .width(Length::Fill)
+            .into()
+    } else {
+        row![cpu_pill, gpu_pill, pwr_pill]
+            .spacing(t.sp(10))
+            .into()
+    };
 
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
     let mut channels_list = column![].spacing(list_gap(t, 9));
@@ -1620,47 +1643,83 @@ pub fn view_fans<'a>(
         );
     }
 
+    let channels_body: Element<'a, Message> = if stacked_fans {
+        channels_list.into()
+    } else {
+        theme::styled_scrollable(
+            container(channels_list)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    };
+    let channels_hdr: Element<'a, Message> = {
+        let title_grp = row![
+            icon_canvas(UiIcon::Sliders, theme::rgb(head_icon(t, t.data_secondary)), 15.0),
+            text("Fan and pump channels")
+                .size(title_px(t))
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.p.ink)),
+        ]
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center);
+        let status_grp = row![
+            status_dot(
+                if s.lhm_connected {
+                    p.ok
+                } else {
+                    t.data_primary
+                },
+                if t.glass { 6.0 } else { 7.0 }
+            ),
+            text(if s.lhm_connected {
+                format!("{} board headers", app.snapshot.lhm_channels.len())
+            } else {
+                format!("{} rig channels", app.snapshot.fan_rpms.len())
+            })
+            .size(if t.glass { 12 } else { 11 })
+            .font(if t.glass {
+                theme::ui_font(t.design)
+            } else {
+                mono
+            })
+            .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center);
+        if app.window_size.width < 600.0 {
+            column![title_grp, status_grp].spacing(4).into()
+        } else {
+            row![title_grp, Space::new().width(Length::Fill), status_grp]
+                .spacing(if t.glass { 8 } else { 7 })
+                .align_y(Alignment::Center)
+                .into()
+        }
+    };
     let channels_card = theme::shadow_wrap(
         container(
-            column![
-                row![
-                    icon_canvas(UiIcon::Sliders, theme::rgb(head_icon(t, t.data_secondary)), 15.0),
-                    text("Fan and pump channels")
-                        .size(title_px(t))
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(t.p.ink)),
-                    Space::new().width(Length::Fill),
-                    status_dot(if s.lhm_connected { p.ok } else { t.data_primary }, if t.glass { 6.0 } else { 7.0 }),
-                    text(if s.lhm_connected {
-                        format!("{} board headers", app.snapshot.lhm_channels.len())
-                    } else {
-                        format!("{} rig channels", app.snapshot.fan_rpms.len())
-                    })
-                    .size(if t.glass { 12 } else { 11 })
-                    .font(if t.glass { theme::ui_font(t.design) } else { mono })
-                    .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(if t.glass { 8 } else { 7 })
-                .align_y(Alignment::Center),
-                theme::styled_scrollable(
-                    container(channels_list)
-                        .padding(iced::Padding {
-                            top: 0.0,
-                            right: 12.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        })
-                        .width(Length::Fill),
-                    t,
-                )
-                .height(Length::Fill),
-            ]
+            column![channels_hdr, channels_body]
             .spacing(if t.glass { 8 } else { 10 })
-            .height(Length::Fill),
+            .height(if stacked_fans {
+                Length::Shrink
+            } else {
+                Length::Fill
+            }),
         )
         .padding(gpad(t, 15, 16))
         .width(Length::Fill)
-        .height(Length::Fill)
+        .height(if stacked_fans {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
         .style(theme::rich_instrument_card_style(
             t,
             card_tint(t, t.data_secondary),
@@ -1671,76 +1730,110 @@ pub fn view_fans<'a>(
         theme::card_shadow(t, false),
     )
     .width(Length::Fill)
-    .height(Length::Fill);
-
-    // Acoustic Hysteresis (0–8°C) & Safety Floor Instrument Card
-    let safety_rows: Element<'a, Message> = if t.glass {
-        // Two quiet facts on one line instead of two recessed wells.
-        row![
-            status_dot(p.ok, 6.0),
-            text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
-                .size(12)
-                .font(font)
-                .color(theme::rgb(p.ink_2)),
-            Space::new().width(Length::Fill),
-            status_dot(p.hot, 6.0),
-            text(format!(
-                "Critical ≥ {} → 100%",
-                unit.format_temp(SAFETY_TEMP)
-            ))
-            .size(12)
-            .font(font)
-            .color(theme::rgb(p.ink_2)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+    .height(if stacked_fans {
+        Length::Shrink
     } else {
-        row![
-            container(
+        Length::Fill
+    });
+
+    // Acoustic Hysteresis (0–8°C / 0–14.4°F) & Safety Floor Instrument Card
+    let safety_override_note = format!(
+        "Also triggers 100% at GPU hotspot ≥ {} or coolant ≥ {}",
+        unit.format_temp(SAFETY_HOTSPOT_TEMP_C),
+        unit.format_temp(SAFETY_LIQUID_TEMP_C),
+    );
+    let safety_rows: Element<'a, Message> = if t.glass {
+        // Two quiet facts plus secondary hotspot/coolant note so narrow windows wrap cleanly.
+        column![
+            row![
                 row![
-                    status_dot(p.ok, 6.5),
+                    status_dot(p.ok, 6.0),
                     text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
-                        .size(11)
-                        .font(mono)
+                        .size(12)
+                        .font(font)
                         .color(theme::rgb(p.ink_2)),
                 ]
-                .spacing(6)
+                .spacing(8)
                 .align_y(Alignment::Center),
-            )
-            .padding([4, 9])
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
-            container(
                 row![
-                    status_dot(p.hot, 6.5),
+                    status_dot(p.hot, 6.0),
                     text(format!(
                         "Critical ≥ {} → 100%",
                         unit.format_temp(SAFETY_TEMP)
                     ))
+                    .size(12)
+                    .font(font)
+                    .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(12)
+            .wrap()
+            .vertical_spacing(6),
+            text(safety_override_note)
+                .size(11)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(4)
+        .into()
+    } else {
+        let floor_pill = container(
+            row![
+                status_dot(p.ok, 6.5),
+                text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
                     .size(11)
                     .font(mono)
                     .color(theme::rgb(p.ink_2)),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([4, 9])
-            .width(Length::Fill)
-            .style(theme::well_style(t)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 9])
+        .width(Length::Fill)
+        .style(theme::well_style(t));
+        let crit_pill = container(
+            row![
+                status_dot(p.hot, 6.5),
+                text(format!(
+                    "Critical ≥ {} → 100%",
+                    unit.format_temp(SAFETY_TEMP)
+                ))
+                .size(11)
+                .font(mono)
+                .color(theme::rgb(p.ink_2)),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 9])
+        .width(Length::Fill)
+        .style(theme::well_style(t));
+        column![
+            if app.window_size.width < 560.0 {
+                Element::from(column![floor_pill, crit_pill].spacing(6))
+            } else {
+                Element::from(row![floor_pill, crit_pill].spacing(8))
+            },
+            text(safety_override_note)
+                .size(10.5)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
         ]
-        .spacing(8)
+        .spacing(5)
         .into()
     };
+    let deadband_txt = format!("{} deadband", format_temp_delta(hyst, unit));
     let deadband: Element<'a, Message> = if t.glass {
-        text(format!("{hyst:.1} °C deadband"))
+        text(deadband_txt)
             .size(12)
             .font(mono)
             .color(theme::rgb(p.ink_2))
             .into()
     } else {
         container(
-            text(format!("{hyst:.1} °C deadband"))
+            text(deadband_txt)
                 .size(11)
                 .font(mono)
                 .color(theme::rgb(p.brass_hi)),
@@ -1749,6 +1842,8 @@ pub fn view_fans<'a>(
         .style(theme::chip_style(t, Some(p.brass)))
         .into()
     };
+    let hyst_min_lbl = format_temp_delta_compact(0.0, unit);
+    let hyst_max_lbl = format_temp_delta_compact(8.0, unit);
     let hysteresis_card = container(
         column![
             row![
@@ -1763,7 +1858,10 @@ pub fn view_fans<'a>(
             .spacing(if t.glass { 8 } else { 7 })
             .align_y(Alignment::Center),
             row![
-                text("0°C").size(10.5).font(mono).color(theme::rgb(p.ink_3)),
+                text(hyst_min_lbl)
+                    .size(10.5)
+                    .font(mono)
+                    .color(theme::rgb(p.ink_3)),
                 slider(0.0..=8.0, hyst, |v| {
                     let snapped = (v * 2.0).round() / 2.0;
                     Message::SetFanHysteresis(snapped)
@@ -1771,7 +1869,10 @@ pub fn view_fans<'a>(
                 .step(0.5_f32)
                 .style(theme::slider_style(t))
                 .width(Length::Fill),
-                text("8°C").size(10.5).font(mono).color(theme::rgb(p.ink_3)),
+                text(hyst_max_lbl)
+                    .size(10.5)
+                    .font(mono)
+                    .color(theme::rgb(p.ink_3)),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -1785,19 +1886,44 @@ pub fn view_fans<'a>(
 
     let right_col = column![telemetry_strip, channels_card, hysteresis_card]
         .spacing(t.sp(12))
-        .width(Length::FillPortion(5))
-        .height(Length::Fill);
+        .width(if stacked_fans {
+            Length::Fill
+        } else {
+            Length::FillPortion(5)
+        })
+        .height(if stacked_fans {
+            Length::Shrink
+        } else {
+            Length::Fill
+        });
 
-    container(
+    let fans_body: Element<'a, Message> = if stacked_fans {
+        theme::styled_scrollable(
+            container(column![left_col, right_col].spacing(t.sp(14)).width(Length::Fill))
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    } else {
         row![left_col, right_col]
             .spacing(t.sp(16))
             .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding([18, 26])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+            .height(Length::Fill)
+            .into()
+    };
+
+    container(fans_body)
+        .padding([18, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 /// Fan auto-tune card: start a run, follow it, and review or apply the proposed curve.
@@ -2013,9 +2139,11 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
             .join("  ");
         body = body.push(small(
             format!(
-                "Lowest safe speed {}%. Above {}%, another 10% cooled less than 1°C under your \
+                "Lowest safe speed {}%. Above {}%, another 10% cooled less than {} under your \
                  load. Proposed curve: {curve}",
-                res.floor, res.knee
+                res.floor,
+                res.knee,
+                format_temp_delta_compact(1.0, unit)
             ),
             p.ink,
         ));
@@ -2183,7 +2311,7 @@ pub fn view_automations<'a>(
                        badge: &'static str,
                        tint: u32,
                        title: &'static str,
-                       flow: &'static str,
+                       flow: Cow<'static, str>,
                        desc: &'static str,
                        idea: StarterIdea| {
         let flow_el: Element<'a, Message> = if t.glass {
@@ -2253,45 +2381,55 @@ pub fn view_automations<'a>(
         .style(theme::rich_instrument_card_style(t, card_tint(t, tint), false))
     };
 
-    let recipes_row = row![
-        recipe_card(
-            UiIcon::Lighting,
-            "Schedule",
-            t.pink_rose,
-            "Sunset dim",
-            "23:00–07:00  →  Dim 20%",
-            "Softly lowers rig brightness every evening until morning.",
-            StarterIdea::SunsetDim,
-        ),
-        recipe_card(
-            UiIcon::Sparkle,
-            "App launch",
-            p.brass_hi,
-            "Gaming boost",
-            "Cyberpunk2077.exe  →  Gaming",
-            "Switches to the vivid Gaming profile the moment the game starts.",
-            StarterIdea::GamingBoost,
-        ),
-        recipe_card(
-            UiIcon::Fans,
-            "Quiet",
-            t.data_primary,
-            "Quiet when idle",
-            "Idle ≥ 15 min  →  Silent curve",
-            "Drops the case fans to a whisper-quiet ramp while you are away.",
-            StarterIdea::QuietWhenIdle,
-        ),
-        recipe_card(
-            UiIcon::Sliders,
-            "Thermal guard",
-            p.warm,
-            "Thermal boost",
-            "Temp > 75°C  →  Performance",
-            "Adds cooling headroom under sustained heavy loads.",
-            StarterIdea::ThermalBoost,
-        ),
-    ]
-    .spacing(t.sp(12));
+    let r1 = recipe_card(
+        UiIcon::Lighting,
+        "Schedule",
+        t.pink_rose,
+        "Sunset dim",
+        Cow::Borrowed("23:00–07:00  →  Dim 20%"),
+        "Softly lowers rig brightness every evening until morning.",
+        StarterIdea::SunsetDim,
+    );
+    let r2 = recipe_card(
+        UiIcon::Sparkle,
+        "App launch",
+        p.brass_hi,
+        "Gaming boost",
+        Cow::Borrowed("Cyberpunk2077.exe  →  Gaming"),
+        "Switches to the vivid Gaming profile the moment the game starts.",
+        StarterIdea::GamingBoost,
+    );
+    let r3 = recipe_card(
+        UiIcon::Fans,
+        "Quiet",
+        t.data_primary,
+        "Quiet when idle",
+        Cow::Borrowed("Idle ≥ 15 min  →  Silent curve"),
+        "Drops the case fans to a whisper-quiet ramp while you are away.",
+        StarterIdea::QuietWhenIdle,
+    );
+    let r4 = recipe_card(
+        UiIcon::Sliders,
+        "Thermal guard",
+        p.warm,
+        "Thermal boost",
+        Cow::Owned(format!("Temp > {}  →  Performance", unit.format_temp(75.0))),
+        "Adds cooling headroom under sustained heavy loads.",
+        StarterIdea::ThermalBoost,
+    );
+    let stacked_auto = app.window_size.width < 960.0;
+    let recipes_row: Element<'a, Message> = if app.window_size.width < 580.0 {
+        column![r1, r2, r3, r4].spacing(t.sp(10)).into()
+    } else if stacked_auto {
+        column![
+            row![r1, r2].spacing(t.sp(12)),
+            row![r3, r4].spacing(t.sp(12)),
+        ]
+        .spacing(t.sp(12))
+        .into()
+    } else {
+        row![r1, r2, r3, r4].spacing(t.sp(12)).into()
+    };
 
     // Left Main Split (`FillPortion(6)`): Active Automation Rules
     let mut rules_list = column![].spacing(list_gap(t, 9));
@@ -2335,7 +2473,7 @@ pub fn view_automations<'a>(
                 ("Waiting", p.ink_3)
             };
 
-            let trig_text = rule.trigger.describe();
+            let trig_text = format_trigger_desc(&rule.trigger, unit);
             let act_text = rule.action.describe(&app.snapshot.config.presets);
 
             if t.glass {
@@ -2674,46 +2812,74 @@ pub fn view_automations<'a>(
     .into()
     };
 
-    let left_rules_card = container(
-        column![
-            row![
-                icon_canvas(UiIcon::Automations, theme::rgb(head_icon(t, t.data_primary)), 15.0),
-                text("Rule priority")
-                    .size(title_px(t))
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-                Space::new().width(Length::Fill),
-                text(format!(
-                    "{} rule(s) · {} active",
-                    app.snapshot.config.automations.len(),
-                    active_count
-                ))
-                .size(if t.glass { 12 } else { 11 })
-                .font(if t.glass { theme::ui_font(t.design) } else { mono })
-                .color(theme::rgb(p.ink_3)),
-            ]
-            .spacing(if t.glass { 8 } else { 7 })
-            .align_y(Alignment::Center),
-            theme::styled_scrollable(
-                container(rules_list)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: 12.0,
-                        bottom: 0.0,
-                        left: 0.0,
-                    })
-                    .width(Length::Fill),
-                t,
-            )
-            .height(Length::Fill),
-            evaluator_guard_card,
+    let rules_body: Element<'a, Message> = if stacked_auto {
+        rules_list.into()
+    } else {
+        theme::styled_scrollable(
+            container(rules_list)
+                .padding(iced::Padding {
+                    top: 0.0,
+                    right: 12.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    };
+    let rules_hdr: Element<'a, Message> = {
+        let title_grp = row![
+            icon_canvas(UiIcon::Automations, theme::rgb(head_icon(t, t.data_primary)), 15.0),
+            text("Rule priority")
+                .size(title_px(t))
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.p.ink)),
         ]
+        .spacing(if t.glass { 8 } else { 7 })
+        .align_y(Alignment::Center);
+        let count_txt = text(format!(
+            "{} rule(s) · {} active",
+            app.snapshot.config.automations.len(),
+            active_count
+        ))
+        .size(if t.glass { 12 } else { 11 })
+        .font(if t.glass {
+            theme::ui_font(t.design)
+        } else {
+            mono
+        })
+        .color(theme::rgb(p.ink_3));
+        if app.window_size.width < 600.0 {
+            column![title_grp, count_txt].spacing(4).into()
+        } else {
+            row![title_grp, Space::new().width(Length::Fill), count_txt]
+                .spacing(if t.glass { 8 } else { 7 })
+                .align_y(Alignment::Center)
+                .into()
+        }
+    };
+    let left_rules_card = container(
+        column![rules_hdr, rules_body, evaluator_guard_card]
         .spacing(if t.glass { 12 } else { 10 })
-        .height(Length::Fill),
+        .height(if stacked_auto {
+            Length::Shrink
+        } else {
+            Length::Fill
+        }),
     )
     .padding(gpad(t, 15, 20))
-    .width(Length::FillPortion(6))
-    .height(Length::Fill)
+    .width(if stacked_auto {
+        Length::Fill
+    } else {
+        Length::FillPortion(6)
+    })
+    .height(if stacked_auto {
+        Length::Shrink
+    } else {
+        Length::Fill
+    })
     .style(theme::rich_instrument_card_style(
         t,
         card_tint(t, t.data_primary),
@@ -2869,13 +3035,17 @@ pub fn view_automations<'a>(
                 );
             }
             let parsed_c = app.auto_temp_draft.trim().parse::<u8>().unwrap_or(80);
+            let hyst_note = format_temp_delta_compact(3.0, unit);
             let equiv = if unit == TempUnit::F {
-                format!("°C ({})", unit.format_temp(parsed_c as f32))
+                format!(
+                    "°C ({}, {hyst_note} cooldown)",
+                    unit.format_temp(parsed_c as f32)
+                )
             } else {
-                "°C (3°C cooldown hysteresis)".to_string()
+                format!("°C ({hyst_note} cooldown hysteresis)")
             };
             column![
-                container(src_row)
+                container(src_row.wrap().vertical_spacing(3))
                     .padding(2)
                     .style(theme::segmented_track_style(t)),
                 row![
@@ -2891,7 +3061,9 @@ pub fn view_automations<'a>(
                     text(equiv).size(11.5).font(font).color(theme::rgb(p.ink_3)),
                 ]
                 .spacing(8)
-                .align_y(Alignment::Center),
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(4),
             ]
             .spacing(8)
             .into()
@@ -2983,20 +3155,16 @@ pub fn view_automations<'a>(
         ),
         AutoActionDraft::FanCurve => {
             let mut r = row![].spacing(6);
-            for c in ["silent", "balanced", "performance"] {
+            for &(c, short, _) in crate::views::curve_choices(app) {
                 let active = app.auto_curve_draft == c;
                 r = r.push(
-                    button(
-                        container(text(cap_first(c)).size(11.5).font(font))
-                            .center_x(Length::Fill),
-                    )
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(theme::btn_secondary(t, active))
-                    .on_press(Message::SetAutoCurveDraft(c.to_string())),
+                    button(text(short).size(11.5).font(font))
+                        .padding([6, 8])
+                        .style(theme::btn_secondary(t, active))
+                        .on_press(Message::SetAutoCurveDraft(c.to_string())),
                 );
             }
-            r.into()
+            r.wrap().vertical_spacing(6).into()
         }
     };
 
@@ -3061,28 +3229,69 @@ pub fn view_automations<'a>(
             .on_press(Message::AddAutomation),
         ]
         .spacing(if t.glass { 20 } else { 10 })
-        .height(Length::Fill),
+        .height(if stacked_auto {
+            Length::Shrink
+        } else {
+            Length::Fill
+        }),
     )
     .padding(gpad(t, 16, 20))
-    .width(Length::FillPortion(5))
-    .height(Length::Fill)
+    .width(if stacked_auto {
+        Length::Fill
+    } else {
+        Length::FillPortion(5)
+    })
+    .height(if stacked_auto {
+        Length::Shrink
+    } else {
+        Length::Fill
+    })
     .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
 
-    let main_split = row![left_rules_card, composer_card]
-        .spacing(t.sp(16))
-        .width(Length::Fill)
-        .height(Length::Fill);
+    let main_split: Element<'a, Message> = if stacked_auto {
+        column![left_rules_card, composer_card]
+            .spacing(t.sp(14))
+            .width(Length::Fill)
+            .into()
+    } else {
+        row![left_rules_card, composer_card]
+            .spacing(t.sp(16))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    };
 
-    container(
+    let auto_body: Element<'a, Message> = if stacked_auto {
+        theme::styled_scrollable(
+            container(
+                column![header_bar, recipes_row, main_split]
+                    .spacing(t.sp(14))
+                    .width(Length::Fill),
+            )
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 10.0,
+                bottom: 0.0,
+                left: 0.0,
+            })
+            .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    } else {
         column![header_bar, recipes_row, main_split]
             .spacing(t.sp(14))
             .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding([18, 26])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+            .height(Length::Fill)
+            .into()
+    };
+
+    container(auto_body)
+        .padding([18, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 // ===========================================================================
@@ -3194,6 +3403,7 @@ struct GlassSensorList<'a> {
     font: iced::Font,
     row_name_f: iced::Font,
     mono: iced::Font,
+    temp_unit: TempUnit,
 }
 
 #[derive(Default)]
@@ -3383,13 +3593,16 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
             }
 
             let btn_rect = Self::pin_btn_rect(b, idx);
-            let val_w = 78.0;
-            let val_x = btn_rect.x - 12.0 - val_w;
+            let show_bar = b.width >= 320.0;
+            let val_w = if b.width < 240.0 { 64.0 } else { 78.0 };
+            let val_gap = if b.width < 240.0 { 6.0 } else { 12.0 };
+            let val_x = btn_rect.x - val_gap - val_w;
             let bar_w = 64.0;
             let bar_x = val_x - 12.0 - bar_w;
             let bar_y = row_y + (SENSOR_ROW_H - 4.0) * 0.5;
             let text_x = b.x + 2.0;
-            let text_w = (bar_x - 12.0 - text_x).max(40.0);
+            let right_anchor = if show_bar { bar_x } else { val_x };
+            let text_w = (right_anchor - 10.0 - text_x).max(40.0);
 
             // Name (top) & sub (bottom)
             let name_txt = truncate_str(row.name, 28).into_owned();
@@ -3432,48 +3645,50 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
                 *viewport,
             );
 
-            // Slim GlassBar (64x4)
-            let bar_bounds = iced::Rectangle {
-                x: bar_x,
-                y: bar_y,
-                width: bar_w,
-                height: 4.0,
-            };
-            renderer.fill_quad(
-                iced::advanced::renderer::Quad {
-                    bounds: bar_bounds,
-                    border: pill_border,
-                    shadow: iced::Shadow::default(),
-                    snap: true,
-                },
-                trough_bg,
-            );
-            let f = row.frac.clamp(0.0, 1.0);
-            if f > 0.005 {
-                let c = theme::rgb(row.accent);
-                let fill_w = (bar_w * f).max(4.0).min(bar_w);
+            // Slim GlassBar (64x4) — hidden in very narrow columns so text and value stay readable.
+            if show_bar {
+                let bar_bounds = iced::Rectangle {
+                    x: bar_x,
+                    y: bar_y,
+                    width: bar_w,
+                    height: 4.0,
+                };
                 renderer.fill_quad(
                     iced::advanced::renderer::Quad {
-                        bounds: iced::Rectangle {
-                            width: fill_w,
-                            ..bar_bounds
-                        },
+                        bounds: bar_bounds,
                         border: pill_border,
                         shadow: iced::Shadow::default(),
                         snap: true,
                     },
-                    Background::Gradient(iced::Gradient::Linear(
-                        iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
-                            .add_stop(0.0, iced::Color { a: 0.72, ..c })
-                            .add_stop(1.0, theme::mix_color(c, iced::Color::WHITE, 0.25)),
-                    )),
+                    trough_bg,
                 );
+                let f = row.frac.clamp(0.0, 1.0);
+                if f > 0.005 {
+                    let c = theme::rgb(row.accent);
+                    let fill_w = (bar_w * f).max(4.0).min(bar_w);
+                    renderer.fill_quad(
+                        iced::advanced::renderer::Quad {
+                            bounds: iced::Rectangle {
+                                width: fill_w,
+                                ..bar_bounds
+                            },
+                            border: pill_border,
+                            shadow: iced::Shadow::default(),
+                            snap: true,
+                        },
+                        Background::Gradient(iced::Gradient::Linear(
+                            iced::gradient::Linear::new(iced::Radians(std::f32::consts::FRAC_PI_2))
+                                .add_stop(0.0, iced::Color { a: 0.72, ..c })
+                                .add_stop(1.0, theme::mix_color(c, iced::Color::WHITE, 0.25)),
+                        )),
+                    );
+                }
             }
 
             // Right-aligned mono value
             let val_txt = match &row.val_override {
                 Some(s) => s.to_string(),
-                None => format_sensor_explorer_val(row.value, row.unit),
+                None => format_sensor_explorer_val(row.value, row.unit, self.temp_unit),
             };
             renderer.fill_text(
                 iced::advanced::Text {
@@ -3535,9 +3750,52 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
     }
 }
 
-fn format_sensor_explorer_val(val: f32, unit_str: &str) -> String {
+fn format_trigger_desc(trigger: &airglow_core::automations::Trigger, unit: TempUnit) -> String {
+    match trigger {
+        airglow_core::automations::Trigger::TempAbove { source, temp_c } => {
+            let src = match source {
+                TempSource::Max => "the hotter part",
+                TempSource::Cpu => "processor",
+                TempSource::Gpu => "graphics card",
+                TempSource::Liquid => "coolant",
+            };
+            format!("When {src} is above {}", unit.format_temp(*temp_c as f32))
+        }
+        other => other.describe(),
+    }
+}
+
+fn format_temp_delta(delta_c: f32, unit: TempUnit) -> String {
+    match unit {
+        TempUnit::C => format!("{delta_c:.1} °C"),
+        TempUnit::F => format!("{:.1} °F", delta_c * 1.8),
+    }
+}
+
+fn format_temp_delta_compact(delta_c: f32, unit: TempUnit) -> String {
+    let val = match unit {
+        TempUnit::C => delta_c,
+        TempUnit::F => delta_c * 1.8,
+    };
+    if (val - val.round()).abs() < 0.05 {
+        format!("{:.0}{}", val.round(), unit.suffix())
+    } else {
+        format!("{val:.1}{}", unit.suffix())
+    }
+}
+
+fn normalize_angle_deg(angle: f32) -> u16 {
+    if angle.is_finite() {
+        (angle.rem_euclid(360.0).round() as u16) % 360
+    } else {
+        0
+    }
+}
+
+fn format_sensor_explorer_val(val: f32, unit_str: &str, temp_unit: TempUnit) -> String {
     match unit_str {
-        "°C" | "°F" | "%" | "W" => format!("{val:.1} {unit_str}"),
+        "°C" => format!("{:.1} {}", temp_unit.convert(val), temp_unit.suffix()),
+        "°F" | "%" | "W" => format!("{val:.1} {unit_str}"),
         "RPM" | "MHz" => format!("{val:.0} {unit_str}"),
         "V" => format!("{val:.3} V"),
         _ if unit_str.is_empty() => format!("{val:.1}"),
@@ -4201,6 +4459,7 @@ pub fn view_devices<'a>(
             font,
             row_name_f,
             mono,
+            temp_unit: unit,
         })
     } else {
         let mut row_items: Vec<Element<'a, Message>> =
@@ -4256,7 +4515,7 @@ pub fn view_devices<'a>(
                             .spacing(1)
                             .width(Length::Fill),
                             sparkbar,
-                            text(format_sensor_explorer_val(reading.value, &reading.unit))
+                            text(format_sensor_explorer_val(reading.value, &reading.unit, unit))
                                 .size(12)
                                 .font(mono)
                                 .color(theme::rgb(bar_accent))
@@ -4665,6 +4924,7 @@ fn zone_setup_editor<'a>(
             if let ZoneLayout::Fans { reverse: r, .. } = &mut z_rev.layout {
                 *r = !*reverse;
             }
+            let angle_deg = normalize_angle_deg(*angle);
             column![
                 row![
                     labeled_slider(
@@ -4706,10 +4966,10 @@ fn zone_setup_editor<'a>(
                         t,
                         font,
                         "Angle",
-                        format!("{:.0}°", angle),
+                        format!("{angle_deg}°"),
                         0,
                         359,
-                        (*angle as u16) % 360,
+                        angle_deg,
                         move |v| {
                             let mut c = z3.clone();
                             if let ZoneLayout::Fans { angle, .. } = &mut c.layout {
@@ -4758,6 +5018,7 @@ fn zone_setup_editor<'a>(
             if let ZoneLayout::Strip { reverse: r, .. } = &mut z_rev.layout {
                 *r = !*reverse;
             }
+            let angle_deg = normalize_angle_deg(*angle);
             column![
                 row![
                     labeled_slider(
@@ -4780,10 +5041,10 @@ fn zone_setup_editor<'a>(
                         t,
                         font,
                         "Angle",
-                        format!("{:.0}°", angle),
+                        format!("{angle_deg}°"),
                         0,
                         359,
-                        (*angle as u16) % 360,
+                        angle_deg,
                         move |v| {
                             let mut c = z2.clone();
                             if let ZoneLayout::Strip { angle, .. } = &mut c.layout {
@@ -4836,6 +5097,7 @@ fn zone_setup_editor<'a>(
             if let ZoneLayout::Matrix { reverse: r, .. } = &mut z_rev.layout {
                 *r = !*reverse;
             }
+            let angle_deg = normalize_angle_deg(*angle);
             column![
                 row![
                     labeled_slider(
@@ -4893,10 +5155,10 @@ fn zone_setup_editor<'a>(
                         t,
                         font,
                         "Angle",
-                        format!("{:.0}°", angle),
+                        format!("{angle_deg}°"),
                         0,
                         359,
-                        (*angle as u16) % 360,
+                        angle_deg,
                         move |v| {
                             let mut c = z4.clone();
                             if let ZoneLayout::Matrix { angle, .. } = &mut c.layout {
@@ -6131,27 +6393,36 @@ fn view_settings_appearance<'a>(
             .align_y(Alignment::Center),
             row![
                 text("Motion:").size(12).font(font),
-                container(motion_seg)
+                container(motion_seg.wrap().vertical_spacing(3))
                     .padding(3)
                     .style(theme::segmented_track_style(t)),
-                Space::new().width(Length::Fill),
             ]
             .spacing(8)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(6),
             row![
-                text("UI frame rate:").size(12).font(font),
-                container(fps_seg)
-                    .padding(3)
-                    .style(theme::segmented_track_style(t)),
-                Space::new().width(14),
-                text("Rig style:").size(12).font(font),
-                container(rig_seg)
-                    .padding(3)
-                    .style(theme::segmented_track_style(t)),
-                Space::new().width(Length::Fill),
+                row![
+                    text("UI frame rate:").size(12).font(font),
+                    container(fps_seg.wrap().vertical_spacing(3))
+                        .padding(3)
+                        .style(theme::segmented_track_style(t)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                row![
+                    text("Rig style:").size(12).font(font),
+                    container(rig_seg.wrap().vertical_spacing(3))
+                        .padding(3)
+                        .style(theme::segmented_track_style(t)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
             ]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            .spacing(14)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(8),
             row![
                 row![
                     pill_toggle(t, appr.airflow_lines, Message::ToggleAirflowLines),
@@ -6179,7 +6450,9 @@ fn view_settings_appearance<'a>(
                 .align_y(Alignment::Center),
             ]
             .spacing(16)
-            .align_y(Alignment::Center),
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(8),
             row![
                 row![
                     pill_toggle(
@@ -7482,11 +7755,11 @@ fn view_settings_lighting_cooling<'a>(
     .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
 
     let mut curve_seg = row![].spacing(3);
-    for name in ["silent", "balanced", "performance"] {
+    for &(name, _, full) in crate::views::curve_choices(app) {
         let active = app.snapshot.effective_curve == name;
         curve_seg = curve_seg.push(
-            button(text(cap_first(name)).size(11.5).font(font))
-                .padding([5, 12])
+            button(text(full).size(11.5).font(font))
+                .padding([5, 10])
                 .style(theme::segmented_pill_style(t, active))
                 .on_press(Message::SelectFanCurve(name.to_string())),
         );
@@ -7514,15 +7787,16 @@ fn view_settings_lighting_cooling<'a>(
         .iter()
         .any(|c| !matches!(c.mode, FanChannelMode::Auto));
 
+    let hyst_txt = format_temp_delta(hyst, settings.temp_unit);
     let hyst_value: Element<'a, Message> = if t.glass {
-        text(format!("{hyst:.1} °C"))
+        text(hyst_txt)
             .size(12.5)
             .font(mono)
             .color(theme::rgb(p.ink))
             .into()
     } else {
         container(
-            text(format!("{hyst:.1} °C"))
+            text(hyst_txt)
                 .size(11)
                 .font(mono)
                 .color(theme::rgb(p.brass_hi)),
@@ -7585,7 +7859,7 @@ fn view_settings_lighting_cooling<'a>(
                     font,
                     "Default fan curve",
                     None,
-                    container(curve_seg)
+                    container(curve_seg.wrap().vertical_spacing(3))
                         .padding(3)
                         .style(theme::segmented_track_style(t)),
                 ),
@@ -7595,7 +7869,7 @@ fn view_settings_lighting_cooling<'a>(
                     font,
                     "Thermal input",
                     None,
-                    container(src_seg)
+                    container(src_seg.wrap().vertical_spacing(3))
                         .padding(3)
                         .style(theme::segmented_track_style(t)),
                 ),
@@ -7621,7 +7895,7 @@ fn view_settings_lighting_cooling<'a>(
             row![
                 text("Default fan curve:").size(12.5).font(font),
                 Space::new().width(Length::Fill),
-                container(curve_seg)
+                container(curve_seg.wrap().vertical_spacing(3))
                     .padding(3)
                     .style(theme::segmented_track_style(t)),
             ]
@@ -7629,7 +7903,7 @@ fn view_settings_lighting_cooling<'a>(
             row![
                 text("Thermal input:").size(12.5).font(font),
                 Space::new().width(Length::Fill),
-                container(src_seg)
+                container(src_seg.wrap().vertical_spacing(3))
                     .padding(3)
                     .style(theme::segmented_track_style(t)),
             ]
@@ -8193,4 +8467,62 @@ fn view_settings_backup<'a>(
     ]
     .spacing(gap)
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        format_sensor_explorer_val, format_temp_delta, format_temp_delta_compact,
+        normalize_angle_deg,
+    };
+    use airglow_core::config::TempUnit;
+
+    #[test]
+    fn normalize_angle_deg_wraps_negatives_and_guards_nan() {
+        assert_eq!(normalize_angle_deg(0.0), 0);
+        assert_eq!(normalize_angle_deg(-45.0), 315);
+        assert_eq!(normalize_angle_deg(-360.0), 0);
+        assert_eq!(normalize_angle_deg(-0.0001), 0);
+        assert_eq!(normalize_angle_deg(359.6), 0);
+        assert_eq!(normalize_angle_deg(360.0), 0);
+        assert_eq!(normalize_angle_deg(405.0), 45);
+        assert_eq!(normalize_angle_deg(f32::NAN), 0);
+        assert_eq!(normalize_angle_deg(f32::INFINITY), 0);
+        assert_eq!(format!("{}°", normalize_angle_deg(-45.0)), "315°");
+        assert_eq!(format!("{}°", normalize_angle_deg(359.6)), "0°");
+        assert_eq!(format!("{}°", normalize_angle_deg(f32::NAN)), "0°");
+    }
+
+    #[test]
+    fn temp_deltas_and_lhm_celsius_readings_follow_temp_unit() {
+        assert_eq!(format_temp_delta(3.0, TempUnit::C), "3.0 °C");
+        assert_eq!(format_temp_delta(3.0, TempUnit::F), "5.4 °F");
+        assert_eq!(format_temp_delta_compact(8.0, TempUnit::C), "8°C");
+        assert_eq!(format_temp_delta_compact(8.0, TempUnit::F), "14.4°F");
+        assert_eq!(format_temp_delta_compact(1.0, TempUnit::C), "1°C");
+        assert_eq!(format_temp_delta_compact(1.0, TempUnit::F), "1.8°F");
+        assert_eq!(format_sensor_explorer_val(50.0, "°C", TempUnit::C), "50.0 °C");
+        assert_eq!(format_sensor_explorer_val(50.0, "°C", TempUnit::F), "122.0 °F");
+        assert_eq!(format_sensor_explorer_val(1200.0, "RPM", TempUnit::F), "1200 RPM");
+    }
+
+    #[test]
+    fn automation_temp_trigger_desc_respects_temp_unit() {
+        use super::format_trigger_desc;
+        use airglow_core::automations::Trigger;
+        use airglow_core::config::TempSource;
+
+        let trig = Trigger::TempAbove {
+            source: TempSource::Gpu,
+            temp_c: 75,
+        };
+        assert_eq!(
+            format_trigger_desc(&trig, TempUnit::C),
+            "When graphics card is above 75°C"
+        );
+        assert_eq!(
+            format_trigger_desc(&trig, TempUnit::F),
+            "When graphics card is above 167°F"
+        );
+    }
 }

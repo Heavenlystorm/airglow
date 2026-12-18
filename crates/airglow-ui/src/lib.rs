@@ -1607,11 +1607,11 @@ impl AirglowApp {
             os_scale_factor,
             auto_scale,
             applied_scale,
-            is_fullscreen: launch.fullscreen,
+            is_fullscreen: initial_fullscreen(launch.fullscreen, compact_window),
             theater_rig: launch.theater_rig,
             tray_retry_at,
             browsing_backup_file: false,
-            start_fullscreen: launch.fullscreen,
+            start_fullscreen: initial_fullscreen(launch.fullscreen, compact_window),
             start_maximized: launch.maximized || ws.maximized,
             ui_live_preview_sent: true,
             boot_instant: Instant::now(),
@@ -2496,10 +2496,10 @@ impl AirglowApp {
         } else {
             let desired = self.saved_window_size_phys.unwrap_or((1440.0, 900.0));
             let monitors = platform::query_monitors();
-            let (clamped_w, clamped_h) = platform::clamp_window_size_to_work_area(
-                desired,
-                platform::primary_monitor(&monitors),
-            );
+            let pos = self.window_pos.map(|pt| (pt.x, pt.y));
+            let monitor = platform::monitor_for_window_pos(pos, desired, &monitors);
+            let (clamped_w, clamped_h) =
+                platform::clamp_window_size_to_work_area(desired, monitor);
             let s = self.effective_scale_factor();
             Size::new(clamped_w / s, clamped_h / s)
         }
@@ -4245,7 +4245,12 @@ impl AirglowApp {
                         .zone_overrides
                         .get(&zid)
                         .map(|o| (o.effect, o.studio_stack.clone()))
-                        .unwrap_or((self.snapshot.config.scene.effect, None));
+                        .unwrap_or_else(|| {
+                            let eff = self.snapshot.config.scene.effect;
+                            let stack = (eff == EffectId::Studio)
+                                .then(|| self.snapshot.config.scene.studio_stack.clone());
+                            (eff, stack)
+                        });
                     self.send_engine(EngineCommand::SetZoneOverride {
                         zone_id: zid,
                         override_cfg: ZoneOverride {
@@ -4282,8 +4287,16 @@ impl AirglowApp {
                     SceneParamPatch::Saturation(v) => next.saturation = v,
                     SceneParamPatch::Tail(v) => next.tail = v,
                     SceneParamPatch::Reverse(v) => next.reverse = v,
-                    SceneParamPatch::CoolTemp(v) => next.cool_temp = v,
-                    SceneParamPatch::HotTemp(v) => next.hot_temp = v,
+                    SceneParamPatch::CoolTemp(v) => {
+                        let (cool, hot) = apply_cool_temp_threshold(v, next.hot_temp);
+                        next.cool_temp = cool;
+                        next.hot_temp = hot;
+                    }
+                    SceneParamPatch::HotTemp(v) => {
+                        let (cool, hot) = apply_hot_temp_threshold(next.cool_temp, v);
+                        next.cool_temp = cool;
+                        next.hot_temp = hot;
+                    }
                     SceneParamPatch::Mirror(v) => next.mirror = v,
                     SceneParamPatch::Display(v) => next.display = v,
                     SceneParamPatch::Sensitivity(v) => next.sensitivity = v,
@@ -4864,7 +4877,7 @@ impl AirglowApp {
                     },
                 };
                 let rule = AutomationRule {
-                    id: format!("rule-{}", self.snapshot.tick_count),
+                    id: next_automation_id("rule", self.snapshot.tick_count),
                     enabled: true,
                     trigger,
                     action,
@@ -4875,11 +4888,12 @@ impl AirglowApp {
                 Task::none()
             }
             Message::AddStarterAutomation(idea) => {
+                let tick = self.snapshot.tick_count;
                 let (label, rule) = match idea {
                     StarterIdea::SunsetDim => (
-                        "Added Sunset dim at 23:00",
+                        "Added Sunset dim at 23:00".to_string(),
                         AutomationRule {
-                            id: format!("sunset-dim-{}", self.snapshot.tick_count),
+                            id: next_automation_id("sunset-dim", tick),
                             enabled: true,
                             trigger: Trigger::TimeWindow {
                                 start_hour: 23,
@@ -4892,9 +4906,9 @@ impl AirglowApp {
                         },
                     ),
                     StarterIdea::GamingBoost => (
-                        "Added Gaming boost recipe",
+                        "Added Gaming boost recipe".to_string(),
                         AutomationRule {
-                            id: format!("gaming-boost-{}", self.snapshot.tick_count),
+                            id: next_automation_id("gaming-boost", tick),
                             enabled: true,
                             trigger: Trigger::AppRunning {
                                 exe: "Cyberpunk2077.exe".to_string(),
@@ -4905,9 +4919,9 @@ impl AirglowApp {
                         },
                     ),
                     StarterIdea::QuietWhenIdle => (
-                        "Added Quiet when idle recipe",
+                        "Added Quiet when idle recipe".to_string(),
                         AutomationRule {
-                            id: format!("idle-quiet-{}", self.snapshot.tick_count),
+                            id: next_automation_id("idle-quiet", tick),
                             enabled: true,
                             trigger: Trigger::Idle { minutes: 15 },
                             action: Action::FanCurve {
@@ -4916,9 +4930,12 @@ impl AirglowApp {
                         },
                     ),
                     StarterIdea::ThermalBoost => (
-                        "Added Thermal boost > 75°C recipe",
+                        format!(
+                            "Added Thermal boost > {} recipe",
+                            self.snapshot.config.settings.temp_unit.format_temp(75.0)
+                        ),
                         AutomationRule {
-                            id: format!("thermal-boost-{}", self.snapshot.tick_count),
+                            id: next_automation_id("thermal-boost", tick),
                             enabled: true,
                             trigger: Trigger::TempAbove {
                                 source: TempSource::Max,
@@ -6674,6 +6691,30 @@ fn open_main_window(
     (id, task.map(Message::WindowOpened))
 }
 
+fn initial_fullscreen(launch_fullscreen: bool, compact_window: bool) -> bool {
+    launch_fullscreen && !compact_window
+}
+
+static NEXT_AUTOMATION_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn next_automation_id(prefix: &str, tick_count: u64) -> String {
+    let seq = NEXT_AUTOMATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{tick_count}-{seq}")
+}
+
+fn apply_cool_temp_threshold(cool_v: u8, current_hot: u8) -> (u8, u8) {
+    let cool = cool_v.clamp(20, 75);
+    let hot = current_hot.clamp(40, 100).max(cool.saturating_add(1));
+    (cool, hot)
+}
+
+fn apply_hot_temp_threshold(current_cool: u8, hot_v: u8) -> (u8, u8) {
+    let hot = hot_v.clamp(40, 100);
+    let cool = current_cool.clamp(20, 75).min(hot.saturating_sub(1));
+    (cool, hot)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PulseSpan, Tab, parse_hhmm, parse_launch_flags_from, parse_tab_name};
@@ -7142,5 +7183,36 @@ mod tests {
             &mut is_fullscreen,
         );
         assert!(!focused && !minimized && !motion_focused && !is_fullscreen);
+    }
+
+    #[test]
+    fn initial_fullscreen_clears_when_launching_compact() {
+        use super::initial_fullscreen;
+        assert!(!initial_fullscreen(true, true));
+        assert!(!initial_fullscreen(false, true));
+        assert!(initial_fullscreen(true, false));
+        assert!(!initial_fullscreen(false, false));
+    }
+
+    #[test]
+    fn automation_ids_stay_unique_within_same_tick() {
+        use super::next_automation_id;
+        let a = next_automation_id("rule", 42);
+        let b = next_automation_id("rule", 42);
+        let c = next_automation_id("sunset-dim", 42);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("rule-42-"));
+    }
+
+    #[test]
+    fn temp_thresholds_cross_clamp_without_inversion() {
+        use super::{apply_cool_temp_threshold, apply_hot_temp_threshold};
+        assert_eq!(apply_cool_temp_threshold(70, 50), (70, 71));
+        assert_eq!(apply_cool_temp_threshold(75, 40), (75, 76));
+        assert_eq!(apply_cool_temp_threshold(10, 60), (20, 60));
+        assert_eq!(apply_hot_temp_threshold(65, 45), (44, 45));
+        assert_eq!(apply_hot_temp_threshold(75, 40), (39, 40));
+        assert_eq!(apply_hot_temp_threshold(35, 120), (35, 100));
     }
 }

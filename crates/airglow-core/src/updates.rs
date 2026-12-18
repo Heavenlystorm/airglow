@@ -903,6 +903,134 @@ pub async fn download_update_async(
     download_update_with_progress_async(exe_url, sha256_url, latest, |_| {}).await
 }
 
+const MAX_SHA256_SUMS_BYTES: usize = 64 * 1024;
+
+fn staged_sha256_sidecar_path(staged: &Path) -> PathBuf {
+    let mut name = staged
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("Airglow.new.exe"));
+    name.push(".sha256");
+    staged.with_file_name(name)
+}
+
+fn sha256_file_hex(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut hasher = StreamingSha256::new()?;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n])?;
+    }
+    Ok(encode_sha256_hex_lower(&hasher.finish()?))
+}
+
+fn unique_file_nonce() -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(windows)]
+    {
+        format!("{}-{seq}-{nanos:x}", airglow_setup::win::random_hex(6))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{seq}-{nanos:x}")
+    }
+}
+
+fn write_staged_sha256_sidecar(staged: &Path, digest_hex: &str) -> Result<()> {
+    let sidecar = staged_sha256_sidecar_path(staged);
+    let tmp = sidecar.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        sidecar
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("staged.sha256"),
+        std::process::id(),
+        unique_file_nonce()
+    ));
+    let res = (|| -> Result<()> {
+        let mut f = fs::File::create(&tmp).context("create staged SHA-256 sidecar temp")?;
+        f.write_all(format!("{digest_hex}\n").as_bytes())
+            .context("write staged SHA-256 sidecar")?;
+        f.sync_all().context("sync staged SHA-256 sidecar")?;
+        drop(f);
+        fs::rename(&tmp, &sidecar).context("replace staged SHA-256 sidecar")?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn verify_staged_update_sha256(staged: &Path) -> Result<()> {
+    let sidecar = staged_sha256_sidecar_path(staged);
+    let expected = fs::read_to_string(&sidecar)
+        .with_context(|| format!("read staged update checksum {}", sidecar.display()))?;
+    let expected = expected.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("Staged update checksum file {} is invalid", sidecar.display());
+    }
+    let actual = sha256_file_hex(staged)?;
+    if actual != expected {
+        bail!("Staged update SHA-256 mismatch (expected {expected}, got {actual})");
+    }
+    Ok(())
+}
+
+async fn read_sha256_sums_bounded(mut resp: reqwest::Response) -> std::result::Result<String, String> {
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_SHA256_SUMS_BYTES as u64)
+    {
+        return Err("SHA256SUMS.txt exceeded maximum allowed size (64 KiB).".to_string());
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading SHA256SUMS.txt: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_SHA256_SUMS_BYTES {
+            return Err("SHA256SUMS.txt exceeded maximum allowed size (64 KiB).".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("Invalid UTF-8 in SHA256SUMS.txt: {e}"))
+}
+
+#[cfg(windows)]
+fn reserve_unique_swap_script(dir: &Path, pid: u32) -> Result<(PathBuf, fs::File)> {
+    use std::fs::OpenOptions;
+    for _ in 0..8 {
+        let candidate = dir.join(format!(
+            "airglow-apply-update-{pid}-{}.ps1",
+            unique_file_nonce()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("create update swap script"),
+        }
+    }
+    bail!("Could not create a unique update swap script path")
+}
+
 /// Same as [`download_update_async`], invoking `on_progress(0..=100)` as chunks arrive.
 pub async fn download_update_with_progress_async<F>(
     exe_url: String,
@@ -943,7 +1071,7 @@ where
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
+        Ok(resp) if resp.status().is_success() => match read_sha256_sums_bounded(resp).await {
             Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
                 Some(hash) => hash,
                 None => {
@@ -953,7 +1081,7 @@ where
                 }
             },
             Err(e) => {
-                return UpdateStatus::Error(format!("Failed reading SHA256SUMS.txt: {e}"));
+                return UpdateStatus::Error(e);
             }
         },
         Ok(resp) => {
@@ -1066,12 +1194,12 @@ where
         ));
     }
 
-    if dest.exists() {
-        let _ = fs::remove_file(&dest);
-    }
     if let Err(e) = fs::rename(&part_path, &dest) {
         let _ = fs::remove_file(&part_path);
         return UpdateStatus::Error(format!("Could not stage downloaded update: {e}"));
+    }
+    if let Err(e) = write_staged_sha256_sidecar(&dest, &actual_digest) {
+        return UpdateStatus::Error(format!("Could not record staged update checksum: {e}"));
     }
 
     on_progress(100);
@@ -1121,43 +1249,63 @@ $target = {target_q}\r\n\
 $backup = {backup_q}\r\n\
 $self = {self_q}\r\n\
 $errLog = {err_log_q}\r\n\
-$targetDir = Split-Path -Parent $target\r\n\
-$errLogDir = Split-Path -Parent $errLog\r\n\
+$targetDir = [System.IO.Path]::GetDirectoryName($target)\r\n\
+$errLogDir = [System.IO.Path]::GetDirectoryName($errLog)\r\n\
+$stageLocal = \"$target.new.tmp\"\r\n\
+function Start-AirglowProcess($exePath, $workDir) {{\r\n\
+    $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
+    $psi.FileName = $exePath\r\n\
+    if ($workDir) {{ $psi.WorkingDirectory = $workDir }}\r\n\
+    $psi.UseShellExecute = $true\r\n\
+    [void][System.Diagnostics.Process]::Start($psi)\r\n\
+}}\r\n\
 for ($i = 0; $i -lt 50; $i++) {{\r\n\
     if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
     Start-Sleep -Milliseconds 300\r\n\
 }}\r\n\
 Start-Sleep -Milliseconds 300\r\n\
 $swapped = $false\r\n\
+$backedUp = $false\r\n\
+$stageLocalReady = $false\r\n\
 $lastErr = ''\r\n\
 for ($attempt = 0; $attempt -lt 16; $attempt++) {{\r\n\
     try {{\r\n\
-        if (Test-Path -LiteralPath $target) {{\r\n\
+        if (-not $stageLocalReady) {{\r\n\
+            Copy-Item -LiteralPath $staged -Destination $stageLocal -Force\r\n\
+            $stageLocalReady = $true\r\n\
+        }}\r\n\
+        if ((-not $backedUp) -and (Test-Path -LiteralPath $target)) {{\r\n\
             if (Test-Path -LiteralPath $backup) {{ Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue }}\r\n\
             Move-Item -LiteralPath $target -Destination $backup -Force\r\n\
+            $backedUp = $true\r\n\
         }}\r\n\
-        Move-Item -LiteralPath $staged -Destination $target -Force\r\n\
+        Move-Item -LiteralPath $stageLocal -Destination $target -Force\r\n\
         $swapped = $true\r\n\
         break\r\n\
     }} catch {{\r\n\
         $lastErr = $_.Exception.Message\r\n\
+        if (-not $stageLocalReady) {{\r\n\
+            Remove-Item -LiteralPath $stageLocal -Force -ErrorAction SilentlyContinue\r\n\
+        }}\r\n\
         Start-Sleep -Milliseconds 350\r\n\
     }}\r\n\
 }}\r\n\
 if ($swapped) {{\r\n\
     try {{\r\n\
-        Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
+        Start-AirglowProcess $target $targetDir\r\n\
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n\
+        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\r\n\
         Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue\r\n\
     }} catch {{\r\n\
         $startErr = $_.Exception.Message\r\n\
         if ($errLogDir) {{ try {{ [void][System.IO.Directory]::CreateDirectory($errLogDir) }} catch {{}} }}\r\n\
         Set-Content -LiteralPath $errLog -Value $startErr -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
-        if (Test-Path -LiteralPath $backup) {{\r\n\
+        Remove-Item -LiteralPath $stageLocal -Force -ErrorAction SilentlyContinue\r\n\
+        if ($backedUp -and (Test-Path -LiteralPath $backup)) {{\r\n\
             Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
         }}\r\n\
         if (Test-Path -LiteralPath $target) {{\r\n\
-            try {{ Start-Process -FilePath $target -WorkingDirectory $targetDir }} catch {{}}\r\n\
+            try {{ Start-AirglowProcess $target $targetDir }} catch {{}}\r\n\
         }}\r\n\
     }}\r\n\
 }} else {{\r\n\
@@ -1165,11 +1313,12 @@ if ($swapped) {{\r\n\
         if ($errLogDir) {{ try {{ [void][System.IO.Directory]::CreateDirectory($errLogDir) }} catch {{}} }}\r\n\
         Set-Content -LiteralPath $errLog -Value $lastErr -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
     }}\r\n\
-    if (Test-Path -LiteralPath $backup) {{\r\n\
+    Remove-Item -LiteralPath $stageLocal -Force -ErrorAction SilentlyContinue\r\n\
+    if ($backedUp -and (Test-Path -LiteralPath $backup)) {{\r\n\
         Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
     }}\r\n\
     if (Test-Path -LiteralPath $target) {{\r\n\
-        Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
+        try {{ Start-AirglowProcess $target $targetDir }} catch {{}}\r\n\
     }}\r\n\
 }}\r\n\
 Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
@@ -1198,6 +1347,7 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
     if !staged.is_file() {
         bail!("Staged update binary not found at {}", staged.display());
     }
+    verify_staged_update_sha256(&staged)?;
     let current = std::env::current_exe().context("resolve current executable path")?;
     check_install_dir_writable(&current)?;
     let pid = std::process::id();
@@ -1206,13 +1356,19 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
     {
         use std::os::windows::process::CommandExt;
 
-        let script_path =
-            std::env::temp_dir().join(format!("airglow-apply-update-{pid}.ps1"));
+        let temp_dir = std::env::temp_dir();
         let err_log_path = update_error_log_path();
+        let (script_path, mut script_file) = reserve_unique_swap_script(&temp_dir, pid)?;
         let script = build_swap_script(pid, &staged, &current, &script_path, &err_log_path);
-
-        fs::write(&script_path, swap_script_bytes(&script)).context("write update swap script")?;
-        std::process::Command::new(system_powershell_exe())
+        let write_res = script_file
+            .write_all(&swap_script_bytes(&script))
+            .and_then(|_| script_file.sync_all());
+        drop(script_file);
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&script_path);
+            return Err(e).context("write update swap script");
+        }
+        let spawn_res = std::process::Command::new(system_powershell_exe())
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -1224,8 +1380,11 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
                 &script_path.to_string_lossy(),
             ])
             .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
-            .spawn()
-            .context("launch detached update swapper")?;
+            .spawn();
+        if let Err(e) = spawn_res {
+            let _ = fs::remove_file(&script_path);
+            return Err(e).context("launch detached update swapper");
+        }
         Ok(())
     }
 
@@ -1458,40 +1617,58 @@ mod tests {
             Path::new(r"C:\Temp\airglow-apply-update-4242.ps1"),
             Path::new(r"C:\Users\demo\AppData\Local\Airglow\update-last-error.log"),
         );
-        // Must only delete old $backup inside `if (Test-Path -LiteralPath $target)` so retries stay safe
-        let target_if = script.find("if (Test-Path -LiteralPath $target)").unwrap();
+        // Must stage locally into $target.new.tmp and guard backup with $backedUp so retries
+        // never clobber a good $backup with a partial $target.
+        assert!(script.contains("$stageLocal = \"$target.new.tmp\""));
+        let backed_up_if = script
+            .find("if ((-not $backedUp) -and (Test-Path -LiteralPath $target))")
+            .unwrap();
         let backup_rm = script.find("Remove-Item -LiteralPath $backup").unwrap();
-        assert!(backup_rm > target_if);
-        assert!(script.contains("-WorkingDirectory $targetDir"));
+        assert!(backup_rm > backed_up_if);
+        // Must use ProcessStartInfo with UseShellExecute = $true (immune to `[`/`]` paths on PS 5.1).
+        assert!(!script.contains("Start-Process -FilePath"));
+        assert!(script.contains("System.Diagnostics.ProcessStartInfo"));
+        assert!(script.contains("$psi.UseShellExecute = $true"));
+        assert!(script.contains("[System.Diagnostics.Process]::Start($psi)"));
         assert!(script.contains(r"C:\Users\demo\AppData\Local\Airglow\update-last-error.log"));
         // Error log must NOT be written into $targetDir (which may be read-only Program Files),
         // and directory creation must use .NET CreateDirectory (immune to `[`/`]` wildcard paths).
         assert!(!script.contains("Join-Path $targetDir 'update-last-error.log'"));
         assert!(script.contains("[System.IO.Directory]::CreateDirectory($errLogDir)"));
         assert!(!script.contains("New-Item -ItemType Directory"));
-        // On failure, relaunch must run when $target exists even if $backup was never created.
+        // On failure, relaunch must be wrapped in try/catch so $self cleanup always runs.
         let else_block = &script[script.find("} else {").unwrap()..];
-        let backup_restore_end = else_block.find("Move-Item -LiteralPath $backup").unwrap();
-        let relaunch_pos = else_block.rfind("Start-Process -FilePath $target").unwrap();
+        let backup_restore_end = else_block
+            .find("if ($backedUp -and (Test-Path -LiteralPath $backup))")
+            .unwrap();
+        let relaunch_pos = else_block
+            .rfind("try { Start-AirglowProcess $target $targetDir } catch {}")
+            .unwrap();
         assert!(relaunch_pos > backup_restore_end);
         assert!(else_block[backup_restore_end..relaunch_pos].contains("if (Test-Path -LiteralPath $target)"));
 
-        // Inside `if ($swapped)`, $backup must only be deleted AFTER Start-Process succeeds, and
+        // Inside `if ($swapped)`, $backup must only be deleted AFTER Start-AirglowProcess succeeds, and
         // catch must log to $errLog and roll back $backup -> $target before relaunch.
         let swapped_block_start = script.find("if ($swapped) {").unwrap();
         let else_pos = script.find("} else {").unwrap();
         let swapped_block = &script[swapped_block_start..else_pos];
-        let start_pos = swapped_block.find("Start-Process -FilePath $target").unwrap();
+        let start_pos = swapped_block
+            .find("Start-AirglowProcess $target $targetDir")
+            .unwrap();
         let swapped_backup_rm = swapped_block.find("Remove-Item -LiteralPath $backup").unwrap();
         let catch_pos = swapped_block.find("} catch {").unwrap();
         assert!(
             swapped_backup_rm > start_pos && swapped_backup_rm < catch_pos,
-            "swapped branch must remove $backup only after Start-Process succeeds"
+            "swapped branch must remove $backup only after Start-AirglowProcess succeeds"
         );
         let catch_block = &swapped_block[catch_pos..];
         assert!(catch_block.contains("Set-Content -LiteralPath $errLog"));
-        let catch_restore = catch_block.find("Move-Item -LiteralPath $backup").unwrap();
-        let catch_relaunch = catch_block.find("Start-Process -FilePath $target").unwrap();
+        let catch_restore = catch_block
+            .find("if ($backedUp -and (Test-Path -LiteralPath $backup))")
+            .unwrap();
+        let catch_relaunch = catch_block
+            .find("Start-AirglowProcess $target $targetDir")
+            .unwrap();
         assert!(catch_relaunch > catch_restore);
     }
 
@@ -1585,5 +1762,42 @@ mod tests {
             encode_sha256_hex_lower(&h_multi.finish().unwrap()),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+    }
+
+    #[test]
+    fn staged_update_sha256_reverification_and_unique_script_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_upd_stage_verify_{}_{}",
+            std::process::id(),
+            unique_file_nonce()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let staged = dir.join("Airglow.new.exe");
+        fs::write(&staged, b"abc").unwrap();
+        // Missing sidecar must fail verification.
+        assert!(verify_staged_update_sha256(&staged).is_err());
+
+        // Matching sidecar passes; tampered binary fails.
+        write_staged_sha256_sidecar(
+            &staged,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .unwrap();
+        assert!(verify_staged_update_sha256(&staged).is_ok());
+        fs::write(&staged, b"xyz").unwrap();
+        assert!(verify_staged_update_sha256(&staged).is_err());
+
+        #[cfg(windows)]
+        {
+            let (p1, f1) = reserve_unique_swap_script(&dir, 42).unwrap();
+            let (p2, f2) = reserve_unique_swap_script(&dir, 42).unwrap();
+            drop((f1, f2));
+            assert_ne!(p1, p2);
+            assert!(p1.is_file() && p2.is_file());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

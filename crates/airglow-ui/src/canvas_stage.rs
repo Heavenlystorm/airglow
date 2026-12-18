@@ -1961,8 +1961,14 @@ fn stage_board_overlay_hash(
     stage.ambient_bloom.hash(&mut h);
     stage.show_labels.hash(&mut h);
     matches!(stage.temp_unit, TempUnit::F).hash(&mut h);
-    stage.cpu_temp.map(|t| t.round() as i32).hash(&mut h);
-    stage.gpu_temp.map(|t| t.round() as i32).hash(&mut h);
+    stage
+        .cpu_temp
+        .map(|t| stage.temp_unit.convert(t).round() as i32)
+        .hash(&mut h);
+    stage
+        .gpu_temp
+        .map(|t| stage.temp_unit.convert(t).round() as i32)
+        .hash(&mut h);
     hovered_zone_id.hash(&mut h);
     if hovered_zone_id.is_some()
         && let Some(hp) = hovered_pos
@@ -1971,6 +1977,63 @@ fn stage_board_overlay_hash(
         ((hp.y / 8.0).round() as i32).hash(&mut h);
     }
     h.finish()
+}
+
+fn hover_swatch_color(lights_on: bool, zone: &ZoneFrame, palette: DesignPalette) -> Color {
+    if lights_on && zone.enabled {
+        zone_average_color(zone)
+    } else {
+        rgb(palette.ink_3)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn static_overlay_hash(
+    stage: &CaseStageCanvas<'_>,
+    bounds: Rectangle,
+    show_board_temps: bool,
+    aio_c: Point,
+    aio_r: f32,
+    hovered_zone: Option<&ZoneFrame>,
+    hovered_pos: Option<Point>,
+    hovered_aabb: Option<(f32, f32, f32, f32)>,
+    hover_swatch: Option<Color>,
+) -> u64 {
+    let mut oh = DefaultHasher::new();
+    stage_board_overlay_hash(
+        stage,
+        bounds,
+        hovered_zone.map(|hz| hz.zone_id.as_str()),
+        hovered_pos,
+    )
+    .hash(&mut oh);
+    false.hash(&mut oh);
+    show_board_temps.hash(&mut oh);
+    stage.eyebrow.is_some().hash(&mut oh);
+    stage.lights_on.hash(&mut oh);
+    ((aio_c.x * 2.0).round() as i32).hash(&mut oh);
+    ((aio_c.y * 2.0).round() as i32).hash(&mut oh);
+    ((aio_r * 2.0).round() as i32).hash(&mut oh);
+    if let Some(hz) = hovered_zone {
+        hz.zone_name.hash(&mut oh);
+        hz.colors.len().hash(&mut oh);
+        hz.enabled.hash(&mut oh);
+        if let Some(sc) = hover_swatch {
+            ((sc.r * 32.0).round() as u8).hash(&mut oh);
+            ((sc.g * 32.0).round() as u8).hash(&mut oh);
+            ((sc.b * 32.0).round() as u8).hash(&mut oh);
+        }
+        if let Some((ax, ay, aw, ah)) = hovered_aabb {
+            true.hash(&mut oh);
+            ((ax * 2.0).round() as i32).hash(&mut oh);
+            ((ay * 2.0).round() as i32).hash(&mut oh);
+            ((aw * 2.0).round() as i32).hash(&mut oh);
+            ((ah * 2.0).round() as i32).hash(&mut oh);
+        } else {
+            false.hash(&mut oh);
+        }
+    }
+    oh.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3698,35 +3761,19 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         if !self.animate_lighting {
             let show_board_temps = self.rig_style == RigStyle::Living && !self.show_labels;
-            let mut oh = DefaultHasher::new();
-            stage_board_overlay_hash(
+            let hover_swatch = hovered_zone.map(|hz| hover_swatch_color(self.lights_on, hz, p));
+            let hovered_aabb = hovered_idx.and_then(|i| topo.zones[i].screen_aabb);
+            let overlay_key = static_overlay_hash(
                 self,
                 bounds,
-                hovered_zone.map(|hz| hz.zone_id.as_str()),
+                show_board_temps,
+                aio_c,
+                aio_r,
+                hovered_zone,
                 hovered_pos,
-            )
-            .hash(&mut oh);
-            false.hash(&mut oh);
-            show_board_temps.hash(&mut oh);
-            self.eyebrow.is_some().hash(&mut oh);
-            ((aio_c.x * 2.0).round() as i32).hash(&mut oh);
-            ((aio_c.y * 2.0).round() as i32).hash(&mut oh);
-            ((aio_r * 2.0).round() as i32).hash(&mut oh);
-            if let Some(h_idx) = hovered_idx {
-                let hz = &self.frames[h_idx];
-                hz.zone_name.hash(&mut oh);
-                hz.colors.len().hash(&mut oh);
-                if let Some((ax, ay, aw, ah)) = topo.zones[h_idx].screen_aabb {
-                    true.hash(&mut oh);
-                    ((ax * 2.0).round() as i32).hash(&mut oh);
-                    ((ay * 2.0).round() as i32).hash(&mut oh);
-                    ((aw * 2.0).round() as i32).hash(&mut oh);
-                    ((ah * 2.0).round() as i32).hash(&mut oh);
-                } else {
-                    false.hash(&mut oh);
-                }
-            }
-            let overlay_key = oh.finish();
+                hovered_aabb,
+                hover_swatch,
+            );
             if state.board_overlay_key.get() != overlay_key {
                 state.board_overlay_cache.clear();
                 state.board_overlay_key.set(overlay_key);
@@ -3752,14 +3799,15 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 }
                 if let (Some(h_idx), Some(hpos)) = (hovered_idx, hovered_pos) {
                     let hz = &self.frames[h_idx];
-                    draw_hover_zone_outline_aabb(frame, topo.zones[h_idx].screen_aabb, accent);
+                    let swatch_col = hover_swatch.unwrap_or_else(|| rgb(p.ink_3));
+                    draw_hover_zone_outline_aabb(frame, hovered_aabb, accent);
                     draw_hover_zone_tooltip(
                         frame,
                         bounds,
                         hz,
                         hpos,
                         None,
-                        accent,
+                        swatch_col,
                         p,
                         firefly,
                         accent,
@@ -4742,11 +4790,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 .get(&hz.zone_id)
                 .map(|ov| ov.effect.label())
                 .unwrap_or_else(|| self.active_effect.label());
-            let swatch_col = if self.lights_on && hz.enabled {
-                zone_average_color(hz)
-            } else {
-                rgb(p.ink_3)
-            };
+            let swatch_col = hover_swatch_color(self.lights_on, hz, p);
             let mut hh = DefaultHasher::new();
             ((bounds.width * 2.0).round() as i32).hash(&mut hh);
             ((bounds.height * 2.0).round() as i32).hash(&mut hh);
@@ -5004,5 +5048,136 @@ mod tests {
         assert!((60.0..=84.0).contains(&narrow));
         let wide = hover_tooltip_width(30, 400.0).unwrap();
         assert!((110.0..=384.0).contains(&wide));
+    }
+
+    fn make_stage_for_test<'a>(
+        frames: &'a [ZoneFrame],
+        overrides: &'a BTreeMap<String, ZoneOverride>,
+        temp_unit: TempUnit,
+        cpu_temp: Option<f32>,
+        gpu_temp: Option<f32>,
+        lights_on: bool,
+    ) -> CaseStageCanvas<'a> {
+        CaseStageCanvas {
+            frames,
+            zone_overrides: overrides,
+            palette: airglow_core::config::DesignId::Aurora.palette(),
+            accent_override: None,
+            rig_style: RigStyle::Living,
+            airflow_lines: false,
+            spinning_fans: false,
+            ambient_bloom: true,
+            lights_on,
+            show_labels: false,
+            arrange_mode: false,
+            selected_zone: None,
+            active_effect: EffectId::Solid,
+            temp_unit,
+            anim_t: 0.0,
+            fan_duty: 50,
+            cpu_temp,
+            gpu_temp,
+            ambient_rgb: [0, 0, 0],
+            eyebrow: None,
+            animate_lighting: false,
+        }
+    }
+
+    #[test]
+    fn board_overlay_hash_tracks_fahrenheit_rounding() {
+        let overrides = BTreeMap::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 280.0));
+
+        // 40.1°C = 104.18°F (104°F), 40.4°C = 104.72°F (105°F), both round to 40°C.
+        let c1 = make_stage_for_test(&[], &overrides, TempUnit::C, Some(40.1), Some(40.1), true);
+        let c2 = make_stage_for_test(&[], &overrides, TempUnit::C, Some(40.4), Some(40.4), true);
+        assert_eq!(
+            stage_board_overlay_hash(&c1, bounds, None, None),
+            stage_board_overlay_hash(&c2, bounds, None, None)
+        );
+
+        let f_cpu1 = make_stage_for_test(&[], &overrides, TempUnit::F, Some(40.1), None, true);
+        let f_cpu2 = make_stage_for_test(&[], &overrides, TempUnit::F, Some(40.4), None, true);
+        assert_ne!(
+            stage_board_overlay_hash(&f_cpu1, bounds, None, None),
+            stage_board_overlay_hash(&f_cpu2, bounds, None, None)
+        );
+
+        let f_gpu1 = make_stage_for_test(&[], &overrides, TempUnit::F, None, Some(40.1), true);
+        let f_gpu2 = make_stage_for_test(&[], &overrides, TempUnit::F, None, Some(40.4), true);
+        assert_ne!(
+            stage_board_overlay_hash(&f_gpu1, bounds, None, None),
+            stage_board_overlay_hash(&f_gpu2, bounds, None, None)
+        );
+    }
+
+    #[test]
+    fn static_overview_overlay_tracks_lights_on_and_swatch() {
+        let mut frames = vec![ZoneFrame {
+            zone_id: "front".to_string(),
+            zone_name: "Front Fan".to_string(),
+            enabled: true,
+            layout: ZoneLayout::Strip {
+                leds: 2,
+                x: 0.2,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.3,
+                reverse: false,
+            },
+            canvas_pos: Arc::new(vec![[0.2, 0.4], [0.2, 0.6]]),
+            fan_rings: Arc::new(vec![]),
+            colors: vec![[255, 0, 0], [255, 0, 0]],
+        }];
+        let overrides = BTreeMap::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 280.0));
+        let palette = airglow_core::config::DesignId::Aurora.palette();
+
+        let off_swatch = hover_swatch_color(false, &frames[0], palette);
+        assert_eq!(off_swatch, rgb(palette.ink_3));
+        let on_red = hover_swatch_color(true, &frames[0], palette);
+        assert!(on_red.r > 0.9 && on_red.b < 0.1);
+
+        let s_off = make_stage_for_test(&frames, &overrides, TempUnit::C, None, None, false);
+        let s_on = make_stage_for_test(&frames, &overrides, TempUnit::C, None, None, true);
+        let k_off = static_overlay_hash(
+            &s_off,
+            bounds,
+            false,
+            Point::ORIGIN,
+            10.0,
+            Some(&frames[0]),
+            Some(Point::new(100.0, 100.0)),
+            None,
+            Some(off_swatch),
+        );
+        let k_red = static_overlay_hash(
+            &s_on,
+            bounds,
+            false,
+            Point::ORIGIN,
+            10.0,
+            Some(&frames[0]),
+            Some(Point::new(100.0, 100.0)),
+            None,
+            Some(on_red),
+        );
+        assert_ne!(k_off, k_red);
+
+        frames[0].colors = vec![[0, 0, 255], [0, 0, 255]];
+        let on_blue = hover_swatch_color(true, &frames[0], palette);
+        let s_blue = make_stage_for_test(&frames, &overrides, TempUnit::C, None, None, true);
+        let k_blue = static_overlay_hash(
+            &s_blue,
+            bounds,
+            false,
+            Point::ORIGIN,
+            10.0,
+            Some(&frames[0]),
+            Some(Point::new(100.0, 100.0)),
+            None,
+            Some(on_blue),
+        );
+        assert_ne!(k_red, k_blue);
     }
 }

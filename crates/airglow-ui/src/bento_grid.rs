@@ -336,11 +336,15 @@ enum ActiveDrag {
     },
     Moving {
         tile_id: String,
+        origin_idx: Option<usize>,
+        dirty: bool,
         grab_offset: Vector,
         cursor_pos: Point,
     },
     Resizing {
         tile_id: String,
+        origin_span: u8,
+        origin_rows: u8,
         last_span: u8,
         last_rows: u8,
     },
@@ -377,15 +381,36 @@ pub struct BentoDragState {
     cached_pack: Option<PackedBento>,
 }
 
-fn is_drag_cancel_event(event: &Event) -> bool {
+fn is_escape_event(event: &Event) -> bool {
     matches!(
         event,
-        Event::Window(iced::window::Event::Unfocused)
-            | Event::Keyboard(iced::keyboard::Event::KeyPressed {
-                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
-                ..
-            })
+        Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+            ..
+        })
     )
+}
+
+fn is_drag_cancel_event(event: &Event) -> bool {
+    matches!(event, Event::Window(iced::window::Event::Unfocused)) || is_escape_event(event)
+}
+
+fn escape_reorder_revert(
+    origin_idx: Option<usize>,
+    cur_idx: Option<usize>,
+    dirty: bool,
+) -> Option<usize> {
+    let orig = origin_idx?;
+    (dirty || cur_idx.is_some_and(|cur| cur != orig)).then_some(orig)
+}
+
+fn escape_resize_revert(
+    origin_span: u8,
+    origin_rows: u8,
+    last_span: u8,
+    last_rows: u8,
+) -> Option<(u8, u8)> {
+    (last_span != origin_span || last_rows != origin_rows).then_some((origin_span, origin_rows))
 }
 
 fn cursor_any_position(cursor: mouse::Cursor) -> Option<Point> {
@@ -695,10 +720,18 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
         match &mut state.interaction {
             ActiveDrag::Moving {
                 tile_id,
+                origin_idx,
+                dirty,
                 cursor_pos,
                 ..
             } => {
                 if is_drag_cancel_event(event) {
+                    if is_escape_event(event) {
+                        let cur_idx = self.specs.iter().position(|s| s.id == *tile_id);
+                        if let Some(orig) = escape_reorder_revert(*origin_idx, cur_idx, *dirty) {
+                            shell.publish((self.on_reorder)(tile_id.clone(), orig));
+                        }
+                    }
                     state.interaction = ActiveDrag::Idle;
                     if matches!(cursor, mouse::Cursor::Unavailable) {
                         state.last_cursor_pos = None;
@@ -729,6 +762,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                                         self.row_height,
                                         self.gap,
                                     ) {
+                                        *dirty = true;
                                         shell.publish((self.on_reorder)(
                                             tile_id.clone(),
                                             target_idx,
@@ -756,10 +790,18 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             }
             ActiveDrag::Resizing {
                 tile_id,
+                origin_span,
+                origin_rows,
                 last_span,
                 last_rows,
             } => {
                 if is_drag_cancel_event(event) {
+                    if is_escape_event(event)
+                        && let Some((orig_s, orig_r)) =
+                            escape_resize_revert(*origin_span, *origin_rows, *last_span, *last_rows)
+                    {
+                        shell.publish((self.on_resize)(tile_id.clone(), orig_s, orig_r));
+                    }
                     state.interaction = ActiveDrag::Idle;
                     if matches!(cursor, mouse::Cursor::Unavailable) {
                         state.last_cursor_pos = None;
@@ -828,8 +870,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                     if (dx * dx + dy * dy).sqrt() >= DRAG_THRESHOLD_PX {
                         let moved_id = tile_id.clone();
                         let offset = *grab_offset;
+                        let origin_idx = self.specs.iter().position(|s| s.id == moved_id);
                         state.interaction = ActiveDrag::Moving {
                             tile_id: moved_id.clone(),
+                            origin_idx,
+                            dirty: false,
                             grab_offset: offset,
                             cursor_pos: pos,
                         };
@@ -853,9 +898,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                                 viewport,
                             );
                         }
-                        if let Some(cur_idx) =
-                            self.specs.iter().position(|s| s.id == moved_id)
-                        {
+                        if let Some(cur_idx) = origin_idx {
                             let local =
                                 Point::new(pos.x - grid_bounds.x, pos.y - grid_bounds.y);
                             if let Some(target_idx) = best_reorder_target(
@@ -867,6 +910,9 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                                 self.row_height,
                                 self.gap,
                             ) {
+                                if let ActiveDrag::Moving { dirty, .. } = &mut state.interaction {
+                                    *dirty = true;
+                                }
                                 shell.publish((self.on_reorder)(moved_id, target_idx));
                             }
                         }
@@ -895,6 +941,8 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                     let spec = &self.specs[idx];
                     state.interaction = ActiveDrag::Resizing {
                         tile_id: spec.id.clone(),
+                        origin_span: spec.span,
+                        origin_rows: spec.rows,
                         last_span: spec.span,
                         last_rows: spec.rows,
                     };
@@ -1024,6 +1072,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 tile_id,
                 grab_offset,
                 cursor_pos,
+                ..
             } => Some((tile_id.as_str(), *grab_offset, *cursor_pos)),
             _ => None,
         };
@@ -1501,5 +1550,14 @@ mod tests {
         assert!(!is_drag_cancel_event(&Event::Window(
             iced::window::Event::RedrawRequested(std::time::Instant::now())
         )));
+        assert!(!is_escape_event(&Event::Window(
+            iced::window::Event::Unfocused
+        )));
+        assert_eq!(escape_reorder_revert(Some(1), Some(1), false), None);
+        assert_eq!(escape_reorder_revert(Some(1), Some(3), false), Some(1));
+        assert_eq!(escape_reorder_revert(Some(1), Some(1), true), Some(1));
+        assert_eq!(escape_reorder_revert(None, Some(3), true), None);
+        assert_eq!(escape_resize_revert(2, 1, 2, 1), None);
+        assert_eq!(escape_resize_revert(2, 1, 3, 2), Some((2, 1)));
     }
 }

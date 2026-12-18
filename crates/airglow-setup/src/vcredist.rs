@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::VCRUNTIME_MIN;
 use crate::log::Log;
 use crate::win::{
-    file_version, open_file_no_reparse, read_hklm_string, reject_reparse_points_for_write,
-    run_hidden, system_directory, version_at_least,
+    file_version, read_hklm_string, reject_reparse_points_for_write, run_hidden,
+    system_directory, version_at_least, write_atomic_no_reparse,
 };
 
 /// Runtime DLLs that OpenRGB 1.1 and its Qt libraries import and do not ship themselves.
@@ -152,22 +152,16 @@ pub struct EnsureOutcome {
 }
 
 fn copy_log_no_reparse(staged_log: &Path, dest_log: &Path) -> std::io::Result<()> {
-    let mut src = std::fs::File::open(staged_log)?;
-    if let Some(parent) = dest_log.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut dst = open_file_no_reparse(dest_log, false, false).map_err(std::io::Error::other)?;
-    std::io::copy(&mut src, &mut dst)?;
-    Ok(())
+    reject_reparse_points_for_write(dest_log).map_err(std::io::Error::other)?;
+    let bytes = std::fs::read(staged_log)?;
+    write_atomic_no_reparse(dest_log, &bytes).map_err(std::io::Error::other)
 }
 
 /// Runs an already admin-staged, SHA-256-verified `vc_redist.x64.exe` silently, retrying
 /// while another installer holds the Windows Installer lock, then checks the DLLs again.
 ///
 /// The elevated redistributable logs into the admin-owned directory containing `setup` when
-/// available, then copies `vcredist.log` back into `log_dir` through `open_file_no_reparse` so
+/// available, then copies `vcredist.log` back into `log_dir` through `write_atomic_no_reparse` so
 /// elevated execution never opens a writable user-dir path directly.
 pub fn ensure_from_verified(setup: &Path, log_dir: &Path, log: &Log) -> EnsureOutcome {
     let dest_log = log_dir.join("vcredist.log");
@@ -317,6 +311,15 @@ mod tests {
 
         copy_log_no_reparse(&staged, &dest).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"vc log payload\n");
+
+        // Replacing an existing regular log works atomically.
+        std::fs::write(&staged, b"updated log\n").unwrap();
+        copy_log_no_reparse(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"updated log\n");
+
+        // Reject device/verbatim bypass paths before creating parent directories.
+        let bad = Path::new(r"\\.\C:\airglow_should_not_exist\vcredist.log");
+        assert!(copy_log_no_reparse(&staged, bad).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

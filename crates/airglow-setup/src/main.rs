@@ -12,17 +12,19 @@ use airglow_setup::paths::{
     user_airglow_dir, validate_elevated_output_file,
 };
 use airglow_setup::result::SetupResult;
+use airglow_setup::tasks::{TaskQueryState, task_query_state};
 use airglow_setup::win::{
-    ElevationError, attach_parent_console, is_elevated, reject_reparse_points_for_write,
-    self_elevate_and_wait_status, write_atomic_no_reparse,
+    ElevationError, attach_parent_console, harden_dll_search_order, is_elevated,
+    reject_reparse_points_for_write, self_elevate_and_wait_status, write_atomic_no_reparse,
 };
-use airglow_setup::{SETUP_EXE_NAME, VERSION};
+use airglow_setup::{LHM_TASK_NAME, OPENRGB_TASK_NAME, SETUP_EXE_NAME, VERSION};
 
 fn main() {
     std::process::exit(run());
 }
 
 fn run() -> i32 {
+    harden_dll_search_order();
     attach_parent_console();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = match Args::parse(raw_args) {
@@ -174,6 +176,48 @@ fn write_outputs(args: &Args, result: &SetupResult, result_file: &Path) {
     }
 }
 
+fn pre_remove_result_file(path: &Path) -> Result<(), String> {
+    reject_reparse_points_for_write(path).map_err(|e| format!("{e:#}"))?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Could not clear previous result file {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn path_maybe_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn uninstall_has_elevated_target(
+    backend_dir_present: bool,
+    lhm_task_state: TaskQueryState,
+    openrgb_task_state: TaskQueryState,
+    remove_pawnio: bool,
+    pawnio_present: bool,
+) -> bool {
+    backend_dir_present
+        || lhm_task_state != TaskQueryState::Missing
+        || openrgb_task_state != TaskQueryState::Missing
+        || (remove_pawnio && pawnio_present)
+}
+
+fn should_skip_elevated_uninstall(backend_dir: &Path, remove_pawnio: bool) -> bool {
+    !uninstall_has_elevated_target(
+        path_maybe_exists(backend_dir),
+        task_query_state(LHM_TASK_NAME),
+        task_query_state(OPENRGB_TASK_NAME),
+        remove_pawnio,
+        remove_pawnio && airglow_setup::pawnio::detect().is_some(),
+    )
+}
+
 fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
     let log_file = log_path(args);
     let result_file = result_path(args);
@@ -215,9 +259,35 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
     // in the current token.
     let needs_elevation = !args.elevated && !args.dry_run && !args.no_elevate && !is_elevated();
     if needs_elevation {
+        // Avoid demanding UAC on uninstall when no elevated backend, sign-in tasks, or
+        // requested PawnIO driver exist (e.g. /NOBACKEND or declined-UAC installs).
+        if uninstall && should_skip_elevated_uninstall(&backend_dir, args.remove_pawnio) {
+            let message = "No managed Airglow backend, sign-in tasks, or driver requiring removal were found.".to_string();
+            let log = Log::new(log_file.clone());
+            log.info(&message);
+            let result = SetupResult::ok(message, 0)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            if args.result_file.is_some() {
+                write_result(&result, &result_file);
+            }
+            if let Some(summary) = &args.summary_file
+                && let Err(e) = result.save_summary(summary)
+            {
+                eprintln!(
+                    "AirglowSetup: could not write summary file {}: {e}",
+                    summary.display()
+                );
+            }
+            println!("{}", result.message);
+            return 0;
+        }
         // Clear any stale result from an earlier run before spawning the elevated child.
-        if reject_reparse_points_for_write(&result_file).is_ok() {
-            let _ = std::fs::remove_file(&result_file);
+        if let Err(message) = pre_remove_result_file(&result_file) {
+            let log = Log::new(log_file.clone());
+            log.error(&message);
+            eprintln!("AirglowSetup: {message}");
+            return 1;
         }
         let target = ChildTarget {
             backend_dir: &backend_dir,
@@ -387,4 +457,48 @@ fn run_status(args: &Args) -> i32 {
     }
     print!("{json}");
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uninstall_skips_uac_only_when_no_elevated_target_exists() {
+        use TaskQueryState::{Missing, Present, Unknown};
+        assert!(!uninstall_has_elevated_target(false, Missing, Missing, false, false));
+        assert!(!uninstall_has_elevated_target(false, Missing, Missing, false, true));
+        assert!(uninstall_has_elevated_target(true, Missing, Missing, false, false));
+        assert!(uninstall_has_elevated_target(false, Present, Missing, false, false));
+        assert!(uninstall_has_elevated_target(false, Missing, Present, false, false));
+        assert!(uninstall_has_elevated_target(false, Unknown, Missing, false, false));
+        assert!(uninstall_has_elevated_target(false, Missing, Unknown, false, false));
+        assert!(uninstall_has_elevated_target(false, Missing, Missing, true, true));
+        assert!(!uninstall_has_elevated_target(false, Missing, Missing, true, false));
+    }
+
+    #[test]
+    fn pre_remove_result_file_handles_missing_existing_and_non_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_pre_remove_{}_{}",
+            std::process::id(),
+            airglow_setup::win::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let missing = dir.join("missing.json");
+        assert!(pre_remove_result_file(&missing).is_ok());
+
+        let existing = dir.join("existing.json");
+        std::fs::write(&existing, b"{\"ok\":true}").unwrap();
+        assert!(pre_remove_result_file(&existing).is_ok());
+        assert!(!existing.exists());
+
+        // Removing a directory fails with a non-NotFound error and aborts elevation.
+        let blocker = dir.join("blocker");
+        std::fs::create_dir_all(&blocker).unwrap();
+        assert!(pre_remove_result_file(&blocker).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

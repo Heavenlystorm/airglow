@@ -20,6 +20,7 @@ pub const RETRY_BACKOFF: Duration = Duration::from_secs(15);
 pub const SENDS_PER_TICK: usize = 6;
 pub const HTTP_TIMEOUT: Duration = Duration::from_millis(600);
 pub const DEFAULT_DROP_FAILSAFE_DUTY: u8 = 60;
+const RELEASE_AFTER_STREAM_CLOSE_CAP: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(tag = "mode", rename_all = "lowercase")]
@@ -112,29 +113,84 @@ pub fn parse_lhm_fan_channels(
     }
 
     fn parse_val(s: &str) -> Option<f32> {
-        let mut buf = [0u8; 32];
-        let mut len = 0usize;
+        let mut raw = [0u8; 32];
+        let mut raw_len = 0usize;
         let mut started = false;
+        let mut dots = 0usize;
+        let mut commas = 0usize;
+        let mut last_dot = None;
+        let mut last_comma = None;
         for ch in s.chars() {
             if ch.is_ascii_digit() || (ch == '-' && !started) {
                 started = true;
-                if len < buf.len() {
-                    buf[len] = ch as u8;
-                    len += 1;
+                if raw_len >= raw.len() {
+                    return None;
                 }
+                raw[raw_len] = ch as u8;
+                raw_len += 1;
             } else if (ch == '.' || ch == ',') && started {
-                if len < buf.len() {
-                    buf[len] = b'.';
-                    len += 1;
+                if raw_len >= raw.len() {
+                    return None;
                 }
+                if ch == '.' {
+                    dots += 1;
+                    last_dot = Some(raw_len);
+                } else {
+                    commas += 1;
+                    last_comma = Some(raw_len);
+                }
+                raw[raw_len] = ch as u8;
+                raw_len += 1;
             } else if started {
                 break;
             }
         }
-        if len == 0 {
+        while raw_len > 0 && matches!(raw[raw_len - 1], b'.' | b',') {
+            raw_len -= 1;
+            if last_dot == Some(raw_len) {
+                dots = dots.saturating_sub(1);
+                last_dot = raw[..raw_len].iter().rposition(|&b| b == b'.');
+            } else if last_comma == Some(raw_len) {
+                commas = commas.saturating_sub(1);
+                last_comma = raw[..raw_len].iter().rposition(|&b| b == b',');
+            }
+        }
+        if raw_len == 0 || (raw_len == 1 && raw[0] == b'-') {
             return None;
         }
-        std::str::from_utf8(&buf[..len])
+        let decimal_idx = match (last_dot, last_comma) {
+            (Some(d), Some(c)) => Some(d.max(c)),
+            (Some(d), None) if dots == 1 => Some(d),
+            (None, Some(c)) if commas == 1 => {
+                let int_part = &raw[..c];
+                let frac_len = raw_len - c - 1;
+                let int_digits = int_part
+                    .iter()
+                    .filter(|b| b.is_ascii_digit())
+                    .count();
+                let is_zero = int_part == b"0" || int_part == b"-0";
+                if !is_zero && (1..=3).contains(&int_digits) && frac_len == 3 {
+                    None // e.g. "1,234 RPM"
+                } else {
+                    Some(c) // e.g. "45,6 %", "0,500"
+                }
+            }
+            _ => None,
+        };
+        let mut norm = [0u8; 32];
+        let mut norm_len = 0usize;
+        for (i, &b) in raw[..raw_len].iter().enumerate() {
+            if matches!(b, b'.' | b',') {
+                if decimal_idx == Some(i) {
+                    norm[norm_len] = b'.';
+                    norm_len += 1;
+                }
+            } else {
+                norm[norm_len] = b;
+                norm_len += 1;
+            }
+        }
+        std::str::from_utf8(&norm[..norm_len])
             .ok()?
             .parse::<f32>()
             .ok()
@@ -935,6 +991,28 @@ impl LhmFanController {
         auth_header: Option<&str>,
         targets: &BTreeMap<String, u8>,
     ) {
+        self.apply_inner(lhm_url, auth_header, targets, false);
+    }
+
+    /// Applies `{sensor_id -> target_duty}` without per-tick [`SENDS_PER_TICK`] throttling
+    /// (used during active Fan Auto-Tune so channels 7+ receive step duties promptly) while
+    /// still preserving dedup and rejection backoff.
+    pub fn apply_unthrottled(
+        &mut self,
+        lhm_url: &str,
+        auth_header: Option<&str>,
+        targets: &BTreeMap<String, u8>,
+    ) {
+        self.apply_inner(lhm_url, auth_header, targets, true);
+    }
+
+    fn apply_inner(
+        &mut self,
+        lhm_url: &str,
+        auth_header: Option<&str>,
+        targets: &BTreeMap<String, u8>,
+        bypass_budget: bool,
+    ) {
         if !lhm_url.trim().is_empty() {
             if self.last_lhm_url.as_deref() != Some(lhm_url) {
                 self.last_lhm_url = Some(lhm_url.to_string());
@@ -947,7 +1025,7 @@ impl LhmFanController {
         let mut host_down_err: Option<String> = None;
         #[cfg(test)]
         let counter = self.attempt_counter.clone();
-        self.apply_with_classified(targets, false, |sid, val| {
+        self.apply_with_classified(targets, false, bypass_budget, |sid, val| {
             if let Some(ref msg) = host_down_err {
                 return Err((anyhow::anyhow!("{msg}"), false));
             }
@@ -1054,11 +1132,17 @@ impl LhmFanController {
         }
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
         let mut host_down_err: Option<String> = None;
+        let mut stream_closed_deadline: Option<Instant> = None;
         #[cfg(test)]
         let counter = self.attempt_counter.clone();
         self.release_all_with(|sid| {
             if let Some(ref msg) = host_down_err {
                 bail!("{msg}");
+            }
+            if let Some(dl) = stream_closed_deadline
+                && Instant::now() >= dl
+            {
+                bail!("LibreHardwareMonitor release deadline reached after stream close");
             }
             #[cfg(test)]
             if let Some(ref c) = counter {
@@ -1067,7 +1151,12 @@ impl LhmFanController {
             match http.post_sensor_set(lhm_url, auth_header, sid, "null") {
                 PostOutcome::Ok => Ok(()),
                 PostOutcome::Rejected(e) => Err(e),
-                PostOutcome::StreamClosed(e) | PostOutcome::Transport(e) => {
+                PostOutcome::StreamClosed(e) => {
+                    stream_closed_deadline
+                        .get_or_insert_with(|| Instant::now() + RELEASE_AFTER_STREAM_CLOSE_CAP);
+                    Err(e)
+                }
+                PostOutcome::Transport(e) => {
                     host_down_err = Some(e.to_string());
                     Err(e)
                 }
@@ -1137,11 +1226,18 @@ impl LhmFanController {
     where
         F: FnMut(&str, Option<u8>) -> Result<()>,
     {
-        self.apply_with_classified(targets, force, |sid, val| send(sid, val).map_err(|e| (e, true)));
+        self.apply_with_classified(targets, force, false, |sid, val| {
+            send(sid, val).map_err(|e| (e, true))
+        });
     }
 
-    fn apply_with_classified<F>(&mut self, targets: &BTreeMap<String, u8>, force: bool, mut send: F)
-    where
+    fn apply_with_classified<F>(
+        &mut self,
+        targets: &BTreeMap<String, u8>,
+        force: bool,
+        bypass_budget: bool,
+        mut send: F,
+    ) where
         F: FnMut(&str, Option<u8>) -> std::result::Result<(), (anyhow::Error, bool)>,
     {
         let now = Instant::now();
@@ -1186,7 +1282,11 @@ impl LhmFanController {
             return;
         }
 
-        let mut budget = SENDS_PER_TICK;
+        let mut budget = if bypass_budget {
+            usize::MAX
+        } else {
+            SENDS_PER_TICK
+        };
         let mut pending: Vec<(String, Option<u8>, bool, Option<Instant>)> = Vec::new();
         for (sid, &(_, last_ts)) in &self.sent {
             if !targets.contains_key(sid)
@@ -1243,12 +1343,18 @@ impl LhmFanController {
                 }
                 Err((e, backoff_channel)) => {
                     self.errors.insert(sid.clone(), e.to_string());
-                    self.sent
-                        .entry(sid.clone())
-                        .and_modify(|(_, ts)| *ts = None)
-                        .or_insert((None, None));
                     if backoff_channel {
+                        // Explicit rejection on a channel Airglow never drove must not track it
+                        // in `self.sent`, avoiding spurious `value=null` retries and Drop failsafe.
+                        if let Some((_, ts)) = self.sent.get_mut(&sid) {
+                            *ts = None;
+                        }
                         self.retry_at.insert(sid, now + RETRY_BACKOFF);
+                    } else {
+                        self.sent
+                            .entry(sid)
+                            .and_modify(|(_, ts)| *ts = None)
+                            .or_insert((None, None));
                     }
                 }
             }
@@ -2011,5 +2117,141 @@ mod tests {
         ));
 
         server.join().expect("mock chunked server finished");
+    }
+
+    #[test]
+    fn release_all_for_shutdown_continues_after_stream_closed_and_protects_unreleased() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let req_log = Arc::clone(&requests);
+
+        // 3 apply writes + 3 shutdown releases (ch0 closed, ch1 ok, ch2 closed) + 2 Drop failsafes.
+        let server = thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                let line = match stream.read(&mut buf) {
+                    Ok(n) => String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(_) => String::new(),
+                };
+                let drop_conn = line.contains("control%2F0&value=null")
+                    || line.contains("control%2F2&value=null");
+                req_log.lock().unwrap().push(line);
+                if drop_conn {
+                    drop(stream);
+                } else {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                    );
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 35);
+        targets.insert("/lpc/nct6701d/0/control/1".to_string(), 35);
+        targets.insert("/lpc/nct6701d/0/control/2".to_string(), 35);
+
+        {
+            let mut ctrl = LhmFanController::new();
+            ctrl.apply(&url, None, &targets);
+            ctrl.release_all_for_shutdown(&url, None);
+            assert_eq!(
+                ctrl.driven_ids(),
+                vec![
+                    "/lpc/nct6701d/0/control/0",
+                    "/lpc/nct6701d/0/control/2",
+                ]
+            );
+        }
+
+        server.join().expect("mock server finished");
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 8, "captured: {captured:?}");
+        assert!(captured[6].contains("control%2F0&value=60"));
+        assert!(captured[7].contains("control%2F2&value=60"));
+    }
+
+    #[test]
+    fn apply_with_classified_skips_tracking_rejected_unknown_channels() {
+        let mut ctrl = LhmFanController::new();
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 50);
+        targets.insert("/lpc/nct6701d/0/control/1".to_string(), 50);
+
+        ctrl.apply_with_classified(&targets, false, false, |sid, _| {
+            if sid.ends_with('0') {
+                Err((anyhow::anyhow!("rejected"), true))
+            } else {
+                Err((anyhow::anyhow!("stream closed"), false))
+            }
+        });
+
+        assert_eq!(ctrl.driven_ids(), vec!["/lpc/nct6701d/0/control/1"]);
+        assert!(ctrl.retry_at.contains_key("/lpc/nct6701d/0/control/0"));
+        assert!(!ctrl.retry_at.contains_key("/lpc/nct6701d/0/control/1"));
+    }
+
+    #[test]
+    fn apply_unthrottled_bypasses_sends_per_tick_limit() {
+        let mut targets = BTreeMap::new();
+        for i in 0..9 {
+            targets.insert(format!("/lpc/nct6701d/0/control/{i}"), 55);
+        }
+
+        let mut throttled = LhmFanController::new();
+        let mut sent_throttled = 0usize;
+        throttled.apply_with_classified(&targets, false, false, |_, _| {
+            sent_throttled += 1;
+            Ok(())
+        });
+        assert_eq!(sent_throttled, SENDS_PER_TICK);
+
+        let mut unthrottled = LhmFanController::new();
+        let mut sent_unthrottled = 0usize;
+        unthrottled.apply_with_classified(&targets, false, true, |_, _| {
+            sent_unthrottled += 1;
+            Ok(())
+        });
+        assert_eq!(sent_unthrottled, 9);
+    }
+
+    #[test]
+    fn parse_lhm_fan_channels_handles_thousands_separators() {
+        let tree = serde_json::json!({
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "Nuvoton NCT6798D",
+                    "HardwareId": "/lpc/nct6798d/0",
+                    "Children": [
+                        { "Text": "Fan #1", "SensorId": "/lpc/nct6798d/0/fan/0", "Type": "Fan", "Value": "1,234 RPM" },
+                        { "Text": "Fan #1", "SensorId": "/lpc/nct6798d/0/control/0", "Type": "Control", "Value": "45,6 %" },
+                        { "Text": "Fan #2", "SensorId": "/lpc/nct6798d/0/fan/1", "Type": "Fan", "Value": "12,345 RPM" },
+                        { "Text": "Fan #2", "SensorId": "/lpc/nct6798d/0/control/1", "Type": "Control", "Value": "1.234,5 %" }
+                    ]
+                }
+            ]
+        });
+
+        let channels = parse_lhm_fan_channels(&tree, &BTreeMap::new());
+        assert_eq!(channels.len(), 2);
+        assert_eq!(channels[0].rpm, Some(1234));
+        assert!((channels[0].duty.unwrap() - 45.6).abs() < 0.01);
+        assert_eq!(channels[1].rpm, Some(12345));
+        assert!((channels[1].duty.unwrap() - 1234.5).abs() < 0.1);
     }
 }

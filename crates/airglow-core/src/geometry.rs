@@ -667,6 +667,7 @@ fn merge_zones_impl(
         .iter()
         .filter_map(|cur| zone_controller_prefix(&cur.id))
         .collect();
+    let mut added_prefixes: Vec<&str> = Vec::new();
 
     let mut merged = existing.to_vec();
     for z in discovered {
@@ -676,20 +677,29 @@ fn merge_zones_impl(
         if merged.iter().any(|cur| cur.id == z.id) {
             continue;
         }
+        let z_prefix = zone_controller_prefix(&z.id);
         if auto_new_controllers_only
-            && let Some(prefix) = zone_controller_prefix(&z.id)
+            && let Some(prefix) = z_prefix
             && existing_prefixes.contains(&prefix)
         {
             continue;
         }
-        if openrgb_zone_already_covered(
-            existing,
-            discovered,
-            z,
-            &existing_prefixes,
-            !auto_new_controllers_only,
-        ) {
+        let already_added_ctrl = z_prefix.is_some_and(|p| added_prefixes.contains(&p));
+        if !already_added_ctrl
+            && openrgb_zone_already_covered(
+                &merged,
+                discovered,
+                z,
+                &existing_prefixes,
+                !auto_new_controllers_only,
+            )
+        {
             continue;
+        }
+        if let Some(prefix) = z_prefix
+            && !added_prefixes.contains(&prefix)
+        {
+            added_prefixes.push(prefix);
         }
         merged.push(z.clone());
     }
@@ -1209,5 +1219,35 @@ mod tests {
         assert!(!synth
             .iter()
             .any(|z| z.id.starts_with("openrgb:asus-aura-led-controller:")));
+    }
+
+    #[test]
+    fn legacy_openrgb_location_plus_second_controller_does_not_duplicate() {
+        let strip = |id: &str| ZoneConfig {
+            id: id.to_string(),
+            name: id.to_string(),
+            enabled: true,
+            color_order: crate::config::ColorOrder::Rgb,
+            layout: ZoneLayout::Strip {
+                leds: 10,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.5,
+                reverse: false,
+            },
+        };
+        let existing = vec![strip("openrgb:corsair-ram:legacy-loc/z0")];
+        let discovered = vec![
+            strip("openrgb:corsair-ram:addr-58/z0"),
+            strip("openrgb:corsair-ram:addr-59/z0"),
+        ];
+        let merged = merge_discovered_zones_auto(&existing, &discovered, Vec::<String>::new());
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].id, "openrgb:corsair-ram:legacy-loc/z0");
+        assert_eq!(merged[1].id, "openrgb:corsair-ram:addr-58/z0");
+
+        let explicit = merge_discovered_zones(&existing, &discovered);
+        assert_eq!(explicit.len(), 2);
     }
 }

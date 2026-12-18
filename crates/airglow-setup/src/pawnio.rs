@@ -9,7 +9,7 @@ use crate::paths::is_under_program_files;
 use crate::payload::{PayloadKind, copy_payload_verified};
 use crate::win::{
     file_version, has_any_reparse_point, hklm_key_exists, program_files_dir, random_hex,
-    read_hklm_string, run_hidden, version_at_least, windows_directory,
+    read_hklm_dword, read_hklm_string, run_hidden, version_at_least, windows_directory,
 };
 
 const PAWNIO_UNINSTALL_SUBKEY: &str =
@@ -69,11 +69,18 @@ fn detect_from_registry() -> Option<(Option<PathBuf>, Option<String>)> {
     None
 }
 
+fn service_is_active(key_exists: bool, delete_flag: Option<u32>) -> bool {
+    key_exists && delete_flag != Some(1)
+}
+
 /// Detects an installed (or partially registered) PawnIO driver by inspecting the
 /// HKLM Uninstall registry keys, the PawnIO kernel driver service, and the canonical
 /// install folder. Returns `None` when no PawnIO installation is present.
 pub fn detect() -> Option<PawnioInstall> {
-    let service_present = hklm_key_exists(PAWNIO_SERVICE_SUBKEY, false);
+    let service_present = service_is_active(
+        hklm_key_exists(PAWNIO_SERVICE_SUBKEY, false),
+        read_hklm_dword(PAWNIO_SERVICE_SUBKEY, "DeleteFlag", false),
+    );
     if let Some((reg_location, reg_version)) = detect_from_registry() {
         let dir = reg_location.unwrap_or_else(install_dir);
         let uninstaller = dir.join("uninstall.exe");
@@ -330,5 +337,14 @@ mod tests {
         assert_eq!(classify_exit_code(1), Err(1));
         assert_eq!(classify_exit_code(5), Err(5));
         assert_eq!(classify_exit_code(-1), Err(-1));
+    }
+
+    #[test]
+    fn service_is_active_rejects_pending_delete_flag() {
+        assert!(service_is_active(true, None));
+        assert!(service_is_active(true, Some(0)));
+        assert!(!service_is_active(true, Some(1)));
+        assert!(!service_is_active(false, None));
+        assert!(!service_is_active(false, Some(0)));
     }
 }

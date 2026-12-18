@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 
 use airglow_core::config::{
-    OverviewTile, OverviewTileKind, OverviewWorkspace, TempUnit, TileStyle,
+    OverviewTile, OverviewTileKind, OverviewWorkspace, SAFETY_TEMP, TempUnit, TileStyle,
 };
 use airglow_core::effects::{BlendMode, EffectId, HARMONIES, LayerKind, SceneParams};
 use airglow_core::sensors;
@@ -163,7 +163,7 @@ fn tile_rise(app: &AirglowApp) -> f32 {
 
 pub fn thermal_temp_color(temp_c: Option<f32>, t: DesignTokens, normal: u32) -> u32 {
     match temp_c {
-        Some(v) if v >= 90.0 => t.p.hot,
+        Some(v) if v >= SAFETY_TEMP => t.p.hot,
         Some(v) if v >= 80.0 => t.p.warm,
         _ => normal,
     }
@@ -2626,7 +2626,7 @@ fn render_fans_tile<'a>(
         (30.0, 25.0),
         (55.0, 45.0),
         (75.0, 75.0),
-        (90.0, 100.0),
+        (SAFETY_TEMP, 100.0),
     ];
     let live_curve_temp = if has_fans {
         app.snapshot.fan_temp
@@ -3473,13 +3473,14 @@ fn extract_sensor_data<'a>(
             };
             let (num, sub, frac, target) = if let Some(r) = reading {
                 let value = r.value * entry;
-                let abs = value.abs();
+                let display_val = convert_custom_sensor_temp(value, &r.unit, unit);
+                let abs = display_val.abs();
                 let n = if abs >= 100.0 {
-                    int_cow_f32(value)
+                    int_cow_f32(display_val)
                 } else if abs >= 10.0 {
-                    Cow::Owned(format!("{value:.1}"))
+                    Cow::Owned(format!("{display_val:.1}"))
                 } else {
-                    Cow::Owned(format!("{value:.2}"))
+                    Cow::Owned(format!("{display_val:.2}"))
                 };
                 (
                     n,
@@ -3490,6 +3491,7 @@ fn extract_sensor_data<'a>(
             } else {
                 (Cow::Borrowed("—"), Cow::Borrowed("Waiting for sensor…"), 0.0, 0.0)
             };
+            let display_unit = display_sensor_unit(unit_str.as_str(), unit);
             SensorTileData {
                 title: Cow::Borrowed(if label.trim().is_empty() {
                     sensor_id.as_str()
@@ -3500,7 +3502,7 @@ fn extract_sensor_data<'a>(
                 trail_sub: sub,
                 right_meta: Some(Cow::Borrowed("LHM")),
                 num,
-                unit: Cow::Borrowed(unit_str.as_str()),
+                unit: Cow::Borrowed(display_unit),
                 fraction: frac,
                 target_fraction: target,
                 samples: &[],
@@ -6468,6 +6470,22 @@ pub fn truncate_owned(s: String, max_chars: usize) -> String {
     }
 }
 
+fn convert_custom_sensor_temp(value: f32, raw_unit: &str, temp_unit: TempUnit) -> f32 {
+    if raw_unit == "°C" {
+        temp_unit.convert(value)
+    } else {
+        value
+    }
+}
+
+fn display_sensor_unit(raw_unit: &str, temp_unit: TempUnit) -> &str {
+    if raw_unit == "°C" {
+        temp_unit.suffix()
+    } else {
+        raw_unit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::compute_bento_row_height;
@@ -6586,5 +6604,18 @@ mod tests {
         assert_eq!(update_banner_key(&avail).as_deref(), Some("avail:3.0.0"));
         assert_eq!(update_banner_key(&ready).as_deref(), Some("ready:3.0.0"));
         assert_ne!(update_banner_key(&avail), update_banner_key(&ready));
+    }
+
+    #[test]
+    fn custom_sensor_temp_and_unit_follow_temp_unit() {
+        use super::{convert_custom_sensor_temp, display_sensor_unit};
+        use airglow_core::config::TempUnit;
+
+        assert!((convert_custom_sensor_temp(50.0, "°C", TempUnit::C) - 50.0).abs() < 0.01);
+        assert!((convert_custom_sensor_temp(50.0, "°C", TempUnit::F) - 122.0).abs() < 0.01);
+        assert!((convert_custom_sensor_temp(50.0, "W", TempUnit::F) - 50.0).abs() < 0.01);
+        assert_eq!(display_sensor_unit("°C", TempUnit::C), "°C");
+        assert_eq!(display_sensor_unit("°C", TempUnit::F), "°F");
+        assert_eq!(display_sensor_unit("RPM", TempUnit::F), "RPM");
     }
 }

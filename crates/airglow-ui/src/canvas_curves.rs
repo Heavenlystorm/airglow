@@ -248,28 +248,71 @@ fn dist_sq(a: Point, b: Point) -> f32 {
     dx * dx + dy * dy
 }
 
-fn fill_curve_pts(points: &[CurvePoint], plot: Rectangle, out: &mut Vec<Point>) {
-    out.clear();
+fn push_clipped_curve_xy(points: &[CurvePoint], mut push: impl FnMut(f32, f32)) {
     if points.is_empty() {
         return;
     }
     let first = points[0];
     if (first.temp as f32) > TEMP_MIN {
-        out.push(to_screen(plot, TEMP_MIN, first.duty as f32));
+        push(TEMP_MIN, first.duty as f32);
     }
+    let mut prev: Option<(f32, f32)> = None;
+    let mut last_clipped_duty = first.duty as f32;
+    let mut hit_safety = false;
     for pt in points {
-        out.push(to_screen(plot, pt.temp as f32, pt.duty as f32));
+        let t = pt.temp as f32;
+        let d = pt.duty as f32;
+        if t < SAFETY_TEMP {
+            push(t, d);
+            prev = Some((t, d));
+            last_clipped_duty = d;
+        } else if (t - SAFETY_TEMP).abs() < f32::EPSILON {
+            push(SAFETY_TEMP, d);
+            last_clipped_duty = d;
+            hit_safety = true;
+            break;
+        } else {
+            let safety_d = match prev {
+                Some((t0, d0)) if t > t0 => {
+                    let f = ((SAFETY_TEMP - t0) / (t - t0)).clamp(0.0, 1.0);
+                    d0 + (d - d0) * f
+                }
+                _ => d,
+            };
+            push(SAFETY_TEMP, safety_d);
+            last_clipped_duty = safety_d;
+            hit_safety = true;
+            break;
+        }
     }
-    let last = points[points.len() - 1];
-    if (last.temp as f32) < SAFETY_TEMP {
-        out.push(to_screen(plot, SAFETY_TEMP, last.duty as f32));
-        out.push(to_screen(plot, SAFETY_TEMP, 100.0));
-    } else if (last.temp as f32) == SAFETY_TEMP && last.duty < 100 {
-        out.push(to_screen(plot, SAFETY_TEMP, 100.0));
+    if !hit_safety {
+        push(SAFETY_TEMP, last_clipped_duty);
     }
-    if (last.temp as f32) < TEMP_MAX {
-        out.push(to_screen(plot, TEMP_MAX, 100.0_f32.max(last.duty as f32)));
+    if last_clipped_duty < 100.0 {
+        push(SAFETY_TEMP, 100.0);
     }
+    if SAFETY_TEMP < TEMP_MAX {
+        push(TEMP_MAX, 100.0);
+    }
+}
+
+fn fill_curve_pts(points: &[CurvePoint], plot: Rectangle, out: &mut Vec<Point>) {
+    out.clear();
+    push_clipped_curve_xy(points, |t, d| {
+        out.push(to_screen(plot, t, d));
+    });
+}
+
+fn fill_hyst_pts(points: &[CurvePoint], plot: Rectangle, hyst: f32, out: &mut Vec<Point>) {
+    out.clear();
+    push_clipped_curve_xy(points, |t, d| {
+        let ht = if t >= TEMP_MAX {
+            TEMP_MAX
+        } else {
+            (t - hyst).clamp(TEMP_MIN, TEMP_MAX)
+        };
+        out.push(to_screen(plot, ht, d));
+    });
 }
 
 fn clamp_dragged_temp(points: &[CurvePoint], idx: usize, new_temp: u8) -> u8 {
@@ -525,7 +568,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 );
             }
 
-            // 2. Subtle thermal regime bands (Cool <45°, Nominal 45–70°, Warm 70–85°, Critical 90°+)
+            // 2. Subtle thermal regime bands (Cool <45°, Nominal 45–70°, Warm 70–85°, Hot 85–SAFETY_TEMP, Critical SAFETY_TEMP+)
             let x_20 = plot.x;
             let x_45 = to_screen(plot, 45.0, 0.0).x;
             let x_70 = to_screen(plot, 70.0, 0.0).x;
@@ -548,20 +591,27 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 self.temp_unit.convert(70.0).round() as i32,
                 fmt_deg(85.0)
             );
-            let crit_hdr = format!("Critical {}+", fmt_deg(90.0));
+            let crit_hdr = format!("Critical {}+", fmt_deg(SAFETY_TEMP));
             let caption_size = if glass { 10.5 } else { 9.5 };
             // Glass keeps the regime washes a whisper so the curve carries the colour.
             let band_k = if glass { 0.70 } else { 1.0 };
 
             let regimes = [
-                (x_20, x_45, rgb(p.ok), 0.065_f32, 0.015_f32, Some((cool_hdr, rgba(p.ok, 0.86)))),
+                (
+                    x_20,
+                    x_45,
+                    rgb(p.ok),
+                    0.065_f32,
+                    0.015_f32,
+                    ((x_45 - x_20) >= 58.0).then(|| (cool_hdr, rgba(p.ok, 0.86))),
+                ),
                 (
                     x_45,
                     x_70,
                     accent,
                     0.042,
                     0.010,
-                    Some((nom_hdr, rgba(p.ink_2, 0.80))),
+                    ((x_70 - x_45) >= 58.0).then(|| (nom_hdr, rgba(p.ink_2, 0.80))),
                 ),
                 (
                     x_70,
@@ -569,9 +619,17 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     rgb(p.warm),
                     0.072,
                     0.018,
-                    Some((warm_hdr, rgba(p.warm, 0.90))),
+                    ((x_85 - x_70) >= 58.0).then(|| (warm_hdr, rgba(p.warm, 0.90))),
                 ),
-                (x_85, safety_x, rgb(p.hot), 0.078, 0.024, None),
+                (
+                    x_85,
+                    safety_x,
+                    rgb(p.hot),
+                    0.078,
+                    0.024,
+                    hot_regime_header((safety_x - x_85).max(0.0), self.temp_unit)
+                        .map(|s| (s, rgba(p.hot, 0.90))),
+                ),
             ];
             for (rx0, rx1, rcol, a_top, a_bot, hdr_opt) in regimes {
                 let rw = (rx1 - rx0).max(0.0);
@@ -607,9 +665,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     );
                 }
 
-                if let Some((hdr_txt, hdr_col)) = hdr_opt
-                    && rw >= 58.0
-                {
+                if let Some((hdr_txt, hdr_col)) = hdr_opt {
                     frame.fill_text(canvas::Text {
                         content: hdr_txt,
                         position: Point::new(rx0 + rw * 0.5, (plot.y - 11.0).max(6.0)),
@@ -623,7 +679,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 }
             }
 
-            // 2b. 90°–100° Critical thermal safety band + glowing 90°+ hairline + 45° hazard hatch
+            // 2b. SAFETY_TEMP–100° Critical thermal safety band + glowing hairline + 45° hazard hatch
             let safety_w = (plot_r - safety_x).max(0.0);
             frame.fill_rectangle(
                 Point::new(safety_x, plot.y),
@@ -661,7 +717,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         .with_color(rgba(p.hot, hatch_a))
                         .with_width(1.0),
                 );
-                // Crisp Critical 90°+ vertical hairline + soft red glow
+                // Crisp Critical SAFETY_TEMP+ vertical hairline + soft red glow
                 let safety_line = Path::line(Point::new(safety_x, plot.y), Point::new(safety_x, plot_b));
                 frame.stroke(
                     &safety_line,
@@ -937,28 +993,14 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
 
                 // 5. Richer glowing fan curve area wash + acoustic hysteresis band + multi-pass neon stroke
                 if !self.points.is_empty() {
-                    let mut curve_pts = Vec::with_capacity(self.points.len() + 3);
+                    let mut curve_pts = Vec::with_capacity(self.points.len() + 4);
                     fill_curve_pts(self.points, plot, &mut curve_pts);
-                    let first = self.points[0];
-                    let last = self.points[self.points.len() - 1];
 
                     // Acoustic cooling hysteresis deadband ribbon (shifted left by hysteresis_c)
                     let hyst = self.hysteresis_c.clamp(0.0, 10.0);
                     if hyst >= 0.4 {
-                        let mut hyst_pts: Vec<Point> = Vec::with_capacity(self.points.len() + 3);
-                        hyst_pts.push(to_screen(plot, TEMP_MIN, first.duty as f32));
-                        for pt in self.points {
-                            let ht = (pt.temp as f32 - hyst).clamp(TEMP_MIN, TEMP_MAX);
-                            hyst_pts.push(to_screen(plot, ht, pt.duty as f32));
-                        }
-                        if (last.temp as f32) < SAFETY_TEMP {
-                            hyst_pts.push(to_screen(
-                                plot,
-                                (SAFETY_TEMP - hyst).clamp(TEMP_MIN, TEMP_MAX),
-                                100.0,
-                            ));
-                        }
-                        hyst_pts.push(to_screen(plot, TEMP_MAX, 100.0_f32.max(last.duty as f32)));
+                        let mut hyst_pts: Vec<Point> = Vec::with_capacity(self.points.len() + 4);
+                        fill_hyst_pts(self.points, plot, hyst, &mut hyst_pts);
 
                         let ribbon = Path::new(|b| {
                             b.move_to(curve_pts[0]);
@@ -1550,6 +1592,20 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
     }
 }
 
+fn hot_regime_header(rw: f32, temp_unit: TempUnit) -> Option<String> {
+    if rw >= 88.0 {
+        Some(format!(
+            "Hot {}–{}°",
+            temp_unit.convert(85.0).round() as i32,
+            temp_unit.convert(SAFETY_TEMP).round() as i32
+        ))
+    } else if rw >= 32.0 {
+        Some("Hot".to_string())
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1564,11 +1620,48 @@ mod tests {
         let mut out = Vec::new();
         fill_curve_pts(&pts, plot, &mut out);
 
-        // Expect: (20,25), (35,25), (75,70), (90,70), (90,100), (100,100)
+        // Expect: (20,25), (35,25), (75,70), (SAFETY_TEMP,70), (SAFETY_TEMP,100), (100,100)
         assert_eq!(out.len(), 6);
         assert_eq!(out[3], to_screen(plot, SAFETY_TEMP, 70.0));
         assert_eq!(out[4], to_screen(plot, SAFETY_TEMP, 100.0));
         assert_eq!(out[5], to_screen(plot, TEMP_MAX, 100.0));
+    }
+
+    #[test]
+    fn fill_curve_and_hyst_clip_points_above_safety_temp() {
+        let plot = Rectangle::new(Point::ORIGIN, Size::new(800.0, 100.0));
+        let pts = vec![
+            CurvePoint { temp: 35, duty: 25 },
+            CurvePoint { temp: 75, duty: 70 },
+            CurvePoint { temp: 99, duty: 40 },
+        ];
+        let expected_d = 70.0 + (40.0 - 70.0) * ((SAFETY_TEMP - 75.0) / (99.0 - 75.0));
+
+        let mut curve = Vec::new();
+        fill_curve_pts(&pts, plot, &mut curve);
+        assert_eq!(curve.len(), 6);
+        assert!((curve[3].x - to_screen(plot, SAFETY_TEMP, expected_d).x).abs() < 1e-3);
+        assert!((curve[3].y - to_screen(plot, SAFETY_TEMP, expected_d).y).abs() < 1e-3);
+        assert_eq!(curve[4], to_screen(plot, SAFETY_TEMP, 100.0));
+        assert_eq!(curve[5], to_screen(plot, TEMP_MAX, 100.0));
+
+        let hyst = 3.0;
+        let mut hpts = Vec::new();
+        fill_hyst_pts(&pts, plot, hyst, &mut hpts);
+        assert_eq!(hpts.len(), 6);
+        assert!((hpts[3].x - to_screen(plot, SAFETY_TEMP - hyst, expected_d).x).abs() < 1e-3);
+        assert!((hpts[3].y - to_screen(plot, SAFETY_TEMP - hyst, expected_d).y).abs() < 1e-3);
+        assert_eq!(hpts[4], to_screen(plot, SAFETY_TEMP - hyst, 100.0));
+        assert_eq!(hpts[5], to_screen(plot, TEMP_MAX, 100.0));
+
+        // First point already above SAFETY_TEMP still steps vertically at SAFETY_TEMP.
+        let mut high = Vec::new();
+        fill_curve_pts(&[CurvePoint { temp: 99, duty: 40 }], plot, &mut high);
+        assert_eq!(high.len(), 4);
+        assert_eq!(high[0], to_screen(plot, TEMP_MIN, 40.0));
+        assert_eq!(high[1], to_screen(plot, SAFETY_TEMP, 40.0));
+        assert_eq!(high[2], to_screen(plot, SAFETY_TEMP, 100.0));
+        assert_eq!(high[3], to_screen(plot, TEMP_MAX, 100.0));
     }
 
     #[test]
@@ -1591,7 +1684,30 @@ mod tests {
 
     #[test]
     fn safety_short_label_respects_temp_unit() {
-        assert_eq!(safety_short_label(TempUnit::C), "90°C+");
-        assert_eq!(safety_short_label(TempUnit::F), "194°F+");
+        assert_eq!(
+            safety_short_label(TempUnit::C),
+            format!("{:.0}°C+", SAFETY_TEMP)
+        );
+        assert_eq!(
+            safety_short_label(TempUnit::F),
+            format!("{:.0}°F+", TempUnit::F.convert(SAFETY_TEMP).round())
+        );
+    }
+
+    #[test]
+    fn hot_regime_header_gates_full_and_short_labels_by_width() {
+        assert_eq!(hot_regime_header(31.9, TempUnit::C), None);
+        assert_eq!(hot_regime_header(31.9, TempUnit::F), None);
+        assert_eq!(hot_regime_header(32.0, TempUnit::C).as_deref(), Some("Hot"));
+        assert_eq!(hot_regime_header(69.5, TempUnit::F).as_deref(), Some("Hot"));
+        assert_eq!(hot_regime_header(87.9, TempUnit::C).as_deref(), Some("Hot"));
+        assert_eq!(
+            hot_regime_header(88.0, TempUnit::C).as_deref(),
+            Some("Hot 85–95°")
+        );
+        assert_eq!(
+            hot_regime_header(88.0, TempUnit::F).as_deref(),
+            Some("Hot 185–203°")
+        );
     }
 }
