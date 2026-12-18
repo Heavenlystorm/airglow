@@ -426,6 +426,53 @@ enum PostOutcome {
     Transport(anyhow::Error),
 }
 
+fn read_more_http_bytes(
+    stream: &mut TcpStream,
+    resp_buf: &mut Vec<u8>,
+    tmp: &mut [u8],
+    deadline: Instant,
+) -> std::result::Result<(), PostOutcome> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(PostOutcome::Transport(anyhow::anyhow!(
+            "LibreHardwareMonitor didn't answer (read)"
+        )));
+    }
+    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
+    loop {
+        match stream.read(tmp) {
+            Ok(0) => {
+                return Err(PostOutcome::StreamClosed(anyhow::anyhow!(
+                    "LibreHardwareMonitor didn't answer (read)"
+                )));
+            }
+            Ok(n) => {
+                resp_buf.extend_from_slice(&tmp[..n]);
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(PostOutcome::Transport(anyhow::anyhow!(
+                        "LibreHardwareMonitor didn't answer (read)"
+                    )));
+                }
+            }
+            Err(e) => {
+                let kind = e.kind();
+                let err =
+                    anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)");
+                if matches!(
+                    kind,
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) {
+                    return Err(PostOutcome::StreamClosed(err));
+                }
+                return Err(PostOutcome::Transport(err));
+            }
+        }
+    }
+}
+
 impl LhmPostClient {
     fn new() -> Self {
         Self {
@@ -573,33 +620,10 @@ impl LhmPostClient {
                     "malformed HTTP response from LibreHardwareMonitor"
                 ));
             }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return PostOutcome::Transport(anyhow::anyhow!(
-                    "LibreHardwareMonitor didn't answer (read)"
-                ));
-            }
-            let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-            match stream.read(&mut tmp) {
-                Ok(0) => {
-                    return PostOutcome::StreamClosed(anyhow::anyhow!(
-                        "LibreHardwareMonitor didn't answer (read)"
-                    ));
-                }
-                Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    let kind = e.kind();
-                    let err =
-                        anyhow::Error::new(e).context("LibreHardwareMonitor didn't answer (read)");
-                    if matches!(
-                        kind,
-                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                    ) {
-                        return PostOutcome::StreamClosed(err);
-                    }
-                    return PostOutcome::Transport(err);
-                }
+            if let Err(outcome) =
+                read_more_http_bytes(&mut stream, &mut self.resp_buf, &mut tmp, deadline)
+            {
+                return outcome;
             }
         };
 
@@ -640,7 +664,6 @@ impl LhmPostClient {
         let body_result: std::result::Result<bool, anyhow::Error> = if is_chunked {
             self.chunk_buf.clear();
             let mut cursor = body_start;
-            let mut ok = true;
             loop {
                 let mut line_scan = cursor;
                 let line_end = loop {
@@ -651,119 +674,101 @@ impl LhmPostClient {
                         break line_scan + rel;
                     }
                     line_scan = self.resp_buf.len().saturating_sub(1).max(cursor);
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() || self.resp_buf.len() >= crate::sensors::LHM_MAX_BODY_BYTES {
-                        ok = false;
-                        break 0;
+                    if self.resp_buf.len() >= crate::sensors::LHM_MAX_BODY_BYTES {
+                        return PostOutcome::Transport(anyhow::anyhow!(
+                            "LibreHardwareMonitor response too large"
+                        ));
                     }
-                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                    match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => {
-                            ok = false;
-                            break 0;
-                        }
-                        Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                    if let Err(outcome) =
+                        read_more_http_bytes(&mut stream, &mut self.resp_buf, &mut tmp, deadline)
+                    {
+                        return outcome;
                     }
                 };
-                if !ok {
-                    break;
-                }
                 let size_str = String::from_utf8_lossy(&self.resp_buf[cursor..line_end]);
                 let size_hex = size_str.split(';').next().unwrap_or("").trim();
                 let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-                    ok = false;
-                    break;
+                    return PostOutcome::Transport(anyhow::anyhow!(
+                        "LibreHardwareMonitor didn't answer (read)"
+                    ));
                 };
                 cursor = line_end + 2;
                 if chunk_len == 0 {
-                    while self.resp_buf.len() < cursor + 2 {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            keep_socket = false;
+                    // Consume any optional HTTP trailers plus the final empty CRLF line before
+                    // returning this socket to the keep-alive pool.
+                    let trailer_limit = cursor.saturating_add(16 * 1024);
+                    loop {
+                        let mut tscan = cursor;
+                        let t_end = loop {
+                            if let Some(rel) = self.resp_buf[tscan..]
+                                .windows(2)
+                                .position(|w| w == b"\r\n")
+                            {
+                                break tscan + rel;
+                            }
+                            tscan = self.resp_buf.len().saturating_sub(1).max(cursor);
+                            if self.resp_buf.len() >= trailer_limit {
+                                keep_socket = false;
+                                break 0;
+                            }
+                            if read_more_http_bytes(
+                                &mut stream,
+                                &mut self.resp_buf,
+                                &mut tmp,
+                                deadline,
+                            )
+                            .is_err()
+                            {
+                                keep_socket = false;
+                                break 0;
+                            }
+                        };
+                        if !keep_socket {
                             break;
                         }
-                        let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                        match stream.read(&mut tmp) {
-                            Ok(0) | Err(_) => {
-                                keep_socket = false;
-                                break;
-                            }
-                            Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
+                        let is_empty_line = t_end == cursor;
+                        cursor = t_end + 2;
+                        if is_empty_line {
+                            break;
                         }
                     }
                     break;
                 }
                 let Some(needed) = cursor.checked_add(chunk_len).and_then(|v| v.checked_add(2))
                 else {
-                    ok = false;
-                    break;
+                    return PostOutcome::Transport(anyhow::anyhow!(
+                        "LibreHardwareMonitor didn't answer (read)"
+                    ));
                 };
                 if needed > crate::sensors::LHM_MAX_BODY_BYTES {
-                    ok = false;
-                    break;
+                    return PostOutcome::Rejected(anyhow::anyhow!("response too large"));
                 }
                 while self.resp_buf.len() < needed {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        ok = false;
-                        break;
+                    if let Err(outcome) =
+                        read_more_http_bytes(&mut stream, &mut self.resp_buf, &mut tmp, deadline)
+                    {
+                        return outcome;
                     }
-                    let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
-                    match stream.read(&mut tmp) {
-                        Ok(0) | Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                        Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
-                    }
-                }
-                if !ok {
-                    break;
                 }
                 self.chunk_buf
                     .extend_from_slice(&self.resp_buf[cursor..cursor + chunk_len]);
                 cursor += chunk_len + 2;
             }
-            if ok {
-                Ok(true)
-            } else {
-                Err(anyhow::anyhow!("LibreHardwareMonitor didn't answer (read)"))
-            }
+            Ok(true)
         } else if let Some(cl) = content_length {
             if cl > crate::sensors::LHM_MAX_BODY_BYTES {
                 return PostOutcome::Rejected(anyhow::anyhow!("response too large"));
             }
             let target_len = body_start + cl;
             while self.resp_buf.len() < target_len {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return PostOutcome::Transport(anyhow::anyhow!(
-                        "LibreHardwareMonitor didn't answer (read)"
-                    ));
-                }
-                let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
                 let want = (target_len - self.resp_buf.len()).min(tmp.len());
-                match stream.read(&mut tmp[..want]) {
-                    Ok(0) => {
-                        return PostOutcome::StreamClosed(anyhow::anyhow!(
-                            "LibreHardwareMonitor didn't answer (read)"
-                        ));
-                    }
-                    Ok(n) => self.resp_buf.extend_from_slice(&tmp[..n]),
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => {
-                        let kind = e.kind();
-                        let err = anyhow::Error::new(e)
-                            .context("LibreHardwareMonitor didn't answer (read)");
-                        if matches!(
-                            kind,
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionAborted
-                        ) {
-                            return PostOutcome::StreamClosed(err);
-                        }
-                        return PostOutcome::Transport(err);
-                    }
+                if let Err(outcome) = read_more_http_bytes(
+                    &mut stream,
+                    &mut self.resp_buf,
+                    &mut tmp[..want],
+                    deadline,
+                ) {
+                    return outcome;
                 }
             }
             Ok(false)
@@ -912,11 +917,14 @@ impl LhmFanController {
         ids
     }
 
-    /// Marks all currently driven channels as stale so they will be resent on the next `apply`.
+    /// Marks all currently driven channels as stale so they will be resent on the next `apply`,
+    /// clearing any pending backoff windows.
     pub fn resend_all(&mut self) {
         for (_, ts) in self.sent.values_mut() {
             *ts = None;
         }
+        self.retry_at.clear();
+        self.release_retry_at.clear();
     }
 
     /// Applies `{sensor_id -> target_duty}`. Any previously driven channel missing from `targets`
@@ -939,9 +947,9 @@ impl LhmFanController {
         let mut host_down_err: Option<String> = None;
         #[cfg(test)]
         let counter = self.attempt_counter.clone();
-        self.apply_with(targets, false, |sid, val| {
+        self.apply_with_classified(targets, false, |sid, val| {
             if let Some(ref msg) = host_down_err {
-                bail!("{msg}");
+                return Err((anyhow::anyhow!("{msg}"), false));
             }
             #[cfg(test)]
             if let Some(ref c) = counter {
@@ -957,10 +965,10 @@ impl LhmFanController {
             };
             match http.post_sensor_set(lhm_url, auth_header, sid, val_str) {
                 PostOutcome::Ok => Ok(()),
-                PostOutcome::Rejected(e) => Err(e),
+                PostOutcome::Rejected(e) => Err((e, true)),
                 PostOutcome::StreamClosed(e) | PostOutcome::Transport(e) => {
                     host_down_err = Some(e.to_string());
-                    Err(e)
+                    Err((e, false))
                 }
             }
         });
@@ -1107,7 +1115,11 @@ impl LhmFanController {
         self.apply_with(&targets, true, &mut send);
         targets
             .iter()
-            .filter(|(sid, target)| self.sent.get(*sid).is_some_and(|(d, _)| *d == Some(**target)))
+            .filter(|(sid, target)| {
+                self.sent
+                    .get(*sid)
+                    .is_some_and(|(d, ts)| *d == Some(**target) && ts.is_some())
+            })
             .count()
     }
 
@@ -1124,6 +1136,13 @@ impl LhmFanController {
     fn apply_with<F>(&mut self, targets: &BTreeMap<String, u8>, force: bool, mut send: F)
     where
         F: FnMut(&str, Option<u8>) -> Result<()>,
+    {
+        self.apply_with_classified(targets, force, |sid, val| send(sid, val).map_err(|e| (e, true)));
+    }
+
+    fn apply_with_classified<F>(&mut self, targets: &BTreeMap<String, u8>, force: bool, mut send: F)
+    where
+        F: FnMut(&str, Option<u8>) -> std::result::Result<(), (anyhow::Error, bool)>,
     {
         let now = Instant::now();
 
@@ -1204,7 +1223,7 @@ impl LhmFanController {
             let Some(duty) = maybe_duty else {
                 if budget > 0 {
                     budget -= 1;
-                    self.release_one_with(&sid, |s| send(s, None));
+                    self.release_one_with_classified(&sid, |s| send(s, None));
                 }
                 continue;
             };
@@ -1222,10 +1241,15 @@ impl LhmFanController {
                     self.errors.remove(&sid);
                     self.retry_at.remove(&sid);
                 }
-                Err(e) => {
+                Err((e, backoff_channel)) => {
                     self.errors.insert(sid.clone(), e.to_string());
-                    self.sent.insert(sid.clone(), (None, None));
-                    self.retry_at.insert(sid, now + RETRY_BACKOFF);
+                    self.sent
+                        .entry(sid.clone())
+                        .and_modify(|(_, ts)| *ts = None)
+                        .or_insert((None, None));
+                    if backoff_channel {
+                        self.retry_at.insert(sid, now + RETRY_BACKOFF);
+                    }
                 }
             }
         }
@@ -1235,6 +1259,13 @@ impl LhmFanController {
     where
         F: FnMut(&str) -> Result<()>,
     {
+        self.release_one_with_classified(sid, |s| release_fn(s).map_err(|e| (e, true)));
+    }
+
+    fn release_one_with_classified<F>(&mut self, sid: &str, mut release_fn: F)
+    where
+        F: FnMut(&str) -> std::result::Result<(), (anyhow::Error, bool)>,
+    {
         self.retry_at.remove(sid);
         match release_fn(sid) {
             Ok(()) => {
@@ -1242,13 +1273,20 @@ impl LhmFanController {
                 self.errors.remove(sid);
                 self.release_retry_at.remove(sid);
             }
-            Err(e) => {
+            Err((e, backoff_channel)) => {
                 let now = Instant::now();
                 self.errors
                     .insert(sid.to_string(), format!("couldn't hand it back: {e}"));
-                self.sent.insert(sid.to_string(), (None, Some(now)));
-                self.release_retry_at
-                    .insert(sid.to_string(), now + RETRY_BACKOFF);
+                if backoff_channel {
+                    self.sent.insert(sid.to_string(), (None, Some(now)));
+                    self.release_retry_at
+                        .insert(sid.to_string(), now + RETRY_BACKOFF);
+                } else {
+                    self.sent
+                        .entry(sid.to_string())
+                        .and_modify(|(_, ts)| *ts = None)
+                        .or_insert((None, None));
+                }
             }
         }
     }
@@ -1850,5 +1888,128 @@ mod tests {
             "Drop should push failsafe only to the live rejected channel: {}",
             captured[4]
         );
+    }
+
+    #[test]
+    fn host_transport_error_preserves_last_duty_for_failsafe_and_skips_15s_lockout() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+        let reqs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let reqs_bg = Arc::clone(&reqs);
+
+        // Phase 1: 2 channels set to 85%.
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = s.read(&mut buf) {
+                    let line = String::from_utf8_lossy(&buf[..n])
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string();
+                    reqs_bg.lock().unwrap().push(line);
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"result\":\"ok\"}",
+                );
+            }
+            listener
+        });
+
+        let url = format!("http://{addr}");
+        let mut targets = BTreeMap::new();
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 85);
+        targets.insert("/lpc/nct6701d/0/control/1".to_string(), 85);
+
+        let mut ctrl = LhmFanController::new();
+        ctrl.apply(&url, None, &targets);
+        let listener = server.join().expect("phase 1 server");
+        let closed_port = listener.local_addr().unwrap();
+        drop(listener);
+
+        // Phase 2: host unreachable while changing targets to 50%; short-circuits without wiping
+        // prior last_duty (85%) or locking out channels for 15s.
+        targets.insert("/lpc/nct6701d/0/control/0".to_string(), 50);
+        targets.insert("/lpc/nct6701d/0/control/1".to_string(), 50);
+        ctrl.apply(&format!("http://{closed_port}"), None, &targets);
+        assert_eq!(ctrl.errors().len(), 2);
+        assert!(ctrl.retry_at.is_empty(), "host transport failure must not set 15s retry_at");
+
+        // resend_all must also clear any channel retry_at / release_retry_at backoffs.
+        ctrl.retry_at
+            .insert("/lpc/nct6701d/0/control/0".to_string(), Instant::now() + RETRY_BACKOFF);
+        ctrl.release_retry_at
+            .insert("/lpc/nct6701d/0/control/0".to_string(), Instant::now() + RETRY_BACKOFF);
+        ctrl.resend_all();
+        assert!(ctrl.retry_at.is_empty());
+        assert!(ctrl.release_retry_at.is_empty());
+
+        // Failsafe at 60% must still honor preserved 85% last_duty, never dropping to 60%!
+        let mut failsafe_sent = Vec::new();
+        let updated = ctrl.failsafe_with(60, |sid, val| {
+            failsafe_sent.push((sid.to_string(), val));
+            Ok(())
+        });
+        assert_eq!(updated, 2);
+        assert_eq!(
+            failsafe_sent,
+            vec![
+                ("/lpc/nct6701d/0/control/0".to_string(), Some(85)),
+                ("/lpc/nct6701d/0/control/1".to_string(), Some(85)),
+            ]
+        );
+    }
+
+    #[test]
+    fn chunked_post_consumes_trailers_and_retries_stale_socket_on_mid_body_eof() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock LHM listener");
+        let addr = listener.local_addr().unwrap();
+
+        let server = thread::spawn(move || {
+            // 1. Keep-alive connection answering with chunked body + trailers across two requests.
+            let (mut s1, _) = listener.accept().expect("accept keep-alive");
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"result\":\"ok\"}\r\n0\r\nX-Trailer: 1\r\n\r\n",
+            );
+            // 2. Second request reuses socket s1, which simulates mid-chunked-body EOF (stale conn).
+            let _ = s1.read(&mut buf);
+            let _ = s1.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"res");
+            drop(s1);
+
+            // 3. LhmPostClient must treat mid-body chunked EOF as StreamClosed and retry on fresh s2.
+            let (mut s2, _) = listener.accept().expect("accept retry");
+            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s2.read(&mut buf);
+            let _ = s2.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nF\r\n{\"result\":\"ok\"}\r\n0\r\n\r\n",
+            );
+        });
+
+        let url = format!("http://{addr}");
+        let mut client = LhmPostClient::new();
+        assert!(matches!(
+            client.post_sensor_set(&url, None, "/lpc/0/control/0", "45"),
+            PostOutcome::Ok
+        ));
+        assert!(matches!(
+            client.post_sensor_set(&url, None, "/lpc/0/control/0", "55"),
+            PostOutcome::Ok
+        ));
+
+        server.join().expect("mock chunked server finished");
     }
 }

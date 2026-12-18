@@ -4450,6 +4450,7 @@ pub struct MiniFanCurveCanvas {
     pub points: Vec<(f32, f32)>, // (temp_c, duty_pct)
     pub current_temp: Option<f32>,
     pub current_duty: f32,
+    pub temp_unit: TempUnit,
     pub phase: f32,
     pub spinning: bool,
     pub palette: DesignPalette,
@@ -4494,6 +4495,7 @@ pub struct InlineMiniFanCurveCanvas {
     points_len: u8,
     pub current_temp: Option<f32>,
     pub current_duty: f32,
+    pub temp_unit: TempUnit,
     pub phase: f32,
     pub spinning: bool,
     pub palette: DesignPalette,
@@ -4523,6 +4525,7 @@ impl InlineMiniFanCurveCanvas {
             points_len: len as u8,
             current_temp,
             current_duty,
+            temp_unit: TempUnit::C,
             phase,
             spinning,
             palette,
@@ -4550,12 +4553,18 @@ impl InlineMiniFanCurveCanvas {
             points_len: len as u8,
             current_temp,
             current_duty,
+            temp_unit: TempUnit::C,
             phase,
             spinning,
             palette,
             accent_override,
             show_halo,
         }
+    }
+
+    pub fn with_temp_unit(mut self, temp_unit: TempUnit) -> Self {
+        self.temp_unit = temp_unit;
+        self
     }
 
     pub fn moving(self, motion: ChartMotion) -> Moving<Self> {
@@ -4581,6 +4590,7 @@ impl<Message> canvas::Program<Message> for InlineMiniFanCurveCanvas {
             &self.points[..self.points_len as usize],
             self.current_temp,
             self.current_duty,
+            self.temp_unit,
             self.phase,
             self.spinning,
             self.palette,
@@ -4609,6 +4619,7 @@ impl<Message> canvas::Program<Message> for Moving<InlineMiniFanCurveCanvas> {
             &self.inner.points[..self.inner.points_len as usize],
             self.inner.current_temp,
             self.inner.current_duty,
+            self.inner.temp_unit,
             self.inner.phase,
             self.inner.spinning,
             self.inner.palette,
@@ -4691,6 +4702,7 @@ impl MiniFanCurveCanvas {
             &self.points,
             self.current_temp,
             self.current_duty,
+            self.temp_unit,
             self.phase,
             self.spinning,
             self.palette,
@@ -4709,6 +4721,7 @@ fn draw_mini_fan_curve(
     points: &[(f32, f32)],
     current_temp: Option<f32>,
     current_duty: f32,
+    temp_unit: TempUnit,
     phase: f32,
     spinning: bool,
     palette: DesignPalette,
@@ -4766,6 +4779,7 @@ fn draw_mini_fan_curve(
         ((h * 2.0).round() as i32).hash(&mut hasher);
         show_halo.hash(&mut hasher);
         accent_override.hash(&mut hasher);
+        matches!(temp_unit, TempUnit::F).hash(&mut hasher);
         hash_palette_visuals(p, &mut hasher);
         let static_key = hasher.finish();
         if state.static_key.get() != static_key {
@@ -4826,13 +4840,13 @@ fn draw_mini_fan_curve(
         );
 
         if show_axis_labels {
-            for &(tc, lbl, ax) in &[
-                (25.0_f32, "25°", iced::alignment::Horizontal::Left),
-                (60.0, "60°", iced::alignment::Horizontal::Center),
-                (95.0, "95°", iced::alignment::Horizontal::Right),
+            for &(tc, ax) in &[
+                (25.0_f32, iced::alignment::Horizontal::Left),
+                (60.0, iced::alignment::Horizontal::Center),
+                (95.0, iced::alignment::Horizontal::Right),
             ] {
                 frame.fill_text(canvas::Text {
-                    content: lbl.to_string(),
+                    content: temp_unit.format_temp(tc),
                     position: Point::new(to_pt(tc, 0.0).x, plot_bottom + 2.0),
                     color: rgba(p.ink_3, 0.68),
                     size: iced::Pixels(9.2),
@@ -4907,8 +4921,12 @@ fn draw_mini_fan_curve(
             screen_len += 1;
         }
         let &(last_t, last_d) = sorted.last().unwrap_or(&(85.0, 95.0));
-        if last_t < 90.0 && screen_len < 20 {
-            screen_buf[screen_len] = to_pt(90.0, last_d.max(96.0));
+        if last_t < 90.0 && screen_len + 1 < 20 {
+            screen_buf[screen_len] = to_pt(90.0, last_d);
+            screen_buf[screen_len + 1] = to_pt(90.0, 100.0);
+            screen_len += 2;
+        } else if last_t == 90.0 && last_d < 100.0 && screen_len < 20 {
+            screen_buf[screen_len] = to_pt(90.0, 100.0);
             screen_len += 1;
         }
         if screen_len < 20
@@ -5048,9 +5066,11 @@ fn draw_mini_fan_curve(
         });
 
         // Layer 2a (CACHED): Static dotted live (temp, duty) crosshair + operating orb + pill badge
-        let live_temp = current_temp.unwrap_or(42.0).clamp(T_MIN, T_MAX);
+        let raw_temp = current_temp.unwrap_or(42.0);
+        let live_temp = raw_temp.clamp(T_MIN, T_MAX);
         let live_duty = current_duty.clamp(0.0, 100.0);
         let rounded_temp = live_temp.round() as i32;
+        let disp_temp_rounded = temp_unit.convert(raw_temp).round() as i32;
         let rounded_duty = live_duty.round() as i32;
         let op_pt = to_pt(rounded_temp as f32, rounded_duty as f32);
         let op_col = if firefly && accent_override.is_none() {
@@ -5066,6 +5086,8 @@ fn draw_mini_fan_curve(
         ((h * 2.0).round() as i32).hash(&mut probe_hasher);
         current_temp.is_some().hash(&mut probe_hasher);
         rounded_temp.hash(&mut probe_hasher);
+        disp_temp_rounded.hash(&mut probe_hasher);
+        matches!(temp_unit, TempUnit::F).hash(&mut probe_hasher);
         rounded_duty.hash(&mut probe_hasher);
         ((probe_k * 120.0).round() as i32).hash(&mut probe_hasher);
         show_halo.hash(&mut probe_hasher);
@@ -5120,8 +5142,8 @@ fn draw_mini_fan_curve(
 
             // Compact live operating pill badge when room permits (avoids top-left fan emblem)
             if w >= 148.0 && h >= 48.0 {
-                let lbl = if current_temp.is_some() {
-                    format!("{rounded_temp}°C → {rounded_duty}%")
+                let lbl = if let Some(temp_c) = current_temp {
+                    format!("{} → {rounded_duty}%", temp_unit.format_temp(temp_c))
                 } else {
                     format!("{rounded_duty}% duty")
                 };
@@ -7437,5 +7459,26 @@ mod tests {
         // Wide steps while the history fills are capped at 24 per sample.
         let q = quantize_phase(0.51, 4, 300.0);
         assert!((q - 12.0 / 24.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn inline_mini_fan_curve_tracks_temp_unit_and_caps_points() {
+        let pts = [
+            CurvePoint { temp: 35, duty: 25 },
+            CurvePoint { temp: 75, duty: 70 },
+        ];
+        let curve = MiniFanCurveCanvas::from_curve_points(
+            &pts,
+            Some(50.0),
+            50.0,
+            0.0,
+            false,
+            DesignId::Aurora.palette(),
+            None,
+            false,
+        )
+        .with_temp_unit(TempUnit::F);
+        assert_eq!(curve.temp_unit, TempUnit::F);
+        assert_eq!(curve.points_len, 2);
     }
 }

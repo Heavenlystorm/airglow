@@ -2361,6 +2361,23 @@ mod win_audio {
         }
     }
 
+    fn activate_audio_client(device: *mut IMMDevice) -> Result<ComPtr<IAudioClient>, String> {
+        unsafe {
+            let mut raw: *mut c_void = null_mut();
+            let hr = ((*(*device).lp_vtbl).activate)(
+                device,
+                &IID_I_AUDIO_CLIENT,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut raw,
+            );
+            if hr < 0 || raw.is_null() {
+                return Err(format!("IAudioClient::Activate failed: 0x{:08X}", hr as u32));
+            }
+            Ok(ComPtr(raw as *mut IAudioClient))
+        }
+    }
+
     fn run_single_endpoint(
         stop: &AtomicBool,
         my_gen: u64,
@@ -2398,20 +2415,7 @@ mod win_audio {
         };
         let active_id = device_id_string(device.as_ptr());
 
-        let audio_client = unsafe {
-            let mut raw: *mut c_void = null_mut();
-            let hr = ((*(*device.as_ptr()).lp_vtbl).activate)(
-                device.as_ptr(),
-                &IID_I_AUDIO_CLIENT,
-                CLSCTX_ALL,
-                null_mut(),
-                &mut raw,
-            );
-            if hr < 0 || raw.is_null() {
-                return Err(format!("IAudioClient::Activate failed: 0x{:08X}", hr as u32));
-            }
-            ComPtr(raw as *mut IAudioClient)
-        };
+        let mut audio_client = activate_audio_client(device.as_ptr())?;
 
         let mix_ptr = unsafe {
             let mut raw: *mut WaveFormatEx = null_mut();
@@ -2466,6 +2470,10 @@ mod win_audio {
                 }
             } else {
                 unsafe { CloseHandle(raw_ev) };
+                EVENT_MODE_FAILED.store(true, Ordering::Relaxed);
+                // Re-activate a fresh IAudioClient before polling initialization because a
+                // failed Initialize call can leave the previous instance rejecting reuse.
+                audio_client = activate_audio_client(device.as_ptr())?;
                 unsafe {
                     ((*(*audio_client.as_ptr()).lp_vtbl).initialize)(
                         audio_client.as_ptr(),

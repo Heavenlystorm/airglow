@@ -1075,9 +1075,11 @@ pub fn run() -> iced::Result {
     install_panic_hook();
 
     // Prefer DX12 on Windows when unset so wgpu does not pick Vulkan first (avoiding broken
-    // third-party Vulkan overlay layers and discrete-GPU wake on Optimus laptops), and request
-    // the low-power adapter so hybrid laptops stay on the iGPU. Users can override either env var,
-    // and iced falls back to tiny-skia software rendering if no GPU adapter is usable.
+    // third-party Vulkan overlay layers and discrete-GPU wake on Optimus laptops). For
+    // `WGPU_POWER_PREF`, probe DXGI adapter 0 so multi-GPU desktops with a discrete display GPU
+    // and an unused iGPU do not get forced onto the iGPU (`"none"` keeps DXGI's display adapter
+    // first, while hybrid laptops with an iGPU-driven panel still pick the iGPU). Users can
+    // override either env var, and iced falls back to tiny-skia software rendering if needed.
     #[cfg(windows)]
     {
         if std::env::var_os("WGPU_BACKEND").is_none() {
@@ -1087,9 +1089,10 @@ pub fn run() -> iced::Result {
             }
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            let power_pref = platform::default_wgpu_power_pref();
             // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
             unsafe {
-                std::env::set_var("WGPU_POWER_PREF", "low");
+                std::env::set_var("WGPU_POWER_PREF", power_pref);
             }
         }
     }
@@ -1208,6 +1211,67 @@ fn clear_update_error_state(status: &mut UpdateStatus, last_error: &mut Option<S
     *last_error = None;
     if matches!(status, UpdateStatus::Error(_)) {
         *status = UpdateStatus::Idle;
+    }
+}
+
+/// Returns `false` when an update check or download is already active so redundant triggers
+/// do not clobber `UpdateStatus::Downloading` progress in the UI.
+fn can_start_update_check(status: &UpdateStatus) -> bool {
+    !matches!(status, UpdateStatus::Checking | UpdateStatus::Downloading { .. })
+}
+
+fn reset_closed_window_flags(
+    window_focused: &mut bool,
+    window_minimized: &mut bool,
+    motion_focused: &mut bool,
+    is_fullscreen: &mut bool,
+) {
+    *window_focused = false;
+    *window_minimized = false;
+    *motion_focused = false;
+    *is_fullscreen = false;
+}
+
+/// Returns `Some(should_restore_maximize)` when exiting `compact_window` into the full window.
+fn plan_exit_compact_to_full(
+    compact_window: bool,
+    entering_fullscreen: bool,
+    is_maximized: bool,
+) -> Option<bool> {
+    compact_window.then_some(!entering_fullscreen && is_maximized)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactTogglePlan {
+    next_compact: bool,
+    next_fullscreen: bool,
+    exit_fullscreen_mode: bool,
+    unmaximize: bool,
+    restore_maximize: bool,
+}
+
+fn plan_compact_mode_toggle(
+    compact_window: bool,
+    is_fullscreen: bool,
+    is_maximized: bool,
+) -> CompactTogglePlan {
+    let next_compact = !compact_window;
+    if next_compact {
+        CompactTogglePlan {
+            next_compact: true,
+            next_fullscreen: false,
+            exit_fullscreen_mode: is_fullscreen,
+            unmaximize: true,
+            restore_maximize: false,
+        }
+    } else {
+        CompactTogglePlan {
+            next_compact: false,
+            next_fullscreen: is_fullscreen,
+            exit_fullscreen_mode: false,
+            unmaximize: false,
+            restore_maximize: !is_fullscreen && is_maximized,
+        }
     }
 }
 
@@ -2240,6 +2304,91 @@ impl AirglowApp {
             airglow_core::system::apply_window_titlebar_theme(caption, ink, border, !t.p.is_light);
     }
 
+    fn clear_closed_main_window_state(&mut self, id: window::Id) -> bool {
+        if self.pending_window.is_some_and(|(pid, _)| pid == id) {
+            self.pending_window = None;
+        }
+        if self.main_window == Some(id) {
+            platform::invalidate_cached_main_window();
+            // Closing already flushed; drop anything left so the next window starts clean.
+            take_pending_window_pos();
+            self.main_window = None;
+            reset_closed_window_flags(
+                &mut self.window_focused,
+                &mut self.window_minimized,
+                &mut self.motion.focused,
+                &mut self.is_fullscreen,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn apply_compact_mode_toggle(&mut self, id: Option<window::Id>, focus: bool) -> Task<Message> {
+        let plan =
+            plan_compact_mode_toggle(self.compact_window, self.is_fullscreen, self.is_maximized);
+        self.compact_window = plan.next_compact;
+        self.is_fullscreen = plan.next_fullscreen;
+        self.palette_open = false;
+        self.show_shortcuts = false;
+        self.applied_scale = self.effective_scale_factor();
+        let target = if plan.next_compact {
+            Size::new(430.0, 404.0)
+        } else {
+            self.current_restore_size()
+        };
+        self.window_size = target;
+        self.titlebar_applied = false;
+        self.sync_window_titlebar();
+
+        let Some(id) = id else {
+            return Task::none();
+        };
+        let mut tasks = Vec::with_capacity(5);
+        if plan.exit_fullscreen_mode {
+            tasks.push(window::set_mode(id, window::Mode::Windowed));
+        }
+        if plan.unmaximize {
+            tasks.push(window::maximize(id, false));
+        }
+        tasks.push(window::resize(id, target));
+        if plan.restore_maximize {
+            tasks.push(window::maximize(id, true));
+        }
+        if focus {
+            tasks.push(window::gain_focus(id));
+        }
+        Task::batch(tasks)
+    }
+
+    fn exit_compact_to_full_window(
+        &mut self,
+        id: Option<window::Id>,
+        entering_fullscreen: bool,
+    ) -> Vec<Task<Message>> {
+        let Some(restore_maximize) =
+            plan_exit_compact_to_full(self.compact_window, entering_fullscreen, self.is_maximized)
+        else {
+            return Vec::new();
+        };
+        self.compact_window = false;
+        self.applied_scale = self.effective_scale_factor();
+        let target = self.current_restore_size();
+        self.window_size = target;
+        self.titlebar_applied = false;
+        self.sync_window_titlebar();
+
+        let Some(id) = id else {
+            return Vec::new();
+        };
+        let mut tasks = vec![window::resize(id, target)];
+        if restore_maximize {
+            tasks.push(window::maximize(id, true));
+        }
+        tasks
+    }
+
     fn push_studio_undo(&mut self, kind: StudioUndoKind) {
         if !self.studio_undo_coalescer.should_push(kind, Instant::now()) {
             return;
@@ -2907,29 +3056,7 @@ impl AirglowApp {
                                 self.last_frame_now,
                             ) {
                                 WindowOpenDecision::RestoreExisting(id) => {
-                                    self.compact_window = !self.compact_window;
-                                    self.palette_open = false;
-                                    let next_scale = self.effective_scale_factor();
-                                    self.applied_scale = next_scale;
-                                    let target = if self.compact_window {
-                                        Size::new(430.0, 404.0)
-                                    } else {
-                                        self.current_restore_size()
-                                    };
-                                    self.window_size = target;
-                                    self.titlebar_applied = false;
-                                    self.sync_window_titlebar();
-                                    if self.compact_window {
-                                        tasks.push(window::maximize(id, false));
-                                        tasks.push(window::resize(id, target));
-                                        tasks.push(window::gain_focus(id));
-                                    } else {
-                                        tasks.push(window::resize(id, target));
-                                        if self.is_maximized {
-                                            tasks.push(window::maximize(id, true));
-                                        }
-                                        tasks.push(window::gain_focus(id));
-                                    }
+                                    tasks.push(self.apply_compact_mode_toggle(Some(id), true));
                                 }
                                 WindowOpenDecision::WaitForPending => {
                                     // A window is already opening; avoid spawning a second window.
@@ -2938,6 +3065,7 @@ impl AirglowApp {
                                 }
                                 WindowOpenDecision::OpenNew if !compact_opened_window => {
                                     self.compact_window = true;
+                                    self.is_fullscreen = false;
                                     self.applied_scale = 1.0;
                                     self.window_size = Size::new(430.0, 404.0);
                                     compact_opened_window = true;
@@ -3152,17 +3280,7 @@ impl AirglowApp {
                 iced::exit()
             }
             Message::WindowClosed(id) => {
-                if self.pending_window.is_some_and(|(pid, _)| pid == id) {
-                    self.pending_window = None;
-                }
-                if self.main_window == Some(id) {
-                    platform::invalidate_cached_main_window();
-                    // Closing already flushed; drop anything left so the next window starts clean.
-                    take_pending_window_pos();
-                    self.main_window = None;
-                    self.window_focused = false;
-                    self.window_minimized = false;
-                    self.motion.focused = false;
+                if self.clear_closed_main_window_state(id) {
                     self.start_maximized = self.is_maximized;
                 }
                 Task::none()
@@ -3268,38 +3386,18 @@ impl AirglowApp {
                         self.ensure_tray();
                     }
                     if self.tray.is_some() {
-                        if self.main_window == Some(id) {
-                            platform::invalidate_cached_main_window();
-                            take_pending_window_pos();
-                            self.main_window = None;
-                            self.window_focused = false;
-                            self.window_minimized = false;
-                            self.motion.focused = false;
-                        }
-                        if self.pending_window.is_some_and(|(pid, _)| pid == id) {
-                            self.pending_window = None;
-                        }
+                        let _ = self.clear_closed_main_window_state(id);
                         return window::close(id);
                     }
                 }
-                if self.main_window == Some(id) {
-                    platform::invalidate_cached_main_window();
-                    take_pending_window_pos();
-                    self.main_window = None;
-                    self.window_focused = false;
-                    self.window_minimized = false;
-                    self.motion.focused = false;
-                }
-                if self.pending_window.is_some_and(|(pid, _)| pid == id) {
-                    self.pending_window = None;
-                }
+                let _ = self.clear_closed_main_window_state(id);
                 self.shutdown_and_exit()
             }
             Message::ToggleFullscreen => {
-                if self.compact_window {
-                    self.compact_window = false;
-                }
-                self.is_fullscreen = !self.is_fullscreen;
+                let next_fullscreen = !self.is_fullscreen;
+                let mut tasks =
+                    self.exit_compact_to_full_window(self.main_window, next_fullscreen);
+                self.is_fullscreen = next_fullscreen;
                 self.show_toast(
                     if self.is_fullscreen {
                         "Fullscreen mode (F11 to exit)"
@@ -3314,15 +3412,17 @@ impl AirglowApp {
                     } else {
                         window::Mode::Windowed
                     };
-                    window::set_mode(id, mode)
-                } else {
+                    tasks.push(window::set_mode(id, mode));
+                }
+                if tasks.is_empty() {
                     Task::none()
+                } else {
+                    Task::batch(tasks)
                 }
             }
             Message::ToggleTheaterRig => {
-                if self.compact_window {
-                    self.compact_window = false;
-                }
+                let tasks =
+                    self.exit_compact_to_full_window(self.main_window, self.is_fullscreen);
                 self.theater_rig = !self.theater_rig;
                 self.palette_open = false;
                 self.show_toast(
@@ -3333,7 +3433,11 @@ impl AirglowApp {
                     },
                     self.current_accent_hex(),
                 );
-                Task::none()
+                if tasks.is_empty() {
+                    Task::none()
+                } else {
+                    Task::batch(tasks)
+                }
             }
             Message::SetFullscreenFillWidth(fill) => {
                 Arc::make_mut(&mut self.snapshot.config).fullscreen_fill_width = fill;
@@ -3745,17 +3849,7 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ToggleCompactMode => {
-                self.compact_window = !self.compact_window;
-                self.palette_open = false;
-                self.show_shortcuts = false;
-                let next_scale = self.effective_scale_factor();
-                self.applied_scale = next_scale;
-                let target = if self.compact_window {
-                    Size::new(430.0, 404.0)
-                } else {
-                    self.current_restore_size()
-                };
-                self.window_size = target;
+                let task = self.apply_compact_mode_toggle(self.main_window, false);
                 self.show_toast(
                     if self.compact_window {
                         "Compact Mini-Mode (Ctrl+M to expand)"
@@ -3764,19 +3858,7 @@ impl AirglowApp {
                     },
                     self.current_accent_hex(),
                 );
-                self.titlebar_applied = false;
-                self.sync_window_titlebar();
-                if let Some(id) = self.main_window {
-                    if self.compact_window {
-                        Task::batch([window::maximize(id, false), window::resize(id, target)])
-                    } else if self.is_maximized {
-                        Task::batch([window::resize(id, target), window::maximize(id, true)])
-                    } else {
-                        window::resize(id, target)
-                    }
-                } else {
-                    Task::none()
-                }
+                task
             }
             Message::PaletteQueryChanged(q) => {
                 self.palette_query = q;
@@ -5093,6 +5175,9 @@ impl AirglowApp {
                 Task::none()
             }
             Message::CheckForUpdates => {
+                if !can_start_update_check(&self.snapshot.update_status) {
+                    return Task::none();
+                }
                 self.dismissed_update_banner_key = None;
                 self.snapshot.update_last_error = None;
                 if self.send_engine(EngineCommand::CheckForUpdates) {
@@ -6997,5 +7082,65 @@ mod tests {
             115,
         );
         assert!((manual_applied - 1.15).abs() < 0.001);
+    }
+
+    #[test]
+    fn check_for_updates_guard_skips_active_check_or_download() {
+        use super::can_start_update_check;
+        use airglow_core::updates::UpdateStatus;
+
+        assert!(!can_start_update_check(&UpdateStatus::Checking));
+        assert!(!can_start_update_check(&UpdateStatus::Downloading {
+            latest: "3.0.2".to_string(),
+            progress_pct: 42,
+        }));
+        assert!(can_start_update_check(&UpdateStatus::Idle));
+        assert!(can_start_update_check(&UpdateStatus::Error("timeout".to_string())));
+        assert!(can_start_update_check(&UpdateStatus::UpToDate {
+            current: "3.0.1".to_string(),
+            checked_at: "12:00".to_string(),
+        }));
+    }
+
+    #[test]
+    fn compact_mode_toggle_plan_exits_fullscreen_and_restores_maximize() {
+        use super::plan_compact_mode_toggle;
+
+        // Entering compact mode while fullscreen clears fullscreen and forces windowed + unmaximize.
+        let enter_from_fs = plan_compact_mode_toggle(false, true, true);
+        assert!(enter_from_fs.next_compact);
+        assert!(!enter_from_fs.next_fullscreen);
+        assert!(enter_from_fs.exit_fullscreen_mode);
+        assert!(enter_from_fs.unmaximize);
+        assert!(!enter_from_fs.restore_maximize);
+
+        // Exiting compact mode restores maximize only when not fullscreen.
+        let exit_to_max = plan_compact_mode_toggle(true, false, true);
+        assert!(!exit_to_max.next_compact);
+        assert!(!exit_to_max.exit_fullscreen_mode);
+        assert!(exit_to_max.restore_maximize);
+
+        let exit_to_restored = plan_compact_mode_toggle(true, false, false);
+        assert!(!exit_to_restored.restore_maximize);
+    }
+
+    #[test]
+    fn exit_compact_to_full_and_close_reset_clear_fullscreen_cleanly() {
+        use super::{plan_exit_compact_to_full, reset_closed_window_flags};
+
+        assert_eq!(plan_exit_compact_to_full(false, false, true), None);
+        assert_eq!(plan_exit_compact_to_full(true, true, true), Some(false));
+        assert_eq!(plan_exit_compact_to_full(true, false, true), Some(true));
+        assert_eq!(plan_exit_compact_to_full(true, false, false), Some(false));
+
+        let (mut focused, mut minimized, mut motion_focused, mut is_fullscreen) =
+            (true, true, true, true);
+        reset_closed_window_flags(
+            &mut focused,
+            &mut minimized,
+            &mut motion_focused,
+            &mut is_fullscreen,
+        );
+        assert!(!focused && !minimized && !motion_focused && !is_fullscreen);
     }
 }

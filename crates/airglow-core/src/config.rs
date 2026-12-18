@@ -2945,9 +2945,12 @@ impl ConfigStore {
                             "Config file was corrupt ({err}); backed up to {} and loaded defaults.",
                             bak.display()
                         ),
-                        None => format!(
-                            "Config file was corrupt ({err}); loaded defaults (backup failed)."
-                        ),
+                        None => {
+                            self.unsaved_original.store(true, Ordering::SeqCst);
+                            format!(
+                                "Config file was corrupt ({err}); loaded defaults (backup failed)."
+                            )
+                        }
                     };
                     let mut cfg = AppConfig::default();
                     cfg.normalize();
@@ -4792,5 +4795,48 @@ mod tests {
         assert!(cfg.clear_dismissed_zone_ids());
         assert!(!cfg.clear_dismissed_zone_ids());
         assert!(cfg.dismissed_zone_ids.is_empty());
+    }
+
+    #[test]
+    fn corrupt_config_backup_failure_marks_unsaved_original_and_protects_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_corrupt_backup_fail_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let store = ConfigStore::new(&dir);
+        // Simulate Ok(raw) read where config.json is absent/unmovable when backup runs so backup fails.
+        let outcome = store.finish_load_with_report(Ok("{ invalid json".to_string()));
+        assert!(outcome.loaded_from_corrupt);
+        assert!(
+            outcome
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("backup failed"))
+        );
+        assert!(store.unsaved_original.load(Ordering::SeqCst));
+
+        // If config.json exists later and cannot be backed up (e.g., locked directory or missing
+        // parent/unreadable), save_with_buf must back it up first once present.
+        let cfg_path = dir.join("config.json");
+        fs::write(&cfg_path, "{ user data }").unwrap();
+        let mut defaults = AppConfig::default();
+        defaults.normalize();
+        store.save(&defaults).expect("save backs up original once available");
+        assert!(!store.unsaved_original.load(Ordering::SeqCst));
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("config.json.corrupt-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

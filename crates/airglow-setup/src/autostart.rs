@@ -60,8 +60,17 @@ pub fn executable_of(command_line: &str) -> String {
         return rest.split('"').next().unwrap_or_default().trim().to_string();
     }
     let lower = text.to_ascii_lowercase();
-    if let Some(pos) = lower.find(".exe") {
-        return text[..pos + 4].trim().to_string();
+    let mut start = 0;
+    while let Some(rel) = lower[start..].find(".exe") {
+        let end = start + rel + 4;
+        if lower
+            .as_bytes()
+            .get(end)
+            .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            return text[..end].trim().to_string();
+        }
+        start = end;
     }
     text.split_whitespace().next().unwrap_or_default().to_string()
 }
@@ -693,6 +702,18 @@ mod tests {
         assert_eq!(
             executable_of(r"C:\Program Files\OpenRGB\OpenRGB.exe --startminimized"),
             r"C:\Program Files\OpenRGB\OpenRGB.exe"
+        );
+        assert_eq!(
+            executable_of(r"C:\Tools.exe\OpenRGB\OpenRGB.exe --startminimized"),
+            r"C:\Tools.exe\OpenRGB\OpenRGB.exe"
+        );
+        assert_eq!(
+            executable_of(r"C:\Tools.exe.bak\OpenRGB.exe"),
+            r"C:\Tools.exe.bak\OpenRGB.exe"
+        );
+        assert_eq!(
+            executable_of(r"C:\My Tools.exe_dir\LibreHardwareMonitor.exe --hidden"),
+            r"C:\My Tools.exe_dir\LibreHardwareMonitor.exe"
         );
         assert_eq!(executable_of("notepad"), "notepad");
         assert_eq!(match_program(r"C:\x\MyOpenRGB.exe", BOTH), None);

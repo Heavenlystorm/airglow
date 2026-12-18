@@ -1248,11 +1248,23 @@ mod win_reg {
     const KEY_READ: u32 = 0x20019;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
+    const REG_OPTION_NON_VOLATILE: u32 = 0;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
+        fn RegCreateKeyExW(
+            h_key: HKey,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *mut u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *mut std::ffi::c_void,
+            phk_result: *mut HKey,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
         fn RegOpenKeyExW(
             h_key: HKey,
             lp_sub_key: *const u16,
@@ -1438,16 +1450,20 @@ mod win_reg {
         let wide_cmd = to_wide_null(command);
         let mut hkey: HKey = 0;
         let rc = unsafe {
-            RegOpenKeyExW(
+            RegCreateKeyExW(
                 HKEY_CURRENT_USER,
                 SUBKEY_WIDE.as_ptr(),
                 0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
                 KEY_SET_VALUE,
+                std::ptr::null_mut(),
                 &mut hkey,
+                std::ptr::null_mut(),
             )
         };
         if rc != ERROR_SUCCESS {
-            bail!("Could not open HKCU Run registry key (Win32 error {rc})");
+            bail!("Could not open or create HKCU Run registry key (Win32 error {rc})");
         }
         let rc_set = unsafe {
             RegSetValueExW(
@@ -1484,8 +1500,8 @@ mod win_reg {
                 &mut hkey,
             )
         };
-        if rc != ERROR_SUCCESS {
-            bail!("Could not open HKCU Run registry key (Win32 error {rc})");
+        if !should_proceed_delete_open_rc(rc)? {
+            return Ok(());
         }
         let rc_del = unsafe { RegDeleteValueW(hkey, name_ptr) };
         unsafe { RegCloseKey(hkey) };
@@ -1493,6 +1509,16 @@ mod win_reg {
             bail!("Could not delete autostart registry value (Win32 error {rc_del})");
         }
         Ok(())
+    }
+
+    pub(crate) fn should_proceed_delete_open_rc(rc: i32) -> Result<bool> {
+        if rc == ERROR_FILE_NOT_FOUND {
+            return Ok(false);
+        }
+        if rc != ERROR_SUCCESS {
+            bail!("Could not open HKCU Run registry key (Win32 error {rc})");
+        }
+        Ok(true)
     }
 }
 
@@ -2539,5 +2565,13 @@ mod tests {
         let matched_set = matched_exes.expect("matched exes collected");
         assert!(matched_set.contains(&exe_lower));
         assert!(!matched_set.contains("nonexistent_airglow_probe_xyz.exe"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delete_run_value_treats_missing_run_subkey_as_noop() {
+        assert!(!win_reg::should_proceed_delete_open_rc(2).expect("ERROR_FILE_NOT_FOUND is Ok(false)"));
+        assert!(win_reg::should_proceed_delete_open_rc(0).expect("ERROR_SUCCESS proceeds"));
+        assert!(win_reg::should_proceed_delete_open_rc(5).is_err(), "ERROR_ACCESS_DENIED must fail");
     }
 }

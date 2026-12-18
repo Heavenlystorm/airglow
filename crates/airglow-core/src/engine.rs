@@ -1352,6 +1352,9 @@ fn filter_openrgb_routes_for_hid(mut routes: OpenRgbZoneRoutes) -> OpenRgbZoneRo
         routes
             .routes
             .retain(|(slot, _)| !routes.skip_fallback.get(*slot).copied().unwrap_or(false));
+        routes
+            .route_zones
+            .retain(|(slot, _)| !routes.skip_fallback.get(*slot).copied().unwrap_or(false));
     }
     routes
 }
@@ -2382,6 +2385,7 @@ fn run_engine_inner(
                 let mut scan_gen = 0u64;
                 let mut rpm_gen = 0u64;
                 let mut last_requested_duty: Option<u8> = None;
+                let mut fan_write_retry_at: Option<Instant> = None;
 
                 let blackout_openrgb = |client: &mut OpenRgbClient,
                                         routes: &mut OpenRgbZoneRoutes,
@@ -2431,9 +2435,13 @@ fn run_engine_inner(
                             && guard.openrgb_cfg_gen == last_openrgb_cfg_gen
                             && guard.blackout_gen == last_blackout_gen
                             && guard.resume_gen == last_resume_gen
-                            && guard.fan_duty == last_requested_duty
+                            && (guard.fan_duty == last_requested_duty
+                                || fan_write_retry_at.is_some_and(|t| Instant::now() < t))
                         {
                             let mut next_wakeup = next_hid_scan.min(next_openrgb_scan);
+                            if let Some(t) = fan_write_retry_at {
+                                next_wakeup = next_wakeup.min(t);
+                            }
                             if hid_mgr.has_fan_ports() {
                                 next_wakeup = next_wakeup.min(next_fan_rpm_poll);
                             }
@@ -2520,6 +2528,7 @@ fn run_engine_inner(
                         last_resume_gen = resume_gen;
                         if !no_hardware {
                             last_requested_duty = None;
+                            fan_write_retry_at = None;
                             if cur_orgb_en {
                                 openrgb_client.disconnect();
                                 routes_dirty = true;
@@ -2691,9 +2700,15 @@ fn run_engine_inner(
                     if !no_hardware
                         && let Some(duty) = fan_duty
                         && (last_requested_duty != Some(duty) || do_hid_scan || did_resume)
+                        && fan_write_retry_at.is_none_or(|t| now >= t)
                     {
-                        hid_mgr.write_fan_duty(duty);
-                        last_requested_duty = Some(duty);
+                        if hid_mgr.write_fan_duty(duty) {
+                            last_requested_duty = Some(duty);
+                            fan_write_retry_at = None;
+                        } else {
+                            last_requested_duty = None;
+                            fan_write_retry_at = Some(now + Duration::from_millis(50));
+                        }
                     }
 
                     if hid_mgr.has_fan_ports() {
@@ -2740,8 +2755,8 @@ fn run_engine_inner(
                                     routes_dirty = false;
                                 }
                                 if cached_openrgb_routes.has_openrgb_zones {
-                                    openrgb_client.push_routed_frames_with_orders(
-                                        &cached_openrgb_routes.routes,
+                                    openrgb_client.push_routed_plan_with_orders(
+                                        &cached_openrgb_routes,
                                         frames,
                                         &cur_zone_orders,
                                     );
@@ -2769,13 +2784,13 @@ fn run_engine_inner(
                                     scan_dirty = true;
                                 }
                             }
-                            if hid_mgr.has_error() {
-                                next_hid_scan =
-                                    next_hid_scan.min(Instant::now() + HW_RESCAN_RETRY_INTERVAL);
-                            }
                         }
                         // Release the pooled FramePool slot immediately once written.
                         cur_frames = None;
+                    }
+                    if !no_hardware && hid_mgr.has_error() {
+                        next_hid_scan =
+                            next_hid_scan.min(Instant::now() + HW_RESCAN_RETRY_INTERVAL);
                     }
 
                     if (scan_dirty || rpm_dirty)
@@ -7293,10 +7308,12 @@ mod tests {
         let raw_routes = OpenRgbZoneRoutes {
             has_openrgb_zones: true,
             routes: vec![(0, vec![0]), (1, vec![1])],
+            route_zones: vec![(0, vec![(0, 0)]), (1, vec![(0, 1)])],
             skip_fallback: vec![true, false],
         };
         let filtered = filter_openrgb_routes_for_hid(raw_routes);
         assert_eq!(filtered.routes, vec![(1, vec![1])]);
+        assert_eq!(filtered.route_zones, vec![(1, vec![(0, 1)])]);
         assert_eq!(filtered.skip_fallback, vec![true, false]);
     }
 

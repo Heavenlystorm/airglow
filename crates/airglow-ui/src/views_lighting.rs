@@ -233,10 +233,13 @@ fn glass_color_picker<'a>(
 ) -> Element<'a, Message> {
     let pick = |col: [u8; 3]| Message::PatchSceneParams(SceneParamPatch::Primary(col));
     let wide = inner_w >= 156.0 + 20.0 + (6.0 * 24.0 + 5.0 * 8.0);
+    let grid_w = 4.0 * 22.0 + 3.0 * 6.0;
+    let stack_picker = inner_w < 112.0 + 14.0 + grid_w;
     let (wheel_d, sw, gap, per_row, col_gap) = if wide {
         (156.0, 24.0, 8.0, 6, 20.0)
+    } else if stack_picker {
+        (128.0, 22.0, 6.0, 4, 14.0)
     } else {
-        let grid_w = 4.0 * 22.0 + 3.0 * 6.0;
         let wheel = (inner_w - 14.0 - grid_w).clamp(112.0, 140.0);
         (wheel, 22.0, 6.0, 4, 14.0)
     };
@@ -281,13 +284,24 @@ fn glass_color_picker<'a>(
     } else {
         side = side.push(Space::new().height(2));
     }
-    row![wheel, side.push(swatches)]
-        .spacing(col_gap)
-        .align_y(Alignment::Center)
+    if stack_picker {
+        column![
+            container(wheel).center_x(Length::Fill),
+            side.push(swatches),
+        ]
+        .spacing(12)
+        .width(Length::Fill)
         .into()
+    } else {
+        row![wheel, side.push(swatches)]
+            .spacing(col_gap)
+            .align_y(Alignment::Center)
+            .into()
+    }
 }
 
-/// Glass secondary colour tray: label, swap and nine swatches on one line in a soft recess.
+/// Glass secondary colour tray: label, swap and nine swatches on one line in a soft recess
+/// (wrapping neatly into two rows when narrow).
 fn glass_secondary_tray<'a>(
     t: DesignTokens,
     params: &airglow_core::effects::SceneParams,
@@ -295,11 +309,13 @@ fn glass_secondary_tray<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let pick = |col: [u8; 3]| Message::PatchSceneParams(SceneParamPatch::Secondary(col));
-    // Nine swatches must fit one row inside the tray's 12px padding.
-    let (sw, gap) = if inner_w - 24.0 >= 9.0 * 22.0 + 8.0 * 7.0 {
-        (22.0, 7.0)
+    let avail = inner_w - 24.0;
+    let (sw, gap, per_row) = if avail >= 9.0 * 22.0 + 8.0 * 7.0 {
+        (22.0, 7.0, 9)
+    } else if avail >= 9.0 * 20.0 + 8.0 * 5.0 {
+        (20.0, 5.0, 9)
     } else {
-        (20.0, 5.0)
+        (20.0, 6.0, 5)
     };
     let colors = &CURATED_SWATCHES[..9.min(CURATED_SWATCHES.len())];
     container(
@@ -325,7 +341,7 @@ fn glass_secondary_tray<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
-            glass_swatch_grid(t, colors, params.secondary, sw, gap, 9, pick),
+            glass_swatch_grid(t, colors, params.secondary, sw, gap, per_row, pick),
         ]
         .spacing(12),
     )
@@ -919,6 +935,44 @@ fn lighting_studio_looks_grid<'a>(
     grid.push(workbench_card).into()
 }
 
+fn pick_zone_pill_indices<'a>(
+    enabled_zones: &[(&'a str, &'a str)],
+    selected_zone: Option<&str>,
+    max_pills: usize,
+) -> Vec<usize> {
+    if max_pills == 0 || enabled_zones.is_empty() {
+        return Vec::new();
+    }
+    let mut picked = Vec::with_capacity(max_pills);
+    let mut shown_labels: Vec<Cow<'a, str>> = Vec::with_capacity(max_pills);
+    let mut selected_pos = None;
+
+    for (idx, &(id, name)) in enabled_zones.iter().enumerate() {
+        let is_selected = selected_zone == Some(id);
+        if is_selected {
+            selected_pos = Some(idx);
+        }
+        if picked.len() >= max_pills {
+            continue;
+        }
+        let short_lbl = compact_zone_pill_name(name);
+        // Deduplicate multi-strip device sub-zones (unless this exact sub-zone is currently selected)
+        if !is_selected && shown_labels.iter().any(|prev| prev.as_ref() == short_lbl.as_ref()) {
+            continue;
+        }
+        shown_labels.push(short_lbl);
+        picked.push(idx);
+    }
+
+    if let Some(sel_idx) = selected_pos
+        && !picked.contains(&sel_idx)
+        && let Some(last) = picked.last_mut()
+    {
+        *last = sel_idx;
+    }
+    picked
+}
+
 pub fn view_lighting<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -943,9 +997,22 @@ pub fn view_lighting<'a>(
     } else {
         crate::shell::SIDEBAR_W
     };
-    let content_w = (app.window_size.width - side_w - 52.0 - 16.0).max(320.0);
-    let gallery_inner_w = content_w * 7.0 / 11.0 - 32.0 - 10.0;
-    let inspector_inner_w = content_w * 4.0 / 11.0 - 32.0 - 10.0;
+    let stacked_layout = app.window_size.width < 960.0;
+    let content_w = (app.window_size.width
+        - side_w
+        - 52.0
+        - if stacked_layout { 0.0 } else { 16.0 })
+    .max(260.0);
+    let gallery_inner_w = if stacked_layout {
+        content_w - 32.0 - 10.0
+    } else {
+        content_w * 7.0 / 11.0 - 32.0 - 10.0
+    };
+    let inspector_inner_w = if stacked_layout {
+        content_w - 32.0 - 10.0
+    } else {
+        content_w * 4.0 / 11.0 - 32.0 - 10.0
+    };
     // Profiles card has no scroll gutter; two tiles share its width with an 8px gap.
     let profile_tile_w = (inspector_inner_w + 10.0 - 8.0) / 2.0;
     // Lighting changes pop and glow the selected tiles (see `lighting_pulse`).
@@ -1177,19 +1244,21 @@ pub fn view_lighting<'a>(
     } else {
         5
     };
-    let mut shown_labels: Vec<Cow<'_, str>> = Vec::with_capacity(max_zone_pills);
-    for z in app.snapshot.config.zones.iter().filter(|z| z.enabled) {
-        if shown_labels.len() >= max_zone_pills {
-            break;
-        }
+    let enabled_zones: Vec<_> = app
+        .snapshot
+        .config
+        .zones
+        .iter()
+        .filter(|z| z.enabled)
+        .collect();
+    let zone_pairs: Vec<(&str, &str)> = enabled_zones
+        .iter()
+        .map(|z| (z.id.as_str(), z.name.as_str()))
+        .collect();
+    for idx in pick_zone_pill_indices(&zone_pairs, app.selected_zone.as_deref(), max_zone_pills) {
+        let z = enabled_zones[idx];
         let short_lbl = compact_zone_pill_name(&z.name);
         let is_selected = app.selected_zone.as_deref() == Some(z.id.as_str());
-        // Deduplicate multi-strip device sub-zones (unless this exact sub-zone is currently selected)
-        if !is_selected && shown_labels.iter().any(|prev| prev.as_ref() == short_lbl.as_ref()) {
-            continue;
-        }
-        shown_labels.push(short_lbl.clone());
-
         let dot_rgb = live_zone_dot_rgb(app, &z.id, active_params.color);
         let has_ov = scene.zone_overrides.contains_key(&z.id);
         let zid = z.id.clone();
@@ -1448,46 +1517,60 @@ pub fn view_lighting<'a>(
         _ => lighting_studio_looks_grid(app, t, font, gallery_inner_w),
     };
 
-    let effects_gallery_card = theme::shadow_wrap(
-        container(
-            column![
-                gallery_header,
-                theme::styled_scrollable(
-                    container(gallery_body)
-                        .padding(Padding {
-                            top: 0.0,
-                            right: 10.0,
-                            bottom: 0.0,
-                            left: 0.0,
-                        })
-                        .width(Length::Fill),
-                    t,
-                )
-                .height(Length::Fill),
-            ]
-            .spacing(if t.glass { 14 } else { 10 })
+    let effects_gallery_inner = container(
+        column![
+            gallery_header,
+            theme::styled_scrollable(
+                container(gallery_body)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: 10.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })
+                    .width(Length::Fill),
+                t,
+            )
             .height(Length::Fill),
-        )
-        .padding(t.pad(if t.glass { 16 } else { 13 }))
-        .width(Length::Fill)
-        .height(Length::Fill)
-        // Glass: neutral frost so the thumbnails carry the colour.
-        .style(theme::rich_instrument_card_style(
-            t,
-            if t.glass { None } else { Some(t.pink_rose) },
-            false,
-        )),
+        ]
+        .spacing(if t.glass { 14 } else { 10 })
+        .height(Length::Fill),
+    )
+    .padding(t.pad(if t.glass { 16 } else { 13 }))
+    .width(Length::Fill)
+    .height(Length::Fill)
+    // Glass: neutral frost so the thumbnails carry the colour.
+    .style(theme::rich_instrument_card_style(
+        t,
+        if t.glass { None } else { Some(t.pink_rose) },
+        false,
+    ));
+
+    let effects_gallery_card = theme::shadow_wrap(
+        effects_gallery_inner,
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
     )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(if stacked_layout {
+        Length::Fixed(340.0)
+    } else {
+        Length::Fill
+    });
 
     let left_col = column![rig_hero_card, effects_gallery_card]
         .spacing(t.sp(if t.glass { 16 } else { 12 }))
-        .width(Length::FillPortion(7))
-        .height(Length::Fill);
+        .width(if stacked_layout {
+            Length::Fill
+        } else {
+            Length::FillPortion(7)
+        })
+        .height(if stacked_layout {
+            Length::Shrink
+        } else {
+            Length::Fill
+        });
 
     // -----------------------------------------------------------------------
     // 2. RIGHT INSPECTOR DOCK (`FillPortion(4)`)
@@ -1830,38 +1913,47 @@ pub fn view_lighting<'a>(
             ColorWheelMessage::PickRgb(rgb) => Message::LightingColorPicked(rgb),
         });
 
-        row![
-            color_wheel_el,
-            column![
-                text("Primary colour")
-                    .size(10.5)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink_3)),
-                row![
-                    color_dot(active_params.color, 13.0),
-                    watch_text_input(
-                        text_input("#F48FB1", &app.lighting_hex_draft)
-                            .size(12.5)
-                            .font(mono)
-                            .style(theme::text_input_style(t))
-                            .on_input(Message::LightingHexDraftChanged)
-                            .width(Length::Fill),
-                    ),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                text("Swatches")
-                    .size(11)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
-                swatches_col,
+        let right_side = column![
+            text("Primary colour")
+                .size(10.5)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(p.ink_3)),
+            row![
+                color_dot(active_params.color, 13.0),
+                watch_text_input(
+                    text_input("#F48FB1", &app.lighting_hex_draft)
+                        .size(12.5)
+                        .font(mono)
+                        .style(theme::text_input_style(t))
+                        .on_input(Message::LightingHexDraftChanged)
+                        .width(Length::Fill),
+                ),
             ]
             .spacing(8)
-            .width(Length::Fill),
+            .align_y(Alignment::Center),
+            text("Swatches")
+                .size(11)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+            swatches_col,
         ]
-        .spacing(14)
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(8)
+        .width(Length::Fill);
+
+        if inspector_inner_w < 275.0 {
+            column![
+                container(color_wheel_el).center_x(Length::Fill),
+                right_side,
+            ]
+            .spacing(12)
+            .width(Length::Fill)
+            .into()
+        } else {
+            row![color_wheel_el, right_side]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .into()
+        }
     };
 
     let is_multi_color = matches!(
@@ -2475,18 +2567,23 @@ pub fn view_lighting<'a>(
 
     inspector_col = inspector_col.push(controls_col);
 
-    let inspector_scroll = theme::styled_scrollable(
-        container(inspector_col)
-            .padding(Padding {
-                top: 0.0,
-                right: 10.0,
-                bottom: 0.0,
-                left: 0.0,
-            })
-            .width(Length::Fill),
-        t,
-    )
-    .height(Length::Fill);
+    let inspector_body: Element<'_, Message> = if stacked_layout {
+        container(inspector_col).width(Length::Fill).into()
+    } else {
+        theme::styled_scrollable(
+            container(inspector_col)
+                .padding(Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    };
 
     let overrides = scene.zone_overrides.len();
     let status_text: Cow<'static, str> = if t.glass {
@@ -2544,13 +2641,21 @@ pub fn view_lighting<'a>(
 
     let inspector_card = theme::shadow_wrap(
         container(
-            column![inspector_scroll, inspector_footer]
+            column![inspector_body, inspector_footer]
                 .spacing(if t.glass { 12 } else { 10 })
-                .height(Length::Fill),
+                .height(if stacked_layout {
+                    Length::Shrink
+                } else {
+                    Length::Fill
+                }),
         )
         .padding(t.pad(if t.glass { 16 } else { 15 }))
         .width(Length::Fill)
-        .height(Length::Fill)
+        .height(if stacked_layout {
+            Length::Shrink
+        } else {
+            Length::Fill
+        })
         .style(theme::rich_instrument_card_style(
             t,
             if t.glass { None } else { Some(t.data_secondary) },
@@ -2561,28 +2666,57 @@ pub fn view_lighting<'a>(
         theme::card_shadow(t, false),
     )
     .width(Length::Fill)
-    .height(Length::Fill);
+    .height(if stacked_layout {
+        Length::Shrink
+    } else {
+        Length::Fill
+    });
 
     let right_dock = column![profiles_card, inspector_card]
         .spacing(t.sp(if t.glass { 16 } else { 14 }))
-        .width(Length::FillPortion(4))
-        .height(Length::Fill);
+        .width(if stacked_layout {
+            Length::Fill
+        } else {
+            Length::FillPortion(4)
+        })
+        .height(if stacked_layout {
+            Length::Shrink
+        } else {
+            Length::Fill
+        });
 
-    container(
+    let root_content: Element<'_, Message> = if stacked_layout {
+        theme::styled_scrollable(
+            container(column![left_col, right_dock].spacing(t.sp(16)))
+                .padding(Padding {
+                    top: 0.0,
+                    right: 10.0,
+                    bottom: 0.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill),
+            t,
+        )
+        .height(Length::Fill)
+        .into()
+    } else {
         row![left_col, right_dock]
             .spacing(t.sp(16))
             .width(Length::Fill)
-            .height(Length::Fill),
-    )
-    .padding([18, 26])
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .into()
+            .height(Length::Fill)
+            .into()
+    };
+
+    container(root_content)
+        .padding([18, 26])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::compact_zone_pill_name;
+    use super::{compact_zone_pill_name, pick_zone_pill_indices};
 
     #[test]
     fn compact_zone_pill_name_maps_hardware_zones_cleanly() {
@@ -2594,5 +2728,21 @@ mod tests {
         assert_eq!(compact_zone_pill_name("RTX 5080 Gaming OC"), "GPU");
         assert_eq!(compact_zone_pill_name("ARGB header 2"), "ARGB 2");
         assert_eq!(compact_zone_pill_name("ARGB header 3"), "ARGB 3");
+    }
+
+    #[test]
+    fn zone_pill_selection_keeps_active_zone_even_past_cap() {
+        let zones = [
+            ("z0", "CPU cooler ring"),
+            ("z1", "Motherboard"),
+            ("z2", "Bottom F420"),
+            ("z3", "Front F420"),
+            ("z4", "Rear F120"),
+            ("z5", "K2 HE"),
+            ("z6", "RTX 5080 Gaming OC"),
+        ];
+        let picked = pick_zone_pill_indices(&zones, Some("z6"), 5);
+        assert_eq!(picked.len(), 5);
+        assert!(picked.contains(&6), "selected zone z6 must appear in {picked:?}");
     }
 }

@@ -4,12 +4,15 @@
 //! The check looks at the DLL files the loader will actually use rather than only at the
 //! registry, so a half-removed or very old runtime is caught too.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::VCRUNTIME_MIN;
 use crate::log::Log;
-use crate::win::{file_version, read_hklm_string, run_hidden, system_directory, version_at_least};
+use crate::win::{
+    file_version, open_file_no_reparse, read_hklm_string, reject_reparse_points_for_write,
+    run_hidden, system_directory, version_at_least,
+};
 
 /// Runtime DLLs that OpenRGB 1.1 and its Qt libraries import and do not ship themselves.
 pub const RUNTIME_DLLS: &[&str] = &[
@@ -148,11 +151,34 @@ pub struct EnsureOutcome {
     pub check: RuntimeCheck,
 }
 
+fn copy_log_no_reparse(staged_log: &Path, dest_log: &Path) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(staged_log)?;
+    if let Some(parent) = dest_log.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut dst = open_file_no_reparse(dest_log, false, false).map_err(std::io::Error::other)?;
+    std::io::copy(&mut src, &mut dst)?;
+    Ok(())
+}
+
 /// Runs an already admin-staged, SHA-256-verified `vc_redist.x64.exe` silently, retrying
 /// while another installer holds the Windows Installer lock, then checks the DLLs again.
+///
+/// The elevated redistributable logs into the admin-owned directory containing `setup` when
+/// available, then copies `vcredist.log` back into `log_dir` through `open_file_no_reparse` so
+/// elevated execution never opens a writable user-dir path directly.
 pub fn ensure_from_verified(setup: &Path, log_dir: &Path, log: &Log) -> EnsureOutcome {
-    let log_file = log_dir.join("vcredist.log");
-    let log_arg = log_file.display().to_string();
+    let dest_log = log_dir.join("vcredist.log");
+    let staging_dir = setup.parent().filter(|p| !p.as_os_str().is_empty());
+    let staged_log: Option<PathBuf> = staging_dir.map(|dir| dir.join("vcredist.log"));
+    let exec_log_path: Option<&Path> = match staged_log.as_deref() {
+        Some(path) => Some(path),
+        None => reject_reparse_points_for_write(&dest_log)
+            .ok()
+            .map(|_| dest_log.as_path()),
+    };
     let mut exit_code = None;
     let mut class = ExitClass::Failed(-1);
     for attempt in 0..3 {
@@ -160,12 +186,25 @@ pub fn ensure_from_verified(setup: &Path, log_dir: &Path, log: &Log) -> EnsureOu
             log.info("Another installer is running; trying the Visual C++ runtime again in 10 seconds.");
             std::thread::sleep(Duration::from_secs(10));
         }
-        match run_hidden(setup, ["/install", "/quiet", "/norestart", "/log", log_arg.as_str()]) {
+        let outcome = match exec_log_path {
+            Some(path) => {
+                let log_arg = path.display().to_string();
+                run_hidden(setup, ["/install", "/quiet", "/norestart", "/log", log_arg.as_str()])
+            }
+            None => {
+                log.warn(format!(
+                    "Refusing unsafe vcredist log path {}; running without /log.",
+                    dest_log.display()
+                ));
+                run_hidden(setup, ["/install", "/quiet", "/norestart"])
+            }
+        };
+        match outcome {
             Ok(output) => {
                 let code = output.status.code().unwrap_or(-1);
                 log.info(format!(
                     "Visual C++ runtime setup exited with code {code} (log: {}).",
-                    log_file.display()
+                    dest_log.display()
                 ));
                 exit_code = Some(code);
                 class = classify_exit_code(code);
@@ -179,6 +218,15 @@ pub fn ensure_from_verified(setup: &Path, log_dir: &Path, log: &Log) -> EnsureOu
         if class != ExitClass::Busy {
             break;
         }
+    }
+    if let Some(staged) = staged_log.as_deref()
+        && staged.is_file()
+        && let Err(e) = copy_log_no_reparse(staged, &dest_log)
+    {
+        log.warn(format!(
+            "Could not copy Visual C++ runtime log to {}: {e}",
+            dest_log.display()
+        ));
     }
     let check = detect();
     log.info(check.describe());
@@ -253,5 +301,23 @@ mod tests {
         // Only checks that detection completes and lists every DLL it could not judge.
         let check = detect();
         assert!(check.problems.len() <= RUNTIME_DLLS.len());
+    }
+
+    #[test]
+    fn copy_log_no_reparse_transfers_staged_log() {
+        let root = std::env::temp_dir().join(format!(
+            "airglow_vc_log_test_{}_{}",
+            std::process::id(),
+            crate::win::random_hex(6)
+        ));
+        let staged = root.join("staging").join("vcredist.log");
+        let dest = root.join("user").join("vcredist.log");
+        std::fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::fs::write(&staged, b"vc log payload\n").unwrap();
+
+        copy_log_no_reparse(&staged, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"vc log payload\n");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

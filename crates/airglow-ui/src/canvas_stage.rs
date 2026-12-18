@@ -2209,6 +2209,15 @@ fn draw_hover_zone_outline_aabb(
     }
 }
 
+fn hover_tooltip_width(tip_len: usize, bounds_width: f32) -> Option<f32> {
+    let max_w = bounds_width - 16.0;
+    if max_w < 60.0 {
+        return None;
+    }
+    let min_w = 110.0_f32.min(max_w);
+    Some((tip_len as f32 * 5.9 + 26.0).clamp(min_w, max_w))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_hover_zone_tooltip(
     frame: &mut Frame,
@@ -2227,7 +2236,12 @@ fn draw_hover_zone_tooltip(
         format!("{} · {} LEDs", hz.zone_name, hz.colors.len())
     };
     let pill_h = 22.0;
-    let pill_w = (tip.len() as f32 * 5.9 + 26.0).clamp(110.0, bounds.width - 16.0);
+    if bounds.height < pill_h + 16.0 {
+        return;
+    }
+    let Some(pill_w) = hover_tooltip_width(tip.len(), bounds.width) else {
+        return;
+    };
     let tx = if hpos.x + 14.0 + pill_w > bounds.width - 8.0 {
         (hpos.x - pill_w - 12.0).max(8.0)
     } else {
@@ -2523,7 +2537,20 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<StageMessage>> {
+        if !self.arrange_mode && state.dragging.is_some() {
+            state.dragging = None;
+        }
         match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                let had_drag = state.dragging.take().is_some();
+                let had_hover = state.hovered_zone_id.take().is_some();
+                state.hover_pos = None;
+                state.last_hover_redraw_pos = None;
+                if had_drag || had_hover {
+                    return Some(Action::request_redraw());
+                }
+                None
+            }
             Event::Mouse(mouse::Event::CursorLeft) => {
                 state.hover_pos = None;
                 state.last_hover_redraw_pos = None;
@@ -2536,7 +2563,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 let pos_in_bounds = cursor.position_in(bounds);
                 if self.arrange_mode
                     && let Some((zid, offset)) = &state.dragging
-                    && let Some(pos) = pos_in_bounds
+                    && let Some(pos) = cursor.position_from(bounds.position())
                 {
                     let (scale, ox, oy, _wb, _) = cached_viewport(
                         state,
@@ -2546,7 +2573,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         self.frames,
                         self.arrange_mode,
                     );
-                    state.hover_pos = Some(pos);
+                    state.hover_pos = pos_in_bounds;
                     let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
                     let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
                     return Some(
@@ -2603,7 +2630,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.dragging.take().is_some() {
-                    return Some(Action::capture());
+                    return Some(Action::request_redraw().and_capture());
                 }
                 None
             }
@@ -3656,7 +3683,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         // =========================================================================
         let hovered_pos = cursor.position_in(bounds);
         let hovered_idx = hovered_pos.and_then(|hp| {
-            if state.dragging.is_some() {
+            if self.arrange_mode && state.dragging.is_some() {
                 None
             } else {
                 hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, hp)
@@ -3670,6 +3697,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         let hovered_zone = hovered_idx.map(|i| &self.frames[i]);
 
         if !self.animate_lighting {
+            let show_board_temps = self.rig_style == RigStyle::Living && !self.show_labels;
             let mut oh = DefaultHasher::new();
             stage_board_overlay_hash(
                 self,
@@ -3679,13 +3707,32 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             )
             .hash(&mut oh);
             false.hash(&mut oh);
+            show_board_temps.hash(&mut oh);
+            self.eyebrow.is_some().hash(&mut oh);
+            ((aio_c.x * 2.0).round() as i32).hash(&mut oh);
+            ((aio_c.y * 2.0).round() as i32).hash(&mut oh);
+            ((aio_r * 2.0).round() as i32).hash(&mut oh);
+            if let Some(h_idx) = hovered_idx {
+                let hz = &self.frames[h_idx];
+                hz.zone_name.hash(&mut oh);
+                hz.colors.len().hash(&mut oh);
+                if let Some((ax, ay, aw, ah)) = topo.zones[h_idx].screen_aabb {
+                    true.hash(&mut oh);
+                    ((ax * 2.0).round() as i32).hash(&mut oh);
+                    ((ay * 2.0).round() as i32).hash(&mut oh);
+                    ((aw * 2.0).round() as i32).hash(&mut oh);
+                    ((ah * 2.0).round() as i32).hash(&mut oh);
+                } else {
+                    false.hash(&mut oh);
+                }
+            }
             let overlay_key = oh.finish();
             if state.board_overlay_key.get() != overlay_key {
                 state.board_overlay_cache.clear();
                 state.board_overlay_key.set(overlay_key);
             }
             let overlay_geom = state.board_overlay_cache.draw(renderer, bounds.size(), |frame| {
-                if !self.show_labels {
+                if show_board_temps {
                     draw_board_temp_displays(
                         frame,
                         p,
@@ -4747,7 +4794,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
-        if state.dragging.is_some() {
+        if self.arrange_mode && state.dragging.is_some() {
             return mouse::Interaction::Grabbing;
         }
         if let Some(pos) = cursor.position_in(bounds) {
@@ -4947,5 +4994,15 @@ mod tests {
         frames[0].colors = vec![[0, 0, 255], [0, 0, 255]];
         let c_blue = label_live_swatch_color(&labels[0], &frames, true);
         assert!(c_blue.b > 0.9 && c_blue.r < 0.1);
+    }
+
+    #[test]
+    fn hover_tooltip_width_never_panics_on_narrow_stage() {
+        assert_eq!(hover_tooltip_width(30, 50.0), None);
+        assert_eq!(hover_tooltip_width(30, 75.0), None);
+        let narrow = hover_tooltip_width(30, 100.0).unwrap();
+        assert!((60.0..=84.0).contains(&narrow));
+        let wide = hover_tooltip_width(30, 400.0).unwrap();
+        assert!((110.0..=384.0).contains(&wide));
     }
 }

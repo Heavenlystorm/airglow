@@ -6701,10 +6701,10 @@ fn view_settings_updates<'a>(
                 button(
                     row![
                         icon_canvas(UiIcon::Refresh, theme::rgb(t.primary_ink), 13.5),
-                        text(if is_busy {
-                            "Checking…"
-                        } else {
-                            "Check for updates"
+                        text(match status {
+                            UpdateStatus::Checking => "Checking…",
+                            UpdateStatus::Downloading { .. } => "Downloading…",
+                            _ => "Check for updates",
                         })
                         .size(12)
                         .font(theme::ui_semibold(t.design)),
@@ -6714,7 +6714,7 @@ fn view_settings_updates<'a>(
                 )
                 .padding([8, 16])
                 .style(theme::btn_primary(t))
-                .on_press(Message::CheckForUpdates),
+                .on_press_maybe((!is_busy).then_some(Message::CheckForUpdates)),
             ),
         status_panel,
     ]
