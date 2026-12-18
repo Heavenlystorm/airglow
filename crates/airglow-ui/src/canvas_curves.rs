@@ -254,15 +254,54 @@ fn fill_curve_pts(points: &[CurvePoint], plot: Rectangle, out: &mut Vec<Point>) 
         return;
     }
     let first = points[0];
-    out.push(to_screen(plot, TEMP_MIN, first.duty as f32));
+    if (first.temp as f32) > TEMP_MIN {
+        out.push(to_screen(plot, TEMP_MIN, first.duty as f32));
+    }
     for pt in points {
         out.push(to_screen(plot, pt.temp as f32, pt.duty as f32));
     }
     let last = points[points.len() - 1];
     if (last.temp as f32) < SAFETY_TEMP {
+        out.push(to_screen(plot, SAFETY_TEMP, last.duty as f32));
+        out.push(to_screen(plot, SAFETY_TEMP, 100.0));
+    } else if (last.temp as f32) == SAFETY_TEMP && last.duty < 100 {
         out.push(to_screen(plot, SAFETY_TEMP, 100.0));
     }
-    out.push(to_screen(plot, TEMP_MAX, 100.0_f32.max(last.duty as f32)));
+    if (last.temp as f32) < TEMP_MAX {
+        out.push(to_screen(plot, TEMP_MAX, 100.0_f32.max(last.duty as f32)));
+    }
+}
+
+fn clamp_dragged_temp(points: &[CurvePoint], idx: usize, new_temp: u8) -> u8 {
+    let min_t = if idx > 0 {
+        points[idx - 1].temp.saturating_add(2).min(100)
+    } else {
+        20
+    };
+    let max_t = if idx + 1 < points.len() {
+        points[idx + 1].temp.saturating_sub(2).max(20)
+    } else {
+        100
+    };
+    if min_t <= max_t {
+        new_temp.clamp(min_t, max_t)
+    } else {
+        let prev = if idx > 0 {
+            points[idx - 1].temp.clamp(20, 100)
+        } else {
+            20
+        };
+        let next = if idx + 1 < points.len() {
+            points[idx + 1].temp.clamp(prev, 100)
+        } else {
+            100
+        };
+        new_temp.clamp(prev, next)
+    }
+}
+
+fn safety_short_label(temp_unit: TempUnit) -> String {
+    format!("{}+", temp_unit.format_temp(SAFETY_TEMP))
 }
 
 impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
@@ -279,6 +318,14 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         let pos_in_bounds = cursor.position_in(bounds);
 
         match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                let had_drag = state.dragging_idx.take().is_some();
+                let had_hover = state.hover_pos.take().is_some();
+                if had_drag || had_hover {
+                    return Some(Action::request_redraw());
+                }
+                return None;
+            }
             Event::Mouse(mouse::Event::CursorLeft) => {
                 if state.hover_pos.take().is_some() {
                     return Some(Action::request_redraw());
@@ -288,21 +335,14 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(idx) = state.dragging_idx
                     && idx < self.points.len()
-                    && let Some(pos) = pos_in_bounds
+                    && let Some(pos) = cursor.position_from(bounds.position())
                 {
-                    state.hover_pos = Some(pos);
+                    state.hover_pos = Some(Point::new(
+                        pos.x.clamp(plot.x, plot.x + plot.width),
+                        pos.y.clamp(plot.y, plot.y + plot.height),
+                    ));
                     let (mut new_temp, new_duty) = from_screen(plot, pos);
-                    let min_t = if idx > 0 {
-                        self.points[idx - 1].temp.saturating_add(2)
-                    } else {
-                        20
-                    };
-                    let max_t = if idx + 1 < self.points.len() {
-                        self.points[idx + 1].temp.saturating_sub(2)
-                    } else {
-                        100
-                    };
-                    new_temp = new_temp.clamp(min_t, max_t.max(min_t));
+                    new_temp = clamp_dragged_temp(self.points, idx, new_temp);
                     let mut updated = self.points.to_vec();
                     updated[idx] = CurvePoint {
                         temp: new_temp,
@@ -322,7 +362,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                 if state.dragging_idx.take().is_some() {
-                    return Some(Action::capture());
+                    return Some(Action::request_redraw().and_capture());
                 }
                 return None;
             }
@@ -354,7 +394,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     now.duration_since(t).as_millis() < 400 && dist_sq(prev, pos) < 12.0 * 12.0
                 });
                 state.last_click = Some((now, pos));
-                if is_double && self.points.len() < 8 {
+                if is_double && in_plot(plot, pos) && self.points.len() < 8 {
                     let (new_t, new_d) = from_screen(plot, pos);
                     if !self.points.iter().any(|p| p.temp.abs_diff(new_t) < 2) {
                         let mut updated = self.points.to_vec();
@@ -641,7 +681,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     content: if safety_w >= 84.0 {
                         crit_hdr
                     } else {
-                        "90°+".to_string()
+                        safety_short_label(self.temp_unit)
                     },
                     position: Point::new(safety_x + safety_w * 0.5, (plot.y - 11.0).max(6.0)),
                     color: rgba(p.hot, 0.96),
@@ -1507,5 +1547,51 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             }
         }
         mouse::Interaction::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fill_curve_pts_holds_flat_until_safety_temp_then_steps() {
+        let plot = Rectangle::new(Point::ORIGIN, Size::new(800.0, 100.0));
+        let pts = vec![
+            CurvePoint { temp: 35, duty: 25 },
+            CurvePoint { temp: 75, duty: 70 },
+        ];
+        let mut out = Vec::new();
+        fill_curve_pts(&pts, plot, &mut out);
+
+        // Expect: (20,25), (35,25), (75,70), (90,70), (90,100), (100,100)
+        assert_eq!(out.len(), 6);
+        assert_eq!(out[3], to_screen(plot, SAFETY_TEMP, 70.0));
+        assert_eq!(out[4], to_screen(plot, SAFETY_TEMP, 100.0));
+        assert_eq!(out[5], to_screen(plot, TEMP_MAX, 100.0));
+    }
+
+    #[test]
+    fn clamp_dragged_temp_never_exceeds_100_or_overlaps() {
+        let high = vec![
+            CurvePoint { temp: 99, duty: 90 },
+            CurvePoint { temp: 99, duty: 95 },
+        ];
+        assert_eq!(clamp_dragged_temp(&high, 1, 100), 100);
+        assert!(clamp_dragged_temp(&high, 1, 100) <= 100);
+
+        let tight = vec![
+            CurvePoint { temp: 40, duty: 30 },
+            CurvePoint { temp: 41, duty: 40 },
+            CurvePoint { temp: 42, duty: 50 },
+        ];
+        let clamped = clamp_dragged_temp(&tight, 1, 80);
+        assert!((40..=42).contains(&clamped));
+    }
+
+    #[test]
+    fn safety_short_label_respects_temp_unit() {
+        assert_eq!(safety_short_label(TempUnit::C), "90°C+");
+        assert_eq!(safety_short_label(TempUnit::F), "194°F+");
     }
 }

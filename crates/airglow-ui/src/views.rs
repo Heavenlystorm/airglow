@@ -2644,7 +2644,8 @@ fn render_fans_tile<'a>(
             p,
             t.accent_override,
             false,
-        ),
+        )
+        .with_temp_unit(app.snapshot.config.settings.temp_unit),
         None => MiniFanCurveCanvas::from_slice(
             &DEFAULT_MINI_CURVE,
             live_curve_temp,
@@ -2654,7 +2655,8 @@ fn render_fans_tile<'a>(
             p,
             t.accent_override,
             false,
-        ),
+        )
+        .with_temp_unit(app.snapshot.config.settings.temp_unit),
     };
 
     // The curve draws in, then the live operating point lands and rides the duty count-up.

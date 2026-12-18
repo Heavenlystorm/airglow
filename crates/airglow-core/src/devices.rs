@@ -457,6 +457,7 @@ struct OpenHidController {
     last_fan_rpm_len: u8,
     ever_spun_mask: u8,
     consecutive_write_failures: u8,
+    consecutive_fan_write_failures: u8,
     consecutive_read_failures: u8,
     last_error: Option<String>,
 }
@@ -482,6 +483,25 @@ fn record_controller_write_outcome(
     *consecutive_failures = consecutive_failures.saturating_add(1);
     if failed >= 2 || *consecutive_failures >= 2 {
         *ctrl_error = last_err.or_else(|| Some("HID write failed".to_string()));
+    }
+}
+
+/// Requires at least 2 consecutive fan-duty HID write errors before disabling the controller
+/// handle, matching RGB slice writes and RPM polling tolerance for transient USB hiccups.
+fn record_fan_write_outcome(
+    err: Option<String>,
+    consecutive_failures: &mut u8,
+    ctrl_error: &mut Option<String>,
+) -> bool {
+    if let Some(msg) = err {
+        *consecutive_failures = consecutive_failures.saturating_add(1);
+        if *consecutive_failures >= 2 {
+            *ctrl_error = Some(msg);
+        }
+        false
+    } else {
+        *consecutive_failures = 0;
+        true
     }
 }
 
@@ -814,6 +834,7 @@ impl HidOutputManager {
                         last_fan_rpm_len: 0,
                         ever_spun_mask: 0,
                         consecutive_write_failures: 0,
+                        consecutive_fan_write_failures: 0,
                         consecutive_read_failures: 0,
                         last_error: None,
                     });
@@ -1038,10 +1059,13 @@ impl HidOutputManager {
         self.last_duty
     }
 
-    pub fn write_fan_duty(&mut self, duty: u8) {
+    /// Writes `duty` to every healthy NZXT fan hub controller, returning `true` when no write
+    /// failed (or no NZXT fan controller is present) and `false` if any controller errored so the
+    /// caller retries without prematurely locking out the handle on a single transient failure.
+    pub fn write_fan_duty(&mut self, duty: u8) -> bool {
         let duty = duty.clamp(MIN_FAN_DUTY, 100);
         if self.last_duty == Some(duty) {
-            return;
+            return true;
         }
         let mut any_sent = false;
         let mut any_failed = false;
@@ -1058,17 +1082,26 @@ impl HidOutputManager {
                     *slot = (p as u8, duty);
                 }
                 let pkt = nzxt_fan_packet(&duties[..count], fan_ports);
-                if let Err(e) = ctrl.dev.write(&pkt) {
-                    ctrl.last_error = Some(e.to_string());
-                    any_failed = true;
-                } else {
+                let err_msg = ctrl.dev.write(&pkt).err().map(|e| e.to_string());
+                if record_fan_write_outcome(
+                    err_msg,
+                    &mut ctrl.consecutive_fan_write_failures,
+                    &mut ctrl.last_error,
+                ) {
                     any_sent = true;
+                } else {
+                    any_failed = true;
                 }
             }
         }
-        // Only remember the duty once every controller has it, so a failed one is retried.
-        if any_sent && !any_failed {
-            self.last_duty = Some(duty);
+        if any_failed {
+            self.last_duty = None;
+            false
+        } else {
+            if any_sent {
+                self.last_duty = Some(duty);
+            }
+            true
         }
     }
 
@@ -1504,5 +1537,40 @@ mod tests {
             }),
             "Active direct USB stream"
         );
+    }
+
+    #[test]
+    fn fan_write_error_requires_two_consecutive_failures_before_disabling_controller() {
+        let mut fails = 0u8;
+        let mut err: Option<String> = None;
+
+        // First transient write error must NOT mark the controller errored.
+        assert!(!record_fan_write_outcome(
+            Some("transient usb stall".to_string()),
+            &mut fails,
+            &mut err,
+        ));
+        assert_eq!(fails, 1);
+        assert!(err.is_none());
+
+        // Recovery clears the failure counter.
+        assert!(record_fan_write_outcome(None, &mut fails, &mut err));
+        assert_eq!(fails, 0);
+        assert!(err.is_none());
+
+        // Two consecutive failures mark the controller errored for rescan.
+        assert!(!record_fan_write_outcome(
+            Some("err1".to_string()),
+            &mut fails,
+            &mut err,
+        ));
+        assert!(err.is_none());
+        assert!(!record_fan_write_outcome(
+            Some("err2".to_string()),
+            &mut fails,
+            &mut err,
+        ));
+        assert_eq!(fails, 2);
+        assert_eq!(err.as_deref(), Some("err2"));
     }
 }

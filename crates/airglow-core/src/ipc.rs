@@ -564,6 +564,7 @@ fn accept_loop(
 
         if should_spawn {
             let w_pool = Arc::clone(&pool);
+            let w_active = Arc::clone(&active_conns);
             let w_sec = Arc::clone(&security);
             let w_tx = cmd_tx.clone();
             let w_rx = watch_rx.clone();
@@ -599,6 +600,8 @@ fn accept_loop(
                             &w_tx,
                             &w_rx,
                             &w_stop,
+                            &w_pool,
+                            &w_active,
                             &mut read_buf,
                             &mut resp_buf,
                             &mut json_buf,
@@ -703,6 +706,13 @@ fn parse_fast_head(head: &[u8]) -> Result<(&str, &str, FastHeaders<'_>), HttpPar
     Ok((method, normalize_path_slice(target), headers))
 }
 
+fn has_queued_jobs(pool: &(Mutex<PoolQueue>, Condvar)) -> bool {
+    pool.0
+        .lock()
+        .map(|q| !q.jobs.is_empty())
+        .unwrap_or(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_connection(
     mut stream: TcpStream,
@@ -710,6 +720,8 @@ fn handle_connection(
     cmd_tx: &mpsc::Sender<EngineCommand>,
     watch_rx: &watch::Receiver<EngineSnapshot>,
     stop: &AtomicBool,
+    pool: &(Mutex<PoolQueue>, Condvar),
+    active_conns: &AtomicUsize,
     read_buf: &mut Vec<u8>,
     resp_buf: &mut Vec<u8>,
     json_buf: &mut Vec<u8>,
@@ -767,6 +779,7 @@ fn handle_connection(
                 {
                     if stop.load(Ordering::Acquire)
                         || idle_deadline.is_some_and(|dl| Instant::now() >= dl)
+                        || has_queued_jobs(pool)
                     {
                         break Err(HttpParseError::Empty);
                     }
@@ -925,8 +938,11 @@ fn handle_connection(
         }
 
         requests_served += 1;
+        let has_pool_pressure =
+            active_conns.load(Ordering::Acquire) >= MAX_WORKER_THREADS || has_queued_jobs(pool);
         let keep_alive = client_keep_alive
             && requests_served < MAX_REQUESTS_PER_CONN
+            && !has_pool_pressure
             && !stop.load(Ordering::Acquire);
 
         let Ok((method, path, headers)) = parse_fast_head(&read_buf[..head_end]) else {
@@ -2162,5 +2178,67 @@ mod tests {
             t0.elapsed()
         );
         drop(stream);
+    }
+
+    #[test]
+    fn idle_keep_alive_clients_do_not_starve_subsequent_connections() {
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+
+        let ipc = IpcServerHandle::spawn_on("127.0.0.1:0".parse().unwrap(), cmd_tx, watch_rx)
+            .expect("spawn IPC server");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let ka_req = format!(
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let mut held_clients = Vec::new();
+        for _ in 0..MAX_WORKER_THREADS {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(ka_req.as_bytes()).expect("write ka");
+            let mut buf = [0u8; 2048];
+            let n = s.read(&mut buf).expect("read ka response");
+            assert!(
+                std::str::from_utf8(&buf[..n])
+                    .unwrap_or("")
+                    .starts_with("HTTP/1.1 200 OK")
+            );
+            held_clients.push(s);
+        }
+
+        // With MAX_WORKER_THREADS keep-alive sockets held open, additional requests must complete
+        // promptly instead of stalling behind the 15s keep-alive idle timeout.
+        let t0 = Instant::now();
+        for idx in 0..4 {
+            let mut extra =
+                TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect extra");
+            extra
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let req = format!(
+                "GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
+            extra.write_all(req.as_bytes()).expect("write extra");
+            let mut resp = String::new();
+            extra
+                .read_to_string(&mut resp)
+                .unwrap_or_else(|e| panic!("extra request {idx} stalled/failed: {e}"));
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK"),
+                "extra request {idx} unexpected response: {resp}"
+            );
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "queued IPC requests took too long while keep-alive clients were idle: {:?}",
+            t0.elapsed()
+        );
+
+        drop(held_clients);
+        drop(ipc);
     }
 }

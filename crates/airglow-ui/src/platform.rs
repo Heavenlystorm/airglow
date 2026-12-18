@@ -428,6 +428,7 @@ mod imp {
         fn GetCurrentThreadId() -> u32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> isize;
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        fn FreeLibrary(h_lib_module: isize) -> i32;
         fn GetProcAddress(h_module: isize, lp_proc_name: *const u8) -> *const core::ffi::c_void;
     }
 
@@ -1634,6 +1635,210 @@ mod imp {
             None
         }
     }
+
+    const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    // `IID_IDXGIFactory1` = {770aae78-f26f-4dba-a829-253c83d1b387}
+    const IID_IDXGI_FACTORY1: Guid = Guid {
+        data1: 0x770a_ae78,
+        data2: 0xf26f,
+        data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+
+    #[repr(C)]
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct Luid {
+        low_part: u32,
+        high_part: i32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    pub(super) struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid: Luid,
+        flags: u32,
+    }
+
+    impl Default for DxgiAdapterDesc1 {
+        fn default() -> Self {
+            Self {
+                description: [0; 128],
+                vendor_id: 0,
+                device_id: 0,
+                sub_sys_id: 0,
+                revision: 0,
+                dedicated_video_memory: 0,
+                dedicated_system_memory: 0,
+                shared_system_memory: 0,
+                adapter_luid: Luid::default(),
+                flags: 0,
+            }
+        }
+    }
+
+    struct LoadedLibrary(isize);
+
+    impl Drop for LoadedLibrary {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
+    struct ComUnknown(*mut core::ffi::c_void);
+
+    impl ComUnknown {
+        #[inline]
+        unsafe fn vtable_slot(&self, idx: usize) -> *const core::ffi::c_void {
+            unsafe {
+                let vtbl = *(self.0 as *const *const *const core::ffi::c_void);
+                *vtbl.add(idx)
+            }
+        }
+    }
+
+    impl Drop for ComUnknown {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                type ReleaseFn = unsafe extern "system" fn(*mut core::ffi::c_void) -> u32;
+                unsafe {
+                    let release = std::mem::transmute::<*const core::ffi::c_void, ReleaseFn>(
+                        self.vtable_slot(2),
+                    );
+                    let _ = release(self.0);
+                }
+                self.0 = std::ptr::null_mut();
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    struct DxgiOutput(ComUnknown);
+
+    struct DxgiAdapter1(ComUnknown);
+
+    impl DxgiAdapter1 {
+        fn get_desc1(&self) -> Option<DxgiAdapterDesc1> {
+            type GetDesc1Fn =
+                unsafe extern "system" fn(*mut core::ffi::c_void, *mut DxgiAdapterDesc1) -> i32;
+            let mut desc = DxgiAdapterDesc1::default();
+            // `IDXGIAdapter1::GetDesc1` is vtable slot 10 (`IUnknown(3) + IDXGIObject(4) + IDXGIAdapter(3)`).
+            let hr = unsafe {
+                let get_desc1 = std::mem::transmute::<*const core::ffi::c_void, GetDesc1Fn>(
+                    self.0.vtable_slot(10),
+                );
+                get_desc1(self.0.0, &mut desc)
+            };
+            (hr == S_OK).then_some(desc)
+        }
+
+        fn enum_outputs(&self, index: u32) -> Option<DxgiOutput> {
+            type EnumOutputsFn = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                *mut *mut core::ffi::c_void,
+            ) -> i32;
+            let mut raw = std::ptr::null_mut();
+            // `IDXGIAdapter::EnumOutputs` is vtable slot 7 (`IUnknown(3) + IDXGIObject(4)`).
+            let hr = unsafe {
+                let enum_outputs = std::mem::transmute::<*const core::ffi::c_void, EnumOutputsFn>(
+                    self.0.vtable_slot(7),
+                );
+                enum_outputs(self.0.0, index, &mut raw)
+            };
+            if hr == S_OK && !raw.is_null() {
+                Some(DxgiOutput(ComUnknown(raw)))
+            } else {
+                None
+            }
+        }
+    }
+
+    struct DxgiFactory1(ComUnknown);
+
+    impl DxgiFactory1 {
+        fn enum_adapters1(&self, index: u32) -> Option<DxgiAdapter1> {
+            type EnumAdapters1Fn = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                *mut *mut core::ffi::c_void,
+            ) -> i32;
+            let mut raw = std::ptr::null_mut();
+            // `IDXGIFactory1::EnumAdapters1` is vtable slot 12 (`IUnknown(3) + IDXGIObject(4) + IDXGIFactory(5)`).
+            let hr = unsafe {
+                let enum_adapters1 =
+                    std::mem::transmute::<*const core::ffi::c_void, EnumAdapters1Fn>(
+                        self.0.vtable_slot(12),
+                    );
+                enum_adapters1(self.0.0, index, &mut raw)
+            };
+            if hr == S_OK && !raw.is_null() {
+                Some(DxgiAdapter1(ComUnknown(raw)))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Returns `true` when DXGI adapter `0` (the adapter driving Windows' primary desktop
+    /// output) is a non-software GPU with an attached display output.
+    pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {
+        let dll = to_wide_null("dxgi.dll");
+        let _dxgi_lib = LoadedLibrary(unsafe { LoadLibraryW(dll.as_ptr()) });
+        if _dxgi_lib.0 == 0 {
+            return false;
+        }
+        let proc =
+            unsafe { GetProcAddress(_dxgi_lib.0, c"CreateDXGIFactory1".as_ptr().cast::<u8>()) };
+        if proc.is_null() {
+            return false;
+        }
+        type CreateDxgiFactory1Fn =
+            unsafe extern "system" fn(*const Guid, *mut *mut core::ffi::c_void) -> i32;
+        let create_factory =
+            unsafe { std::mem::transmute::<*const core::ffi::c_void, CreateDxgiFactory1Fn>(proc) };
+
+        let mut factory_raw = std::ptr::null_mut();
+        let hr = unsafe { create_factory(&IID_IDXGI_FACTORY1, &mut factory_raw) };
+        if hr != S_OK || factory_raw.is_null() {
+            return false;
+        }
+        let factory = DxgiFactory1(ComUnknown(factory_raw));
+        let Some(adapter) = factory.enum_adapters1(0) else {
+            return false;
+        };
+        let Some(desc) = adapter.get_desc1() else {
+            return false;
+        };
+        if (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0 {
+            return false;
+        }
+        let Some(_output) = adapter.enum_outputs(0) else {
+            return false;
+        };
+        true
+    }
 }
 
 #[cfg(not(windows))]
@@ -1716,6 +1921,10 @@ mod imp {
     pub fn pick_json_backup_file() -> Option<String> {
         None
     }
+
+    pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {
+        false
+    }
 }
 
 pub use imp::{
@@ -1732,6 +1941,25 @@ pub fn primary_monitor_dpi_scale() -> f32 {
         .unwrap_or(1.0)
 }
 
+/// Maps whether DXGI adapter `0` is a hardware GPU with an attached output to the default
+/// `WGPU_POWER_PREF` value when unset:
+/// - `true`: `"none"` preserves DXGI's primary display adapter order in `wgpu-core` (picking
+///   the dGPU on desktops with an unused iGPU, the iGPU on hybrid laptops, and honoring
+///   Windows Graphics Settings).
+/// - `false`: `"high"` avoids software/headless adapters on headless or RDP-primary systems.
+pub fn choose_wgpu_power_pref(primary_is_hardware_with_output: bool) -> &'static str {
+    if primary_is_hardware_with_output {
+        "none"
+    } else {
+        "high"
+    }
+}
+
+/// Resolves the default `WGPU_POWER_PREF` via DXGI when the user has not set `WGPU_POWER_PREF`.
+pub fn default_wgpu_power_pref() -> &'static str {
+    choose_wgpu_power_pref(imp::primary_dxgi_adapter_is_hardware_with_output())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(all(windows, target_pointer_width = "64"))]
@@ -1741,6 +1969,21 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::imp::MonitorInfo>(), 40);
         assert_eq!(std::mem::size_of::<super::imp::WndClassExW>(), 80);
         assert_eq!(std::mem::size_of::<super::imp::SecurityAttributes>(), 24);
+        assert_eq!(std::mem::size_of::<super::imp::DxgiAdapterDesc1>(), 312);
+    }
+
+    #[test]
+    fn choose_wgpu_power_pref_selects_none_for_hardware_primary_and_high_otherwise() {
+        assert_eq!(super::choose_wgpu_power_pref(true), "none");
+        assert_eq!(super::choose_wgpu_power_pref(false), "high");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn default_wgpu_power_pref_probes_dxgi_cleanly() {
+        let pref = super::default_wgpu_power_pref();
+        println!("detected default WGPU_POWER_PREF={pref}");
+        assert!(matches!(pref, "none" | "high"));
     }
 
     #[cfg(windows)]

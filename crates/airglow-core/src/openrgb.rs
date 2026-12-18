@@ -16,6 +16,7 @@ const PKT_REQUEST_PROTOCOL_VERSION: u32 = 40;
 const PKT_SET_CLIENT_NAME: u32 = 50;
 const PKT_DEVICE_LIST_UPDATED: u32 = 100;
 const PKT_UPDATE_LEDS: u32 = 1050;
+const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_SET_CUSTOM_MODE: u32 = 1100;
 const PKT_UPDATE_MODE: u32 = 1101;
 const MAX_SKIPPED_ASYNC_PACKETS: usize = 16;
@@ -176,6 +177,7 @@ impl OpenRgbControllerMeta {
 pub struct OpenRgbZoneRoutes {
     pub has_openrgb_zones: bool,
     pub routes: Vec<(usize, Vec<usize>)>,
+    pub route_zones: Vec<(usize, Vec<(u32, usize)>)>,
     pub skip_fallback: Vec<bool>,
 }
 
@@ -298,6 +300,27 @@ fn append_update_leds_packet(
     out.extend_from_slice(&PKT_UPDATE_LEDS.to_le_bytes());
     out.extend_from_slice(&total_size.to_le_bytes());
     out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    append_reordered_orgb_colors(&colors[..count], order, out);
+}
+
+#[inline]
+fn append_update_zone_leds_packet(
+    device_idx: u32,
+    zone_idx: u32,
+    colors: &[[u8; 3]],
+    order: ColorOrder,
+    out: &mut Vec<u8>,
+) {
+    let count = colors.len().min(u16::MAX as usize);
+    let total_size = (10 + count * 4) as u32;
+    out.reserve(16 + total_size as usize);
+    out.extend_from_slice(ORGB_MAGIC);
+    out.extend_from_slice(&device_idx.to_le_bytes());
+    out.extend_from_slice(&PKT_UPDATE_ZONE_LEDS.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&zone_idx.to_le_bytes());
     out.extend_from_slice(&(count as u16).to_le_bytes());
     append_reordered_orgb_colors(&colors[..count], order, out);
 }
@@ -432,40 +455,78 @@ fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
     let mut hdr = [0u8; 16];
     let mut drain = [0u8; 256];
     for _ in 0..MAX_SKIPPED_ASYNC_PACKETS {
-        match stream.read(&mut hdr) {
-            Ok(0) => {
-                state = StreamLiveness::Dead;
-                break;
+        let mut hdr_read = 0usize;
+        let mut eof_or_err = false;
+        let mut would_block_idle = false;
+        while hdr_read < hdr.len() {
+            match stream.read(&mut hdr[hdr_read..]) {
+                Ok(0) => {
+                    eof_or_err = true;
+                    break;
+                }
+                Ok(n) => hdr_read += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if hdr_read == 0 {
+                        would_block_idle = true;
+                        break;
+                    }
+                    // Header arrived split across TCP segments; wait briefly to complete it cleanly.
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                    if stream.read_exact(&mut hdr[hdr_read..]).is_err() {
+                        eof_or_err = true;
+                    } else {
+                        hdr_read = hdr.len();
+                    }
+                    let _ = stream.set_nonblocking(true);
+                    break;
+                }
+                Err(_) => {
+                    eof_or_err = true;
+                    break;
+                }
             }
-            Ok(n) => {
-                if n >= 16 && &hdr[0..4] == ORGB_MAGIC {
-                    let pkt_type = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-                    let body_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-                    if pkt_type == PKT_DEVICE_LIST_UPDATED {
-                        state = StreamLiveness::DeviceListUpdated;
+        }
+        if would_block_idle {
+            break;
+        }
+        if eof_or_err || hdr_read < hdr.len() || &hdr[0..4] != ORGB_MAGIC {
+            state = StreamLiveness::Dead;
+            break;
+        }
+        let pkt_type = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let body_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
+        if body_len > 4 * 1024 * 1024 {
+            state = StreamLiveness::Dead;
+            break;
+        }
+        if pkt_type == PKT_DEVICE_LIST_UPDATED {
+            state = StreamLiveness::DeviceListUpdated;
+        }
+        if body_len > 0 {
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut rem = body_len;
+            while rem > 0 {
+                let take = rem.min(drain.len());
+                match stream.read(&mut drain[..take]) {
+                    Ok(0) => {
+                        state = StreamLiveness::Dead;
+                        break;
                     }
-                    let mut rem = body_len.min(64 * 1024);
-                    while rem > 0 {
-                        let take = rem.min(drain.len());
-                        match stream.read(&mut drain[..take]) {
-                            Ok(0) => {
-                                state = StreamLiveness::Dead;
-                                break;
-                            }
-                            Ok(got) => rem -= got,
-                            Err(_) => break,
-                        }
-                    }
-                    if state == StreamLiveness::Dead {
+                    Ok(got) => rem -= got,
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(_) => {
+                        state = StreamLiveness::Dead;
                         break;
                     }
                 }
             }
-            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
-            Err(_) => {
-                state = StreamLiveness::Dead;
+            if state == StreamLiveness::Dead {
                 break;
             }
+            let _ = stream.set_nonblocking(true);
         }
     }
     let _ = stream.set_nonblocking(false);
@@ -639,6 +700,9 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
     (status, Some(session))
 }
 
+type ZoneFrameCache = HashMap<(usize, u32), (Vec<[u8; 3]>, Option<Instant>)>;
+type UnmatchedZoneGroups = HashMap<(String, Option<String>), Vec<(u32, usize)>>;
+
 pub struct OpenRgbClient {
     stream: Option<TcpStream>,
     protocol: u32,
@@ -647,6 +711,7 @@ pub struct OpenRgbClient {
     controller_slugs: Vec<String>,
     last_sent: Vec<Vec<[u8; 3]>>,
     last_send_at: Vec<Option<Instant>>,
+    last_zone_sent: ZoneFrameCache,
     last_keepalive: Instant,
     payload_buf: Vec<u8>,
     pkt_buf: Vec<u8>,
@@ -666,6 +731,7 @@ impl OpenRgbClient {
             controller_slugs: Vec::new(),
             last_sent: Vec::new(),
             last_send_at: Vec::new(),
+            last_zone_sent: HashMap::new(),
             last_keepalive: Instant::now(),
             payload_buf: Vec::with_capacity(2048),
             pkt_buf: Vec::with_capacity(4096),
@@ -709,6 +775,13 @@ impl OpenRgbClient {
         self.controller_slugs.clear();
         self.last_sent.clear();
         self.last_send_at.clear();
+        self.last_zone_sent.clear();
+        self.last_status = OpenRgbStatus {
+            connected: false,
+            controller_count: 0,
+            message: "Disconnected".to_string(),
+            controllers: Vec::new(),
+        };
     }
 
     fn install_session(&mut self, session: ConnectedSession) {
@@ -722,6 +795,7 @@ impl OpenRgbClient {
         self.controller_meta = session.controller_meta;
         self.last_sent = vec![Vec::new(); self.controllers.len()];
         self.last_send_at = vec![None; self.controllers.len()];
+        self.last_zone_sent.clear();
         self.stream = Some(session.stream);
     }
 
@@ -850,6 +924,7 @@ impl OpenRgbClient {
             return OpenRgbZoneRoutes {
                 has_openrgb_zones: has_openrgb,
                 routes: Vec::new(),
+                route_zones: Vec::new(),
                 skip_fallback,
             };
         }
@@ -875,19 +950,19 @@ impl OpenRgbClient {
             .collect();
         parsed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 
-        let mut assigned_zones: Vec<Vec<usize>> = vec![Vec::new(); self.controllers.len()];
-        let mut unmatched_groups: HashMap<(String, Option<String>), Vec<usize>> = HashMap::new();
+        let mut assigned_zones: Vec<Vec<(u32, usize)>> = vec![Vec::new(); self.controllers.len()];
+        let mut unmatched_groups: UnmatchedZoneGroups = HashMap::new();
 
-        for (slug, loc, _znum, zi) in parsed {
+        for (slug, loc, znum, zi) in parsed {
             let exact_slot = loc.as_deref().and_then(|lk| {
                 self.controller_meta
                     .iter()
                     .position(|m| m.slug == slug && m.location_key == lk)
             });
             if let Some(slot) = exact_slot {
-                assigned_zones[slot].push(zi);
+                assigned_zones[slot].push((znum, zi));
             } else {
-                unmatched_groups.entry((slug, loc)).or_default().push(zi);
+                unmatched_groups.entry((slug, loc)).or_default().push((znum, zi));
             }
         }
 
@@ -909,42 +984,141 @@ impl OpenRgbClient {
             }
         }
 
-        let routes: Vec<(usize, Vec<usize>)> = assigned_zones
-            .into_iter()
-            .enumerate()
-            .filter(|(_, zones)| !zones.is_empty())
-            .collect();
+        let mut routes = Vec::new();
+        let mut route_zones = Vec::new();
+        for (slot, zpairs) in assigned_zones.into_iter().enumerate() {
+            if zpairs.is_empty() {
+                continue;
+            }
+            let zis = zpairs.iter().map(|&(_, zi)| zi).collect();
+            routes.push((slot, zis));
+            route_zones.push((slot, zpairs));
+        }
         OpenRgbZoneRoutes {
             has_openrgb_zones: true,
             routes,
+            route_zones,
             skip_fallback,
         }
     }
 
-    /// Zero-allocation, single-syscall batched frame push using pre-resolved
-    /// `(controller_slot, zone_indices)` routes directly from `ZoneFrame` slices, respecting
-    /// per-zone `ColorOrder`.
-    pub fn push_routed_frames_with_orders(
+    fn routes_cover_full_controller(
+        ctrl: &OpenRgbControllerInfo,
+        meta: Option<&OpenRgbControllerMeta>,
+        zpairs: &[(u32, usize)],
+        frames: &[crate::engine::ZoneFrame],
+    ) -> bool {
+        if zpairs.is_empty() {
+            return false;
+        }
+        if let Some(m) = meta
+            && !m.zones.is_empty()
+        {
+            if zpairs.len() != m.zones.len() {
+                return false;
+            }
+            let mut offset = 0usize;
+            for (k, &(znum, zi)) in zpairs.iter().enumerate() {
+                if znum as usize != k {
+                    return false;
+                }
+                let Some(frame) = frames.get(zi) else {
+                    return false;
+                };
+                let zmeta = &m.zones[k];
+                if zmeta.start_led != offset || frame.colors.len() != zmeta.led_count {
+                    return false;
+                }
+                offset += zmeta.led_count;
+            }
+            return ctrl.led_count == 0 || offset == ctrl.led_count;
+        }
+        zpairs
+            .iter()
+            .enumerate()
+            .all(|(k, &(znum, _))| znum as usize == k)
+    }
+
+    fn push_routed_zone_pairs_with_orders(
         &mut self,
-        routes: &[(usize, Vec<usize>)],
+        route_zones: &[(usize, Vec<(u32, usize)>)],
         frames: &[crate::engine::ZoneFrame],
         zone_orders: &[ColorOrder],
     ) {
-        if self.stream.is_none() || self.controllers.is_empty() || routes.is_empty() {
+        if self.stream.is_none() || self.controllers.is_empty() || route_zones.is_empty() {
             return;
         }
         let now = Instant::now();
         let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
         self.pkt_buf.clear();
 
-        for (ctrl_slot, zone_indices) in routes {
+        for (ctrl_slot, zpairs) in route_zones {
             let Some(ctrl) = self.controllers.get(*ctrl_slot) else {
                 continue;
             };
-            self.scratch_rgb.clear();
-            for &zi in zone_indices {
-                if let Some(frame) = frames.get(zi) {
+            let meta = self.controller_meta.get(*ctrl_slot);
+            if Self::routes_cover_full_controller(ctrl, meta, zpairs, frames) {
+                self.scratch_rgb.clear();
+                for &(_, zi) in zpairs {
+                    if let Some(frame) = frames.get(zi) {
+                        let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
+                        if order == ColorOrder::Rgb {
+                            self.scratch_rgb.extend_from_slice(&frame.colors);
+                        } else {
+                            self.scratch_rgb.reserve(frame.colors.len());
+                            for &c in &frame.colors {
+                                self.scratch_rgb.push(reorder_rgb(c, order));
+                            }
+                        }
+                    }
+                }
+                if self.scratch_rgb.is_empty()
+                    || !should_send(
+                        self.last_sent.get(*ctrl_slot).map(Vec::as_slice),
+                        self.last_send_at.get(*ctrl_slot).copied().flatten(),
+                        &self.scratch_rgb,
+                        now,
+                        force,
+                    )
+                {
+                    continue;
+                }
+                append_update_leds_packet(
+                    ctrl.index,
+                    &self.scratch_rgb,
+                    ColorOrder::Rgb,
+                    &mut self.pkt_buf,
+                );
+                if let Some(slot) = self.last_sent.get_mut(*ctrl_slot) {
+                    slot.clear();
+                    slot.extend_from_slice(&self.scratch_rgb);
+                }
+                if let Some(at) = self.last_send_at.get_mut(*ctrl_slot) {
+                    *at = Some(now);
+                }
+                self.last_zone_sent.retain(|&(cs, _), _| cs != *ctrl_slot);
+            } else {
+                if let Some(slot) = self.last_sent.get_mut(*ctrl_slot) {
+                    slot.clear();
+                }
+                if let Some(at) = self.last_send_at.get_mut(*ctrl_slot) {
+                    *at = None;
+                }
+                for &(znum, zi) in zpairs {
+                    if let Some(m) = meta
+                        && !m.zones.is_empty()
+                        && (znum as usize) >= m.zones.len()
+                    {
+                        continue;
+                    }
+                    let Some(frame) = frames.get(zi) else {
+                        continue;
+                    };
+                    if frame.colors.is_empty() {
+                        continue;
+                    }
                     let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
+                    self.scratch_rgb.clear();
                     if order == ColorOrder::Rgb {
                         self.scratch_rgb.extend_from_slice(&frame.colors);
                     } else {
@@ -953,31 +1127,26 @@ impl OpenRgbClient {
                             self.scratch_rgb.push(reorder_rgb(c, order));
                         }
                     }
+                    let (prev_slice, prev_at) = self
+                        .last_zone_sent
+                        .get(&(*ctrl_slot, znum))
+                        .map(|(v, at)| (Some(v.as_slice()), *at))
+                        .unwrap_or((None, None));
+                    if !should_send(prev_slice, prev_at, &self.scratch_rgb, now, force) {
+                        continue;
+                    }
+                    append_update_zone_leds_packet(
+                        ctrl.index,
+                        znum,
+                        &self.scratch_rgb,
+                        ColorOrder::Rgb,
+                        &mut self.pkt_buf,
+                    );
+                    let entry = self.last_zone_sent.entry((*ctrl_slot, znum)).or_default();
+                    entry.0.clear();
+                    entry.0.extend_from_slice(&self.scratch_rgb);
+                    entry.1 = Some(now);
                 }
-            }
-            if self.scratch_rgb.is_empty()
-                || !should_send(
-                    self.last_sent.get(*ctrl_slot).map(Vec::as_slice),
-                    self.last_send_at.get(*ctrl_slot).copied().flatten(),
-                    &self.scratch_rgb,
-                    now,
-                    force,
-                )
-            {
-                continue;
-            }
-            append_update_leds_packet(
-                ctrl.index,
-                &self.scratch_rgb,
-                ColorOrder::Rgb,
-                &mut self.pkt_buf,
-            );
-            if let Some(slot) = self.last_sent.get_mut(*ctrl_slot) {
-                slot.clear();
-                slot.extend_from_slice(&self.scratch_rgb);
-            }
-            if let Some(at) = self.last_send_at.get_mut(*ctrl_slot) {
-                *at = Some(now);
             }
         }
 
@@ -994,6 +1163,52 @@ impl OpenRgbClient {
         if any_failed {
             self.disconnect();
         }
+    }
+
+    /// Zero-allocation, single-syscall batched frame push using precomputed `OpenRgbZoneRoutes`
+    /// (preserving zone indices so removed/resized earlier zones use `UpdateZoneLEDs`).
+    pub fn push_routed_plan_with_orders(
+        &mut self,
+        plan: &OpenRgbZoneRoutes,
+        frames: &[crate::engine::ZoneFrame],
+        zone_orders: &[ColorOrder],
+    ) {
+        if !plan.route_zones.is_empty() {
+            self.push_routed_zone_pairs_with_orders(&plan.route_zones, frames, zone_orders);
+        } else {
+            self.push_routed_frames_with_orders(&plan.routes, frames, zone_orders);
+        }
+    }
+
+    /// Zero-allocation, single-syscall batched frame push using pre-resolved
+    /// `(controller_slot, zone_indices)` routes directly from `ZoneFrame` slices, respecting
+    /// per-zone `ColorOrder`.
+    pub fn push_routed_frames_with_orders(
+        &mut self,
+        routes: &[(usize, Vec<usize>)],
+        frames: &[crate::engine::ZoneFrame],
+        zone_orders: &[ColorOrder],
+    ) {
+        let converted: Vec<(usize, Vec<(u32, usize)>)> = routes
+            .iter()
+            .map(|(slot, zis)| {
+                let pairs = zis
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &zi)| {
+                        let znum = frames
+                            .get(zi)
+                            .and_then(|f| f.zone_id.strip_prefix("openrgb:"))
+                            .and_then(|rest| rest.rsplit_once("/z"))
+                            .and_then(|(_, s)| s.parse::<u32>().ok())
+                            .unwrap_or(k as u32);
+                        (znum, zi)
+                    })
+                    .collect();
+                (*slot, pairs)
+            })
+            .collect();
+        self.push_routed_zone_pairs_with_orders(&converted, frames, zone_orders);
     }
 
     /// Backwards-compatible wrapper for `push_routed_frames_with_orders` defaulting to `ColorOrder::Rgb`.
@@ -2337,5 +2552,155 @@ mod tests {
 
         let plan = client.build_routes_for_zones(&[], native_rgb);
         assert_eq!(plan.skip_fallback, vec![true, false, false]);
+    }
+
+    #[test]
+    fn partial_or_resized_zones_emit_update_zone_leds_without_shifting_earlier_zones() {
+        use crate::engine::ZoneFrame;
+        use crate::geometry::ZoneLayout;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::thread;
+
+        let mobo_raw = build_mock_controller_data(
+            "ASUS AURA LED Controller",
+            "ASUS",
+            "SN123",
+            r"HID: \\?\hid#vid_0b05&pid_19af#1",
+            &["Direct"],
+            &[("ARGB 1", 1, 4), ("ARGB 2", 1, 2)],
+            3,
+        );
+        let (meta, _) = parse_controller_data(0, &mobo_raw, 3);
+        let z0_id = meta.zone_id(0);
+        let z1_id = meta.zone_id(1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let p_only_z1 = read_packet(&mut s).expect("partial update_zone_leds packet");
+            let p_resized_z0 = read_packet(&mut s).expect("resized z0 packet");
+            let p_resized_z1 = read_packet(&mut s).expect("resized z1 packet");
+            let p_full = read_packet(&mut s).expect("contiguous full update_leds packet");
+            (p_only_z1, p_resized_z0, p_resized_z1, p_full)
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let mut client = OpenRgbClient::new();
+        client.stream = Some(stream);
+        client.controllers = vec![OpenRgbControllerInfo {
+            index: 0,
+            name: meta.name.clone(),
+            led_count: meta.led_count,
+        }];
+        client.controller_slugs = vec![meta.slug.clone()];
+        client.controller_meta = vec![meta];
+        client.last_sent = vec![Vec::new()];
+        client.last_send_at = vec![None];
+
+        let mk_frame = |id: &str, colors: Vec<[u8; 3]>| ZoneFrame {
+            zone_id: id.to_string(),
+            zone_name: id.to_string(),
+            enabled: true,
+            layout: ZoneLayout::Strip {
+                leds: colors.len(),
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                length: 0.3,
+                reverse: false,
+            },
+            canvas_pos: Arc::new(vec![[0.5, 0.5]; colors.len()]),
+            fan_rings: Arc::new(Vec::new()),
+            colors,
+        };
+
+        // 1. User removed z0 leaving only z1 -> must emit PKT_UPDATE_ZONE_LEDS with zone_idx=1.
+        let plan_z1 = client.build_routes_for_zones(std::slice::from_ref(&z1_id), &[]);
+        assert_eq!(plan_z1.route_zones, vec![(0, vec![(1, 0)])]);
+        let frames_only_z1 = vec![mk_frame(&z1_id, vec![[1, 2, 3], [4, 5, 6]])];
+        client.push_routed_plan_with_orders(&plan_z1, &frames_only_z1, &[ColorOrder::Rgb]);
+
+        // 2. Both zones present, but z0 resized to 2 LEDs instead of 4 -> must emit per-zone
+        // PKT_UPDATE_ZONE_LEDS (zone 0 and zone 1) so z1 still addresses zone 1, not shifted LEDs.
+        let plan_both = client.build_routes_for_zones(&[z0_id.clone(), z1_id.clone()], &[]);
+        let frames_resized = vec![
+            mk_frame(&z0_id, vec![[10, 20, 30]; 2]),
+            mk_frame(&z1_id, vec![[7, 8, 9], [11, 12, 13]]),
+        ];
+        client.push_routed_plan_with_orders(
+            &plan_both,
+            &frames_resized,
+            &[ColorOrder::Rgb, ColorOrder::Rgb],
+        );
+
+        // 3. Contiguous exact zone counts (4 + 2 = 6) -> uses fast-path PKT_UPDATE_LEDS (1050).
+        let frames_full = vec![
+            mk_frame(&z0_id, vec![[50, 60, 70]; 4]),
+            mk_frame(&z1_id, vec![[80, 90, 100]; 2]),
+        ];
+        client.push_routed_plan_with_orders(
+            &plan_both,
+            &frames_full,
+            &[ColorOrder::Rgb, ColorOrder::Rgb],
+        );
+        client.disconnect();
+        assert!(!client.last_status.connected);
+
+        let (p_only_z1, p_resized_z0, p_resized_z1, p_full) = srv.join().expect("srv");
+        assert_eq!(p_only_z1.1, PKT_UPDATE_ZONE_LEDS);
+        assert_eq!(u32::from_le_bytes(p_only_z1.2[4..8].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(p_only_z1.2[8..10].try_into().unwrap()), 2);
+        assert_eq!(&p_only_z1.2[10..18], &[1, 2, 3, 0, 4, 5, 6, 0]);
+
+        assert_eq!(p_resized_z0.1, PKT_UPDATE_ZONE_LEDS);
+        assert_eq!(u32::from_le_bytes(p_resized_z0.2[4..8].try_into().unwrap()), 0);
+        assert_eq!(p_resized_z1.1, PKT_UPDATE_ZONE_LEDS);
+        assert_eq!(u32::from_le_bytes(p_resized_z1.2[4..8].try_into().unwrap()), 1);
+
+        assert_eq!(p_full.1, PKT_UPDATE_LEDS);
+        assert_eq!(u16::from_le_bytes(p_full.2[4..6].try_into().unwrap()), 6);
+    }
+
+    #[test]
+    fn check_stream_liveness_handles_split_headers_and_rejects_corrupt_streams() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().expect("accept");
+            let pkt = encode_packet(0, PKT_DEVICE_LIST_UPDATED, &[]);
+            // Split the 16-byte header across two writes so first read returns <16 bytes.
+            s.write_all(&pkt[..6]).expect("write first 6");
+            thread::sleep(Duration::from_millis(10));
+            s.write_all(&pkt[6..]).expect("write remaining 10");
+            let _ = s.flush();
+            s
+        });
+
+        let mut client_stream = TcpStream::connect(addr).expect("connect");
+        thread::sleep(Duration::from_millis(2));
+        assert_eq!(
+            check_stream_liveness(&mut client_stream),
+            StreamLiveness::DeviceListUpdated
+        );
+        let _keep_s = srv.join().expect("srv");
+
+        // Garbage / non-ORGB bytes must report Dead rather than silently discarding framing bytes.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").expect("bind bad");
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let bad_srv = thread::spawn(move || {
+            let (mut s, _) = bad_listener.accept().expect("accept");
+            s.write_all(b"NOT_ORGB_PACKET!").expect("write bad");
+            s
+        });
+        let mut bad_stream = TcpStream::connect(bad_addr).expect("connect bad");
+        thread::sleep(Duration::from_millis(5));
+        assert_eq!(check_stream_liveness(&mut bad_stream), StreamLiveness::Dead);
+        let _keep_bad = bad_srv.join().expect("bad_srv");
     }
 }

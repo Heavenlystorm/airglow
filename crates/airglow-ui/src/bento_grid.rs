@@ -377,6 +377,17 @@ pub struct BentoDragState {
     cached_pack: Option<PackedBento>,
 }
 
+fn is_drag_cancel_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Window(iced::window::Event::Unfocused)
+            | Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            })
+    )
+}
+
 fn cursor_any_position(cursor: mouse::Cursor) -> Option<Point> {
     match cursor {
         mouse::Cursor::Available(p) | mouse::Cursor::Levitating(p) => Some(p),
@@ -687,47 +698,60 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 cursor_pos,
                 ..
             } => {
-                match event {
-                    Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                        if let Some(pos) = effective_pos {
-                            *cursor_pos = pos;
-                            if let Some(cur_idx) =
-                                self.specs.iter().position(|s| s.id == *tile_id)
-                            {
-                                let local = Point::new(
-                                    pos.x - grid_bounds.x,
-                                    pos.y - grid_bounds.y,
-                                );
-                                if let Some(target_idx) = best_reorder_target(
-                                    &self.specs,
-                                    cur_idx,
-                                    local,
-                                    self.cols,
-                                    grid_bounds.width,
-                                    self.row_height,
-                                    self.gap,
-                                ) {
-                                    shell.publish((self.on_reorder)(
-                                        tile_id.clone(),
-                                        target_idx,
-                                    ));
+                if is_drag_cancel_event(event) {
+                    state.interaction = ActiveDrag::Idle;
+                    if matches!(cursor, mouse::Cursor::Unavailable) {
+                        state.last_cursor_pos = None;
+                    }
+                    shell.request_redraw();
+                    if matches!(event, Event::Keyboard(_)) {
+                        shell.capture_event();
+                        return;
+                    }
+                } else {
+                    match event {
+                        Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                            if let Some(pos) = effective_pos {
+                                *cursor_pos = pos;
+                                if let Some(cur_idx) =
+                                    self.specs.iter().position(|s| s.id == *tile_id)
+                                {
+                                    let local = Point::new(
+                                        pos.x - grid_bounds.x,
+                                        pos.y - grid_bounds.y,
+                                    );
+                                    if let Some(target_idx) = best_reorder_target(
+                                        &self.specs,
+                                        cur_idx,
+                                        local,
+                                        self.cols,
+                                        grid_bounds.width,
+                                        self.row_height,
+                                        self.gap,
+                                    ) {
+                                        shell.publish((self.on_reorder)(
+                                            tile_id.clone(),
+                                            target_idx,
+                                        ));
+                                    }
                                 }
+                                shell.capture_event();
+                                shell.request_redraw();
+                            }
+                            return;
+                        }
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                            state.interaction = ActiveDrag::Idle;
+                            if matches!(cursor, mouse::Cursor::Unavailable) {
+                                state.last_cursor_pos = None;
                             }
                             shell.capture_event();
                             shell.request_redraw();
+                            return;
                         }
-                        return;
+                        Event::Mouse(_) => return,
+                        _ => {}
                     }
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                        state.interaction = ActiveDrag::Idle;
-                        if matches!(cursor, mouse::Cursor::Unavailable) {
-                            state.last_cursor_pos = None;
-                        }
-                        shell.capture_event();
-                        shell.request_redraw();
-                        return;
-                    }
-                    _ => return,
                 }
             }
             ActiveDrag::Resizing {
@@ -735,44 +759,58 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 last_span,
                 last_rows,
             } => {
-                match event {
-                    Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                        if let Some(pos) = effective_pos {
-                            if let Some(idx) = self.specs.iter().position(|s| s.id == *tile_id) {
-                                let tile_bounds = layout.child(idx).bounds();
-                                let cell_w = ((grid_bounds.width
-                                    - self.gap * (self.cols.saturating_sub(1) as f32))
-                                    / self.cols as f32)
-                                    .max(32.0);
-                                let (nw, nh) = compute_resized_dims(
-                                    Point::new(tile_bounds.x, tile_bounds.y),
-                                    pos,
-                                    cell_w,
-                                    self.row_height,
-                                    self.gap,
-                                    self.cols,
-                                );
-                                if nw != *last_span || nh != *last_rows {
-                                    *last_span = nw;
-                                    *last_rows = nh;
-                                    shell.publish((self.on_resize)(tile_id.clone(), nw, nh));
+                if is_drag_cancel_event(event) {
+                    state.interaction = ActiveDrag::Idle;
+                    if matches!(cursor, mouse::Cursor::Unavailable) {
+                        state.last_cursor_pos = None;
+                    }
+                    shell.request_redraw();
+                    if matches!(event, Event::Keyboard(_)) {
+                        shell.capture_event();
+                        return;
+                    }
+                } else {
+                    match event {
+                        Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+                            if let Some(pos) = effective_pos {
+                                if let Some(idx) = self.specs.iter().position(|s| s.id == *tile_id)
+                                {
+                                    let tile_bounds = layout.child(idx).bounds();
+                                    let cell_w = ((grid_bounds.width
+                                        - self.gap * (self.cols.saturating_sub(1) as f32))
+                                        / self.cols as f32)
+                                        .max(32.0);
+                                    let (nw, nh) = compute_resized_dims(
+                                        Point::new(tile_bounds.x, tile_bounds.y),
+                                        pos,
+                                        cell_w,
+                                        self.row_height,
+                                        self.gap,
+                                        self.cols,
+                                    );
+                                    if nw != *last_span || nh != *last_rows {
+                                        *last_span = nw;
+                                        *last_rows = nh;
+                                        shell.publish((self.on_resize)(tile_id.clone(), nw, nh));
+                                    }
                                 }
+                                shell.capture_event();
+                                shell.request_redraw();
+                            }
+                            return;
+                        }
+                        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                            state.interaction = ActiveDrag::Idle;
+                            if matches!(cursor, mouse::Cursor::Unavailable) {
+                                state.last_cursor_pos = None;
                             }
                             shell.capture_event();
                             shell.request_redraw();
+                            return;
                         }
-                        return;
+                        Event::Mouse(_) => return,
+                        _ => {}
                     }
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                        state.interaction = ActiveDrag::Idle;
-                        if matches!(cursor, mouse::Cursor::Unavailable) {
-                            state.last_cursor_pos = None;
-                        }
-                        shell.capture_event();
-                        shell.request_redraw();
-                        return;
-                    }
-                    _ => return,
                 }
             }
             ActiveDrag::PendingMove {
@@ -780,7 +818,9 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 press_pos,
                 grab_offset,
             } => {
-                if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
+                if is_drag_cancel_event(event) {
+                    state.interaction = ActiveDrag::Idle;
+                } else if let Event::Mouse(mouse::Event::CursorMoved { .. }) = event
                     && let Some(pos) = effective_pos
                 {
                     let dx = pos.x - press_pos.x;
@@ -1066,13 +1106,13 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 });
                 // Fade: a veil in its own layer so it sits above the tile's text and canvases.
                 let veil_a = self.entrance_veil.a * (1.0 - enter);
-                if veil_a > 0.004 {
-                    let veil_bounds = Rectangle {
-                        x: shifted.x - 1.0,
-                        y: shifted.y - 1.0,
-                        width: shifted.width + 2.0,
-                        height: shifted.height + 2.0,
-                    };
+                if veil_a > 0.004
+                    && let Some(veil_bounds) = Rectangle::new(
+                        Point::new(shifted.x - 1.0, shifted.y - 1.0),
+                        Size::new(shifted.width + 2.0, shifted.height + 2.0),
+                    )
+                    .intersection(viewport)
+                {
                     renderer.with_layer(veil_bounds, |r| {
                         r.fill_quad(
                             Quad {
@@ -1184,7 +1224,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 height: b.height,
             };
 
-            let layer_bounds = viewport.union(&floated_bounds);
+            let layer_bounds = *viewport;
             renderer.with_layer(layer_bounds, |r| {
                 r.fill_quad(
                     Quad {
@@ -1438,5 +1478,28 @@ mod tests {
             best_reorder_target(&specs, 1, gpu_center, 4, 1992.0, 238.5, 14.0),
             Some(2)
         );
+    }
+
+    #[test]
+    fn drag_cancel_recognizes_window_unfocused_and_escape() {
+        assert!(is_drag_cancel_event(&Event::Window(
+            iced::window::Event::Unfocused
+        )));
+        assert!(is_drag_cancel_event(&Event::Keyboard(
+            iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                physical_key: iced::keyboard::key::Physical::Code(
+                    iced::keyboard::key::Code::Escape
+                ),
+                location: iced::keyboard::Location::Standard,
+                modifiers: iced::keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }
+        )));
+        assert!(!is_drag_cancel_event(&Event::Window(
+            iced::window::Event::RedrawRequested(std::time::Instant::now())
+        )));
     }
 }

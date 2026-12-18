@@ -67,6 +67,84 @@ impl Drop for StagingGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PreservedComponent {
+    component: InstalledComponent,
+    task_name: Option<String>,
+}
+
+fn resolve_preserved_component(
+    selected: bool,
+    old_comp: Option<&InstalledComponent>,
+    old_task: Option<&str>,
+    expected_exe: &Path,
+) -> Option<PreservedComponent> {
+    if selected || !expected_exe.is_file() {
+        return None;
+    }
+    old_comp.map(|component| PreservedComponent {
+        component: component.clone(),
+        task_name: old_task.map(str::to_string),
+    })
+}
+
+fn rollback_manifest_file(manifest_path: &Path, old_manifest_raw: Option<&[u8]>) {
+    match old_manifest_raw {
+        Some(bytes) => {
+            let _ = std::fs::write(manifest_path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(manifest_path);
+        }
+    }
+}
+
+/// Reverts newly created Task Scheduler entries, freshly started backend processes, and
+/// `backend.json` if an installation fails before Step 6 verification succeeds.
+struct InstallRollbackGuard<'a> {
+    backend_dir: &'a Path,
+    manifest_path: &'a Path,
+    log: &'a Log,
+    old_manifest_raw: Option<Vec<u8>>,
+    manifest_written: bool,
+    had_lhm_task: bool,
+    had_openrgb_task: bool,
+    registered_lhm: bool,
+    registered_openrgb: bool,
+    started_lhm: bool,
+    started_openrgb: bool,
+    committed: bool,
+}
+
+impl Drop for InstallRollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        if self.registered_lhm && !self.had_lhm_task {
+            stop_task(LHM_TASK_NAME);
+            let _ = delete_task(LHM_TASK_NAME);
+        }
+        if self.registered_openrgb && !self.had_openrgb_task {
+            stop_task(OPENRGB_TASK_NAME);
+            let _ = delete_task(OPENRGB_TASK_NAME);
+        }
+        let mut stop_names = Vec::new();
+        if self.started_lhm && !self.had_lhm_task {
+            stop_names.push(LHM_EXE);
+        }
+        if self.started_openrgb && !self.had_openrgb_task {
+            stop_names.push(OPENRGB_EXE);
+        }
+        if !stop_names.is_empty() {
+            kill_processes(&stop_names, Some(self.backend_dir), self.log);
+        }
+        if self.manifest_written {
+            rollback_manifest_file(self.manifest_path, self.old_manifest_raw.as_deref());
+        }
+    }
+}
+
 fn lhm_dir(backend_dir: &Path) -> PathBuf {
     backend_dir.join(LHM_DIR_NAME)
 }
@@ -343,6 +421,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     ));
 
     let manifest_path = backend_manifest_path(&opts.backend_dir);
+    let old_manifest_raw = std::fs::read(&manifest_path).ok();
     let old_manifest = BackendManifest::load(&manifest_path).unwrap_or_else(|e| {
         log.warn(format!("Existing backend manifest could not be read: {e}"));
         None
@@ -376,16 +455,16 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
 
     // 1. Stop tasks and processes that would hold files, loopback ports, or PawnIO driver
     //    handles BEFORE upgrading PawnIO or unpacking backends.
+    let pawnio_needs_change = !opts.dry_run
+        && crate::pawnio::detect().is_none_or(|existing| !existing.meets(&pawnio_pin.version));
     if !opts.dry_run && !opts.no_stop_existing {
-        stop_task(LHM_TASK_NAME);
-        stop_task(OPENRGB_TASK_NAME);
-        let pawnio_needs_change = crate::pawnio::detect()
-            .is_none_or(|existing| !existing.meets(&pawnio_pin.version));
         let mut names: Vec<&str> = Vec::new();
         if opts.components.lhm || pawnio_needs_change {
+            stop_task(LHM_TASK_NAME);
             names.push(LHM_EXE);
         }
         if opts.components.openrgb || pawnio_needs_change {
+            stop_task(OPENRGB_TASK_NAME);
             names.push(OPENRGB_EXE);
         }
         let killed = kill_processes(&names, None, log);
@@ -455,39 +534,74 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     };
 
     // 3. Unpack the selected components from the admin-staged verified archives.
-    let lhm_exe = if let Some(zip) = &lhm_zip {
+    let installed_lhm_exe = if let Some(zip) = &lhm_zip {
         Some(extract_lhm(zip, &opts.backend_dir, log)?)
     } else {
         None
     };
-    let openrgb_exe = if let Some(zip) = &openrgb_zip {
+    let installed_openrgb_exe = if let Some(zip) = &openrgb_zip {
         Some(extract_openrgb(zip, &opts.backend_dir, log)?)
     } else {
         None
     };
+    let preserved_lhm = resolve_preserved_component(
+        opts.components.lhm,
+        old_manifest.as_ref().and_then(|m| m.components.lhm.as_ref()),
+        old_manifest.as_ref().and_then(|m| m.tasks.sensors.as_deref()),
+        &lhm_dir(&opts.backend_dir).join(LHM_EXE),
+    );
+    let preserved_openrgb = resolve_preserved_component(
+        opts.components.openrgb,
+        old_manifest
+            .as_ref()
+            .and_then(|m| m.components.openrgb.as_ref()),
+        old_manifest.as_ref().and_then(|m| m.tasks.openrgb.as_deref()),
+        &openrgb_dir(&opts.backend_dir).join(OPENRGB_EXE),
+    );
+
+    let mut rollback = InstallRollbackGuard {
+        backend_dir: &opts.backend_dir,
+        manifest_path: &manifest_path,
+        log,
+        old_manifest_raw,
+        manifest_written: false,
+        had_lhm_task: !opts.dry_run && task_exists(LHM_TASK_NAME),
+        had_openrgb_task: !opts.dry_run && task_exists(OPENRGB_TASK_NAME),
+        registered_lhm: false,
+        registered_openrgb: false,
+        started_lhm: false,
+        started_openrgb: false,
+        committed: opts.dry_run,
+    };
 
     // 4. Register (or remove) sign-in tasks using the admin-only staging folder for XML.
+    //    Omitted components on a partial `--components` install preserve their existing task
+    //    when still installed on disk.
     let mut tasks = InstalledTasks::default();
     if !opts.dry_run {
-        if let Some(exe) = &lhm_exe {
+        if let Some(exe) = &installed_lhm_exe {
             install_task_in_dir(
                 &sensor_task(&opts.backend_dir, exe, &task_user),
                 Some(&staging_root),
             )?;
+            rollback.registered_lhm = true;
             log.info(format!(
                 "Registered sign-in task \"{LHM_TASK_NAME}\" for {} ({task_user})",
                 opts.user
             ));
             tasks.sensors = Some(LHM_TASK_NAME.to_string());
+        } else if let Some(prev) = &preserved_lhm {
+            tasks.sensors = prev.task_name.clone();
         } else {
             delete_task(LHM_TASK_NAME)?;
         }
-        match &openrgb_exe {
+        match &installed_openrgb_exe {
             Some(exe) if openrgb_runtime != OpenRgbRuntime::Missing => {
                 install_task_in_dir(
                     &openrgb_task(&opts.backend_dir, exe, &task_user),
                     Some(&staging_root),
                 )?;
+                rollback.registered_openrgb = true;
                 log.info(format!(
                     "Registered sign-in task \"{OPENRGB_TASK_NAME}\" for {} ({task_user})",
                     opts.user
@@ -501,69 +615,39 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                     "Did not register \"{OPENRGB_TASK_NAME}\" because the Visual C++ runtime is missing."
                 ));
             }
-            None => delete_task(OPENRGB_TASK_NAME)?,
+            None => {
+                if let Some(prev) = &preserved_openrgb {
+                    tasks.openrgb = prev.task_name.clone();
+                } else {
+                    delete_task(OPENRGB_TASK_NAME)?;
+                }
+            }
         }
     } else {
-        tasks.sensors = lhm_exe.as_ref().map(|_| LHM_TASK_NAME.to_string());
-        tasks.openrgb = openrgb_exe.as_ref().map(|_| OPENRGB_TASK_NAME.to_string());
+        tasks.sensors = installed_lhm_exe
+            .as_ref()
+            .map(|_| LHM_TASK_NAME.to_string())
+            .or_else(|| preserved_lhm.as_ref().and_then(|p| p.task_name.clone()));
+        tasks.openrgb = installed_openrgb_exe
+            .as_ref()
+            .map(|_| OPENRGB_TASK_NAME.to_string())
+            .or_else(|| preserved_openrgb.as_ref().and_then(|p| p.task_name.clone()));
         log.info("Dry run: skipped task registration.");
     }
 
-    // 4b. Now that Airglow's own tasks are registered, turn off other copies'
-    //     start-with-Windows entries for the same programs so they don't start twice.
-    //     A failed install never gets here, so the user's own setup stays untouched then.
     let previous_disabled = old_manifest
         .as_ref()
         .map(|m| m.disabled_autostarts.clone())
         .unwrap_or_default();
-    let mut newly_disabled = Vec::new();
-    if opts.no_stop_existing {
-        log.info("Leaving other LibreHardwareMonitor/OpenRGB start-with-Windows entries alone (--no-stop-existing).");
-    } else {
-        let programs = autostart::programs_for(tasks.sensors.is_some(), tasks.openrgb.is_some());
-        let user_sid = resolve_user_sid(&opts.user);
-        if user_sid.is_none() {
-            log.warn(format!(
-                "Could not resolve {} to a SID; only machine-wide start-with-Windows entries are checked.",
-                opts.user
-            ));
-        }
-        for entry in autostart::scan(&programs, &opts.backend_dir, user_sid.as_deref(), log) {
-            if opts.dry_run {
-                log.info(format!(
-                    "Dry run: would turn off {:?} \"{}\" ({}), which starts another copy of {}.",
-                    entry.kind, entry.name, entry.command, entry.program
-                ));
-                continue;
-            }
-            match autostart::disable(&entry) {
-                Ok(done) => {
-                    let note = autostart::describe_disabled(&done);
-                    log.info(&note);
-                    warnings.push(note);
-                    newly_disabled.push(done);
-                }
-                Err(e) => {
-                    let note = format!(
-                        "Could not turn off \"{}\", which starts another copy of {}: {e:#}. Both copies may start at sign-in.",
-                        entry.name.trim_start_matches('\\'),
-                        entry.program
-                    );
-                    log.warn(&note);
-                    warnings.push(note);
-                }
-            }
-        }
-    }
-    let disabled_autostarts = autostart::merge(&previous_disabled, newly_disabled);
 
-    // 5. Write the manifest before starting, so a crash still leaves a repair anchor.
+    // 5. Write the manifest before starting, so a crash still leaves a repair anchor
+    //    (rolled back by `InstallRollbackGuard` if Step 6 verification fails).
     let app_dir = opts
         .app_dir
         .clone()
         .or_else(current_exe_dir)
         .map(|p| p.display().to_string());
-    let manifest = BackendManifest {
+    let mut manifest = BackendManifest {
         schema: crate::manifest::MANIFEST_SCHEMA,
         app_version: VERSION.to_string(),
         helper_version: VERSION.to_string(),
@@ -573,16 +657,22 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         app_dir,
         payload_dir: opts.payload_dir.display().to_string(),
         components: InstalledComponents {
-            lhm: lhm_exe.as_ref().map(|exe| InstalledComponent {
-                version: lhm_pin.version.clone(),
-                path: exe.display().to_string(),
-                sha256: lhm_pin.sha256.clone(),
-            }),
-            openrgb: openrgb_exe.as_ref().map(|exe| InstalledComponent {
-                version: openrgb_pin.version.clone(),
-                path: exe.display().to_string(),
-                sha256: openrgb_pin.sha256.clone(),
-            }),
+            lhm: installed_lhm_exe
+                .as_ref()
+                .map(|exe| InstalledComponent {
+                    version: lhm_pin.version.clone(),
+                    path: exe.display().to_string(),
+                    sha256: lhm_pin.sha256.clone(),
+                })
+                .or_else(|| preserved_lhm.as_ref().map(|p| p.component.clone())),
+            openrgb: installed_openrgb_exe
+                .as_ref()
+                .map(|exe| InstalledComponent {
+                    version: openrgb_pin.version.clone(),
+                    path: exe.display().to_string(),
+                    sha256: openrgb_pin.sha256.clone(),
+                })
+                .or_else(|| preserved_openrgb.as_ref().map(|p| p.component.clone())),
             pawnio: if pawnio_uninstall_reboot {
                 None
             } else {
@@ -594,37 +684,50 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 })
             },
         },
-        tasks,
+        tasks: tasks.clone(),
         lhm_url: LHM_URL.to_string(),
         openrgb_endpoint: format!("127.0.0.1:{OPENRGB_PORT}"),
-        disabled_autostarts,
+        disabled_autostarts: previous_disabled.clone(),
     };
     manifest
         .save(&manifest_path)
         .with_context(|| format!("write {}", manifest_path.display()))?;
+    rollback.manifest_written = true;
 
     // 6. Start the backends and verify both loopback servers. OpenRGB only starts now when
     //    its Visual C++ runtime is ready.
-    let openrgb_start = openrgb_exe
+    let openrgb_start = installed_openrgb_exe
         .as_ref()
         .filter(|_| openrgb_runtime == OpenRgbRuntime::Ready);
-    let mut lhm_ready = lhm_exe.is_none();
+    let mut lhm_ready = installed_lhm_exe.is_none();
     let mut openrgb_ready = openrgb_start.is_none();
     if !opts.dry_run {
         let mut start_notes = Vec::new();
-        if lhm_exe.is_some()
-            && let Err(e) = run_task(LHM_TASK_NAME)
+        if installed_lhm_exe.is_some() {
+            rollback.started_lhm = true;
+            if let Err(e) = run_task(LHM_TASK_NAME) {
+                start_notes.push(format!(
+                    "Could not launch \"{LHM_TASK_NAME}\" via Task Scheduler: {e}"
+                ));
+            }
+        } else if pawnio_needs_change
+            && preserved_lhm.as_ref().is_some_and(|p| p.task_name.is_some())
         {
-            start_notes.push(format!(
-                "Could not launch \"{LHM_TASK_NAME}\" via Task Scheduler: {e}"
-            ));
+            let _ = run_task(LHM_TASK_NAME);
         }
-        if openrgb_start.is_some()
-            && let Err(e) = run_task(OPENRGB_TASK_NAME)
+        if openrgb_start.is_some() {
+            rollback.started_openrgb = true;
+            if let Err(e) = run_task(OPENRGB_TASK_NAME) {
+                start_notes.push(format!(
+                    "Could not launch \"{OPENRGB_TASK_NAME}\" via Task Scheduler: {e}"
+                ));
+            }
+        } else if pawnio_needs_change
+            && preserved_openrgb
+                .as_ref()
+                .is_some_and(|p| p.task_name.is_some())
         {
-            start_notes.push(format!(
-                "Could not launch \"{OPENRGB_TASK_NAME}\" via Task Scheduler: {e}"
-            ));
+            let _ = run_task(OPENRGB_TASK_NAME);
         }
         for note in &start_notes {
             log.warn(note);
@@ -632,7 +735,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         }
 
         let (lr, or) = wait_for_backends(
-            lhm_exe.is_some(),
+            installed_lhm_exe.is_some(),
             openrgb_start.is_some(),
             Duration::from_secs(25),
         );
@@ -646,13 +749,14 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         let mut lhm_fallback = false;
         let mut openrgb_fallback = false;
         if !target_is_standard_user {
-            if let Some(exe) = &lhm_exe
+            if let Some(exe) = &installed_lhm_exe
                 && !lhm_ready
                 && !processes_running(&[LHM_EXE], Some(&opts.backend_dir))
             {
                 let dir = exe.parent().unwrap_or(&opts.backend_dir);
                 match spawn_direct(exe, &[], dir) {
                     Ok(()) => {
+                        rollback.started_lhm = true;
                         lhm_fallback = true;
                         warnings.push(
                             "LibreHardwareMonitor was started directly because Task Scheduler did not launch it."
@@ -675,6 +779,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                     log.warn(&note);
                     warnings.push(note);
                 } else {
+                    rollback.started_openrgb = true;
                     openrgb_fallback = true;
                     warnings.push(
                         "OpenRGB was started directly because Task Scheduler did not launch it."
@@ -684,7 +789,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
             if lhm_fallback || openrgb_fallback {
                 let (lr, or) = wait_for_backends(
-                    lhm_exe.is_some() && !lhm_ready,
+                    installed_lhm_exe.is_some() && !lhm_ready,
                     openrgb_start.is_some() && !openrgb_ready,
                     Duration::from_secs(15),
                 );
@@ -693,7 +798,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
         }
 
-        if lhm_exe.is_some() && !lhm_ready {
+        if installed_lhm_exe.is_some() && !lhm_ready {
             if target_is_standard_user {
                 bail!(
                     "The Windows account \"{}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to use automatic sensors and fan control.",
@@ -741,6 +846,56 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         warnings.push("Dry run: no driver, tasks or processes were changed.".to_string());
     }
 
+    // Verification succeeded: commit the install and only now turn off competing
+    // start-with-Windows entries so a failed install always leaves the user's setup untouched.
+    rollback.committed = true;
+
+    let mut newly_disabled = Vec::new();
+    if opts.no_stop_existing {
+        log.info("Leaving other LibreHardwareMonitor/OpenRGB start-with-Windows entries alone (--no-stop-existing).");
+    } else {
+        let programs = autostart::programs_for(tasks.sensors.is_some(), tasks.openrgb.is_some());
+        let user_sid = resolve_user_sid(&opts.user);
+        if user_sid.is_none() {
+            log.warn(format!(
+                "Could not resolve {} to a SID; only machine-wide start-with-Windows entries are checked.",
+                opts.user
+            ));
+        }
+        for entry in autostart::scan(&programs, &opts.backend_dir, user_sid.as_deref(), log) {
+            if opts.dry_run {
+                log.info(format!(
+                    "Dry run: would turn off {:?} \"{}\" ({}), which starts another copy of {}.",
+                    entry.kind, entry.name, entry.command, entry.program
+                ));
+                continue;
+            }
+            match autostart::disable(&entry) {
+                Ok(done) => {
+                    let note = autostart::describe_disabled(&done);
+                    log.info(&note);
+                    warnings.push(note);
+                    newly_disabled.push(done);
+                }
+                Err(e) => {
+                    let note = format!(
+                        "Could not turn off \"{}\", which starts another copy of {}: {e:#}. Both copies may start at sign-in.",
+                        entry.name.trim_start_matches('\\'),
+                        entry.program
+                    );
+                    log.warn(&note);
+                    warnings.push(note);
+                }
+            }
+        }
+    }
+    if !newly_disabled.is_empty() {
+        manifest.disabled_autostarts = autostart::merge(&previous_disabled, newly_disabled);
+        manifest
+            .save(&manifest_path)
+            .with_context(|| format!("write {}", manifest_path.display()))?;
+    }
+
     let mut message = if opts.dry_run {
         format!(
             "Dry run complete: bundled payloads verified and extracted to {}.",
@@ -748,14 +903,14 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         )
     } else {
         let mut text = String::from("Airglow full install finished.");
-        if lhm_exe.is_some() {
+        if installed_lhm_exe.is_some() {
             text.push_str(if lhm_ready {
                 " Sensors and fan control are running."
             } else {
                 " LibreHardwareMonitor is installed and starting."
             });
         }
-        if openrgb_exe.is_some() {
+        if installed_openrgb_exe.is_some() {
             text.push_str(match openrgb_runtime {
                 OpenRgbRuntime::Missing => {
                     " OpenRGB is installed but stays off until the Visual C++ runtime is installed."
@@ -1074,5 +1229,61 @@ mod tests {
 
         drop(log);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_components_preserves_omitted_component_when_on_disk() {
+        let root = std::env::temp_dir().join(format!(
+            "airglow_partial_comp_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let exe = root.join(OPENRGB_DIR_NAME).join(OPENRGB_EXE);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+
+        let comp = InstalledComponent {
+            version: "1.1".to_string(),
+            path: exe.display().to_string(),
+            sha256: "abc".to_string(),
+        };
+
+        // Omitted + present on disk + in old manifest => preserved
+        let kept =
+            resolve_preserved_component(false, Some(&comp), Some(OPENRGB_TASK_NAME), &exe).unwrap();
+        assert_eq!(kept.component, comp);
+        assert_eq!(kept.task_name.as_deref(), Some(OPENRGB_TASK_NAME));
+
+        // Selected => not preserved (being replaced)
+        assert!(resolve_preserved_component(true, Some(&comp), Some(OPENRGB_TASK_NAME), &exe).is_none());
+
+        // Missing on disk => not preserved
+        std::fs::remove_file(&exe).unwrap();
+        assert!(
+            resolve_preserved_component(false, Some(&comp), Some(OPENRGB_TASK_NAME), &exe)
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rollback_manifest_file_restores_or_removes() {
+        let root = std::env::temp_dir().join(format!(
+            "airglow_rollback_manifest_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest_path = root.join("backend.json");
+
+        std::fs::write(&manifest_path, b"new").unwrap();
+        rollback_manifest_file(&manifest_path, Some(b"old"));
+        assert_eq!(std::fs::read(&manifest_path).unwrap(), b"old");
+
+        rollback_manifest_file(&manifest_path, None);
+        assert!(!manifest_path.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

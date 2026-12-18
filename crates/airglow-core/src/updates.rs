@@ -1145,9 +1145,21 @@ for ($attempt = 0; $attempt -lt 16; $attempt++) {{\r\n\
     }}\r\n\
 }}\r\n\
 if ($swapped) {{\r\n\
-    Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n\
-    Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue\r\n\
-    Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
+    try {{\r\n\
+        Start-Process -FilePath $target -WorkingDirectory $targetDir\r\n\
+        Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n\
+        Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue\r\n\
+    }} catch {{\r\n\
+        $startErr = $_.Exception.Message\r\n\
+        if ($errLogDir) {{ try {{ [void][System.IO.Directory]::CreateDirectory($errLogDir) }} catch {{}} }}\r\n\
+        Set-Content -LiteralPath $errLog -Value $startErr -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
+        if (Test-Path -LiteralPath $backup) {{\r\n\
+            Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
+        }}\r\n\
+        if (Test-Path -LiteralPath $target) {{\r\n\
+            try {{ Start-Process -FilePath $target -WorkingDirectory $targetDir }} catch {{}}\r\n\
+        }}\r\n\
+    }}\r\n\
 }} else {{\r\n\
     if ($lastErr) {{\r\n\
         if ($errLogDir) {{ try {{ [void][System.IO.Directory]::CreateDirectory($errLogDir) }} catch {{}} }}\r\n\
@@ -1463,6 +1475,24 @@ mod tests {
         let relaunch_pos = else_block.rfind("Start-Process -FilePath $target").unwrap();
         assert!(relaunch_pos > backup_restore_end);
         assert!(else_block[backup_restore_end..relaunch_pos].contains("if (Test-Path -LiteralPath $target)"));
+
+        // Inside `if ($swapped)`, $backup must only be deleted AFTER Start-Process succeeds, and
+        // catch must log to $errLog and roll back $backup -> $target before relaunch.
+        let swapped_block_start = script.find("if ($swapped) {").unwrap();
+        let else_pos = script.find("} else {").unwrap();
+        let swapped_block = &script[swapped_block_start..else_pos];
+        let start_pos = swapped_block.find("Start-Process -FilePath $target").unwrap();
+        let swapped_backup_rm = swapped_block.find("Remove-Item -LiteralPath $backup").unwrap();
+        let catch_pos = swapped_block.find("} catch {").unwrap();
+        assert!(
+            swapped_backup_rm > start_pos && swapped_backup_rm < catch_pos,
+            "swapped branch must remove $backup only after Start-Process succeeds"
+        );
+        let catch_block = &swapped_block[catch_pos..];
+        assert!(catch_block.contains("Set-Content -LiteralPath $errLog"));
+        let catch_restore = catch_block.find("Move-Item -LiteralPath $backup").unwrap();
+        let catch_relaunch = catch_block.find("Start-Process -FilePath $target").unwrap();
+        assert!(catch_relaunch > catch_restore);
     }
 
     #[test]

@@ -6,11 +6,11 @@
 ; and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.0.1"
+  #define AppVersion "3.0.2"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.0.1.0"
+  #define NumericVersion "3.0.2.0"
 #endif
 
 #ifndef StageDir
