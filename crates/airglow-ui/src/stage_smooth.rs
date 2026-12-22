@@ -23,10 +23,10 @@ pub struct StageSmoother {
     target: Arc<Vec<ZoneFrame>>,
     /// Frames handed to the canvas: `target`'s geometry with interpolated colours.
     display: Vec<ZoneFrame>,
-    /// Flat float RGB channels (`3 * total_leds`) where the current glide started.
-    from: Vec<f32>,
-    /// Flat float RGB channels (`3 * total_leds`) currently shown.
-    now_rgb: Vec<f32>,
+    /// Flat Q8.7 fixed-point RGB channels (`3 * total_leds`, `0..=32640`) where the current glide started.
+    from: Vec<i16>,
+    /// Flat Q8.7 fixed-point RGB channels (`3 * total_leds`, `0..=32640`) currently shown.
+    now_rgb: Vec<i16>,
     retarget_at: Instant,
     last_arrival: Option<Instant>,
     /// Smoothed engine frame interval, in seconds.
@@ -34,10 +34,10 @@ pub struct StageSmoother {
     last_step: Option<Instant>,
     /// True once `display` matches `target` so repeated `step()` calls short-circuit in O(1).
     settled: bool,
-    /// True when `now_rgb` holds the interpolated float channels from the last `step()`.
+    /// True when `now_rgb` holds the interpolated channels from the last `step()`.
     now_rgb_synced: bool,
     /// True when `step()` wrote `now_rgb` after the latest `retarget()`, so the next `retarget()`
-    /// can O(1)-swap `from` and `now_rgb` instead of copying 6 KB.
+    /// can O(1)-swap `from` and `now_rgb` instead of copying.
     stepped_since_retarget: bool,
 }
 
@@ -73,27 +73,141 @@ fn same_shape(a: &[ZoneFrame], b: &[ZoneFrame]) -> bool {
 }
 
 #[inline(always)]
-fn fmadd(a: f32, b: f32, c: f32) -> f32 {
-    a * b + c
+fn has_avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *DETECTED.get_or_init(|| std::arch::is_x86_feature_detected!("avx2"))
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn step_glide_slice_avx2(
+    dst_bytes: &mut [u8],
+    tgt_bytes: &[u8],
+    from_slice: &[i16],
+    now_slice: &mut [i16],
+    e_q15: i16,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = dst_bytes
+        .len()
+        .min(tgt_bytes.len())
+        .min(from_slice.len())
+        .min(now_slice.len());
+    let ve = _mm256_set1_epi16(e_q15);
+    let vhalf = _mm256_set1_epi16(64);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        unsafe {
+            let tgt8 = _mm_loadu_si128(tgt_bytes.as_ptr().add(i) as *const __m128i);
+            let tgt16 = _mm256_slli_epi16(_mm256_cvtepu8_epi16(tgt8), 7);
+            let fr = _mm256_loadu_si256(from_slice.as_ptr().add(i) as *const __m256i);
+            let diff = _mm256_sub_epi16(tgt16, fr);
+            let delta = _mm256_mulhrs_epi16(diff, ve);
+            let v = _mm256_add_epi16(fr, delta);
+            _mm256_storeu_si256(now_slice.as_mut_ptr().add(i) as *mut __m256i, v);
+            let rounded = _mm256_srli_epi16(_mm256_add_epi16(v, vhalf), 7);
+            let lo = _mm256_castsi256_si128(rounded);
+            let hi = _mm256_extracti128_si256(rounded, 1);
+            let packed = _mm_packus_epi16(lo, hi);
+            _mm_storeu_si128(dst_bytes.as_mut_ptr().add(i) as *mut __m128i, packed);
+        }
+        i += 16;
+    }
+    let eq = e_q15 as i32;
+    while i < n {
+        let fr = from_slice[i] as i32;
+        let diff = ((tgt_bytes[i] as i32) << 7) - fr;
+        let v = fr + ((diff * eq + 16384) >> 15);
+        now_slice[i] = v as i16;
+        dst_bytes[i] = ((v + 64) >> 7) as u8;
+        i += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn hydrate_q87_avx2(src: &[u8], dst: &mut [i16]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = src.len().min(dst.len());
+    let mut i = 0usize;
+    while i + 16 <= n {
+        unsafe {
+            let v8 = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+            let v16 = _mm256_slli_epi16(_mm256_cvtepu8_epi16(v8), 7);
+            _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, v16);
+        }
+        i += 16;
+    }
+    while i < n {
+        dst[i] = (src[i] as i16) << 7;
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn hydrate_from_frames(frames: &[ZoneFrame], out: &mut Vec<i16>) {
+    let total_ch: usize = frames.iter().map(|z| z.colors.len() * 3).sum();
+    out.resize(total_ch, 0);
+    let use_avx2 = has_avx2();
+    let mut offset = 0usize;
+    for z in frames {
+        let src = z.colors.as_flattened();
+        let end = offset + src.len();
+        let dst = &mut out[offset..end];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if use_avx2 && src.len() >= 16 {
+            unsafe { hydrate_q87_avx2(src, dst) };
+            offset = end;
+            continue;
+        }
+        let _ = use_avx2;
+        for (d, &b) in dst.iter_mut().zip(src.iter()) {
+            *d = (b as i16) << 7;
+        }
+        offset = end;
+    }
 }
 
 #[inline(always)]
 fn step_glide_slice(
     dst_bytes: &mut [u8],
     tgt_bytes: &[u8],
-    from_slice: &[f32],
-    now_slice: &mut [f32],
-    e: f32,
+    from_slice: &[i16],
+    now_slice: &mut [i16],
+    e_q15: i16,
 ) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx2() && dst_bytes.len() >= 16 {
+        unsafe { step_glide_slice_avx2(dst_bytes, tgt_bytes, from_slice, now_slice, e_q15) };
+        return;
+    }
+    let eq = e_q15 as i32;
     for (((dc, &tc), &fr), cur) in dst_bytes
         .iter_mut()
         .zip(tgt_bytes.iter())
         .zip(from_slice.iter())
         .zip(now_slice.iter_mut())
     {
-        let v = fmadd(tc as f32 - fr, e, fr);
-        *cur = v;
-        *dc = (v + 0.5) as u8;
+        let f = fr as i32;
+        let diff = ((tc as i32) << 7) - f;
+        let v = f + ((diff * eq + 16384) >> 15);
+        *cur = v as i16;
+        *dc = ((v + 64) >> 7) as u8;
     }
 }
 
@@ -101,10 +215,11 @@ fn step_glide_slice(
 fn step_glide_all(
     display: &mut [ZoneFrame],
     target: &[ZoneFrame],
-    from: &[f32],
-    now_rgb: &mut [f32],
+    from: &[i16],
+    now_rgb: &mut [i16],
     e: f32,
 ) {
+    let e_q15 = (e * 32768.0 + 0.5).clamp(0.0, 32767.0) as i16;
     let total = from.len().min(now_rgb.len());
     let mut offset = 0usize;
     for (dz, tz) in display.iter_mut().zip(target.iter()) {
@@ -117,7 +232,7 @@ fn step_glide_all(
                 tz.colors[..len].as_flattened(),
                 &from[offset..end],
                 &mut now_rgb[offset..end],
-                e,
+                e_q15,
             );
         } else {
             dz.colors[..len].copy_from_slice(&tz.colors[..len]);
@@ -135,15 +250,8 @@ impl StageSmoother {
         if !same_shape(&self.display, frames) {
             // Zones added, moved, resized or toggled: start over from the new frame.
             self.display = frames.as_ref().clone();
-            let total_ch: usize = frames.iter().map(|z| z.colors.len() * 3).sum();
-            self.from.clear();
-            self.from.reserve(total_ch.saturating_sub(self.from.capacity()));
-            for z in frames.iter() {
-                for &b in z.colors.as_flattened() {
-                    self.from.push(b as f32);
-                }
-            }
-            self.now_rgb.resize(total_ch, 0.0);
+            hydrate_from_frames(frames, &mut self.from);
+            self.now_rgb.resize(self.from.len(), 0);
             self.target = Arc::clone(frames);
             self.retarget_at = now;
             self.last_arrival = Some(now);
@@ -177,14 +285,9 @@ impl StageSmoother {
             std::mem::swap(&mut self.from, &mut self.now_rgb);
         } else if !self.now_rgb_synced {
             // `display` settled via direct `copy_from_slice`; hydrate `from` directly from it.
-            self.from.clear();
-            for dz in &self.display {
-                for &b in dz.colors.as_flattened() {
-                    self.from.push(b as f32);
-                }
-            }
+            hydrate_from_frames(&self.display, &mut self.from);
             if self.now_rgb.len() != self.from.len() {
-                self.now_rgb.resize(self.from.len(), 0.0);
+                self.now_rgb.resize(self.from.len(), 0);
             }
             self.now_rgb_synced = true;
         }

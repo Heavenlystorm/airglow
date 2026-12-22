@@ -6,7 +6,6 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -153,9 +152,14 @@ struct ActiveSessionWire<'a> {
     samples: ChunkedSamplesWire<'a>,
 }
 
+enum CompletedSessionWire {
+    Json(Arc<String>),
+    Chunked(ActiveSessionSnap),
+}
+
 struct PersistSnapshot {
-    /// Cached compact JSON strings for completed sessions (one per session).
-    session_jsons: Vec<Arc<String>>,
+    /// Cached compact JSON strings (or chunked wire snapshots) for completed sessions.
+    sessions: Vec<CompletedSessionWire>,
     active: Option<ActiveSessionSnap>,
 }
 
@@ -171,15 +175,31 @@ fn write_cooling_file(path: &Path, snap: &PersistSnapshot) -> Result<()> {
     writer
         .write_all(b"{\"version\":1,\"sessions\":[")
         .context("write temporary cooling sessions file")?;
-    for (idx, sess_json) in snap.session_jsons.iter().enumerate() {
+    for (idx, sess_wire) in snap.sessions.iter().enumerate() {
         if idx > 0 {
             writer
                 .write_all(b",")
                 .context("write temporary cooling sessions file")?;
         }
-        writer
-            .write_all(sess_json.as_bytes())
-            .context("write temporary cooling sessions file")?;
+        match sess_wire {
+            CompletedSessionWire::Json(sess_json) => {
+                writer
+                    .write_all(sess_json.as_bytes())
+                    .context("write temporary cooling sessions file")?;
+            }
+            CompletedSessionWire::Chunked(act) => {
+                let wire = ActiveSessionWire {
+                    id: &act.id,
+                    annotation: &act.annotation,
+                    started_at: act.started_at,
+                    ended_at: act.ended_at,
+                    ended_reason: act.ended_reason.as_deref(),
+                    recovery_note: act.recovery_note.as_deref(),
+                    samples: ChunkedSamplesWire(&act.sample_chunks),
+                };
+                serde_json::to_writer(&mut writer, &wire)?;
+            }
+        }
     }
     writer
         .write_all(b"],\"active\":")
@@ -726,8 +746,9 @@ impl CoolingRecorder {
         let sample_count = active.samples.len();
 
         if sample_count >= MAX_SAMPLES {
-            // Runs on the engine thread mid-recording: save in the background like a checkpoint.
-            let _ = self.finish_active("sample_limit", false);
+            // Runs on the engine thread mid-recording: hand off chunked samples to the background
+            // writer without cloning or synchronously serializing 1,800 samples on the engine thread.
+            self.finish_active_background("sample_limit");
             return true;
         }
 
@@ -787,17 +808,16 @@ impl CoolingRecorder {
 
     /// Exports a recorded session as CSV matching Python Airglow's column layout and formula safety.
     pub fn export_csv(&self, session_id: &str) -> Result<String> {
-        use std::borrow::Cow;
-
         let session = self.get(session_id).context("Recording not found")?;
-        const HEADER: &str = "time_epoch_s,elapsed_s,cpu_c,gpu_c,liquid_c,source_c,curve_commanded_duty_pct,measured_rpm,curve,temperature_source,channel_id,channel_name,channel_mode,channel_target_pct,channel_measured_duty_pct,channel_rpm,workload\r\n";
+        const HEADER: &[u8] = b"time_epoch_s,elapsed_s,cpu_c,gpu_c,liquid_c,source_c,curve_commanded_duty_pct,measured_rpm,curve,temperature_source,channel_id,channel_name,channel_mode,channel_target_pct,channel_measured_duty_pct,channel_rpm,workload\r\n";
 
-        let escaped_annotation: Cow<'_, str> = if csv_cell_is_plain(&session.annotation) {
-            Cow::Borrowed(&session.annotation)
+        let mut escaped_annotation_buf = Vec::new();
+        let escaped_annotation: &[u8] = if csv_cell_is_plain(&session.annotation) {
+            session.annotation.as_bytes()
         } else {
-            let mut buf = String::with_capacity(session.annotation.len() + 4);
-            write_csv_cell(&mut buf, &session.annotation);
-            Cow::Owned(buf)
+            escaped_annotation_buf.reserve(session.annotation.len() + 4);
+            write_csv_cell_bytes(&mut escaped_annotation_buf, &session.annotation);
+            &escaped_annotation_buf
         };
 
         let est_rows: usize = session
@@ -805,9 +825,9 @@ impl CoolingRecorder {
             .iter()
             .map(|s| s.channels.len().max(1))
             .sum();
-        let row_est = 128usize.saturating_add(escaped_annotation.len());
-        let mut out = String::with_capacity(HEADER.len() + est_rows.saturating_mul(row_est));
-        out.push_str(HEADER);
+        let row_est = 184usize.saturating_add(escaped_annotation.len());
+        let mut out = Vec::<u8>::with_capacity(HEADER.len() + est_rows.saturating_mul(row_est));
+        out.extend_from_slice(HEADER);
 
         let empty_channels = [CoolingChannelSample {
             id: String::new(),
@@ -818,8 +838,11 @@ impl CoolingRecorder {
             duty: None,
         }];
 
-        // Format the 10 sample-level columns once per sample instead of once per channel.
-        let mut sample_prefix = String::with_capacity(128);
+        // Format the 10 sample-level columns once per sample into a stack buffer.
+        let mut sample_prefix_buf = [0u8; 320];
+        let mut sample_prefix_vec = Vec::<u8>::new();
+        // Fast stack row buffer for common channel suffix (< 320 bytes).
+        let mut row_buf = [0u8; 512];
 
         for sample in &session.samples {
             let curve_name = sample
@@ -838,19 +861,63 @@ impl CoolingRecorder {
                 &sample.channels
             };
 
+            let prefix_fits_stack =
+                curve_name.len().saturating_mul(2) + curve_src.len().saturating_mul(2) + 176
+                    <= sample_prefix_buf.len();
+
             if channels.len() == 1 {
-                write_sample_prefix(&mut out, sample, curve_name, curve_src);
-                write_channel_suffix(&mut out, &channels[0], &escaped_annotation);
-            } else {
-                sample_prefix.clear();
-                write_sample_prefix(&mut sample_prefix, sample, curve_name, curve_src);
+                let ch = &channels[0];
+                let row_max = 260usize
+                    .saturating_add(curve_name.len().saturating_mul(2))
+                    .saturating_add(curve_src.len().saturating_mul(2))
+                    .saturating_add(ch.id.len().saturating_mul(2))
+                    .saturating_add(ch.name.len().saturating_mul(2))
+                    .saturating_add(ch.mode.as_deref().unwrap_or("").len().saturating_mul(2))
+                    .saturating_add(escaped_annotation.len());
+                if row_max <= row_buf.len() {
+                    let mut cur = StackCsvBuf::new(&mut row_buf);
+                    write_sample_prefix_fast(&mut cur, sample, curve_name, curve_src);
+                    write_channel_suffix_fast(&mut cur, ch, escaped_annotation);
+                    out.extend_from_slice(cur.as_slice());
+                } else {
+                    write_sample_prefix_bytes(&mut out, sample, curve_name, curve_src);
+                    write_channel_suffix_bytes(&mut out, ch, escaped_annotation);
+                }
+            } else if prefix_fits_stack {
+                let prefix_len = {
+                    let mut cur = StackCsvBuf::new(&mut sample_prefix_buf);
+                    write_sample_prefix_fast(&mut cur, sample, curve_name, curve_src);
+                    cur.len()
+                };
+                let prefix = &sample_prefix_buf[..prefix_len];
                 for ch in channels {
-                    out.push_str(&sample_prefix);
-                    write_channel_suffix(&mut out, ch, &escaped_annotation);
+                    let ch_max = prefix_len
+                        .saturating_add(96)
+                        .saturating_add(ch.id.len().saturating_mul(2))
+                        .saturating_add(ch.name.len().saturating_mul(2))
+                        .saturating_add(ch.mode.as_deref().unwrap_or("").len().saturating_mul(2))
+                        .saturating_add(escaped_annotation.len());
+                    if ch_max <= row_buf.len() {
+                        let mut cur = StackCsvBuf::new(&mut row_buf);
+                        cur.push_slice(prefix);
+                        write_channel_suffix_fast(&mut cur, ch, escaped_annotation);
+                        out.extend_from_slice(cur.as_slice());
+                    } else {
+                        out.extend_from_slice(prefix);
+                        write_channel_suffix_bytes(&mut out, ch, escaped_annotation);
+                    }
+                }
+            } else {
+                sample_prefix_vec.clear();
+                write_sample_prefix_bytes(&mut sample_prefix_vec, sample, curve_name, curve_src);
+                for ch in channels {
+                    out.extend_from_slice(&sample_prefix_vec);
+                    write_channel_suffix_bytes(&mut out, ch, escaped_annotation);
                 }
             }
         }
-        Ok(out)
+        // SAFETY: All bytes pushed into `out` come from valid UTF-8 strings (`&str`) or ASCII literals/digits.
+        Ok(unsafe { String::from_utf8_unchecked(out) })
     }
 
     /// Exports a session's CSV directly to `dest_dir/airglow-cooling-<id12>.csv`.
@@ -861,6 +928,46 @@ impl CoolingRecorder {
         let file = dest_dir.join(format!("airglow-cooling-{short_id}.csv"));
         fs::write(&file, csv).with_context(|| format!("write {}", file.display()))?;
         Ok(file)
+    }
+
+    /// Automatic non-blocking stop (e.g. `sample_limit` on the 30 FPS engine thread): moves the
+    /// session into memory and hands its already-chunked samples to the background writer thread
+    /// without deep-cloning or synchronously serializing all 1,800 samples.
+    fn finish_active_background(&mut self, reason: &str) {
+        let Some(mut session) = self.active.take() else {
+            return;
+        };
+        if session.samples.len() > self.active_chunked_len {
+            let delta = session.samples[self.active_chunked_len..].to_vec();
+            self.active_chunks.push(Arc::new(delta));
+        }
+        let sample_chunks = std::mem::take(&mut self.active_chunks);
+        self.active_chunked_len = 0;
+        self.started_mono = None;
+        self.last_sample_mono = None;
+        self.samples_since_persist = 0;
+        self.last_persist_elapsed_s = None;
+        session.ended_at = Some(round3(now_epoch_secs()));
+        session.ended_reason = Some(reason.to_string());
+        let summary = Self::summarize_session(&session);
+        let chunked_snap = ActiveSessionSnap {
+            id: session.id.clone(),
+            annotation: session.annotation.clone(),
+            started_at: session.started_at,
+            ended_at: session.ended_at,
+            ended_reason: session.ended_reason.clone(),
+            recovery_note: session.recovery_note.clone(),
+            sample_chunks,
+        };
+        Arc::make_mut(&mut self.sessions).push(session);
+        self.session_json_cache.push(None);
+        self.cached_summaries.insert(0, summary);
+        if self.load_error.is_none() {
+            let mut snap = self.snapshot_prior_sessions(self.sessions.len() - 1);
+            snap.sessions
+                .push(CompletedSessionWire::Chunked(chunked_snap));
+            self.writer.submit(snap);
+        }
     }
 
     /// Moves the running recording into the history. `wait == false` saves in the background
@@ -950,21 +1057,35 @@ impl CoolingRecorder {
         }
     }
 
-    fn snapshot(&mut self) -> PersistSnapshot {
+    fn snapshot_prior_sessions(&mut self, count: usize) -> PersistSnapshot {
         // Lazily populate compact JSON cache for completed sessions (computed at most once).
         if self.session_json_cache.len() != self.sessions.len() {
             self.session_json_cache.resize(self.sessions.len(), None);
         }
-        let mut session_jsons = Vec::with_capacity(self.sessions.len());
-        for (sess, slot) in self.sessions.iter().zip(self.session_json_cache.iter_mut()) {
+        let n = count.min(self.sessions.len());
+        let mut sessions = Vec::with_capacity(self.sessions.len());
+        for (sess, slot) in self
+            .sessions
+            .iter()
+            .take(n)
+            .zip(self.session_json_cache.iter_mut().take(n))
+        {
             let cached = slot.get_or_insert_with(|| {
                 Arc::new(serde_json::to_string(sess).unwrap_or_else(|_| "{}".to_string()))
             });
-            session_jsons.push(Arc::clone(cached));
+            sessions.push(CompletedSessionWire::Json(Arc::clone(cached)));
         }
+        PersistSnapshot {
+            sessions,
+            active: None,
+        }
+    }
+
+    fn snapshot(&mut self) -> PersistSnapshot {
+        let mut snap = self.snapshot_prior_sessions(self.sessions.len());
 
         // Flush only newly recorded active samples into a new Arc chunk (O(delta) instead of O(total)).
-        let active = self.active.as_ref().map(|act| {
+        snap.active = self.active.as_ref().map(|act| {
             if act.samples.len() > self.active_chunked_len {
                 let delta = act.samples[self.active_chunked_len..].to_vec();
                 self.active_chunks.push(Arc::new(delta));
@@ -981,10 +1102,7 @@ impl CoolingRecorder {
             }
         });
 
-        PersistSnapshot {
-            session_jsons,
-            active,
-        }
+        snap
     }
 
     /// Saves now and waits for the result (start, stop, delete).
@@ -1061,24 +1179,132 @@ fn finite_f32(v: Option<f32>) -> Option<f64> {
     v.filter(|x| x.is_finite()).map(|x| round3(x as f64))
 }
 
-#[inline]
-fn push_u64(out: &mut String, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    // SAFETY: `buf[i..]` contains only ASCII digits `'0'..='9'`.
-    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+const DIGITS_2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+struct StackCsvBuf<'a> {
+    buf: &'a mut [u8],
+    len: usize,
 }
 
-#[inline]
-fn write_opt_f64(out: &mut String, v: Option<f64>) {
+impl<'a> StackCsvBuf<'a> {
+    #[inline(always)]
+    fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, len: 0 }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        if self.len < self.buf.len() {
+            // SAFETY: checked `self.len < self.buf.len()` above.
+            unsafe { *self.buf.get_unchecked_mut(self.len) = b };
+            self.len += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn push_slice(&mut self, s: &[u8]) {
+        let end = self.len + s.len();
+        if end <= self.buf.len() {
+            // SAFETY: non-overlapping slice within `self.buf` bounds.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    s.as_ptr(),
+                    self.buf.as_mut_ptr().add(self.len),
+                    s.len(),
+                );
+            }
+            self.len = end;
+        }
+    }
+}
+
+#[inline(always)]
+fn push_u32_stack(out: &mut StackCsvBuf<'_>, mut n: u32) {
+    if n < 100 {
+        if n < 10 {
+            out.push(b'0' + n as u8);
+        } else {
+            let idx = (n as usize) * 2;
+            out.push_slice(&DIGITS_2[idx..idx + 2]);
+        }
+        return;
+    }
+    if n < 10_000 {
+        let hi = (n / 100) as usize;
+        let lo = (n % 100) as usize;
+        if hi < 10 {
+            out.push(b'0' + hi as u8);
+        } else {
+            out.push_slice(&DIGITS_2[hi * 2..hi * 2 + 2]);
+        }
+        out.push_slice(&DIGITS_2[lo * 2..lo * 2 + 2]);
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    while n >= 100 {
+        let pair = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        tmp[i] = DIGITS_2[pair];
+        tmp[i + 1] = DIGITS_2[pair + 1];
+    }
+    if n >= 10 {
+        let pair = (n as usize) * 2;
+        i -= 2;
+        tmp[i] = DIGITS_2[pair];
+        tmp[i + 1] = DIGITS_2[pair + 1];
+    } else {
+        i -= 1;
+        tmp[i] = b'0' + n as u8;
+    }
+    out.push_slice(&tmp[i..]);
+}
+
+#[inline(always)]
+fn push_u64_stack(out: &mut StackCsvBuf<'_>, mut n: u64) {
+    if n <= u32::MAX as u64 {
+        push_u32_stack(out, n as u32);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while n >= 100 {
+        let pair = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        tmp[i] = DIGITS_2[pair];
+        tmp[i + 1] = DIGITS_2[pair + 1];
+    }
+    if n >= 10 {
+        let pair = (n as usize) * 2;
+        i -= 2;
+        tmp[i] = DIGITS_2[pair];
+        tmp[i + 1] = DIGITS_2[pair + 1];
+    } else {
+        i -= 1;
+        tmp[i] = b'0' + n as u8;
+    }
+    out.push_slice(&tmp[i..]);
+}
+
+#[inline(always)]
+fn write_opt_f64_fast(out: &mut StackCsvBuf<'_>, v: Option<f64>) {
     let Some(n) = v else {
         return;
     };
@@ -1087,9 +1313,220 @@ fn write_opt_f64(out: &mut String, v: Option<f64>) {
     }
     if n == 0.0 {
         if n.is_sign_negative() {
-            out.push_str("-0");
+            out.push_slice(b"-0");
         } else {
-            out.push('0');
+            out.push(b'0');
+        }
+        return;
+    }
+    let abs = n.abs();
+    if abs < 4_503_599_627_370_496.0 {
+        let iv = n as i64;
+        if (iv as f64) == n {
+            if iv < 0 {
+                out.push(b'-');
+            }
+            push_u64_stack(out, iv.unsigned_abs());
+            return;
+        }
+    }
+    if abs < 4_000_000_000_000.0 {
+        let scaled_f = n * 1000.0;
+        let scaled = if scaled_f >= 0.0 {
+            (scaled_f + 0.5) as i64
+        } else {
+            (scaled_f - 0.5) as i64
+        };
+        let sf = scaled as f64;
+        if sf * 0.001 == n || sf / 1000.0 == n {
+            if scaled < 0 {
+                out.push(b'-');
+            }
+            let mag = scaled.unsigned_abs();
+            let (int_part, frac) = if mag <= u32::MAX as u64 {
+                let m32 = mag as u32;
+                ((m32 / 1000) as u64, (m32 % 1000) as usize)
+            } else {
+                (mag / 1000, (mag % 1000) as usize)
+            };
+            push_u64_stack(out, int_part);
+            if frac != 0 {
+                let d1 = (frac / 100) as u8;
+                let rem = frac % 100;
+                if rem == 0 {
+                    out.push_slice(&[b'.', b'0' + d1]);
+                } else {
+                    let pair = rem * 2;
+                    let d2 = DIGITS_2[pair];
+                    let d3 = DIGITS_2[pair + 1];
+                    if d3 == b'0' {
+                        out.push_slice(&[b'.', b'0' + d1, d2]);
+                    } else {
+                        out.push_slice(&[b'.', b'0' + d1, d2, d3]);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    let mut tmp = Vec::with_capacity(24);
+    let _ = write!(tmp, "{n}");
+    out.push_slice(&tmp);
+}
+
+#[inline(always)]
+fn write_csv_cell_fast(out: &mut StackCsvBuf<'_>, raw: &str) {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let first = bytes[0];
+    // Ultra-fast common path for clean ASCII identifiers/labels starting with an alphanumeric/slash.
+    let needs_prefix = if first.is_ascii_alphanumeric() || first == b'/' || first == b'_' {
+        false
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] >= 0x80 {
+            matches!(
+                raw[i..].trim_start().as_bytes().first(),
+                Some(b'=' | b'+' | b'-' | b'@')
+            )
+        } else {
+            matches!(bytes.get(i), Some(b'=' | b'+' | b'-' | b'@'))
+        }
+    };
+    let mut special_mask = 0u8;
+    for &b in bytes {
+        if b == b'"' {
+            special_mask |= 3;
+        } else if b == b',' || b == b'\r' || b == b'\n' {
+            special_mask |= 1;
+        }
+    }
+    if special_mask == 0 {
+        if needs_prefix {
+            out.push(b'\'');
+        }
+        out.push_slice(bytes);
+        return;
+    }
+    out.push(b'"');
+    if needs_prefix {
+        out.push(b'\'');
+    }
+    if (special_mask & 2) == 0 {
+        out.push_slice(bytes);
+    } else {
+        for &b in bytes {
+            if b == b'"' {
+                out.push_slice(b"\"\"");
+            } else {
+                out.push(b);
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+#[inline(always)]
+fn write_sample_prefix_fast(
+    out: &mut StackCsvBuf<'_>,
+    sample: &CoolingSample,
+    curve_name: &str,
+    curve_src: &str,
+) {
+    write_opt_f64_fast(out, Some(sample.t));
+    out.push(b',');
+    write_opt_f64_fast(out, Some(sample.elapsed));
+    out.push(b',');
+    write_opt_f64_fast(out, sample.cpu);
+    out.push(b',');
+    write_opt_f64_fast(out, sample.gpu);
+    out.push(b',');
+    write_opt_f64_fast(out, sample.liquid);
+    out.push(b',');
+    write_opt_f64_fast(out, sample.temp);
+    out.push(b',');
+    write_opt_f64_fast(out, sample.duty);
+    out.push(b',');
+    write_opt_f64_fast(out, sample.rpm);
+    out.push(b',');
+    write_csv_cell_fast(out, curve_name);
+    out.push(b',');
+    write_csv_cell_fast(out, curve_src);
+    out.push(b',');
+}
+
+#[inline(always)]
+fn write_channel_suffix_fast(
+    out: &mut StackCsvBuf<'_>,
+    ch: &CoolingChannelSample,
+    escaped_annotation: &[u8],
+) {
+    write_csv_cell_fast(out, &ch.id);
+    out.push(b',');
+    write_csv_cell_fast(out, &ch.name);
+    out.push(b',');
+    write_csv_cell_fast(out, ch.mode.as_deref().unwrap_or(""));
+    out.push(b',');
+    write_opt_f64_fast(out, ch.target);
+    out.push(b',');
+    write_opt_f64_fast(out, ch.duty);
+    out.push(b',');
+    write_opt_f64_fast(out, ch.rpm);
+    out.push(b',');
+    out.push_slice(escaped_annotation);
+    out.push_slice(b"\r\n");
+}
+
+#[inline(always)]
+fn push_u64_bytes(out: &mut Vec<u8>, mut n: u64) {
+    if n < 100 {
+        if n < 10 {
+            out.push(b'0' + n as u8);
+        } else {
+            let idx = (n as usize) * 2;
+            out.extend_from_slice(&DIGITS_2[idx..idx + 2]);
+        }
+        return;
+    }
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n >= 100 {
+        let pair = ((n % 100) as usize) * 2;
+        n /= 100;
+        i -= 2;
+        buf[i] = DIGITS_2[pair];
+        buf[i + 1] = DIGITS_2[pair + 1];
+    }
+    if n >= 10 {
+        let pair = (n as usize) * 2;
+        i -= 2;
+        buf[i] = DIGITS_2[pair];
+        buf[i + 1] = DIGITS_2[pair + 1];
+    } else {
+        i -= 1;
+        buf[i] = b'0' + n as u8;
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline(always)]
+fn write_opt_f64_bytes(out: &mut Vec<u8>, v: Option<f64>) {
+    let Some(n) = v else {
+        return;
+    };
+    if !n.is_finite() {
+        return;
+    }
+    if n == 0.0 {
+        if n.is_sign_negative() {
+            out.extend_from_slice(b"-0");
+        } else {
+            out.push(b'0');
         }
         return;
     }
@@ -1099,43 +1536,44 @@ fn write_opt_f64(out: &mut String, v: Option<f64>) {
         let iv = n as i64;
         if (iv as f64) == n {
             if iv < 0 {
-                out.push('-');
+                out.push(b'-');
             }
-            push_u64(out, iv.unsigned_abs());
+            push_u64_bytes(out, iv.unsigned_abs());
             return;
         }
     }
-    // Exact 1..=3 decimal place fast path (matches all `round3`-stored sample readings).
+    // Exact 1..=3 decimal place fast path (matches all `round3`-stored sample readings) without
+    // calling libm `round()`.
     if abs < 4_000_000_000_000.0 {
-        let scaled = (n * 1000.0).round() as i64;
+        let scaled_f = n * 1000.0;
+        let scaled = if scaled_f >= 0.0 {
+            (scaled_f + 0.5) as i64
+        } else {
+            (scaled_f - 0.5) as i64
+        };
         if (scaled as f64) / 1000.0 == n {
             if scaled < 0 {
-                out.push('-');
+                out.push(b'-');
             }
             let mag = scaled.unsigned_abs();
             let int_part = mag / 1000;
-            let frac = (mag % 1000) as u32;
-            push_u64(out, int_part);
+            let frac = (mag % 1000) as usize;
+            push_u64_bytes(out, int_part);
             if frac != 0 {
-                let mut fbuf = [b'.', 0, 0, 0];
                 let d1 = (frac / 100) as u8;
                 let rem = frac % 100;
-                fbuf[1] = b'0' + d1;
-                let flen = if rem == 0 {
-                    2
+                if rem == 0 {
+                    out.extend_from_slice(&[b'.', b'0' + d1]);
                 } else {
-                    let d2 = (rem / 10) as u8;
-                    let d3 = (rem % 10) as u8;
-                    fbuf[2] = b'0' + d2;
-                    if d3 == 0 {
-                        3
+                    let pair = rem * 2;
+                    let d2 = DIGITS_2[pair];
+                    let d3 = DIGITS_2[pair + 1];
+                    if d3 == b'0' {
+                        out.extend_from_slice(&[b'.', b'0' + d1, d2]);
                     } else {
-                        fbuf[3] = b'0' + d3;
-                        4
+                        out.extend_from_slice(&[b'.', b'0' + d1, d2, d3]);
                     }
-                };
-                // SAFETY: `fbuf[..flen]` contains only `'.'` and ASCII digits.
-                out.push_str(unsafe { std::str::from_utf8_unchecked(&fbuf[..flen]) });
+                }
             }
             return;
         }
@@ -1143,105 +1581,142 @@ fn write_opt_f64(out: &mut String, v: Option<f64>) {
     let _ = write!(out, "{n}");
 }
 
+#[cfg(test)]
 #[inline]
-fn csv_cell_is_plain(raw: &str) -> bool {
-    let trimmed = raw.trim_start();
-    let needs_prefix = matches!(
-        trimmed.as_bytes().first(),
-        Some(b'=' | b'+' | b'-' | b'@')
-    );
-    !needs_prefix
-        && !raw
-            .bytes()
-            .any(|b| matches!(b, b',' | b'"' | b'\r' | b'\n'))
+fn write_opt_f64(out: &mut String, v: Option<f64>) {
+    let mut bytes = Vec::with_capacity(24);
+    write_opt_f64_bytes(&mut bytes, v);
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&bytes) });
 }
 
 #[inline]
-fn write_csv_cell(out: &mut String, raw: &str) {
-    let trimmed = raw.trim_start();
-    let needs_prefix = matches!(
-        trimmed.as_bytes().first(),
-        Some(b'=' | b'+' | b'-' | b'@')
-    );
+fn csv_cell_is_plain(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let needs_prefix = matches!(bytes.get(i), Some(b'=' | b'+' | b'-' | b'@'));
+    if needs_prefix {
+        return false;
+    }
+    // Check non-ASCII leading whitespace only if first non-ASCII byte is at `i`.
+    if i < bytes.len() && bytes[i] >= 0x80 {
+        let trimmed = raw[i..].trim_start();
+        if matches!(trimmed.as_bytes().first(), Some(b'=' | b'+' | b'-' | b'@')) {
+            return false;
+        }
+    }
+    for &b in bytes {
+        if b == b',' || b == b'"' || b == b'\r' || b == b'\n' {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn write_csv_cell_bytes(out: &mut Vec<u8>, raw: &str) {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let needs_prefix = if i < bytes.len() && bytes[i] >= 0x80 {
+        matches!(
+            raw[i..].trim_start().as_bytes().first(),
+            Some(b'=' | b'+' | b'-' | b'@')
+        )
+    } else {
+        matches!(bytes.get(i), Some(b'=' | b'+' | b'-' | b'@'))
+    };
     let mut has_quote = false;
     let mut needs_quote = false;
-    for b in raw.bytes() {
-        match b {
-            b'"' => {
-                has_quote = true;
-                needs_quote = true;
-            }
-            b',' | b'\r' | b'\n' => {
-                needs_quote = true;
-            }
-            _ => {}
+    for &b in bytes {
+        if b == b'"' {
+            has_quote = true;
+            needs_quote = true;
+        } else if b == b',' || b == b'\r' || b == b'\n' {
+            needs_quote = true;
         }
     }
     if !needs_quote {
         if needs_prefix {
-            out.push('\'');
+            out.push(b'\'');
         }
-        out.push_str(raw);
+        out.extend_from_slice(bytes);
         return;
     }
-    out.push('"');
+    out.push(b'"');
     if needs_prefix {
-        out.push('\'');
+        out.push(b'\'');
     }
     if !has_quote {
-        out.push_str(raw);
+        out.extend_from_slice(bytes);
     } else {
-        for ch in raw.chars() {
-            if ch == '"' {
-                out.push_str("\"\"");
+        for &b in bytes {
+            if b == b'"' {
+                out.extend_from_slice(b"\"\"");
             } else {
-                out.push(ch);
+                out.push(b);
             }
         }
     }
-    out.push('"');
+    out.push(b'"');
 }
 
 #[inline]
-fn write_sample_prefix(out: &mut String, sample: &CoolingSample, curve_name: &str, curve_src: &str) {
-    write_opt_f64(out, Some(sample.t));
-    out.push(',');
-    write_opt_f64(out, Some(sample.elapsed));
-    out.push(',');
-    write_opt_f64(out, sample.cpu);
-    out.push(',');
-    write_opt_f64(out, sample.gpu);
-    out.push(',');
-    write_opt_f64(out, sample.liquid);
-    out.push(',');
-    write_opt_f64(out, sample.temp);
-    out.push(',');
-    write_opt_f64(out, sample.duty);
-    out.push(',');
-    write_opt_f64(out, sample.rpm);
-    out.push(',');
-    write_csv_cell(out, curve_name);
-    out.push(',');
-    write_csv_cell(out, curve_src);
-    out.push(',');
+fn write_sample_prefix_bytes(
+    out: &mut Vec<u8>,
+    sample: &CoolingSample,
+    curve_name: &str,
+    curve_src: &str,
+) {
+    write_opt_f64_bytes(out, Some(sample.t));
+    out.push(b',');
+    write_opt_f64_bytes(out, Some(sample.elapsed));
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.cpu);
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.gpu);
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.liquid);
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.temp);
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.duty);
+    out.push(b',');
+    write_opt_f64_bytes(out, sample.rpm);
+    out.push(b',');
+    write_csv_cell_bytes(out, curve_name);
+    out.push(b',');
+    write_csv_cell_bytes(out, curve_src);
+    out.push(b',');
 }
 
 #[inline]
-fn write_channel_suffix(out: &mut String, ch: &CoolingChannelSample, escaped_annotation: &str) {
-    write_csv_cell(out, &ch.id);
-    out.push(',');
-    write_csv_cell(out, &ch.name);
-    out.push(',');
-    write_csv_cell(out, ch.mode.as_deref().unwrap_or(""));
-    out.push(',');
-    write_opt_f64(out, ch.target);
-    out.push(',');
-    write_opt_f64(out, ch.duty);
-    out.push(',');
-    write_opt_f64(out, ch.rpm);
-    out.push(',');
-    out.push_str(escaped_annotation);
-    out.push_str("\r\n");
+fn write_channel_suffix_bytes(
+    out: &mut Vec<u8>,
+    ch: &CoolingChannelSample,
+    escaped_annotation: &[u8],
+) {
+    write_csv_cell_bytes(out, &ch.id);
+    out.push(b',');
+    write_csv_cell_bytes(out, &ch.name);
+    out.push(b',');
+    write_csv_cell_bytes(out, ch.mode.as_deref().unwrap_or(""));
+    out.push(b',');
+    write_opt_f64_bytes(out, ch.target);
+    out.push(b',');
+    write_opt_f64_bytes(out, ch.duty);
+    out.push(b',');
+    write_opt_f64_bytes(out, ch.rpm);
+    out.push(b',');
+    out.extend_from_slice(escaped_annotation);
+    out.extend_from_slice(b"\r\n");
 }
 
 #[cfg(test)]

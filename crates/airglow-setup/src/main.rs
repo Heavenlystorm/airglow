@@ -14,7 +14,7 @@ use airglow_setup::paths::{
 use airglow_setup::result::SetupResult;
 use airglow_setup::tasks::{TaskQueryState, task_query_state};
 use airglow_setup::win::{
-    ElevationError, attach_parent_console, harden_dll_search_order, is_elevated,
+    ElevationError, attach_parent_console, current_user_sid, harden_dll_search_order, is_elevated,
     reject_reparse_points_for_write, self_elevate_and_wait_status, write_atomic_no_reparse,
 };
 use airglow_setup::{LHM_TASK_NAME, OPENRGB_TASK_NAME, SETUP_EXE_NAME, VERSION};
@@ -113,6 +113,7 @@ struct ChildTarget<'a> {
     log_file: &'a Path,
     result_file: &'a Path,
     user: &'a str,
+    user_sid: Option<&'a str>,
     app_dir: Option<&'a Path>,
 }
 
@@ -131,6 +132,10 @@ fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> V
     }
     child.push("--user".to_string());
     child.push(target.user.to_string());
+    if let Some(sid) = target.user_sid {
+        child.push("--user-sid".to_string());
+        child.push(sid.to_string());
+    }
     child.push("--log-file".to_string());
     child.push(target.log_file.display().to_string());
     child.push("--result-file".to_string());
@@ -164,9 +169,9 @@ fn write_result(result: &SetupResult, path: &Path) {
 }
 
 /// Writes the JSON result and, when asked for, the installer's plain-text summary.
-fn write_outputs(args: &Args, result: &SetupResult, result_file: &Path) {
+fn write_outputs(summary_file: Option<&Path>, result: &SetupResult, result_file: &Path) {
     write_result(result, result_file);
-    if let Some(summary) = &args.summary_file
+    if let Some(summary) = summary_file
         && let Err(e) = result.save_summary(summary)
     {
         eprintln!(
@@ -221,11 +226,21 @@ fn should_skip_elevated_uninstall(backend_dir: &Path, remove_pawnio: bool) -> bo
 fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
     let log_file = log_path(args);
     let result_file = result_path(args);
+    let mut summary_file = args.summary_file.clone();
     let backend_dir = args.backend_dir.clone().unwrap_or_else(default_backend_dir);
     let user = args.user.clone().unwrap_or_else(default_user);
+    let user_sid = args.user_sid.clone().or_else(|| {
+        if !args.elevated && !is_elevated() {
+            current_user_sid()
+        } else {
+            None
+        }
+    });
     let app_dir = resolve_app_dir(args);
 
     // Reject system/Program Files/reparse-point output paths before touching disk when elevated.
+    // `--summary-file` is optional UI copy for the installer finish page, so an unsafe path is
+    // dropped with a warning rather than aborting the entire install.
     if !args.dry_run && (args.elevated || is_elevated()) {
         if let Err(e) = validate_elevated_output_file(&log_file) {
             eprintln!("AirglowSetup: {e}");
@@ -235,11 +250,11 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             eprintln!("AirglowSetup: {e}");
             return 1;
         }
-        if let Some(summary) = &args.summary_file
+        if let Some(summary) = summary_file.as_deref()
             && let Err(e) = validate_elevated_output_file(summary)
         {
-            eprintln!("AirglowSetup: {e}");
-            return 1;
+            eprintln!("AirglowSetup: skipping unsafe summary file path: {e}");
+            summary_file = None;
         }
     }
     let payload_dir = match resolve_payload_dir(args, !uninstall) {
@@ -250,7 +265,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(e, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_outputs(args, &result, &result_file);
+            write_outputs(summary_file.as_deref(), &result, &result_file);
             return 1;
         }
     };
@@ -271,7 +286,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             if args.result_file.is_some() {
                 write_result(&result, &result_file);
             }
-            if let Some(summary) = &args.summary_file
+            if let Some(summary) = summary_file.as_deref()
                 && let Err(e) = result.save_summary(summary)
             {
                 eprintln!(
@@ -295,6 +310,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             log_file: &log_file,
             result_file: &result_file,
             user: &user,
+            user_sid: user_sid.as_deref(),
             app_dir: app_dir.as_deref(),
         };
         let child_args = build_child_args(args, uninstall, &target);
@@ -307,14 +323,27 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 let result = SetupResult::error(message, 1)
                     .with_backend_dir(&backend_dir)
                     .with_log_file(&log_file);
-                write_outputs(args, &result, &result_file);
+                write_outputs(summary_file.as_deref(), &result, &result_file);
                 return 1;
             }
         };
         let log = Log::new(log_file.clone());
         log.info("Requesting administrator permission via UAC...");
         match self_elevate_and_wait_status(&exe, &child_args) {
-            Ok(code) => return code,
+            Ok(code) => {
+                if code != 0 && code != 3010 && SetupResult::load(&result_file).is_none() {
+                    let message = format!(
+                        "Elevated setup helper exited with code {code} without writing a result file. Check {} for details.",
+                        log_file.display()
+                    );
+                    log.error(&message);
+                    let result = SetupResult::error(message, code)
+                        .with_backend_dir(&backend_dir)
+                        .with_log_file(&log_file);
+                    write_outputs(summary_file.as_deref(), &result, &result_file);
+                }
+                return code;
+            }
             Err(err) => {
                 let (exit_code, message) = match err {
                     ElevationError::Cancelled(msg) => (5, msg),
@@ -324,7 +353,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 let result = SetupResult::error(message, exit_code)
                     .with_backend_dir(&backend_dir)
                     .with_log_file(&log_file);
-                write_outputs(args, &result, &result_file);
+                write_outputs(summary_file.as_deref(), &result, &result_file);
                 return exit_code;
             }
         }
@@ -337,7 +366,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
         let result = SetupResult::error(message, 5)
             .with_backend_dir(&backend_dir)
             .with_log_file(&log_file);
-        write_outputs(args, &result, &result_file);
+        write_outputs(summary_file.as_deref(), &result, &result_file);
         return 5;
     }
 
@@ -353,6 +382,9 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
         log.info(format!("Payload folder: {}", payload.display()));
     }
     log.info(format!("Target account for sign-in tasks: {user}"));
+    if let Some(sid) = &user_sid {
+        log.info(format!("Pre-elevation target SID: {sid}"));
+    }
     if let Some(dir) = &app_dir {
         log.info(format!("Airglow program folder: {}", dir.display()));
     }
@@ -371,7 +403,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(message, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_outputs(args, &result, &result_file);
+            write_outputs(summary_file.as_deref(), &result, &result_file);
             return 1;
         };
         let opts = InstallOptions {
@@ -379,6 +411,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             payload_dir,
             app_dir: app_dir.clone(),
             user: user.clone(),
+            user_sid: user_sid.clone(),
             components: args.components,
             dry_run: args.dry_run,
             no_stop_existing: args.no_stop_existing,
@@ -400,7 +433,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             for warning in &result.warnings {
                 log.warn(warning);
             }
-            write_outputs(args, &result, &result_file);
+            write_outputs(summary_file.as_deref(), &result, &result_file);
             println!("{}", result.message);
             result.exit_code
         }
@@ -409,7 +442,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let result = SetupResult::error(message, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
-            write_outputs(args, &result, &result_file);
+            write_outputs(summary_file.as_deref(), &result, &result_file);
             eprintln!(
                 "AirglowSetup: {result_message}",
                 result_message = result.message
@@ -431,7 +464,7 @@ fn run_stop_app(args: &Args) -> i32 {
         write_result(&result, path);
     }
     println!("{}", result.message);
-    0
+    result.exit_code
 }
 
 fn run_status(args: &Args) -> i32 {

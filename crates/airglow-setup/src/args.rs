@@ -40,6 +40,7 @@ pub struct Args {
     pub payload_dir: Option<PathBuf>,
     pub app_dir: Option<PathBuf>,
     pub user: Option<String>,
+    pub user_sid: Option<String>,
     pub result_file: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
     /// Plain-text summary for the installer's finish page.
@@ -61,6 +62,7 @@ impl Default for Args {
             payload_dir: None,
             app_dir: None,
             user: None,
+            user_sid: None,
             result_file: None,
             log_file: None,
             summary_file: None,
@@ -121,6 +123,7 @@ impl Args {
                 "--payload-dir" => args.payload_dir = Some(PathBuf::from(take_value(arg)?)),
                 "--app-dir" => args.app_dir = Some(PathBuf::from(take_value(arg)?)),
                 "--user" => args.user = Some(take_value(arg)?),
+                "--user-sid" => args.user_sid = Some(take_value(arg)?),
                 "--result-file" => args.result_file = Some(PathBuf::from(take_value(arg)?)),
                 "--log-file" => args.log_file = Some(PathBuf::from(take_value(arg)?)),
                 "--summary-file" => args.summary_file = Some(PathBuf::from(take_value(arg)?)),
@@ -175,9 +178,10 @@ Usage:\n\
 \n\
 Options:\n\
   --backend-dir DIR     Managed backend folder (default: %ProgramFiles%\\Airglow\\Backend)\n\
-  --payload-dir DIR     Folder containing LibreHardwareMonitor.zip, OpenRGB.zip and PawnIO_setup.exe\n\
+  --payload-dir DIR     Folder containing LibreHardwareMonitor.zip, OpenRGB.zip, PawnIO_setup.exe and vc_redist.x64.exe\n\
   --app-dir DIR         Airglow program folder (recorded in the manifest)\n\
   --user DOMAIN\\User    Account that runs the sign-in tasks (default: current account)\n\
+  --user-sid SID        Optional SID (S-1-5-21-...) of the sign-in task account (reliable for Entra ID / Microsoft Accounts)\n\
   --result-file FILE    Write the JSON setup result here (default: %LOCALAPPDATA%\\Airglow\\setup-result.json)\n\
   --log-file FILE       Write the setup log here (default: %LOCALAPPDATA%\\Airglow\\setup.log)\n\
   --summary-file FILE   Also write a short plain-text summary here (used by the installer)\n\
@@ -285,5 +289,12 @@ mod tests {
     #[test]
     fn no_args_shows_help() {
         assert_eq!(Args::parse(Vec::<String>::new()).unwrap().mode, Mode::Help);
+    }
+
+    #[test]
+    fn parses_user_sid_and_rejects_missing_value() {
+        let a = Args::parse(["--install", "--user-sid", "S-1-5-21-100-200-300-1001"]).unwrap();
+        assert_eq!(a.user_sid.as_deref(), Some("S-1-5-21-100-200-300-1001"));
+        assert!(Args::parse(["--install", "--user-sid"]).is_err());
     }
 }

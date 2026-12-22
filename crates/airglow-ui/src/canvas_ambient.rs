@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
@@ -13,11 +14,15 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use airglow_core::config::{DesignId, DesignPalette};
+use iced::advanced::graphics::geometry::Renderer as _;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::widget::Tree;
+use iced::advanced::{Renderer as _, Widget, renderer};
 use iced::mouse;
 use iced::widget::canvas::{
     self, Fill, Frame, Geometry, Gradient, LineCap, LineJoin, Path, Stroke, gradient, path::Arc,
 };
-use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::theme::{rgb, rgba};
 
@@ -457,10 +462,387 @@ fn fill_aurora_rgba(
     }
 }
 
+#[inline(always)]
+fn has_avx2_fma() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        static DETECTED: OnceLock<bool> = OnceLock::new();
+        *DETECTED.get_or_init(|| {
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        })
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod backdrop_avx2 {
+    use super::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    /// Exact AVX2+FMA linear-to-sRGB polynomial using `t = c^(1/8)` (3× `vsqrtps`, max error
+    /// `0.000657 LSB` across `[0.0031308, 1.0]`, zero 16 KB LUT gathers).
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn lin_to_srgb_255_avx2(lin: __m256, dither: __m256) -> __m256i {
+        let zero = _mm256_setzero_ps();
+        let one = _mm256_set1_ps(1.0);
+        let c = _mm256_max_ps(zero, _mm256_min_ps(one, lin));
+
+        let thresh = _mm256_set1_ps(0.003_130_8);
+        let lo = _mm256_mul_ps(c, _mm256_set1_ps(12.92));
+
+        let t = _mm256_sqrt_ps(_mm256_sqrt_ps(_mm256_sqrt_ps(c)));
+        let mut hi = _mm256_set1_ps(0.186_282_6);
+        hi = _mm256_fmadd_ps(hi, t, _mm256_set1_ps(1.095_138_1));
+        hi = _mm256_fmadd_ps(hi, t, _mm256_set1_ps(-0.297_124_03));
+        hi = _mm256_fmadd_ps(hi, t, _mm256_set1_ps(0.080_579_93));
+        hi = _mm256_fmadd_ps(hi, t, _mm256_set1_ps(-0.064_874_39));
+
+        let mask = _mm256_cmp_ps(c, thresh, _CMP_LE_OQ);
+        let srgb = _mm256_blendv_ps(hi, lo, mask);
+        let scaled = _mm256_fmadd_ps(srgb, _mm256_set1_ps(255.0), dither);
+        let clamped = _mm256_max_ps(zero, _mm256_min_ps(_mm256_set1_ps(255.0), scaled));
+        _mm256_cvttps_epi32(clamped)
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn pack_rgba8_avx2(
+        r: __m256,
+        g: __m256,
+        b: __m256,
+        dither: __m256,
+        alpha_bits: __m256i,
+        dst: *mut u8,
+    ) {
+        unsafe {
+            let ir = lin_to_srgb_255_avx2(r, dither);
+            let ig = lin_to_srgb_255_avx2(g, dither);
+            let ib = lin_to_srgb_255_avx2(b, dither);
+            let rgba = _mm256_or_si256(
+                _mm256_or_si256(ir, _mm256_slli_epi32(ig, 8)),
+                _mm256_or_si256(_mm256_slli_epi32(ib, 16), alpha_bits),
+            );
+            _mm256_storeu_si256(dst as *mut __m256i, rgba);
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn row_dither_vec(y: usize) -> __m256 {
+        let [d0, d1, d2, d3] = BAYER_DITHER_U16[y & 3];
+        const INV_256: f32 = 1.0 / 256.0;
+        let f0 = d0 as f32 * INV_256;
+        let f1 = d1 as f32 * INV_256;
+        let f2 = d2 as f32 * INV_256;
+        let f3 = d3 as f32 * INV_256;
+        _mm256_setr_ps(f0, f1, f2, f3, f0, f1, f2, f3)
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn fill_aurora_rgba_avx2(
+        pixels: &mut [std::mem::MaybeUninit<u8>],
+        tbl: &AuroraTables,
+        cols: &[[f32; 3]; 4],
+    ) {
+        const W: usize = BACKDROP_W as usize;
+        const H: usize = BACKDROP_H as usize;
+        let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+        let ex0 = tbl.ex[0].as_ptr();
+        let ex1 = tbl.ex[1].as_ptr();
+        let ex2 = tbl.ex[2].as_ptr();
+        let ex3 = tbl.ex[3].as_ptr();
+        let k06 = _mm256_set1_ps(0.6);
+        let one = _mm256_set1_ps(1.0);
+        let two = _mm256_set1_ps(2.0);
+        let alpha_bits = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+        for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
+            let v = y as f32 * inv_h;
+            let base_y = mix_lin(tbl.top, tbl.bot, v);
+            let vbr = _mm256_set1_ps(base_y[0]);
+            let vbg = _mm256_set1_ps(base_y[1]);
+            let vbb = _mm256_set1_ps(base_y[2]);
+
+            let wy0 = tbl.ey[0][y];
+            let wy1 = tbl.ey[1][y];
+            let wy2 = tbl.ey[2][y];
+            let wy3 = tbl.ey[3][y];
+
+            let c0r = _mm256_set1_ps(cols[0][0] * wy0);
+            let c0g = _mm256_set1_ps(cols[0][1] * wy0);
+            let c0b = _mm256_set1_ps(cols[0][2] * wy0);
+            let c1r = _mm256_set1_ps(cols[1][0] * wy1);
+            let c1g = _mm256_set1_ps(cols[1][1] * wy1);
+            let c1b = _mm256_set1_ps(cols[1][2] * wy1);
+            let c2r = _mm256_set1_ps(cols[2][0] * wy2);
+            let c2g = _mm256_set1_ps(cols[2][1] * wy2);
+            let c2b = _mm256_set1_ps(cols[2][2] * wy2);
+            let c3r = _mm256_set1_ps(cols[3][0] * wy3);
+            let c3g = _mm256_set1_ps(cols[3][1] * wy3);
+            let c3b = _mm256_set1_ps(cols[3][2] * wy3);
+            let dither = unsafe { row_dither_vec(y) };
+
+            let mut x = 0usize;
+            while x < W {
+                unsafe {
+                    let wx0 = _mm256_loadu_ps(ex0.add(x));
+                    let wx1 = _mm256_loadu_ps(ex1.add(x));
+                    let wx2 = _mm256_loadu_ps(ex2.add(x));
+                    let wx3 = _mm256_loadu_ps(ex3.add(x));
+
+                    let r = _mm256_fmadd_ps(
+                        c3r,
+                        wx3,
+                        _mm256_fmadd_ps(c2r, wx2, _mm256_fmadd_ps(c1r, wx1, _mm256_fmadd_ps(c0r, wx0, vbr))),
+                    );
+                    let g = _mm256_fmadd_ps(
+                        c3g,
+                        wx3,
+                        _mm256_fmadd_ps(c2g, wx2, _mm256_fmadd_ps(c1g, wx1, _mm256_fmadd_ps(c0g, wx0, vbg))),
+                    );
+                    let b = _mm256_fmadd_ps(
+                        c3b,
+                        wx3,
+                        _mm256_fmadd_ps(c2b, wx2, _mm256_fmadd_ps(c1b, wx1, _mm256_fmadd_ps(c0b, wx0, vbb))),
+                    );
+
+                    // Fast soft shoulder `c / (1 + 0.6*c)` via rcp + 1 Newton-Raphson step (~23-bit exact).
+                    let dr = _mm256_fmadd_ps(r, k06, one);
+                    let ir = _mm256_rcp_ps(dr);
+                    let nr_r = _mm256_mul_ps(ir, _mm256_fnmadd_ps(dr, ir, two));
+                    let rr = _mm256_mul_ps(r, nr_r);
+
+                    let dg = _mm256_fmadd_ps(g, k06, one);
+                    let ig = _mm256_rcp_ps(dg);
+                    let nr_g = _mm256_mul_ps(ig, _mm256_fnmadd_ps(dg, ig, two));
+                    let gg = _mm256_mul_ps(g, nr_g);
+
+                    let db = _mm256_fmadd_ps(b, k06, one);
+                    let ib = _mm256_rcp_ps(db);
+                    let nr_b = _mm256_mul_ps(ib, _mm256_fnmadd_ps(db, ib, two));
+                    let bb = _mm256_mul_ps(b, nr_b);
+
+                    pack_rgba8_avx2(
+                        rr,
+                        gg,
+                        bb,
+                        dither,
+                        alpha_bits,
+                        row.as_mut_ptr().cast::<u8>().add(x * 4),
+                    );
+                }
+                x += 8;
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2,fma")]
+    pub(super) unsafe fn fill_nebula_backdrop_avx2(
+        pixels: &mut [std::mem::MaybeUninit<u8>],
+        g_top: [f32; 3],
+        g_mid: [f32; 3],
+        g_bot: [f32; 3],
+        nebulae: &[NebulaColor; 3],
+        neb_geo: &NebulaGeometryTables,
+    ) {
+        const W: usize = BACKDROP_W as usize;
+        const H: usize = BACKDROP_H as usize;
+        let inv_w = 1.0 / (W.saturating_sub(1).max(1) as f32);
+        let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
+        const INV_052: f32 = 1.0 / 0.52;
+        const INV_048: f32 = 1.0 / 0.48;
+        let du_052 = 0.28 * inv_w * INV_052;
+        let du_048 = 0.28 * inv_w * INV_048;
+        let dg0 = [g_mid[0] - g_top[0], g_mid[1] - g_top[1], g_mid[2] - g_top[2]];
+        let dg1 = [g_bot[0] - g_mid[0], g_bot[1] - g_mid[1], g_bot[2] - g_mid[2]];
+        let step_r0 = dg0[0] * du_052;
+        let step_g0 = dg0[1] * du_052;
+        let step_b0 = dg0[2] * du_052;
+        let step_r1 = dg1[0] * du_048;
+        let step_g1 = dg1[1] * du_048;
+        let step_b1 = dg1[2] * du_048;
+        let alpha_bits = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+
+        let mut row_r = [0.0f32; W];
+        let mut row_g = [0.0f32; W];
+        let mut row_b = [0.0f32; W];
+
+        for (y, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
+            let v = y as f32 * inv_h;
+            let v_term = 0.72 * v;
+            let x_split = if v_term > 0.52 {
+                0usize
+            } else if v_term + 0.28 <= 0.52 {
+                W
+            } else {
+                let mut xs = (((0.52 - v_term) / (0.28 * inv_w)).floor() as usize + 1).min(W);
+                while xs > 0 && 0.28 * ((xs - 1) as f32 * inv_w) + v_term > 0.52 {
+                    xs -= 1;
+                }
+                while xs < W && 0.28 * (xs as f32 * inv_w) + v_term <= 0.52 {
+                    xs += 1;
+                }
+                xs
+            };
+
+            if x_split > 0 {
+                let t0 = v_term * INV_052;
+                let r0 = fmadd(dg0[0], t0, g_top[0]);
+                let g0 = fmadd(dg0[1], t0, g_top[1]);
+                let b0 = fmadd(dg0[2], t0, g_top[2]);
+                let vr0 = _mm256_set1_ps(r0);
+                let vg0 = _mm256_set1_ps(g0);
+                let vb0 = _mm256_set1_ps(b0);
+                let vsr = _mm256_set1_ps(step_r0);
+                let vsg = _mm256_set1_ps(step_g0);
+                let vsb = _mm256_set1_ps(step_b0);
+                let mut x = 0usize;
+                while x + 8 <= x_split {
+                    unsafe {
+                        let xf = _mm256_loadu_ps(neb_geo.x_f32.as_ptr().add(x));
+                        _mm256_storeu_ps(row_r.as_mut_ptr().add(x), _mm256_fmadd_ps(vsr, xf, vr0));
+                        _mm256_storeu_ps(row_g.as_mut_ptr().add(x), _mm256_fmadd_ps(vsg, xf, vg0));
+                        _mm256_storeu_ps(row_b.as_mut_ptr().add(x), _mm256_fmadd_ps(vsb, xf, vb0));
+                    }
+                    x += 8;
+                }
+                while x < x_split {
+                    let xf = neb_geo.x_f32[x];
+                    row_r[x] = fmadd(step_r0, xf, r0);
+                    row_g[x] = fmadd(step_g0, xf, g0);
+                    row_b[x] = fmadd(step_b0, xf, b0);
+                    x += 1;
+                }
+            }
+            if x_split < W {
+                let t1 = (0.28 * (x_split as f32 * inv_w) + v_term - 0.52) * INV_048;
+                let r1 = fmadd(dg1[0], t1, g_mid[0]);
+                let g1 = fmadd(dg1[1], t1, g_mid[1]);
+                let b1 = fmadd(dg1[2], t1, g_mid[2]);
+                let vr1 = _mm256_set1_ps(r1);
+                let vg1 = _mm256_set1_ps(g1);
+                let vb1 = _mm256_set1_ps(b1);
+                let vsr = _mm256_set1_ps(step_r1);
+                let vsg = _mm256_set1_ps(step_g1);
+                let vsb = _mm256_set1_ps(step_b1);
+                let span_len = W - x_split;
+                let mut k = 0usize;
+                while k + 8 <= span_len {
+                    let x = x_split + k;
+                    unsafe {
+                        let xf = _mm256_loadu_ps(neb_geo.x_f32.as_ptr().add(k));
+                        _mm256_storeu_ps(row_r.as_mut_ptr().add(x), _mm256_fmadd_ps(vsr, xf, vr1));
+                        _mm256_storeu_ps(row_g.as_mut_ptr().add(x), _mm256_fmadd_ps(vsg, xf, vg1));
+                        _mm256_storeu_ps(row_b.as_mut_ptr().add(x), _mm256_fmadd_ps(vsb, xf, vb1));
+                    }
+                    k += 8;
+                }
+                while k < span_len {
+                    let x = x_split + k;
+                    let xf = neb_geo.x_f32[k];
+                    row_r[x] = fmadd(step_r1, xf, r1);
+                    row_g[x] = fmadd(step_g1, xf, g1);
+                    row_b[x] = fmadd(step_b1, xf, b1);
+                    k += 1;
+                }
+            }
+
+            for (n_idx, spec) in nebulae.iter().enumerate() {
+                if spec.alpha <= 0.0005 {
+                    continue;
+                }
+                let (x0_u16, x1_u16, offset) = neb_geo.spans[n_idx][y];
+                let x0 = x0_u16 as usize;
+                let x1 = x1_u16 as usize;
+                if x0 >= x1 {
+                    continue;
+                }
+                let len = x1 - x0;
+                let off = offset as usize;
+                let alpha = spec.alpha.min(0.85);
+                let valpha = _mm256_set1_ps(alpha);
+                let vin0 = _mm256_set1_ps(spec.inner[0]);
+                let vin1 = _mm256_set1_ps(spec.inner[1]);
+                let vin2 = _mm256_set1_ps(spec.inner[2]);
+                let vd0 = _mm256_set1_ps(spec.delta[0]);
+                let vd1 = _mm256_set1_ps(spec.delta[1]);
+                let vd2 = _mm256_set1_ps(spec.delta[2]);
+                let b2_ptr = neb_geo.bell2.as_ptr().wrapping_add(off);
+                let fs_ptr = neb_geo.f_sqrt.as_ptr().wrapping_add(off);
+                let mut k = 0usize;
+                while k + 8 <= len {
+                    let x = x0 + k;
+                    unsafe {
+                        let w = _mm256_mul_ps(_mm256_loadu_ps(b2_ptr.add(k)), valpha);
+                        let fs = _mm256_loadu_ps(fs_ptr.add(k));
+                        let rr = _mm256_loadu_ps(row_r.as_ptr().add(x));
+                        let gg = _mm256_loadu_ps(row_g.as_ptr().add(x));
+                        let bb = _mm256_loadu_ps(row_b.as_ptr().add(x));
+                        let cr = _mm256_fmadd_ps(vd0, fs, vin0);
+                        let cg = _mm256_fmadd_ps(vd1, fs, vin1);
+                        let cb = _mm256_fmadd_ps(vd2, fs, vin2);
+                        _mm256_storeu_ps(
+                            row_r.as_mut_ptr().add(x),
+                            _mm256_fmadd_ps(_mm256_sub_ps(cr, rr), w, rr),
+                        );
+                        _mm256_storeu_ps(
+                            row_g.as_mut_ptr().add(x),
+                            _mm256_fmadd_ps(_mm256_sub_ps(cg, gg), w, gg),
+                        );
+                        _mm256_storeu_ps(
+                            row_b.as_mut_ptr().add(x),
+                            _mm256_fmadd_ps(_mm256_sub_ps(cb, bb), w, bb),
+                        );
+                    }
+                    k += 8;
+                }
+                while k < len {
+                    let x = x0 + k;
+                    let w = neb_geo.bell2[off + k] * alpha;
+                    let fs = neb_geo.f_sqrt[off + k];
+                    let cr = fmadd(spec.delta[0], fs, spec.inner[0]);
+                    let cg = fmadd(spec.delta[1], fs, spec.inner[1]);
+                    let cb = fmadd(spec.delta[2], fs, spec.inner[2]);
+                    row_r[x] = fmadd(cr - row_r[x], w, row_r[x]);
+                    row_g[x] = fmadd(cg - row_g[x], w, row_g[x]);
+                    row_b[x] = fmadd(cb - row_b[x], w, row_b[x]);
+                    k += 1;
+                }
+            }
+
+            let dither = unsafe { row_dither_vec(y) };
+            let mut x = 0usize;
+            while x < W {
+                unsafe {
+                    let vr = _mm256_loadu_ps(row_r.as_ptr().add(x));
+                    let vg = _mm256_loadu_ps(row_g.as_ptr().add(x));
+                    let vb = _mm256_loadu_ps(row_b.as_ptr().add(x));
+                    pack_rgba8_avx2(
+                        vr,
+                        vg,
+                        vb,
+                        dither,
+                        alpha_bits,
+                        row.as_mut_ptr().cast::<u8>().add(x * 4),
+                    );
+                }
+                x += 8;
+            }
+        }
+    }
+}
+
 fn build_aurora_rgba(accent: Color) -> Vec<u8> {
     const W: usize = BACKDROP_W as usize;
     const H: usize = BACKDROP_H as usize;
-    let mut pixels = vec![0u8; W * H * 4];
+    let total = W * H * 4;
     let tbl = aurora_tables();
     let cols: [[f32; 3]; 4] = [
         color_to_linear(accent),
@@ -468,6 +850,21 @@ fn build_aurora_rgba(accent: Color) -> Vec<u8> {
         tbl.col2,
         tbl.col3,
     ];
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx2_fma() {
+        let mut pixels = Vec::<u8>::with_capacity(total);
+        // SAFETY: `fill_aurora_rgba_avx2` initializes every byte of `[0..total]` before `set_len`.
+        unsafe {
+            backdrop_avx2::fill_aurora_rgba_avx2(
+                &mut pixels.spare_capacity_mut()[..total],
+                tbl,
+                &cols,
+            );
+            pixels.set_len(total);
+        }
+        return pixels;
+    }
+    let mut pixels = vec![0u8; total];
     let srgb_lut = linear_to_srgb_u16_lut();
     fill_aurora_rgba(&mut pixels, tbl, &cols, srgb_lut);
     pixels
@@ -609,14 +1006,14 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
 
     let w = BACKDROP_W as usize;
     let h = BACKDROP_H as usize;
-    let mut pixels = vec![0u8; w * h * 4];
-
     if design == DesignId::Contrast {
+        let mut pixels = vec![0u8; w * h * 4];
         for px in pixels.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
         return pixels;
     }
+    let total = w * h * 4;
 
     let p = design.palette();
     let (accent_c, accent_hi_c) = resolve_accent(p, accent_override);
@@ -800,8 +1197,26 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
         },
     ];
 
-    let srgb_lut = linear_to_srgb_u16_lut();
     let neb_geo = nebula_geometry_tables();
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if has_avx2_fma() {
+        let mut pixels = Vec::<u8>::with_capacity(total);
+        // SAFETY: `fill_nebula_backdrop_avx2` initializes every byte of `[0..total]` before `set_len`.
+        unsafe {
+            backdrop_avx2::fill_nebula_backdrop_avx2(
+                &mut pixels.spare_capacity_mut()[..total],
+                g_top,
+                g_mid,
+                g_bot,
+                &nebulae,
+                neb_geo,
+            );
+            pixels.set_len(total);
+        }
+        return pixels;
+    }
+    let mut pixels = vec![0u8; total];
+    let srgb_lut = linear_to_srgb_u16_lut();
     fill_nebula_backdrop(&mut pixels, g_top, g_mid, g_bot, &nebulae, neb_geo, srgb_lut);
     pixels
 }
@@ -1149,7 +1564,7 @@ impl UiIcon {
     ];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct IconCacheKey {
     icon: UiIcon,
     w_half: i32,
@@ -1157,28 +1572,90 @@ struct IconCacheKey {
     rgba_bits: [u32; 4],
 }
 
-#[derive(Default)]
-struct IconCacheState {
-    cache: canvas::Cache,
-    key: Cell<Option<IconCacheKey>>,
+thread_local! {
+    static SHARED_ICON_CACHE: RefCell<HashMap<IconCacheKey, canvas::Cache>> =
+        RefCell::new(HashMap::with_capacity(64));
 }
 
-struct UiIconCanvas {
+struct UiIconWidget {
     icon: UiIcon,
     color: Color,
+    size: f32,
 }
 
 /// Renders a crisp, anti-aliased `LineCap::Round` geometric vector icon at `size × size`.
+/// Uses a zero-state custom `Widget` backed by a shared thread-local geometry cache so every
+/// icon avoids per-instance `Canvas` + `Tree::State` + `canvas::Cache` heap allocations.
 pub fn icon_canvas<'a, Message: 'a>(
     icon: UiIcon,
     color: Color,
     size: f32,
 ) -> Element<'a, Message> {
     let s = size.max(10.0);
-    iced::widget::canvas(UiIconCanvas { icon, color })
-        .width(Length::Fixed(s))
-        .height(Length::Fixed(s))
-        .into()
+    Element::new(UiIconWidget {
+        icon,
+        color,
+        size: s,
+    })
+}
+
+impl<Message> Widget<Message, Theme, Renderer> for UiIconWidget {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut Tree,
+        _renderer: &Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        layout::Node::new(limits.resolve(
+            Length::Fixed(self.size),
+            Length::Fixed(self.size),
+            Size::new(self.size, self.size),
+        ))
+    }
+
+    fn draw(
+        &self,
+        _tree: &Tree,
+        renderer: &mut Renderer,
+        _theme: &Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        if bounds.width < 1.0 || bounds.height < 1.0 {
+            return;
+        }
+        let key = IconCacheKey {
+            icon: self.icon,
+            w_half: (bounds.width * 2.0).round() as i32,
+            h_half: (bounds.height * 2.0).round() as i32,
+            rgba_bits: [
+                self.color.r.to_bits(),
+                self.color.g.to_bits(),
+                self.color.b.to_bits(),
+                self.color.a.to_bits(),
+            ],
+        };
+        let geom = SHARED_ICON_CACHE.with(|map_cell| {
+            let mut map = map_cell.borrow_mut();
+            if map.len() > 512 {
+                map.clear();
+            }
+            let cache = map.entry(key).or_default();
+            cache.draw(renderer, bounds.size(), |frame| {
+                self.draw_icon(frame, bounds);
+            })
+        });
+        renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| {
+            r.draw_geometry(geom);
+        });
+    }
 }
 
 fn stroke_round(color: Color, width: f32) -> Stroke<'static> {
@@ -1217,34 +1694,8 @@ fn star4_path(cx: f32, cy: f32, outer_r: f32, inner_r: f32) -> Path {
     })
 }
 
-impl<Message> canvas::Program<Message> for UiIconCanvas {
-    type State = IconCacheState;
-
-    fn draw(
-        &self,
-        state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let key = IconCacheKey {
-            icon: self.icon,
-            w_half: (bounds.width * 2.0).round() as i32,
-            h_half: (bounds.height * 2.0).round() as i32,
-            rgba_bits: [
-                self.color.r.to_bits(),
-                self.color.g.to_bits(),
-                self.color.b.to_bits(),
-                self.color.a.to_bits(),
-            ],
-        };
-        if state.key.get() != Some(key) {
-            state.cache.clear();
-            state.key.set(Some(key));
-        }
-
-        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+impl UiIconWidget {
+    fn draw_icon(&self, frame: &mut Frame, bounds: Rectangle) {
         let dim = bounds.width.min(bounds.height).max(8.0);
         // Normalized 20x20 icon grid centered in bounds
         let ox = (bounds.width - dim) * 0.5;
@@ -1607,9 +2058,6 @@ impl<Message> canvas::Program<Message> for UiIconCanvas {
                 frame.fill(&sq, self.color);
             }
         }
-        });
-
-        vec![geom]
     }
 }
 

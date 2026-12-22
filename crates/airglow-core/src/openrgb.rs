@@ -253,37 +253,62 @@ pub fn encode_packet(device_idx: u32, pkt_type: u32, payload: &[u8]) -> Vec<u8> 
 
 #[inline]
 fn append_reordered_orgb_colors(colors: &[[u8; 3]], order: ColorOrder, out: &mut Vec<u8>) {
-    match order {
-        ColorOrder::Rgb => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[r, g, b, 0]);
+    let n = colors.len();
+    if n == 0 {
+        return;
+    }
+    let byte_len = n * 4;
+    out.reserve(byte_len);
+    let old_len = out.len();
+    // SAFETY: `out.reserve(byte_len)` guarantees at least `byte_len` writable bytes starting at
+    // `out.as_mut_ptr().add(old_len)`; we initialize every single byte before calling `set_len`.
+    unsafe {
+        let mut dst = out.as_mut_ptr().add(old_len);
+        match order {
+            ColorOrder::Rgb => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([r, g, b, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
+            }
+            ColorOrder::Rbg => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([r, b, g, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
+            }
+            ColorOrder::Bgr => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([b, g, r, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
+            }
+            ColorOrder::Brg => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([b, r, g, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
+            }
+            ColorOrder::Gbr => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([g, b, r, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
+            }
+            ColorOrder::Grb => {
+                for &[r, g, b] in colors {
+                    let word = u32::from_le_bytes([g, r, b, 0]);
+                    std::ptr::write_unaligned(dst as *mut u32, word);
+                    dst = dst.add(4);
+                }
             }
         }
-        ColorOrder::Rbg => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[r, b, g, 0]);
-            }
-        }
-        ColorOrder::Bgr => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[b, g, r, 0]);
-            }
-        }
-        ColorOrder::Brg => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[b, r, g, 0]);
-            }
-        }
-        ColorOrder::Gbr => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[g, b, r, 0]);
-            }
-        }
-        ColorOrder::Grb => {
-            for &[r, g, b] in colors {
-                out.extend_from_slice(&[g, r, b, 0]);
-            }
-        }
+        out.set_len(old_len + byte_len);
     }
 }
 
@@ -532,7 +557,13 @@ fn check_stream_liveness_with_deadline(
                                 break;
                             }
                             Ok(n) => hdr_read += n,
-                            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::Interrupted
+                                        | ErrorKind::TimedOut
+                                        | ErrorKind::WouldBlock
+                                ) && Instant::now() < deadline => {}
                             Err(_) => {
                                 eof_or_err = true;
                                 break;
@@ -590,7 +621,11 @@ fn check_stream_liveness_with_deadline(
                         break;
                     }
                     Ok(got) => rem -= got,
-                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+                        ) && Instant::now() < deadline => {}
                     Err(_) => {
                         state = StreamLiveness::Dead;
                         break;
@@ -614,7 +649,11 @@ fn check_stream_liveness_with_deadline(
     state
 }
 
-fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<ConnectedSession>) {
+fn connect_and_handshake(
+    host: &str,
+    port: u16,
+    native_hid_vid_pids: &[(u16, u16)],
+) -> (OpenRgbStatus, Option<ConnectedSession>) {
     let addrs = match resolve_socket_addrs(host, port) {
         Ok(a) => a,
         Err(msg) => {
@@ -747,11 +786,16 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
             break;
         };
         let (meta, direct_mode_bytes) = parse_controller_data(idx, &body, protocol);
-        if let (Some(mode_idx), Some(raw_bytes)) = (meta.direct_mode_index, direct_mode_bytes) {
-            let mode_payload = encode_update_mode(mode_idx, &raw_bytes);
-            let _ = stream.write_all(&encode_packet(idx, PKT_UPDATE_MODE, &mode_payload));
-        } else {
-            let _ = stream.write_all(&encode_packet(idx, PKT_SET_CUSTOM_MODE, &[]));
+        let owned_by_native_hid = meta
+            .usb_vid_pid
+            .is_some_and(|vp| native_hid_vid_pids.contains(&vp));
+        if !owned_by_native_hid {
+            if let (Some(mode_idx), Some(raw_bytes)) = (meta.direct_mode_index, direct_mode_bytes) {
+                let mode_payload = encode_update_mode(mode_idx, &raw_bytes);
+                let _ = stream.write_all(&encode_packet(idx, PKT_UPDATE_MODE, &mode_payload));
+            } else {
+                let _ = stream.write_all(&encode_packet(idx, PKT_SET_CUSTOM_MODE, &[]));
+            }
         }
         controllers.push(OpenRgbControllerInfo {
             index: idx,
@@ -772,6 +816,8 @@ fn connect_and_handshake(host: &str, port: u16) -> (OpenRgbStatus, Option<Connec
             None,
         );
     }
+
+    disambiguate_controller_location_keys(&mut controller_meta);
 
     let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
@@ -917,6 +963,17 @@ impl OpenRgbClient {
     /// spawns a short-lived background probe thread when offline and harvests its result via
     /// `check_probe_ready()` / subsequent `poll_connect()` calls.
     pub fn poll_connect(&mut self, host: &str, port: u16) -> OpenRgbStatus {
+        self.poll_connect_with_hid_exclusions(host, port, &[])
+    }
+
+    /// Like [`Self::poll_connect`], skipping Direct/Custom mode switches for controllers whose
+    /// USB `(vid, pid)` is already driven natively by Airglow's HID engine.
+    pub fn poll_connect_with_hid_exclusions(
+        &mut self,
+        host: &str,
+        port: u16,
+        native_hid_vid_pids: &[(u16, u16)],
+    ) -> OpenRgbStatus {
         if let Some(status) = self.check_probe_ready() {
             return status;
         }
@@ -953,11 +1010,13 @@ impl OpenRgbClient {
         let slot_bg = Arc::clone(&slot);
         let active_bg = Arc::clone(&self.probe_thread_active);
         let host_owned = host.to_string();
+        let hid_exclusions = native_hid_vid_pids.to_vec();
         if thread::Builder::new()
             .name("airglow-orgb-probe".to_string())
             .spawn(move || {
                 let _guard = ResetBoolGuard(active_bg);
-                let (status, session) = connect_and_handshake(&host_owned, port);
+                let (status, session) =
+                    connect_and_handshake(&host_owned, port, &hid_exclusions);
                 if let Ok(mut g) = slot_bg.lock() {
                     *g = Some(ProbeOutcome {
                         probe_gen,
@@ -971,13 +1030,22 @@ impl OpenRgbClient {
             self.probe_in_flight = Some((probe_gen, slot));
         } else {
             self.probe_thread_active.store(false, Ordering::Release);
-            return self.ensure_connected(host, port);
+            return self.ensure_connected_with_hid_exclusions(host, port, native_hid_vid_pids);
         }
         self.last_status.clone()
     }
 
     /// Synchronous connect and handshake (used by `probe_server`, tests, and benchmarks).
     pub fn ensure_connected(&mut self, host: &str, port: u16) -> OpenRgbStatus {
+        self.ensure_connected_with_hid_exclusions(host, port, &[])
+    }
+
+    pub fn ensure_connected_with_hid_exclusions(
+        &mut self,
+        host: &str,
+        port: u16,
+        native_hid_vid_pids: &[(u16, u16)],
+    ) -> OpenRgbStatus {
         if let Some(stream) = self.stream.as_mut()
             && !self.controllers.is_empty()
             && check_stream_liveness(stream) == StreamLiveness::Alive
@@ -992,7 +1060,7 @@ impl OpenRgbClient {
             return status;
         }
         self.disconnect();
-        let (status, session) = connect_and_handshake(host, port);
+        let (status, session) = connect_and_handshake(host, port, native_hid_vid_pids);
         if let Some(sess) = session {
             self.install_session(sess);
         }
@@ -1558,7 +1626,11 @@ fn read_exact_deadline(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant
         match stream.read(&mut buf[read..]) {
             Ok(0) => return false,
             Ok(n) => read += n,
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::Interrupted | ErrorKind::TimedOut | ErrorKind::WouldBlock
+                ) && Instant::now() < deadline => {}
             Err(_) => return false,
         }
     }
@@ -1700,6 +1772,62 @@ pub fn parse_vid_pid_from_location(location: &str) -> Option<(u16, u16)> {
     Some((vid, pid))
 }
 
+fn is_placeholder_serial(slug: &str) -> bool {
+    slug.is_empty()
+        || matches!(
+            slug,
+            "n-a" | "na" | "none" | "null" | "unknown" | "default" | "0123456789"
+                | "to-be-filled-by-o-e-m"
+        )
+        || slug.bytes().all(|b| b == b'0' || b == b'-')
+        || (slug.len() >= 4 && slug.bytes().all(|b| b == b'f' || b == b'-'))
+}
+
+/// Ensures every controller gets a unique `(slug, location_key)` pair even when identical DIMMs
+/// or USB devices report the same placeholder serial or identical bus location string.
+fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) {
+    let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
+    for m in metas.iter() {
+        *pair_counts
+            .entry((m.slug.clone(), m.location_key.clone()))
+            .or_insert(0) += 1;
+    }
+    if pair_counts.values().all(|&c| c <= 1) {
+        return;
+    }
+    // First pass: for colliding entries that came from a shared serial, prefer location slug.
+    for m in metas.iter_mut() {
+        if pair_counts
+            .get(&(m.slug.clone(), m.location_key.clone()))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            let loc_slug = slugify(&m.location);
+            if !loc_slug.is_empty() && loc_slug != m.location_key {
+                m.location_key = loc_slug;
+            }
+        }
+    }
+    // Second pass: suffix any still-colliding `(slug, location_key)` with `-<occurrence>` (`-2`, `-3`, ...).
+    let mut seen: HashMap<(String, String), usize> = HashMap::new();
+    for m in metas.iter_mut() {
+        let base = (m.slug.clone(), m.location_key.clone());
+        let occ = seen.entry(base).or_insert(0);
+        *occ += 1;
+        if *occ > 1 {
+            let mut candidate = format!("{}-{}", m.location_key, *occ);
+            let mut n = *occ;
+            while seen.contains_key(&(m.slug.clone(), candidate.clone())) {
+                n += 1;
+                candidate = format!("{}-{n}", m.location_key);
+            }
+            seen.insert((m.slug.clone(), candidate.clone()), 1);
+            m.location_key = candidate;
+        }
+    }
+}
+
 /// Parses an OpenRGB `PKT_REQUEST_CONTROLLER_DATA` payload (protocol versions 0–3) into
 /// `OpenRgbControllerMeta` plus the raw mode bytes of the `"Direct"` mode if present.
 /// Gracefully handles truncated payloads that only contain header + controller name.
@@ -1761,7 +1889,7 @@ pub fn parse_controller_data(
     meta.version = version;
     meta.usb_vid_pid = parse_vid_pid_from_location(&location);
     let serial_slug = slugify(&serial);
-    if !serial_slug.is_empty() {
+    if !is_placeholder_serial(&serial_slug) {
         meta.location_key = serial_slug;
     } else {
         let loc_slug = slugify(&location);
@@ -3003,5 +3131,37 @@ mod tests {
             StreamLiveness::Dead
         );
         let _ = split_srv.join();
+    }
+
+    #[test]
+    fn placeholder_serials_and_duplicate_controllers_are_disambiguated() {
+        assert!(is_placeholder_serial("00000000"));
+        assert!(is_placeholder_serial("n-a"));
+        assert!(is_placeholder_serial("ffffffff"));
+        assert!(!is_placeholder_serial("1d0068000b51"));
+
+        let mk = |idx: u32, loc: &str| OpenRgbControllerMeta {
+            index: idx,
+            device_type: 1,
+            name: "Corsair Vengeance RGB".to_string(),
+            slug: "corsair-vengeance-rgb".to_string(),
+            vendor: "Corsair".to_string(),
+            description: String::new(),
+            version: String::new(),
+            serial: "00000000".to_string(),
+            location: loc.to_string(),
+            location_key: "i2c-0".to_string(),
+            led_count: 10,
+            zones: Vec::new(),
+            active_mode: 0,
+            direct_mode_index: None,
+            has_direct_mode: false,
+            usb_vid_pid: None,
+        };
+        let mut metas = vec![mk(0, "I2C: 0x58"), mk(1, "I2C: 0x58"), mk(2, "I2C: 0x5A")];
+        disambiguate_controller_location_keys(&mut metas);
+        let keys: std::collections::HashSet<&str> =
+            metas.iter().map(|m| m.location_key.as_str()).collect();
+        assert_eq!(keys.len(), 3, "duplicate controllers must get unique keys: {metas:?}");
     }
 }

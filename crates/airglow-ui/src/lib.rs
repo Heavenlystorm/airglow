@@ -717,7 +717,9 @@ pub enum Message {
 
     // Full install (one-click sensors, fan control and OpenRGB backend)
     RunFullSetup,
+    UninstallBackend,
     RefreshSetupState,
+    SetupStateLoaded(Box<setup::BackendState>),
     SetupFinished(crate::setup_ui::SetupOutcome),
 
     // Settings
@@ -1074,29 +1076,8 @@ pub fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -
 pub fn run() -> iced::Result {
     install_panic_hook();
 
-    // Prefer DX12 on Windows when unset so wgpu does not pick Vulkan first (avoiding broken
-    // third-party Vulkan overlay layers and discrete-GPU wake on Optimus laptops). For
-    // `WGPU_POWER_PREF`, probe DXGI adapter 0 so multi-GPU desktops with a discrete display GPU
-    // and an unused iGPU do not get forced onto the iGPU (`"none"` keeps DXGI's display adapter
-    // first, while hybrid laptops with an iGPU-driven panel still pick the iGPU). Users can
-    // override either env var, and iced falls back to tiny-skia software rendering if needed.
-    #[cfg(windows)]
-    {
-        if std::env::var_os("WGPU_BACKEND").is_none() {
-            // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
-            unsafe {
-                std::env::set_var("WGPU_BACKEND", "dx12");
-            }
-        }
-        if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            let power_pref = platform::default_wgpu_power_pref();
-            // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
-            unsafe {
-                std::env::set_var("WGPU_POWER_PREF", power_pref);
-            }
-        }
-    }
-
+    // Acquire the single-instance guard BEFORE probing DXGI/D3D12 so a second launch wakes the
+    // existing instance and exits in <5ms without loading GPU DLLs.
     let launch = launch_flags();
     match SingleInstanceGuard::acquire(!launch.background) {
         SingleInstanceResult::Primary(guard) => {
@@ -1106,6 +1087,45 @@ pub fn run() -> iced::Result {
         }
         SingleInstanceResult::AlreadyRunning => {
             return Ok(());
+        }
+    }
+
+    // Probe graphics capabilities before iced initializes:
+    // - Hardware DX12 GPU -> prefer DX12 (avoids broken third-party Vulkan overlays and dGPU wake
+    //   on hybrid laptops) with DXGI-derived `WGPU_POWER_PREF`.
+    // - Hardware GPU without DX12 -> leave `WGPU_BACKEND` unset so wgpu tries Vulkan/GL or falls
+    //   back cleanly instead of failing on a hard-coded `dx12` backend.
+    // - No hardware GPU (VM, RDP, Microsoft Basic Display Adapter / WARP) -> select `tiny-skia`
+    //   software rendering immediately for reliable startup on any clean Windows install.
+    #[cfg(windows)]
+    {
+        if std::env::var_os("ICED_BACKEND").is_none()
+            && std::env::var_os("WGPU_BACKEND").is_none()
+        {
+            match platform::probe_graphics_startup() {
+                platform::GraphicsStartupChoice::Dx12Hardware { power_pref } => {
+                    // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+                    unsafe {
+                        std::env::set_var("WGPU_BACKEND", "dx12");
+                        if std::env::var_os("WGPU_POWER_PREF").is_none() {
+                            std::env::set_var("WGPU_POWER_PREF", power_pref);
+                        }
+                    }
+                }
+                platform::GraphicsStartupChoice::AutoHardware => {}
+                platform::GraphicsStartupChoice::SoftwareTinySkia => {
+                    // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+                    unsafe {
+                        std::env::set_var("ICED_BACKEND", "tiny-skia");
+                    }
+                }
+            }
+        } else if std::env::var_os("WGPU_POWER_PREF").is_none() {
+            let power_pref = platform::default_wgpu_power_pref();
+            // SAFETY: Called at process entry before any worker threads or GPU runtime initialize.
+            unsafe {
+                std::env::set_var("WGPU_POWER_PREF", power_pref);
+            }
         }
     }
 
@@ -1129,7 +1149,7 @@ pub fn run() -> iced::Result {
         platform::show_fatal_error_dialog(
             "Airglow failed to start",
             &format!(
-                "Airglow could not initialize its graphics window.\n\n{err}\n\nIf you are on an older GPU, VM, or remote desktop, try updating your graphics drivers or setting WGPU_BACKEND=gl.\n\nDetails were saved to:\n{}",
+                "Airglow could not initialize its graphics window.\n\n{err}\n\nIf you are on an older GPU, VM, or remote desktop, try updating your graphics drivers or launching with ICED_BACKEND=tiny-skia (software renderer) or WGPU_BACKEND=gl.\n\nDetails were saved to:\n{}",
                 crash_log_path().display()
             ),
         );
@@ -1381,8 +1401,15 @@ impl AirglowApp {
             if let Some(ref t) = tray
                 && !t.is_verified_in_shell()
             {
-                std::thread::sleep(Duration::from_millis(250));
-                if !t.is_verified_in_shell() {
+                let mut verified = false;
+                for _ in 0..4 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if t.is_verified_in_shell() {
+                        verified = true;
+                        break;
+                    }
+                }
+                if !verified {
                     log_app_event(
                         "WARN",
                         "System tray icon was not visible in shell during --background startup; opening window instead",
@@ -1421,6 +1448,11 @@ impl AirglowApp {
         let openrgb_host_draft = snapshot.config.settings.openrgb_host.clone();
         let openrgb_port_draft = snapshot.config.settings.openrgb_port.to_string();
         let tariff_draft = format!("{:.4}", snapshot.config.settings.energy_price_eur_kwh);
+        let auto_temp_draft = if snapshot.config.settings.temp_unit == TempUnit::F {
+            "176".to_string()
+        } else {
+            "80".to_string()
+        };
         let studio_save_name = snapshot.config.scene.studio_stack.name.clone();
         let default_preset = snapshot
             .config
@@ -1667,7 +1699,7 @@ impl AirglowApp {
             auto_exe_draft: "Cyberpunk2077.exe".to_string(),
             auto_idle_draft: "10".to_string(),
             auto_temp_source: TempSource::Max,
-            auto_temp_draft: "80".to_string(),
+            auto_temp_draft,
             auto_preset_draft: default_preset,
             auto_dim_draft: 15,
             auto_curve_draft: "performance".to_string(),
@@ -1678,7 +1710,7 @@ impl AirglowApp {
             openrgb_port_draft,
             tariff_draft,
             sync_drafts_pending: false,
-            setup: setup_ui::SetupUiState::load(),
+            setup: setup_ui::SetupUiState::default(),
             backdrop_ready,
             clock_key,
             cached_title,
@@ -1689,11 +1721,20 @@ impl AirglowApp {
             hist_stats_cache: [HistSummarySlot::default(); 4],
         };
 
+        // Load managed-backend state asynchronously off the UI boot thread so cold startup never
+        // blocks on registry/SCM/filesystem probes.
+        let load_setup_task = Task::perform(
+            async { tokio::task::spawn_blocking(setup::backend_state).await.ok() },
+            |res| res.map_or(Message::Noop, |b| Message::SetupStateLoaded(Box::new(b))),
+        );
         let startup_task = if start_in_background {
             app.sync_ui_live_preview();
-            Task::none()
+            load_setup_task
         } else {
-            app.spawn_main_window(compact_window, initial_window_size, initial_position)
+            Task::batch([
+                app.spawn_main_window(compact_window, initial_window_size, initial_position),
+                load_setup_task,
+            ])
         };
         (app, startup_task)
     }
@@ -1716,6 +1757,11 @@ impl AirglowApp {
         let openrgb_host_draft = snapshot.config.settings.openrgb_host.clone();
         let openrgb_port_draft = snapshot.config.settings.openrgb_port.to_string();
         let tariff_draft = format!("{:.4}", snapshot.config.settings.energy_price_eur_kwh);
+        let auto_temp_draft = if snapshot.config.settings.temp_unit == TempUnit::F {
+            "176".to_string()
+        } else {
+            "80".to_string()
+        };
         let studio_save_name = snapshot.config.scene.studio_stack.name.clone();
         let default_preset = snapshot
             .config
@@ -1889,7 +1935,7 @@ impl AirglowApp {
             auto_exe_draft: "Cyberpunk2077.exe".to_string(),
             auto_idle_draft: "10".to_string(),
             auto_temp_source: TempSource::Max,
-            auto_temp_draft: "80".to_string(),
+            auto_temp_draft,
             auto_preset_draft: default_preset,
             auto_dim_draft: 15,
             auto_curve_draft: "performance".to_string(),
@@ -2215,36 +2261,33 @@ impl AirglowApp {
             || self.setup.busy
             || (window_active && self.has_desk_display_tile());
 
-        // The frame ticker drains `engine.rx` on every tick. When it runs at the fps cap that is
-        // enough; when it is slower (e.g. 200 ms for spinning fans on Overview) or off, the push
-        // watcher delivers engine updates too, paced to the cap so Eco mode stays at 15 FPS.
-        // With no window open (tray only) a slower pace is plenty.
-        let engine_sub = if frame_ms.is_none_or(|ms| ms > cap_ms) {
+        let engine_opt = frame_ms.is_none_or(|ms| ms > cap_ms).then(|| {
             let gap_ms = if self.main_window.is_some() { cap_ms } else { 100 };
             Subscription::run_with(
                 EngineWatchSub(self.engine.subscribe(), gap_ms),
                 engine_watch_stream,
             )
-        } else {
-            Subscription::none()
-        };
+        });
         let bg_sub = Subscription::run_with(
             BackgroundPollSub(Arc::clone(&self.bg_handles)),
             background_poll_stream,
         );
         // Single unified event listener replaces separate close_requests / close_events / resize_events.
         let events_sub = iced::event::listen_with(handle_iced_event);
-        let tick_sub = match frame_ms {
-            Some(ms) => Subscription::run_with(AnimTickSub(ms), anim_tick_stream),
-            None => Subscription::none(),
-        };
-        let housekeeping_sub = if housekeeping_active {
-            Subscription::run_with(HousekeepingSub, housekeeping_stream)
-        } else {
-            Subscription::none()
-        };
+        let tick_opt = frame_ms.map(|ms| Subscription::run_with(AnimTickSub(ms), anim_tick_stream));
+        let hk_opt = housekeeping_active
+            .then(|| Subscription::run_with(HousekeepingSub, housekeeping_stream));
 
-        Subscription::batch([engine_sub, bg_sub, events_sub, tick_sub, housekeeping_sub])
+        match (engine_opt, tick_opt, hk_opt) {
+            (None, None, None) => Subscription::batch([bg_sub, events_sub]),
+            (Some(a), None, None) | (None, Some(a), None) | (None, None, Some(a)) => {
+                Subscription::batch([a, bg_sub, events_sub])
+            }
+            (Some(a), Some(b), None) | (Some(a), None, Some(b)) | (None, Some(a), Some(b)) => {
+                Subscription::batch([a, b, bg_sub, events_sub])
+            }
+            (Some(a), Some(b), Some(c)) => Subscription::batch([a, b, c, bg_sub, events_sub]),
+        }
     }
 
     /// Accent handed to the theme: the user's manual override wins; Nightlight otherwise
@@ -2387,6 +2430,18 @@ impl AirglowApp {
             tasks.push(window::maximize(id, true));
         }
         tasks
+    }
+
+    /// Exits compact mini-window and fullscreen Theater Rig overlay when navigating to a full
+    /// dashboard tab, settings section, or overview editor (e.g. via Command Palette).
+    fn exit_overlay_modes_for_nav(&mut self) -> Task<Message> {
+        self.theater_rig = false;
+        let tasks = self.exit_compact_to_full_window(self.main_window, self.is_fullscreen);
+        if tasks.is_empty() {
+            Task::none()
+        } else {
+            Task::batch(tasks)
+        }
     }
 
     fn push_studio_undo(&mut self, kind: StudioUndoKind) {
@@ -2683,6 +2738,17 @@ impl AirglowApp {
     fn apply_engine_snapshot(&mut self) {
         let prev_design = self.snapshot.config.settings.design;
         let prev_accent = self.snapshot.config.appearance.accent_override;
+        let prev_lighting_color = self.active_lighting_target().1.color;
+        let prev_studio_color = self.selected_layer.and_then(|lid| {
+            self.snapshot
+                .config
+                .scene
+                .studio_stack
+                .layers
+                .iter()
+                .find(|l| l.id == lid)
+                .map(|l| l.color)
+        });
         let prev_scene_key = (
             self.snapshot.effective_scene.on,
             self.snapshot.effective_scene.effect,
@@ -2810,6 +2876,42 @@ impl AirglowApp {
         {
             self.expanded_zone = None;
         }
+        if !self.text_input_focused {
+            let cur_lighting_color = self.active_lighting_target().1.color;
+            if cur_lighting_color != prev_lighting_color {
+                self.lighting_hex_draft = format_hex_rgb(cur_lighting_color);
+            }
+            let cur_studio_color = self.selected_layer.and_then(|lid| {
+                self.snapshot
+                    .config
+                    .scene
+                    .studio_stack
+                    .layers
+                    .iter()
+                    .find(|l| l.id == lid)
+                    .map(|l| l.color)
+            });
+            if let Some(col) = cur_studio_color
+                && Some(col) != prev_studio_color
+            {
+                self.studio_hex_draft = format_hex_rgb(col);
+            }
+            if self.snapshot.config.settings.design != prev_design
+                || self.snapshot.config.appearance.accent_override != prev_accent
+            {
+                self.accent_hex_draft = format_hex_rgb(
+                    self.snapshot
+                        .config
+                        .appearance
+                        .accent_override
+                        .unwrap_or_else(|| {
+                            theme::hex_to_rgb_arr(
+                                self.snapshot.config.settings.design.palette().brass,
+                            )
+                        }),
+                );
+            }
+        }
         self.sync_tray_from_snapshot();
     }
 
@@ -2907,6 +3009,9 @@ impl AirglowApp {
                 self.anim_t = now.saturating_duration_since(self.boot_instant).as_secs_f32();
                 if self.engine.rx.has_changed().unwrap_or(false) {
                     self.apply_engine_snapshot();
+                    if matches!(self.snapshot.update_status, UpdateStatus::Restarting) {
+                        return self.shutdown_and_exit();
+                    }
                 } else if !self.engine_dead && !self.engine.is_alive() {
                     self.mark_engine_dead("Background hardware engine stopped unexpectedly");
                 }
@@ -2927,6 +3032,9 @@ impl AirglowApp {
                 Task::none()
             }
             Message::HousekeepingTick => {
+                if !self.titlebar_applied && self.main_window.is_some() {
+                    self.sync_window_titlebar();
+                }
                 if self.setup.busy {
                     self.setup.sync_phase();
                 }
@@ -2972,9 +3080,15 @@ impl AirglowApp {
                 Task::none()
             }
             Message::EngineUpdated => {
+                if !self.titlebar_applied && self.main_window.is_some() {
+                    self.sync_window_titlebar();
+                }
                 self.refresh_clock_if_needed();
                 if self.engine.rx.has_changed().unwrap_or(false) {
                     self.apply_engine_snapshot();
+                    if matches!(self.snapshot.update_status, UpdateStatus::Restarting) {
+                        return self.shutdown_and_exit();
+                    }
                 } else if !self.engine_dead && !self.engine.is_alive() {
                     self.mark_engine_dead("Background hardware engine stopped unexpectedly");
                 }
@@ -3022,7 +3136,7 @@ impl AirglowApp {
                 for act in bg.hk_actions {
                     match act {
                         GlobalHotkeyAction::ToggleLights => {
-                            let next = !self.snapshot.config.scene.on;
+                            let next = !self.snapshot.effective_scene.on;
                             Arc::make_mut(&mut self.snapshot.config).scene.on = next;
                             self.send_engine(EngineCommand::SetPower(next));
                         }
@@ -3080,7 +3194,7 @@ impl AirglowApp {
                             }
                         }
                         TrayAction::ToggleLights => {
-                            let next = !self.snapshot.config.scene.on;
+                            let next = !self.snapshot.effective_scene.on;
                             Arc::make_mut(&mut self.snapshot.config).scene.on = next;
                             self.send_engine(EngineCommand::SetPower(next));
                         }
@@ -3382,10 +3496,19 @@ impl AirglowApp {
                 self.flush_window_state();
                 self.start_maximized = self.is_maximized;
                 if self.snapshot.config.settings.minimize_to_tray_on_close {
-                    if self.tray.is_none() {
+                    if !self
+                        .tray
+                        .as_ref()
+                        .is_some_and(|t| t.is_verified_in_shell())
+                    {
+                        self.tray = None;
                         self.ensure_tray();
                     }
-                    if self.tray.is_some() {
+                    if self
+                        .tray
+                        .as_ref()
+                        .is_some_and(|t| t.is_verified_in_shell())
+                    {
                         let _ = self.clear_closed_main_window_state(id);
                         return window::close(id);
                     }
@@ -3514,30 +3637,30 @@ impl AirglowApp {
             // Overview Tile Workshop & Workspaces
             Message::ToggleEditTilesMode => {
                 self.tab = Tab::Overview;
-                self.theater_rig = false;
+                let nav_task = self.exit_overlay_modes_for_nav();
                 self.edit_tiles_mode = !self.edit_tiles_mode;
                 if !self.edit_tiles_mode {
                     self.add_tile_open = false;
                     self.workspace_create_open = false;
                     self.workspace_rename_open = false;
                 }
-                Task::none()
+                nav_task
             }
             Message::ToggleAddTileCatalog => {
                 self.add_tile_open = !self.add_tile_open;
                 if self.add_tile_open {
                     self.tab = Tab::Overview;
-                    self.theater_rig = false;
+                    return self.exit_overlay_modes_for_nav();
                 }
                 Task::none()
             }
             Message::OpenAddTileFromPalette => {
                 self.tab = Tab::Overview;
-                self.theater_rig = false;
+                let nav_task = self.exit_overlay_modes_for_nav();
                 self.send_engine(EngineCommand::SetStudioPreviewActive(false));
                 self.edit_tiles_mode = true;
                 self.add_tile_open = true;
-                Task::none()
+                nav_task
             }
             Message::SetAddTileTab(tab) => {
                 self.add_tile_tab = tab;
@@ -3749,9 +3872,12 @@ impl AirglowApp {
             }
             Message::SelectTab(tab) => {
                 self.tab = tab;
+                let nav_task = self.exit_overlay_modes_for_nav();
                 self.send_engine(EngineCommand::SetStudioPreviewActive(tab == Tab::Studio));
-                self.flush_window_state();
-                Task::none()
+                // Debounce window_state persistence (flushed on HousekeepingTick / close) instead
+                // of querying Win32 monitor/window geometry synchronously on every tab switch.
+                self.window_state_dirty_at = Some(self.last_frame_now);
+                nav_task
             }
             Message::SetPulseSpan(span) => {
                 self.pulse_span = span;
@@ -3819,6 +3945,8 @@ impl AirglowApp {
                     self.palette_open = false;
                     self.palette_query.clear();
                     self.palette_selected = 0;
+                    self.text_input_focused = false;
+                    self.text_input_click_guard = false;
                 } else if self.show_shortcuts {
                     self.show_shortcuts = false;
                 } else if self.theater_rig {
@@ -3913,9 +4041,10 @@ impl AirglowApp {
             }
             Message::OpenCustomizeFromPalette => {
                 self.tab = Tab::Overview;
+                let nav_task = self.exit_overlay_modes_for_nav();
                 self.send_engine(EngineCommand::SetStudioPreviewActive(false));
                 self.customize_open = !self.customize_open;
-                Task::none()
+                nav_task
             }
             Message::ToggleActivityStrip => {
                 self.activity_open = !self.activity_open;
@@ -4112,6 +4241,17 @@ impl AirglowApp {
                     cfg.settings.design = look.design;
                     cfg.appearance.accent_override = look.accent_override;
                     cfg.appearance.rig_style = look.rig_style;
+                    self.accent_hex_draft = format_hex_rgb(
+                        look.accent_override
+                            .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass)),
+                    );
+                    if self.uses_live_accent() {
+                        self.live_accent.retarget(
+                            self.snapshot.effective_scene.as_ref(),
+                            look.design.palette().brass,
+                            true,
+                        );
+                    }
                     self.sync_window_titlebar();
                     let accent = look
                         .accent_override
@@ -4130,7 +4270,7 @@ impl AirglowApp {
 
             // Lighting & per-zone overrides
             Message::TogglePower => {
-                let next = !self.snapshot.config.scene.on;
+                let next = !self.snapshot.effective_scene.on;
                 if self.send_engine(EngineCommand::SetPower(next)) {
                     self.show_toast(
                         if next { "Lights turned on" } else { "Lights turned off" },
@@ -4197,13 +4337,34 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ApplyHarmony(idx) => {
-                if let Some(h) = HARMONIES.get(idx)
-                    && self.send_engine(EngineCommand::ApplyHarmony(idx))
-                {
-                    self.show_toast(
-                        format!("Applied {} palette", h.name),
-                        theme::rgb_arr_to_hex(h.colors[0]),
-                    );
+                if let Some(h) = HARMONIES.get(idx) {
+                    let sent = if self.tab == Tab::Studio
+                        && !self.snapshot.config.scene.studio_stack.layers.is_empty()
+                    {
+                        self.push_studio_undo(StudioUndoKind::Discrete);
+                        let mut stack = self.snapshot.config.scene.studio_stack.clone();
+                        let n = h.colors.len();
+                        for (i, layer) in stack.layers.iter_mut().enumerate() {
+                            layer.color = h.colors[i % n];
+                            layer.secondary = h.colors[(i + 1) % n];
+                        }
+                        if let Some(sel) = self.selected_layer
+                            && let Some(layer) = stack.layers.iter().find(|l| l.id == sel)
+                        {
+                            self.studio_hex_draft = format_hex_rgb(layer.color);
+                        }
+                        Arc::make_mut(&mut self.snapshot.config).scene.studio_stack = stack.clone();
+                        self.send_engine(EngineCommand::SetStudioStack(stack))
+                    } else {
+                        self.lighting_hex_draft = format_hex_rgb(h.colors[0]);
+                        self.send_engine(EngineCommand::ApplyHarmony(idx))
+                    };
+                    if sent {
+                        self.show_toast(
+                            format!("Applied {} palette", h.name),
+                            theme::rgb_arr_to_hex(h.colors[0]),
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -4364,7 +4525,11 @@ impl AirglowApp {
             }
             Message::Stage(msg) => {
                 match msg {
-                    StageMessage::SelectZone(z) => self.selected_zone = z,
+                    StageMessage::SelectZone(z) => {
+                        if self.tab != Tab::Studio {
+                            self.selected_zone = z;
+                        }
+                    }
                     StageMessage::MoveZone { zone_id, x, y } => {
                         self.send_engine(EngineCommand::UpdateZoneLayout { zone_id, x, y });
                     }
@@ -4822,10 +4987,17 @@ impl AirglowApp {
                 Task::none()
             }
             Message::AddAutomation => {
+                let warm = self.tokens().p.warm;
                 let trigger = match self.auto_trigger {
                     AutoTriggerDraft::TimeWindow => {
-                        let (sh, sm) = parse_hhmm(&self.auto_start_draft).unwrap_or((23, 0));
-                        let (eh, em) = parse_hhmm(&self.auto_end_draft).unwrap_or((7, 0));
+                        let Some((sh, sm)) = parse_hhmm(&self.auto_start_draft) else {
+                            self.show_toast("Enter a valid start time (HH:MM, e.g. 23:00)", warm);
+                            return Task::none();
+                        };
+                        let Some((eh, em)) = parse_hhmm(&self.auto_end_draft) else {
+                            self.show_toast("Enter a valid end time (HH:MM, e.g. 07:00)", warm);
+                            return Task::none();
+                        };
                         Trigger::TimeWindow {
                             start_hour: sh,
                             start_min: sm,
@@ -4834,33 +5006,63 @@ impl AirglowApp {
                             days_mask: self.auto_days_mask,
                         }
                     }
-                    AutoTriggerDraft::AppRunning => Trigger::AppRunning {
-                        exe: if self.auto_exe_draft.trim().is_empty() {
-                            "Game.exe".to_string()
-                        } else {
-                            self.auto_exe_draft.trim().to_string()
-                        },
-                    },
+                    AutoTriggerDraft::AppRunning => {
+                        let exe = self.auto_exe_draft.trim();
+                        if exe.is_empty() {
+                            self.show_toast(
+                                "Enter a process name (e.g. Cyberpunk2077.exe)",
+                                warm,
+                            );
+                            return Task::none();
+                        }
+                        Trigger::AppRunning {
+                            exe: exe.to_string(),
+                        }
+                    }
                     AutoTriggerDraft::Idle => {
-                        let minutes = self
-                            .auto_idle_draft
-                            .trim()
-                            .parse::<u16>()
-                            .unwrap_or(10)
-                            .clamp(1, 240);
+                        let Ok(minutes) = self.auto_idle_draft.trim().parse::<u16>() else {
+                            self.show_toast("Enter idle minutes between 1 and 240", warm);
+                            return Task::none();
+                        };
+                        if !(1..=240).contains(&minutes) {
+                            self.show_toast("Enter idle minutes between 1 and 240", warm);
+                            return Task::none();
+                        }
                         Trigger::Idle { minutes }
                     }
                     AutoTriggerDraft::Locked => Trigger::Locked,
                     AutoTriggerDraft::TempAbove => {
-                        let temp_c = self
-                            .auto_temp_draft
-                            .trim()
-                            .parse::<u8>()
-                            .unwrap_or(80)
-                            .clamp(30, 100);
+                        let unit = self.snapshot.config.settings.temp_unit;
+                        let Ok(raw_temp) = self.auto_temp_draft.trim().parse::<f32>() else {
+                            self.show_toast(
+                                if unit == TempUnit::F {
+                                    "Enter a temperature between 86°F and 212°F"
+                                } else {
+                                    "Enter a temperature between 30°C and 100°C"
+                                },
+                                warm,
+                            );
+                            return Task::none();
+                        };
+                        let temp_c_f = if unit == TempUnit::F {
+                            (raw_temp - 32.0) * (5.0 / 9.0)
+                        } else {
+                            raw_temp
+                        };
+                        if !temp_c_f.is_finite() || !(30.0..=100.0).contains(&temp_c_f) {
+                            self.show_toast(
+                                if unit == TempUnit::F {
+                                    "Enter a temperature between 86°F and 212°F"
+                                } else {
+                                    "Enter a temperature between 30°C and 100°C"
+                                },
+                                warm,
+                            );
+                            return Task::none();
+                        }
                         Trigger::TempAbove {
                             source: self.auto_temp_source,
-                            temp_c,
+                            temp_c: temp_c_f.round().clamp(30.0, 100.0) as u8,
                         }
                     }
                 };
@@ -4905,19 +5107,28 @@ impl AirglowApp {
                             action: Action::Dim { brightness: 20 },
                         },
                     ),
-                    StarterIdea::GamingBoost => (
-                        "Added Gaming boost recipe".to_string(),
-                        AutomationRule {
-                            id: next_automation_id("gaming-boost", tick),
-                            enabled: true,
-                            trigger: Trigger::AppRunning {
-                                exe: "Cyberpunk2077.exe".to_string(),
+                    StarterIdea::GamingBoost => {
+                        let preset_id = self
+                            .snapshot
+                            .config
+                            .presets
+                            .iter()
+                            .find(|p| p.id == "gaming")
+                            .or_else(|| self.snapshot.config.presets.first())
+                            .map(|p| p.id.clone())
+                            .unwrap_or_else(|| "gaming".to_string());
+                        (
+                            "Added Gaming boost recipe".to_string(),
+                            AutomationRule {
+                                id: next_automation_id("gaming-boost", tick),
+                                enabled: true,
+                                trigger: Trigger::AppRunning {
+                                    exe: "Cyberpunk2077.exe".to_string(),
+                                },
+                                action: Action::ApplyPreset { preset: preset_id },
                             },
-                            action: Action::ApplyPreset {
-                                preset: "gaming".to_string(),
-                            },
-                        },
-                    ),
+                        )
+                    }
                     StarterIdea::QuietWhenIdle => (
                         "Added Quiet when idle recipe".to_string(),
                         AutomationRule {
@@ -5118,6 +5329,47 @@ impl AirglowApp {
                     Message::SetupFinished,
                 )
             }
+            Message::UninstallBackend => {
+                if self.setup.busy {
+                    return Task::none();
+                }
+                let backend_dir = self
+                    .setup
+                    .backend
+                    .as_ref()
+                    .map(|backend| backend.backend_dir.clone())
+                    .unwrap_or_else(setup::install_dir);
+                let Some(helper) = self
+                    .setup
+                    .backend
+                    .as_ref()
+                    .and_then(|backend| backend.helper.clone())
+                    .or_else(setup::helper_location)
+                else {
+                    self.show_toast(
+                        "Setup helper not found — run Full install or use Windows Settings to uninstall",
+                        self.tokens().p.warm,
+                    );
+                    return Task::none();
+                };
+                self.setup.begin_run("Removing the managed backend…");
+                Task::perform(
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            setup::run_helper_uninstall(&helper, &backend_dir)
+                        })
+                        .await
+                        .map_err(|error| {
+                            format!("The setup worker stopped unexpectedly: {error}")
+                        })?
+                    },
+                    Message::SetupFinished,
+                )
+            }
+            Message::SetupStateLoaded(backend) => {
+                self.setup.apply_loaded_backend(*backend);
+                Task::none()
+            }
             Message::RefreshSetupState => {
                 if self.setup.busy {
                     return Task::none();
@@ -5186,10 +5438,10 @@ impl AirglowApp {
             }
             Message::JumpSettingsSection(sec) => {
                 self.tab = Tab::Settings;
-                self.theater_rig = false;
+                let nav_task = self.exit_overlay_modes_for_nav();
                 self.settings_section = sec;
                 self.send_engine(EngineCommand::SetStudioPreviewActive(false));
-                Task::none()
+                nav_task
             }
             Message::CheckForUpdates => {
                 if !can_start_update_check(&self.snapshot.update_status) {
@@ -5374,6 +5626,20 @@ impl AirglowApp {
             }
             Message::SetDesign(design) => {
                 Arc::make_mut(&mut self.snapshot.config).settings.design = design;
+                self.accent_hex_draft = format_hex_rgb(
+                    self.snapshot
+                        .config
+                        .appearance
+                        .accent_override
+                        .unwrap_or_else(|| theme::hex_to_rgb_arr(design.palette().brass)),
+                );
+                if self.uses_live_accent() {
+                    self.live_accent.retarget(
+                        self.snapshot.effective_scene.as_ref(),
+                        design.palette().brass,
+                        true,
+                    );
+                }
                 self.sync_window_titlebar();
                 if self.send_engine(EngineCommand::SetDesign(design)) {
                     self.show_toast(
@@ -5384,6 +5650,19 @@ impl AirglowApp {
                 Task::none()
             }
             Message::SetTempUnit(unit) => {
+                let prev = self.snapshot.config.settings.temp_unit;
+                if prev != unit
+                    && let Ok(val) = self.auto_temp_draft.trim().parse::<f32>()
+                    && val.is_finite()
+                {
+                    let converted = match (prev, unit) {
+                        (TempUnit::C, TempUnit::F) => (val * 9.0 / 5.0 + 32.0).round(),
+                        (TempUnit::F, TempUnit::C) => ((val - 32.0) * 5.0 / 9.0).round(),
+                        _ => val,
+                    };
+                    self.auto_temp_draft = format!("{}", converted as i32);
+                }
+                Arc::make_mut(&mut self.snapshot.config).settings.temp_unit = unit;
                 self.send_engine(EngineCommand::SetTempUnit(unit));
                 Task::none()
             }
@@ -5490,6 +5769,7 @@ impl AirglowApp {
         let appr = &self.snapshot.config.appearance;
         theme::set_active_design(design);
         let t = self.tokens();
+        theme::set_active_tokens(t);
         let p = t.p;
         let font = theme::ui_font(design);
 
@@ -5641,7 +5921,7 @@ impl AirglowApp {
                             .on_press(Message::KeepTrial),
                         button(text("Revert").size(12).font(font))
                             .padding([6, 14])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::RevertTrial),
                     ]
                     .spacing(10)
@@ -5665,7 +5945,7 @@ impl AirglowApp {
                             .width(Length::Fill),
                         button(text("Dismiss").size(11).font(font))
                             .padding([4, 10])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::ClearNotice),
                     ]
                     .spacing(10)
@@ -5847,14 +6127,10 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer>
     ) -> iced::advanced::layout::Node {
         if self.lift > 0.01 {
             let max = limits.max();
-            let child_limits = iced::advanced::layout::Limits::new(
-                Size::new(limits.min().width, 0.0),
-                Size::new(max.width, (max.height - self.lift).max(0.0)),
-            );
             let node = self
                 .child
                 .as_widget_mut()
-                .layout(&mut tree.children[0], renderer, &child_limits)
+                .layout(&mut tree.children[0], renderer, limits)
                 .move_to(Point::new(0.0, self.lift));
             iced::advanced::layout::Node::with_children(max, vec![node])
         } else {
@@ -6115,6 +6391,12 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for MotionS
                 width: viewport.width,
                 height: viewport.height,
             };
+            let shifted_cursor = cursor.position().map_or(cursor, |p| {
+                iced::mouse::Cursor::Available(Point::new(
+                    p.x - self.offset.x,
+                    p.y - self.offset.y,
+                ))
+            });
             renderer.with_translation(self.offset, |r| {
                 self.child.as_widget().draw(
                     &tree.children[0],
@@ -6122,7 +6404,7 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for MotionS
                     theme,
                     style,
                     layout,
-                    cursor,
+                    shifted_cursor,
                     &local_vp,
                 );
             });
@@ -6222,10 +6504,14 @@ fn handle_iced_event(
                 }
             }
             keyboard::Key::Named(keyboard::key::Named::Escape) => Some(Message::EscapePressed),
-            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
+            keyboard::Key::Named(keyboard::key::Named::ArrowDown)
+                if status == iced::event::Status::Ignored =>
+            {
                 Some(Message::PaletteMoveSelection(1))
             }
-            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
+            keyboard::Key::Named(keyboard::key::Named::ArrowUp)
+                if status == iced::event::Status::Ignored =>
+            {
                 Some(Message::PaletteMoveSelection(-1))
             }
             keyboard::Key::Named(keyboard::key::Named::Enter)

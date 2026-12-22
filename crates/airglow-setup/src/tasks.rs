@@ -311,7 +311,7 @@ fn decode_codepage_bytes(codepage: u32, bytes: &[u8]) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn decode_oem_bytes(bytes: &[u8]) -> String {
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
@@ -330,7 +330,7 @@ fn decode_oem_bytes(bytes: &[u8]) -> String {
 }
 
 #[cfg(not(windows))]
-fn decode_oem_bytes(bytes: &[u8]) -> String {
+pub fn decode_oem_bytes(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -432,9 +432,10 @@ pub fn stop_task(name: &str) {
     let _ = run_hidden(schtasks_exe(), ["/End", "/TN", name]);
 }
 
-/// Deletes a task. Missing tasks are ignored.
+/// Deletes a task. Missing tasks are ignored; access-denied or unknown query failures
+/// are NOT treated as missing so uninstall never silently leaves elevated tasks behind.
 pub fn delete_task(name: &str) -> Result<()> {
-    if !task_exists(name) {
+    if task_query_state(name) == TaskQueryState::Missing {
         return Ok(());
     }
     let schtasks = schtasks_exe();
@@ -444,7 +445,7 @@ pub fn delete_task(name: &str) -> Result<()> {
         return Ok(());
     }
     // Another thread/process may have removed it between the query and delete.
-    if !task_exists(name) {
+    if task_query_state(name) == TaskQueryState::Missing {
         return Ok(());
     }
     bail!(

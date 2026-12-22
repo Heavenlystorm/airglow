@@ -25,8 +25,8 @@ use crate::tasks::{
 use crate::vcredist;
 use crate::win::{
     account_is_local_admin, http_ready, is_elevated, kill_processes, process_snapshot,
-    processes_running, random_hex, resolve_user_sid, run_hidden, schtasks_exe, tcp_ready,
-    wait_for_backends,
+    processes_running, random_hex, read_hklm_dword, resolve_user_sid, run_hidden, schtasks_exe,
+    tcp_ready, wait_for_backends,
 };
 use crate::zip_extract::{extract_zip, find_file, remove_dir_all_retry, rename_retry};
 use crate::{
@@ -40,6 +40,9 @@ pub struct InstallOptions {
     pub payload_dir: PathBuf,
     pub app_dir: Option<PathBuf>,
     pub user: String,
+    /// Optional pre-elevation SID (`S-1-5-21-...`) captured before UAC, reliable for
+    /// Entra ID / AzureAD / Microsoft Accounts and non-ASCII usernames.
+    pub user_sid: Option<String>,
     pub components: Components,
     pub dry_run: bool,
     pub no_stop_existing: bool,
@@ -518,7 +521,7 @@ fn extract_lhm(
     let exe = target.join(LHM_EXE);
     if !exe.is_file() {
         bail!(
-            "{} is missing after extraction; the helper pack may be corrupted.",
+            "{} is missing after extraction; Windows Defender or antivirus software may have quarantined it, or the helper pack may be corrupted.",
             exe.display()
         );
     }
@@ -566,7 +569,7 @@ fn extract_openrgb(
     let exe = target.join(OPENRGB_EXE);
     if !exe.is_file() {
         bail!(
-            "{} is missing after extraction; the helper pack may be corrupted.",
+            "{} is missing after extraction; Windows Defender or antivirus software may have quarantined it, or the helper pack may be corrupted.",
             exe.display()
         );
     }
@@ -642,6 +645,15 @@ fn openrgb_runtime_after(
     OpenRgbRuntime::Missing
 }
 
+const DOTNET_NDP_V4_FULL_SUBKEY: &str = r"SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full";
+/// Minimum `.NET Framework 4.7.2` release DWORD required by LibreHardwareMonitor 0.9.6.
+const DOTNET_472_MIN_RELEASE: u32 = 461_808;
+
+/// Returns `true` when the `.NET Framework 4.x` registry `Release` DWORD meets 4.7.2+.
+pub fn dotnet_472_release_ok(release: Option<u32>) -> bool {
+    release.is_some_and(|r| r >= DOTNET_472_MIN_RELEASE)
+}
+
 /// Installs or repairs the managed backend. In `dry_run` mode the payloads are verified
 /// and extracted and the manifest is written, but no driver, tasks, processes or ports
 /// are touched.
@@ -651,6 +663,15 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     }
     if !opts.dry_run {
         validate_elevated_backend_dir(&opts.backend_dir)?;
+        if opts.components.lhm {
+            let release = read_hklm_dword(DOTNET_NDP_V4_FULL_SUBKEY, "Release", false);
+            if !dotnet_472_release_ok(release) {
+                bail!(
+                    "Microsoft .NET Framework 4.7.2 or newer is required for LibreHardwareMonitor sensors and fan control (detected registry Release: {:?}). Install Windows updates or the .NET Framework 4.8 Runtime, then run Airglow setup again.",
+                    release
+                );
+            }
+        }
     }
     let lhm_pin = lock_for(PayloadKind::Lhm);
     let openrgb_pin = lock_for(PayloadKind::OpenRgb);
@@ -736,10 +757,17 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
 
     let mut warnings: Vec<String> = Vec::new();
 
-    // Resolve target user SID (reliable for Microsoft Accounts / Entra ID) and check
-    // whether the target account is a standard (non-admin) user.
+    // Resolve target user SID (prefer pre-elevation SID captured before UAC for Entra ID /
+    // Microsoft Accounts / non-ASCII usernames) and check whether the target account is a
+    // standard (non-admin) user BEFORE touching running processes, PawnIO, or VC++.
     let task_user = if opts.dry_run {
         opts.user.clone()
+    } else if let Some(sid) = opts.user_sid.as_deref().and_then(resolve_user_sid) {
+        log.info(format!(
+            "Using verified pre-elevation SID {sid} for task account {}",
+            opts.user
+        ));
+        sid
     } else {
         match resolve_user_sid(&opts.user) {
             Some(sid) => {
@@ -752,8 +780,14 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     let target_is_standard_user =
         !opts.dry_run && account_is_local_admin(&task_user) == Some(false);
     if target_is_standard_user {
+        if opts.components.lhm {
+            bail!(
+                "The Windows account \"{}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to install automatic sensors and fan control.",
+                opts.user
+            );
+        }
         let note = format!(
-            "The Windows account \"{}\" is a standard (non-administrator) account; InteractiveToken sign-in tasks cannot automatically elevate LibreHardwareMonitor at login.",
+            "The Windows account \"{}\" is a standard (non-administrator) account; sign-in tasks run without elevation at login.",
             opts.user
         );
         log.warn(&note);
@@ -1058,15 +1092,17 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     rollback.manifest_written = true;
 
     // 6. Start the backends and verify both loopback servers. OpenRGB only starts now when
-    //    its Visual C++ runtime is ready.
+    //    its Visual C++ runtime is ready, and neither starts while a prior PawnIO driver
+    //    removal is still awaiting a Windows restart.
+    let lhm_start = installed_lhm_exe.as_ref().filter(|_| !pawnio_uninstall_reboot);
     let openrgb_start = installed_openrgb_exe
         .as_ref()
-        .filter(|_| openrgb_runtime == OpenRgbRuntime::Ready);
-    let mut lhm_ready = installed_lhm_exe.is_none();
+        .filter(|_| openrgb_runtime == OpenRgbRuntime::Ready && !pawnio_uninstall_reboot);
+    let mut lhm_ready = lhm_start.is_none();
     let mut openrgb_ready = openrgb_start.is_none();
-    if !opts.dry_run {
+    if !opts.dry_run && !pawnio_uninstall_reboot {
         let mut start_notes = Vec::new();
-        if installed_lhm_exe.is_some() {
+        if lhm_start.is_some() {
             rollback.started_lhm = true;
             if let Err(e) = run_task(LHM_TASK_NAME) {
                 start_notes.push(format!(
@@ -1075,7 +1111,6 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
         } else if pawnio_needs_change
             && tasks.sensors.is_some()
-            && !pawnio_uninstall_reboot
             && let Err(e) = run_task(LHM_TASK_NAME)
         {
             start_notes.push(format!(
@@ -1091,7 +1126,6 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
         } else if pawnio_needs_change
             && tasks.openrgb.is_some()
-            && !pawnio_uninstall_reboot
             && let Err(e) = run_task(OPENRGB_TASK_NAME)
         {
             start_notes.push(format!(
@@ -1104,7 +1138,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         }
 
         let (lr, or) = wait_for_backends(
-            installed_lhm_exe.is_some(),
+            lhm_start.is_some(),
             openrgb_start.is_some(),
             Duration::from_secs(25),
         );
@@ -1117,8 +1151,8 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         // UAC admin token would hide the fact that sign-in tasks cannot elevate at login.
         let mut lhm_fallback = false;
         let mut openrgb_fallback = false;
-        if !target_is_standard_user {
-            if let Some(exe) = &installed_lhm_exe
+        if !target_is_standard_user && !reboot_required {
+            if let Some(exe) = lhm_start
                 && !lhm_ready
                 && !processes_running(&[LHM_EXE], Some(&opts.backend_dir))
             {
@@ -1135,7 +1169,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                     Err(e) => return Err(e.context("LibreHardwareMonitor did not start")),
                 }
             }
-            if let Some(exe) = &openrgb_start
+            if let Some(exe) = openrgb_start
                 && !openrgb_ready
                 && !processes_running(&[OPENRGB_EXE], Some(&opts.backend_dir))
             {
@@ -1158,7 +1192,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
             if lhm_fallback || openrgb_fallback {
                 let (lr, or) = wait_for_backends(
-                    installed_lhm_exe.is_some() && !lhm_ready,
+                    lhm_start.is_some() && !lhm_ready,
                     openrgb_start.is_some() && !openrgb_ready,
                     Duration::from_secs(15),
                 );
@@ -1167,7 +1201,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
         }
 
-        if installed_lhm_exe.is_some() && !lhm_ready {
+        if lhm_start.is_some() && !lhm_ready {
             if target_is_standard_user {
                 bail!(
                     "The Windows account \"{}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to use automatic sensors and fan control.",
@@ -1194,7 +1228,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 );
             }
         }
-        if let Some(_exe) = &openrgb_start
+        if let Some(_exe) = openrgb_start
             && !openrgb_ready
         {
             let running = processes_running(&[OPENRGB_EXE], Some(&opts.backend_dir));
@@ -1211,8 +1245,10 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             log.warn(&note);
             warnings.push(note);
         }
-    } else {
+    } else if opts.dry_run {
         warnings.push("Dry run: no driver, tasks or processes were changed.".to_string());
+    } else {
+        log.info("Skipping backend launch until Windows restarts to finish removing the previous PawnIO driver.");
     }
 
     // Verification succeeded: commit the install and clean up backups, then turn off
@@ -1224,7 +1260,11 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         log.info("Leaving other LibreHardwareMonitor/OpenRGB start-with-Windows entries alone (--no-stop-existing).");
     } else {
         let programs = autostart::programs_for(tasks.sensors.is_some(), tasks.openrgb.is_some());
-        let user_sid = resolve_user_sid(&opts.user);
+        let user_sid = opts
+            .user_sid
+            .as_deref()
+            .and_then(resolve_user_sid)
+            .or_else(|| resolve_user_sid(&opts.user));
         if user_sid.is_none() {
             log.warn(format!(
                 "Could not resolve {} to a SID; only machine-wide start-with-Windows entries are checked.",
@@ -1336,13 +1376,20 @@ pub fn uninstall_backend(opts: &UninstallOptions, log: &Log) -> Result<SetupResu
             Vec::new()
         }
     };
+    let mut task_errors: Vec<String> = Vec::new();
     for task in [LHM_TASK_NAME, OPENRGB_TASK_NAME] {
         stop_task(task);
         if let Err(e) = delete_task(task) {
             let note = format!("Could not remove task \"{task}\": {e}");
-            log.warn(&note);
-            warnings.push(note);
+            log.error(&note);
+            task_errors.push(note);
         }
+    }
+    if !task_errors.is_empty() {
+        bail!(
+            "Failed to remove Airglow sign-in tasks so backend files were left intact for retry: {}",
+            task_errors.join("; ")
+        );
     }
     kill_processes(&[LHM_EXE, OPENRGB_EXE], Some(&opts.backend_dir), log);
     let mut restored = Vec::new();
@@ -1424,6 +1471,16 @@ pub fn uninstall_backend(opts: &UninstallOptions, log: &Log) -> Result<SetupResu
 /// Stops Airglow processes under `app_dir`. Used by the installer before replacing files.
 pub fn stop_app(app_dir: &Path, log: &Log) -> SetupResult {
     let killed = kill_processes(&["Airglow.exe"], Some(app_dir), log);
+    if processes_running(&["Airglow.exe"], Some(app_dir)) {
+        let message = format!(
+            "Airglow is still running under {} (it may be running as Administrator) and could not be stopped.",
+            app_dir.display()
+        );
+        log.warn(&message);
+        let mut result = SetupResult::error(message, 1);
+        result.backend_dir = Some(app_dir.display().to_string());
+        return result;
+    }
     let message = if killed.is_empty() {
         "Airglow was not running.".to_string()
     } else {
@@ -1751,5 +1808,14 @@ mod tests {
         assert!(!manifest_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dotnet_472_release_ok_enforces_minimum_release_dword() {
+        assert!(!dotnet_472_release_ok(None));
+        assert!(!dotnet_472_release_ok(Some(0)));
+        assert!(!dotnet_472_release_ok(Some(461_807)));
+        assert!(dotnet_472_release_ok(Some(461_808)));
+        assert!(dotnet_472_release_ok(Some(533_320)));
     }
 }

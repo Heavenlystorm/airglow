@@ -292,40 +292,39 @@ fn glass_quiet_style(t: DesignTokens, active: bool, status: button::Status) -> b
 }
 
 /// Tile header action: transparent until hovered on glass, the masthead pill elsewhere.
-fn tile_action_btn(
-    t: DesignTokens,
-    active: bool,
-) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let fallback = theme::masthead_pill_btn(t, active);
-    move |th, status| {
+/// Zero heap allocations (ZST closure reading active frame tokens).
+fn tile_action_cls(active: bool) -> button::StyleFn<'static, Theme> {
+    fn eval(active: bool, th: &Theme, status: button::Status) -> button::Style {
+        let t = theme::active_tokens();
         if t.glass {
             glass_quiet_style(t, active, status)
         } else {
-            fallback(th, status)
+            theme::masthead_pill_btn(t, active)(th, status)
         }
+    }
+    if active {
+        Box::new(|th, status| eval(true, th, status))
+    } else {
+        Box::new(|th, status| eval(false, th, status))
     }
 }
 
 /// Catalog "add" action: secondary on glass (many on screen at once), primary elsewhere.
-fn catalog_add_btn(t: DesignTokens) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let primary = theme::btn_primary(t);
-    let secondary = theme::btn_secondary(t, false);
+fn catalog_add_btn(_t: DesignTokens) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
     move |th, status| {
+        let t = theme::active_tokens();
         if t.glass {
-            secondary(th, status)
+            theme::btn_secondary(t, false)(th, status)
         } else {
-            primary(th, status)
+            theme::btn_primary(t)(th, status)
         }
     }
 }
 
 /// Small text toggle (layer on/off): quiet on glass, ghost pill elsewhere.
-fn quiet_toggle_btn(
-    t: DesignTokens,
-    active: bool,
-) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let fallback = theme::btn_ghost(t, active);
-    move |th, status| {
+fn quiet_toggle_cls(active: bool) -> button::StyleFn<'static, Theme> {
+    fn eval(active: bool, th: &Theme, status: button::Status) -> button::Style {
+        let t = theme::active_tokens();
         if t.glass {
             let mut s = glass_quiet_style(t, false, status);
             if active && !matches!(status, button::Status::Hovered | button::Status::Pressed) {
@@ -335,20 +334,22 @@ fn quiet_toggle_btn(
             }
             s
         } else {
-            fallback(th, status)
+            theme::btn_ghost(t, active)(th, status)
         }
+    }
+    if active {
+        Box::new(|th, status| eval(true, th, status))
+    } else {
+        Box::new(|th, status| eval(false, th, status))
     }
 }
 
 /// Frosted card button (profile and harmony cards). The selected card takes the one accent.
-fn glass_card_btn(
-    t: DesignTokens,
-    active: bool,
-) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    let fallback = theme::bento_profile_card_btn(t, active);
-    move |th, status| {
+fn glass_card_cls(active: bool) -> button::StyleFn<'static, Theme> {
+    fn eval(active: bool, th: &Theme, status: button::Status) -> button::Style {
+        let t = theme::active_tokens();
         if !t.glass {
-            return fallback(th, status);
+            return theme::bento_profile_card_btn(t, active)(th, status);
         }
         let p = t.p;
         let hovered = matches!(status, button::Status::Hovered);
@@ -380,18 +381,20 @@ fn glass_card_btn(
             snap: true,
         }
     }
+    if active {
+        Box::new(|th, status| eval(true, th, status))
+    } else {
+        Box::new(|th, status| eval(false, th, status))
+    }
 }
 
 /// Frosted list row (Studio layers and saved looks). Selection reads as a brighter pane with a
 /// soft accent edge instead of a heavy frame.
-fn glass_row_frame(
-    t: DesignTokens,
-    selected: bool,
-) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
-    let fallback = theme::profile_card_frame(t, selected);
-    move |th| {
+fn glass_row_frame_cls(selected: bool) -> iced::widget::container::StyleFn<'static, Theme> {
+    fn eval(selected: bool, th: &Theme) -> iced::widget::container::Style {
+        let t = theme::active_tokens();
         if !t.glass {
-            return fallback(th);
+            return theme::profile_card_frame(t, selected)(th);
         }
         let p = t.p;
         let radius = 12.0;
@@ -413,6 +416,11 @@ fn glass_row_frame(
             text_color: Some(theme::rgb(p.ink)),
             ..Default::default()
         }
+    }
+    if selected {
+        Box::new(|th| eval(true, th))
+    } else {
+        Box::new(|th| eval(false, th))
     }
 }
 
@@ -620,7 +628,7 @@ pub fn view_conflict_banner<'a>(
         r = r.push(
             button(text("Dismiss").size(11).font(font))
                 .padding([5, 11])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::SetConflictWarningHidden(app_c.name.clone(), true)),
         );
         items = items.push(r);
@@ -706,7 +714,7 @@ pub fn view_corrupt_config_banner<'a>(
                 .width(Length::Fill),
                 button(text("Dismiss").size(11).font(font))
                     .padding([5, 11])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::DismissCorruptConfigBanner),
             ]
             .spacing(10)
@@ -788,13 +796,13 @@ pub fn view_update_error_banner<'a>(
                 .width(Length::Fill),
                 button(text("Updates").size(11).font(theme::ui_semibold(t.design)))
                     .padding([5, 11])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::JumpSettingsSection(
                         crate::SettingsSection::Updates
                     )),
                 button(text("Dismiss").size(11).font(font))
                     .padding([5, 11])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::DismissUpdateError),
             ]
             .spacing(8)
@@ -858,7 +866,7 @@ pub fn view_update_available_banner<'a>(
                     .on_press(Message::ApplyStagedUpdateAndRestart),
                     button(text("Later").size(11).font(font))
                         .padding([5, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::DismissUpdateBanner),
                 ]
                 .spacing(8)
@@ -915,7 +923,7 @@ pub fn view_update_available_banner<'a>(
                 .push(
                     button(text("Updates").size(11).font(theme::ui_semibold(t.design)))
                         .padding([5, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::JumpSettingsSection(
                             crate::SettingsSection::Updates
                         )),
@@ -923,7 +931,7 @@ pub fn view_update_available_banner<'a>(
                 .push(
                     button(text("Later").size(11).font(font))
                         .padding([5, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::DismissUpdateBanner),
                 );
             Some(
@@ -1014,11 +1022,11 @@ fn view_preview_setup_banner<'a>(
                 .width(Length::Fill),
                 button(text("Devices").size(11.5).font(theme::ui_semibold(t.design)))
                     .padding([5, 11])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::SelectTab(crate::Tab::Devices)),
                 button(text("Setup").size(11.5).font(font))
                     .padding([5, 11])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::JumpSettingsSection(
                         crate::SettingsSection::SensorsDevices
                     )),
@@ -1075,7 +1083,7 @@ fn view_workspace_bar<'a>(
                     }),
             )
             .padding([5, 12])
-            .style(theme::masthead_pill_btn(t, is_active))
+            .class(theme::masthead_pill_cls(is_active))
             .on_press(Message::SwitchWorkspace(ws.id.clone())),
         );
     }
@@ -1087,18 +1095,18 @@ fn view_workspace_bar<'a>(
                 .font(theme::ui_semibold(t.design)),
         )
         .padding([5, 11])
-        .style(theme::masthead_pill_btn(t, app.workspace_create_open))
+        .class(theme::masthead_pill_cls(app.workspace_create_open))
         .on_press(Message::ToggleWorkspaceCreate),
     );
 
     let mut right_tools = row![
         button(text("Rename").size(11.5).font(font))
             .padding([4, 10])
-            .style(theme::btn_ghost(t, app.workspace_rename_open))
+            .class(theme::btn_ghost_cls(app.workspace_rename_open))
             .on_press(Message::ToggleWorkspaceRename),
         button(text("Reset layout").size(11.5).font(font))
             .padding([4, 10])
-            .style(theme::btn_ghost(t, false))
+            .class(theme::btn_ghost_cls(false))
             .on_press(Message::ResetActiveWorkspace),
     ]
     .spacing(5)
@@ -1129,9 +1137,7 @@ fn view_workspace_bar<'a>(
                 .color(theme::rgb(p.ink_3)),
             button(text("Default").size(11.5).font(font))
                 .padding([4, 10])
-                .style(theme::masthead_pill_btn(
-                    t,
-                    app.workspace_template_draft.is_none()
+                .class(theme::masthead_pill_cls(app.workspace_template_draft.is_none()
                 ))
                 .on_press(Message::WorkspaceTemplateSelected(None)),
         ]
@@ -1143,7 +1149,7 @@ fn view_workspace_bar<'a>(
             tpl_row = tpl_row.push(
                 button(text(tpl.name.as_str()).size(11.5).font(font))
                     .padding([4, 10])
-                    .style(theme::masthead_pill_btn(t, selected))
+                    .class(theme::masthead_pill_cls(selected))
                     .on_press(Message::WorkspaceTemplateSelected(Some(tpl.id.clone()))),
             );
         }
@@ -1169,7 +1175,7 @@ fn view_workspace_bar<'a>(
                 .on_press(Message::CreateWorkspace),
                 button(text("Cancel").size(11.5).font(font))
                     .padding([5, 10])
-                    .style(theme::btn_ghost(t, false))
+                    .class(theme::btn_ghost_cls(false))
                     .on_press(Message::ToggleWorkspaceCreate),
             ]
             .spacing(8)
@@ -1201,7 +1207,7 @@ fn view_workspace_bar<'a>(
                 .on_press(Message::ConfirmWorkspaceRename),
                 button(text("Cancel").size(11.5).font(font))
                     .padding([5, 10])
-                    .style(theme::btn_ghost(t, false))
+                    .class(theme::btn_ghost_cls(false))
                     .on_press(Message::ToggleWorkspaceRename),
             ]
             .spacing(8)
@@ -1212,7 +1218,7 @@ fn view_workspace_bar<'a>(
     container(bar_col)
         .padding([9, 14])
         .width(Length::Fill)
-        .style(theme::bento_tile_style(t, false))
+        .class(theme::bento_tile_cls(false))
         .into()
 }
 
@@ -1226,10 +1232,21 @@ fn view_overview_masthead<'a>(
     let s = &app.snapshot.sensors;
     let ws_name = app.snapshot.config.active_workspace().name.as_str();
     let active_zones = app.snapshot.frames.iter().filter(|f| f.enabled).count();
-    let zones_label = if active_zones == 1 {
-        "1 zone online".to_string()
-    } else {
-        format!("{active_zones} zones online")
+    let zones_label: Cow<'static, str> = match active_zones {
+        0 => Cow::Borrowed("0 zones online"),
+        1 => Cow::Borrowed("1 zone online"),
+        2 => Cow::Borrowed("2 zones online"),
+        3 => Cow::Borrowed("3 zones online"),
+        4 => Cow::Borrowed("4 zones online"),
+        5 => Cow::Borrowed("5 zones online"),
+        6 => Cow::Borrowed("6 zones online"),
+        7 => Cow::Borrowed("7 zones online"),
+        8 => Cow::Borrowed("8 zones online"),
+        9 => Cow::Borrowed("9 zones online"),
+        10 => Cow::Borrowed("10 zones online"),
+        11 => Cow::Borrowed("11 zones online"),
+        12 => Cow::Borrowed("12 zones online"),
+        n => Cow::Owned(format!("{n} zones online")),
     };
 
     let ws_expanded = app.workspaces_bar_open && !app.edit_tiles_mode;
@@ -1239,38 +1256,49 @@ fn view_overview_masthead<'a>(
         "Workspaces"
     };
 
-    let title_stack = column![
-        text(ws_name)
-            .size(if t.glass {
-                30
-            } else if t.borderless {
-                28
+    let mut subtitle_row = row![
+        status_dot(
+            if s.lhm_connected || active_zones > 0 {
+                p.ok
             } else {
-                32
-            })
-            .font(if t.borderless {
-                theme::ui_semibold(t.design)
-            } else {
-                theme::ui_bold(t.design)
-            })
-            .color(theme::rgb(p.ink)),
-        row![
-            status_dot(
-                if s.lhm_connected || active_zones > 0 {
-                    p.ok
-                } else {
-                    p.warm
-                },
-                if t.glass { 6.0 } else { 7.0 }
-            ),
-            text(zones_label)
-                .size(13)
-                .font(font)
-                .color(theme::rgb(p.ink_2)),
+                p.warm
+            },
+            if t.glass { 6.0 } else { 7.0 }
+        ),
+        text(zones_label)
+            .size(13)
+            .font(font)
+            .color(theme::rgb(p.ink_2)),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    if !s.lhm_connected && app.snapshot.config.settings.demo_mode {
+        subtitle_row = subtitle_row
+            .push(
+                text("·")
+                    .size(13)
+                    .font(font)
+                    .color(theme::rgba(p.ink_3, 0.55)),
+            )
+            .push(
+                container(
+                    text("Demo mode")
+                        .size(11)
+                        .font(theme::ui_semibold(t.design))
+                        .color(theme::rgb(p.warm)),
+                )
+                .padding([2, 8])
+                .class(theme::chip_cls(Some(p.warm))),
+            );
+    }
+    subtitle_row = subtitle_row
+        .push(
             text("·")
                 .size(13)
                 .font(font)
                 .color(theme::rgba(p.ink_3, 0.55)),
+        )
+        .push(
             button(
                 row![
                     text(manage_lbl).size(13).font(if t.glass {
@@ -1294,9 +1322,24 @@ fn view_overview_masthead<'a>(
             .padding([1, 4])
             .style(theme::btn_frameless(t))
             .on_press(Message::ToggleWorkspacesBar),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        );
+
+    let title_stack = column![
+        text(ws_name)
+            .size(if t.glass {
+                30
+            } else if t.borderless {
+                28
+            } else {
+                32
+            })
+            .font(if t.borderless {
+                theme::ui_semibold(t.design)
+            } else {
+                theme::ui_bold(t.design)
+            })
+            .color(theme::rgb(p.ink)),
+        subtitle_row,
     ]
     .spacing(if t.glass { 4 } else { 2 });
 
@@ -1347,7 +1390,7 @@ fn view_overview_masthead<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 15])
-            .style(theme::masthead_pill_btn(t, app.add_tile_open))
+            .class(theme::masthead_pill_cls(app.add_tile_open))
             .on_press(Message::ToggleAddTileCatalog),
             button(
                 row![
@@ -1358,7 +1401,7 @@ fn view_overview_masthead<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 15])
-            .style(theme::masthead_pill_btn(t, false))
+            .class(theme::masthead_pill_cls(false))
             .on_press(Message::ResetActiveWorkspace),
             button(
                 row![
@@ -1369,7 +1412,7 @@ fn view_overview_masthead<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 15])
-            .style(theme::masthead_pill_btn(t, app.customize_open))
+            .class(theme::masthead_pill_cls(app.customize_open))
             .on_press(Message::ToggleCustomizeDrawer),
             button(
                 row![
@@ -1403,7 +1446,7 @@ fn view_overview_masthead<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 16])
-            .style(theme::masthead_pill_btn(t, app.customize_open))
+            .class(theme::masthead_pill_cls(app.customize_open))
             .on_press(Message::ToggleCustomizeDrawer),
             button(
                 row![
@@ -1414,7 +1457,7 @@ fn view_overview_masthead<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 16])
-            .style(theme::masthead_pill_btn(t, false))
+            .class(theme::masthead_pill_cls(false))
             .on_press(Message::ToggleEditTilesMode),
         ]
         .spacing(8)
@@ -1614,7 +1657,7 @@ fn view_add_tile_catalog<'a>(
                                             .font(theme::ui_semibold(t.design)),
                                     )
                                     .padding([4, 10])
-                                    .style(theme::btn_secondary(t, false))
+                                    .class(theme::btn_secondary_cls(false))
                                     .on_press(Message::AddOverviewTile(kind.clone())),
                                 ],
                             ]
@@ -1805,7 +1848,7 @@ fn tile_customize_overlay<'a>(
                 .font(mono),
         )
         .padding([2, 7])
-        .style(theme::masthead_pill_btn(t, false))
+        .class(theme::masthead_pill_cls(false))
         .on_press(Message::CycleOverviewTileSpan(id.clone())),
     ]
     .spacing(4)
@@ -1815,7 +1858,7 @@ fn tile_customize_overlay<'a>(
         pills = pills.push(
             button(text(tile.style.label()).size(10).font(font))
                 .padding([2, 7])
-                .style(theme::masthead_pill_btn(t, tile.style != TileStyle::Auto))
+                .class(theme::masthead_pill_cls(tile.style != TileStyle::Auto))
                 .on_press(Message::CycleOverviewTileStyle(id.clone())),
         );
     }
@@ -1864,7 +1907,7 @@ fn wrap_tile<'a>(
     let styled_card: Element<'a, Message> = if app.edit_tiles_mode {
         card.style(theme::editing_tile_style(t)).into()
     } else {
-        card.style(theme::rich_instrument_card_style(t, None, false))
+        card.class(theme::rich_instrument_card_cls(None, false))
             .into()
     };
 
@@ -2015,7 +2058,7 @@ fn render_lighting_tile<'a>(
                     .align_y(Alignment::Center),
                 )
                 .padding(action_pad)
-                .style(tile_action_btn(t, appr.overview_stage_animated))
+                .class(tile_action_cls(appr.overview_stage_animated))
                 .on_press(Message::ToggleOverviewStageAnimation),
             )
             .push(
@@ -2028,7 +2071,7 @@ fn render_lighting_tile<'a>(
                     .align_y(Alignment::Center),
                 )
                 .padding(action_pad)
-                .style(tile_action_btn(t, false))
+                .class(tile_action_cls(false))
                 .on_press(Message::ToggleTheaterRig),
             )
             .push(
@@ -2050,7 +2093,7 @@ fn render_lighting_tile<'a>(
                     .align_y(Alignment::Center),
                 )
                 .padding(if t.glass { [3, 10] } else { [4, 11] })
-                .style(tile_action_btn(t, false))
+                .class(tile_action_cls(false))
                 .on_press(Message::SelectTab(crate::Tab::Lighting)),
             );
     }
@@ -2130,7 +2173,7 @@ fn render_lighting_tile<'a>(
                 .font(font)
                 .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
             Space::new().width(Length::Fill),
-            text(format!("{brightness}%"))
+            text(pct_cow(brightness))
                 .size(if t.glass { 12.0 } else { 11.5 })
                 .font(if t.glass {
                     theme::mono_font()
@@ -2275,7 +2318,7 @@ fn render_profiles_tile<'a>(
                 .align_y(Alignment::Center),
             )
             .padding(if t.glass { [3, 10] } else { [4, 10] })
-            .style(tile_action_btn(t, false))
+            .class(tile_action_cls(false))
             .on_press(Message::SelectTab(crate::Tab::Lighting)),
         );
     }
@@ -2298,14 +2341,9 @@ fn render_profiles_tile<'a>(
         }
         .with_custom_colors(c1, c2);
 
-        let swatch = container(
-            iced::widget::canvas(thumb)
-                .width(Length::Fill)
-                .height(Length::Fill),
-        )
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true);
+        let swatch = iced::widget::canvas(thumb)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let effect_sub: Cow<'_, str> = if active {
             Cow::Owned(format!("{} · On", truncate_str(preset.effect.label(), 10)))
@@ -2357,7 +2395,7 @@ fn render_profiles_tile<'a>(
                 .padding([8, 8])
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(glass_card_btn(t, active))
+                .class(glass_card_cls(active))
                 .on_press(Message::ApplyPreset(preset.id.clone()))
                 .into(),
         );
@@ -2527,7 +2565,7 @@ fn render_fans_tile<'a>(
             )
             .padding([4, 4])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(t, active))
+            .class(theme::segmented_pill_cls(active))
             .on_press(Message::SelectFanCurveStatic(name))
             .into(),
         );
@@ -2581,7 +2619,7 @@ fn render_fans_tile<'a>(
                         .color(theme::rgb(p.ok)),
                 )
                 .padding([2, 8])
-                .style(theme::chip_style(t, Some(p.ok))),
+                .class(theme::chip_cls(Some(p.ok))),
             );
         }
     }
@@ -2859,7 +2897,7 @@ fn render_desk_display_tile<'a>(
         head = head.push(if t.glass {
             button(content)
                 .padding([3, 10])
-                .style(tile_action_btn(t, false))
+                .class(tile_action_cls(false))
                 .on_press(Message::ToggleCompactMode)
         } else {
             button(content)
@@ -2927,15 +2965,15 @@ fn render_desk_display_tile<'a>(
                         .on_press(Message::ToggleFocusTimer),
                         button(text("15m").size(10.5).font(mono))
                             .padding([3, 7])
-                            .style(theme::masthead_pill_btn(t, false))
+                            .class(theme::masthead_pill_cls(false))
                             .on_press(Message::SetFocusTimerMins(15)),
                         button(text("25m").size(10.5).font(mono))
                             .padding([3, 7])
-                            .style(theme::masthead_pill_btn(t, false))
+                            .class(theme::masthead_pill_cls(false))
                             .on_press(Message::SetFocusTimerMins(25)),
                         button(text("Reset").size(10.5).font(font))
                             .padding([3, 7])
-                            .style(theme::btn_ghost(t, false))
+                            .class(theme::btn_ghost_cls(false))
                             .on_press(Message::ResetFocusTimer),
                     ]
                     .spacing(4),
@@ -2981,7 +3019,7 @@ fn render_lookbook_tile<'a>(
             )
             .padding([5, 9])
             .width(Length::Fill)
-            .style(glass_card_btn(t, false))
+            .class(glass_card_cls(false))
             .on_press(Message::ApplyHarmony(idx)),
         );
     }
@@ -3003,7 +3041,7 @@ fn render_lookbook_tile<'a>(
             )
             .padding([5, 9])
             .width(Length::Fill)
-            .style(theme::masthead_pill_btn(t, on))
+            .class(theme::masthead_pill_cls(on))
             .on_press(Message::SelectEffect(eff)),
         );
     }
@@ -3025,7 +3063,7 @@ fn render_lookbook_tile<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([3, 10])
-            .style(tile_action_btn(t, false))
+            .class(tile_action_cls(false))
             .on_press(Message::SelectTab(crate::Tab::Studio))
         } else {
             button(text("Studio ↗").size(12).font(theme::ui_semibold(t.design)))
@@ -3641,7 +3679,7 @@ fn render_sensor_tile<'a>(
                                 .color(theme::rgb(p.ink_2)),
                         )
                         .padding([3, 8])
-                        .style(theme::chip_style(t, None)),
+                        .class(theme::chip_cls(None)),
                     );
                 }
             }
@@ -3665,7 +3703,7 @@ fn render_sensor_tile<'a>(
                                 .color(theme::rgb(accent)),
                         )
                         .padding([3, 8])
-                        .style(theme::chip_style(t, Some(accent))),
+                        .class(theme::chip_cls(Some(accent))),
                     );
                 }
             } else if !d.lead_sub.is_empty() {
@@ -3725,7 +3763,7 @@ fn render_sensor_tile<'a>(
                                 .color(theme::rgb(accent)),
                         )
                         .padding([3, 9])
-                        .style(theme::chip_style(t, Some(accent))),
+                        .class(theme::chip_cls(Some(accent))),
                     );
                 }
             }
@@ -3846,7 +3884,7 @@ fn render_sensor_tile<'a>(
                                 .color(theme::rgb(accent)),
                         )
                         .padding([2, 8])
-                        .style(theme::chip_style(t, Some(accent))),
+                        .class(theme::chip_cls(Some(accent))),
                     );
                 }
             }
@@ -3951,7 +3989,7 @@ pub fn view_overview<'a>(
             .padding(36)
             .width(Length::Fill)
             .center_x(Length::Fill)
-            .style(theme::bento_tile_style(t, false)),
+            .class(theme::bento_tile_cls(false)),
         );
     } else {
         let mut children = Vec::with_capacity(ws.tiles.len());
@@ -3969,7 +4007,7 @@ pub fn view_overview<'a>(
 
         for tile in &ws.tiles {
             let (eff_span, eff_rows, _) = tile_geom(tile);
-            specs.push(BentoSpec::new(tile.id.clone(), eff_span, eff_rows));
+            specs.push(BentoSpec::new(tile.id.as_str(), eff_span, eff_rows));
         }
 
         // Tiles enter, draw their charts and count up in reading order.
@@ -4157,7 +4195,7 @@ pub fn view_theater_rig<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([8, 14])
-            .style(theme::btn_secondary(t, app.is_fullscreen))
+            .class(theme::btn_secondary_cls(app.is_fullscreen))
             .on_press(Message::ToggleFullscreen),
             button(
                 row![
@@ -4183,7 +4221,7 @@ pub fn view_theater_rig<'a>(
                 .font(font),
             )
             .padding([6, 12])
-            .style(theme::btn_secondary(t, app.is_fullscreen))
+            .class(theme::btn_secondary_cls(app.is_fullscreen))
             .on_press(Message::ToggleFullscreen),
             button(
                 text("✕ Exit theater")
@@ -4264,7 +4302,7 @@ pub fn view_theater_rig<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([6, 11])
-            .style(theme::card_button(t, active))
+            .class(theme::card_button_cls(active))
             .on_press(Message::ApplyPreset(preset.id.clone())),
         );
     }
@@ -4380,7 +4418,7 @@ pub fn view_compact_companion<'a>(
     .width(Length::Fixed(28.0))
     .height(Length::Fixed(28.0))
     .padding(0)
-    .style(theme::pill_action_btn(t, false))
+    .class(theme::pill_action_cls(false))
     .on_press(Message::ToggleCompactMode);
 
     let power_glyph: Element<'a, Message> = if t.glass {
@@ -4400,7 +4438,7 @@ pub fn view_compact_companion<'a>(
     .width(Length::Fixed(30.0))
     .height(Length::Fixed(30.0))
     .padding(0)
-    .style(theme::power_circle_btn(t, power_on))
+    .class(theme::power_circle_cls(power_on))
     .on_press(Message::TogglePower);
 
     let mut compact_hdr_row = row![].spacing(7).align_y(Alignment::Center);
@@ -4618,7 +4656,7 @@ pub fn view_compact_companion<'a>(
             )
             .padding([6, 2])
             .width(Length::Fill)
-            .style(theme::card_button(t, active))
+            .class(theme::card_button_cls(active))
             .on_press(Message::ApplyPreset(preset.id.clone())),
         );
     }
@@ -4657,7 +4695,7 @@ pub fn view_compact_companion<'a>(
                     .font(if sleep_active { mono } else { font }),
             )
             .padding([5, 9])
-            .style(theme::pill_action_btn(t, sleep_active))
+            .class(theme::pill_action_cls(sleep_active))
             .on_press(Message::CycleSleepTimer),
         ]
         .spacing(8)
@@ -4705,7 +4743,7 @@ pub fn view_compact_companion<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([3, 8])
-            .style(theme::shortcut_badge_btn(t, app.palette_open))
+            .class(theme::shortcut_badge_cls(app.palette_open))
             .on_press(Message::ToggleCommandPalette),
         ]
         .spacing(6)
@@ -4783,7 +4821,7 @@ fn studio_pill_slider<'a>(
     } else {
         container(text(value_label).size(11).font(theme::mono_font()))
             .padding([2, 9])
-            .style(theme::chip_style(t, Some(accent.unwrap_or(p.brass))))
+            .class(theme::chip_cls(Some(accent.unwrap_or(p.brass))))
             .into()
     };
     column![
@@ -4888,7 +4926,7 @@ pub fn view_studio<'a>(
         speed_mult_row = speed_mult_row.push(
             button(text(label).size(11).font(font))
                 .padding([5, 10])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SetStudioSpeedMult(mult)),
         );
     }
@@ -4903,7 +4941,7 @@ pub fn view_studio<'a>(
             .align_y(Alignment::Center),
         )
         .padding([5, 11])
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::StudioUndo)
     } else {
         button(
@@ -4915,18 +4953,18 @@ pub fn view_studio<'a>(
             .align_y(Alignment::Center),
         )
         .padding([5, 11])
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
     };
 
     let redo_btn = if can_redo {
         button(text("Redo").size(12).font(font))
             .padding([5, 11])
-            .style(theme::btn_ghost(t, false))
+            .class(theme::btn_ghost_cls(false))
             .on_press(Message::StudioRedo)
     } else {
         button(text("Redo").size(12).font(font).color(theme::rgb(p.ink_3)))
             .padding([5, 11])
-            .style(theme::btn_ghost(t, false))
+            .class(theme::btn_ghost_cls(false))
     };
 
     let top_bar = theme::shadow_wrap(
@@ -4951,7 +4989,7 @@ pub fn view_studio<'a>(
                             .center_y(Length::Fixed(16.0)),
                     )
                     .padding([6, 9])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::StudioSurpriseMe)
                 } else {
                     button(
@@ -4963,7 +5001,7 @@ pub fn view_studio<'a>(
                         .align_y(Alignment::Center),
                     )
                     .padding([6, 12])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::StudioSurpriseMe)
                 },
                 Space::new().width(Length::Fill),
@@ -4990,7 +5028,7 @@ pub fn view_studio<'a>(
                     .font(medium_or_semibold),
                 )
                 .padding([6, 13])
-                .style(theme::btn_ghost(t, app.snapshot.studio_paused))
+                .class(theme::btn_ghost_cls(app.snapshot.studio_paused))
                 .on_press(Message::ToggleStudioPaused),
                 container(speed_mult_row)
                     .padding(2)
@@ -5027,7 +5065,7 @@ pub fn view_studio<'a>(
         )
         .padding(if t.glass { [12, 16] } else { [10, 16] })
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, panel_tint(p.brass), false)),
+        .class(theme::rich_instrument_card_cls(panel_tint(p.brass), false)),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -5049,7 +5087,7 @@ pub fn view_studio<'a>(
             )
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(t, left_tab == 0))
+            .class(theme::segmented_pill_cls(left_tab == 0))
             .on_press(Message::SetStudioLeftTab(0)),
             button(
                 text(format!("Library ({})", app.snapshot.config.studio_effects.len()))
@@ -5060,7 +5098,7 @@ pub fn view_studio<'a>(
             )
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(t, left_tab == 1))
+            .class(theme::segmented_pill_cls(left_tab == 1))
             .on_press(Message::SetStudioLeftTab(1)),
         ]
         .spacing(3),
@@ -5128,7 +5166,7 @@ pub fn view_studio<'a>(
                         .font(medium_or_semibold),
                 )
                 .padding([4, 10])
-                .style(quiet_toggle_btn(t, layer.enabled))
+                .class(quiet_toggle_cls(layer.enabled))
                 .on_press(Message::ToggleLayerEnabled(layer.id)),
             ]
             .spacing(8)
@@ -5140,26 +5178,26 @@ pub fn view_studio<'a>(
                 let up_btn = if can_up {
                     button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_2), 11.0))
                         .padding([4, 9])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                         .on_press(Message::MoveLayer(layer.id, true))
                 } else {
                     button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_3), 11.0))
                         .padding([4, 9])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                 };
                 let down_btn = if can_down {
                     button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_2), 11.0))
                         .padding([4, 9])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                         .on_press(Message::MoveLayer(layer.id, false))
                 } else {
                     button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_3), 11.0))
                         .padding([4, 9])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                 };
                 let del_btn = button(icon_canvas(UiIcon::Close, theme::rgb(p.hot), 11.0))
                     .padding([4, 9])
-                    .style(theme::btn_ghost(t, false))
+                    .class(theme::btn_ghost_cls(false))
                     .on_press(Message::RemoveLayer(layer.id));
 
                 // The hint takes the leftover width (and wraps when narrow) so the move and
@@ -5188,7 +5226,7 @@ pub fn view_studio<'a>(
                 container(card_inner)
                     .padding(if t.glass { [10, 12] } else { [8, 11] })
                     .width(Length::Fill)
-                    .style(glass_row_frame(t, selected))
+                    .class(glass_row_frame_cls(selected))
                     .into(),
             );
         }
@@ -5208,13 +5246,30 @@ pub fn view_studio<'a>(
             );
         }
 
+        const fn studio_add_layer_label(kind: LayerKind) -> &'static str {
+            match kind {
+                LayerKind::Gradient => "+ Gradient",
+                LayerKind::Plasma => "+ Plasma",
+                LayerKind::Sparkles => "+ Sparkles",
+                LayerKind::Comet => "+ Comet",
+                LayerKind::Chase => "+ Chase",
+                LayerKind::Scanner => "+ Scanner",
+                LayerKind::Wave => "+ Wave",
+                LayerKind::Rainbow => "+ Rainbow",
+                LayerKind::Solid => "+ Solid",
+                LayerKind::Breathing => "+ Breathing",
+                LayerKind::Beat => "+ Beat",
+                LayerKind::Spectrum => "+ Spectrum",
+                LayerKind::Bass => "+ Bass",
+            }
+        }
         let add_chip_row = |kinds: &[LayerKind], pad_cols: usize| {
             let mut r = row![].spacing(5);
             for &kind in kinds {
                 r = r.push(
                     button(
                         container(
-                            text(format!("+ {}", kind.label()))
+                            text(studio_add_layer_label(kind))
                                 .size(if t.glass { 11.5 } else { 10.5 })
                                 .font(font),
                         )
@@ -5222,7 +5277,7 @@ pub fn view_studio<'a>(
                     )
                     .padding([5, 6])
                     .width(Length::Fill)
-                    .style(theme::btn_ghost(t, false))
+                    .class(theme::btn_ghost_cls(false))
                     .on_press(Message::AddLayer(kind)),
                 );
             }
@@ -5352,11 +5407,11 @@ pub fn view_studio<'a>(
                         .on_press(Message::LoadStudioEffect(saved.id.clone())),
                         button(text("Dup").size(if t.glass { 11.5 } else { 10.5 }).font(font))
                             .padding([4, 9])
-                            .style(theme::btn_ghost(t, false))
+                            .class(theme::btn_ghost_cls(false))
                             .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.hot), 11.0))
                             .padding([4, 8])
-                            .style(theme::btn_ghost(t, false))
+                            .class(theme::btn_ghost_cls(false))
                             .on_press(Message::DeleteStudioEffect(saved.id.clone())),
                     ]
                     .spacing(6)
@@ -5364,7 +5419,7 @@ pub fn view_studio<'a>(
                 )
                 .padding(if t.glass { [10, 12] } else { [8, 11] })
                 .width(Length::Fill)
-                .style(glass_row_frame(t, active)),
+                .class(glass_row_frame_cls(active)),
             );
         }
 
@@ -5379,6 +5434,7 @@ pub fn view_studio<'a>(
                         text_input("Effect name", &app.studio_save_name)
                             .style(theme::text_input_style(t))
                             .on_input(Message::StudioSaveNameChanged)
+                            .on_submit(Message::SaveStudioEffect)
                             .width(Length::Fill),
                     ),
                     button(
@@ -5427,9 +5483,7 @@ pub fn view_studio<'a>(
         .padding(t.pad(if t.glass { 16 } else { 14 }))
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            panel_tint(t.data_secondary),
+        .class(theme::rich_instrument_card_cls(panel_tint(t.data_secondary),
             false,
         )),
         t,
@@ -5527,7 +5581,7 @@ pub fn view_studio<'a>(
                 )
                 .padding(if t.glass { [7, 4] } else { [5, 6] })
                 .width(Length::Fill)
-                .style(theme::card_button(t, false))
+                .class(theme::card_button_cls(false))
                 .on_press(Message::ApplyHarmony(idx)),
             );
         }
@@ -5566,7 +5620,7 @@ pub fn view_studio<'a>(
                 .font(theme::ui_semibold(t.design)),
         )
         .padding([3, 10])
-        .style(theme::chip_style(t, Some(status_accent)))
+        .class(theme::chip_cls(Some(status_accent)))
         .into()
     };
 
@@ -5659,7 +5713,7 @@ pub fn view_studio<'a>(
                 button(container(text(b.label()).size(11).font(font)).center_x(Length::Fill))
                     .padding(if stack_colour_picker { [5, 2] } else { [5, 6] })
                     .width(Length::Fill)
-                    .style(theme::segmented_pill_style(t, layer.blend == b))
+                    .class(theme::segmented_pill_cls(layer.blend == b))
                     .on_press(Message::PatchStudioLayer(LayerPatch::Blend(b))),
             );
         }
@@ -5905,7 +5959,7 @@ pub fn view_studio<'a>(
             .padding(t.pad(if t.glass { 16 } else { 15 }))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(theme::rich_instrument_card_style(t, panel_tint(p.brass), false)),
+            .class(theme::rich_instrument_card_cls(panel_tint(p.brass), false)),
         t,
         theme::panel_radius_for(t),
         theme::card_shadow(t, false),
@@ -6017,7 +6071,7 @@ pub fn spark_metric_tile<'a>(
                     .color(theme::rgb(accent)),
             )
             .padding([2, 7])
-            .style(theme::chip_style(t, Some(accent))),
+            .class(theme::chip_cls(Some(accent))),
         );
     }
 

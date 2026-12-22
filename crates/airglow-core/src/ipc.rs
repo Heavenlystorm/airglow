@@ -852,15 +852,26 @@ fn handle_connection(
             }
         };
 
-        // Parse request line + known headers; validate security before sending 100 Continue
-        // or reading the body.
+        // Parse request line + known headers once; validate security before sending 100 Continue
+        // or reading the body. Record byte ranges so we never re-parse headers or re-validate
+        // security after reading the body.
         let mut rejected_security = false;
-        let (is_chunked, content_length, expect_continue, client_keep_alive) = {
+        let (
+            is_chunked,
+            content_length,
+            expect_continue,
+            client_keep_alive,
+            is_get,
+            is_post,
+            is_json_ct,
+            path_range,
+        ) = {
+            let head_base = read_buf.as_ptr() as usize;
             match parse_fast_head(&read_buf[..head_end]) {
-                Ok((_m, _p, headers)) => {
+                Ok((m, p, headers)) => {
                     if !validate_request_security(&headers, security, false, resp_buf) {
                         rejected_security = true;
-                        (false, 0, false, false)
+                        (false, 0, false, false, false, false, false, 0..0)
                     } else {
                         let chunked = headers
                             .transfer_encoding
@@ -907,7 +918,18 @@ fn handle_connection(
                             .expect
                             .is_some_and(|v| contains_ascii_icase(v, b"100-continue"));
                         let ka = !chunked && header_requests_keep_alive(headers.connection);
-                        (chunked, cl, exp, ka)
+                        let p_start = p.as_ptr() as usize - head_base;
+                        let p_range = p_start..p_start + p.len();
+                        (
+                            chunked,
+                            cl,
+                            exp,
+                            ka,
+                            m.eq_ignore_ascii_case("GET"),
+                            m.eq_ignore_ascii_case("POST"),
+                            headers.content_type.is_some_and(is_json_content_type),
+                            p_range,
+                        )
                     }
                 }
                 Err(HttpParseError::Malformed(msg)) => {
@@ -992,7 +1014,7 @@ fn handle_connection(
             && !has_pool_pressure
             && !stop.load(Ordering::Acquire);
 
-        let Ok((method, path, headers)) = parse_fast_head(&read_buf[..head_end]) else {
+        let Ok(path) = std::str::from_utf8(&read_buf[path_range]) else {
             break;
         };
         let body: &[u8] = if is_chunked {
@@ -1001,12 +1023,12 @@ fn handle_connection(
             &read_buf[body_start..consumed]
         };
 
-        route_fast_request(
-            method,
+        route_fast_request_validated(
+            is_get,
+            is_post,
+            is_json_ct,
             path,
-            &headers,
             body,
-            security,
             cmd_tx,
             watch_rx,
             keep_alive,
@@ -1316,30 +1338,19 @@ fn validate_request_security(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn route_fast_request(
-    method: &str,
+fn route_fast_request_validated(
+    is_get: bool,
+    is_post: bool,
+    is_json_ct: bool,
     path: &str,
-    headers: &FastHeaders<'_>,
     body: &[u8],
-    security: &IpcSecurityConfig,
     cmd_tx: &mpsc::Sender<EngineCommand>,
     watch_rx: &watch::Receiver<EngineSnapshot>,
     keep_alive: bool,
     resp_buf: &mut Vec<u8>,
     json_buf: &mut Vec<u8>,
 ) {
-    if !validate_request_security(headers, security, keep_alive, resp_buf) {
-        return;
-    }
-
-    let is_get = method.eq_ignore_ascii_case("GET");
-    let is_post = method.eq_ignore_ascii_case("POST");
-
-    if is_post
-        && !headers
-            .content_type
-            .is_some_and(is_json_content_type)
-    {
+    if is_post && !is_json_ct {
         write_http_json_response(
             resp_buf,
             415,

@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.0.3",
+    [string]$Version = "3.1.0",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,
@@ -9,6 +9,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $dist = Join-Path $RepoRoot "dist"
 $stage = Join-Path $dist "installer\stage"
@@ -176,9 +177,23 @@ Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $helperPackStage 
 foreach ($asset in $payloadAssets) {
     Copy-Item -LiteralPath (Join-Path $payloadDir $asset) -Destination (Join-Path $helperPackStage "payload\$asset") -Force
 }
+function Compress-ArchiveWithRetry([string]$SourcePath, [string]$DestinationPath) {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        if (Test-Path -LiteralPath $DestinationPath) {
+            Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Compress-Archive -Path $SourcePath -DestinationPath $DestinationPath -CompressionLevel Optimal -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge 7) { throw }
+            Start-Sleep -Milliseconds (300 + 250 * $attempt)
+        }
+    }
+}
+
 $helperZip = Join-Path $dist "Airglow-Helper-windows-x64.zip"
-if (Test-Path -LiteralPath $helperZip) { Remove-Item -LiteralPath $helperZip -Force }
-Compress-Archive -Path (Join-Path $helperPackStage "*") -DestinationPath $helperZip -CompressionLevel Optimal
+Compress-ArchiveWithRetry (Join-Path $helperPackStage "*") $helperZip
 
 Write-Host "Building portable zip..."
 $portableStage = Join-Path $dist "installer\portable"
@@ -192,8 +207,7 @@ Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $portableStage "THI
 Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $portableStage "licenses") -Recurse -Force
 Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $portableStage "FULL_INSTALL.md") -Force
 $portableZip = Join-Path $dist "Airglow-$Version-windows-x64-portable.zip"
-if (Test-Path -LiteralPath $portableZip) { Remove-Item -LiteralPath $portableZip -Force }
-Compress-Archive -Path (Join-Path $portableStage "*") -DestinationPath $portableZip -CompressionLevel Optimal
+Compress-ArchiveWithRetry (Join-Path $portableStage "*") $portableZip
 
 $installerPath = $null
 $installerAliasPath = $null

@@ -45,6 +45,8 @@ pub enum UpdateStatus {
         latest: String,
         staged_exe: String,
     },
+    /// Updater swapper launched cleanly; UI should tear down tray/hotkeys and exit cleanly.
+    Restarting,
     Error(String),
 }
 
@@ -1064,6 +1066,16 @@ where
 
     on_progress(0);
 
+    const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+    let exe_asset_name = exe_url
+        .split('?')
+        .next()
+        .unwrap_or(&exe_url)
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Airglow.exe");
+
     // Fetch mandatory SHA256SUMS.txt before downloading the binary.
     let expected_sha256 = match client
         .get(s_url)
@@ -1072,12 +1084,14 @@ where
         .await
     {
         Ok(resp) if resp.status().is_success() => match read_sha256_sums_bounded(resp).await {
-            Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
+            Ok(text) => match parse_sha256_sums(&text, exe_asset_name)
+                .or_else(|| parse_sha256_sums(&text, "Airglow.exe"))
+            {
                 Some(hash) => hash,
                 None => {
-                    return UpdateStatus::Error(
-                        "SHA256SUMS.txt did not contain a valid Airglow.exe hash.".to_string(),
-                    );
+                    return UpdateStatus::Error(format!(
+                        "SHA256SUMS.txt did not contain a valid {exe_asset_name} hash."
+                    ));
                 }
             },
             Err(e) => {
@@ -1112,6 +1126,9 @@ where
     }
 
     let total_bytes = resp.content_length();
+    if total_bytes.is_some_and(|n| n > MAX_UPDATE_DOWNLOAD_BYTES) {
+        return UpdateStatus::Error("Update download exceeded the 256 MB safety limit.".to_string());
+    }
     let dest = staged_update_path();
     if let Some(parent) = dest.parent()
         && let Err(e) = fs::create_dir_all(parent)
@@ -1138,6 +1155,14 @@ where
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_UPDATE_DOWNLOAD_BYTES {
+                    drop(writer);
+                    let _ = fs::remove_file(&part_path);
+                    return UpdateStatus::Error(
+                        "Update download exceeded the 256 MB safety limit.".to_string(),
+                    );
+                }
                 if let Err(e) = hasher.update(&chunk) {
                     drop(writer);
                     let _ = fs::remove_file(&part_path);
@@ -1148,7 +1173,6 @@ where
                     let _ = fs::remove_file(&part_path);
                     return UpdateStatus::Error(format!("Failed writing update file: {e}"));
                 }
-                downloaded += chunk.len() as u64;
                 if let Some(total) = total_bytes
                     && total > 0
                 {
@@ -1167,12 +1191,20 @@ where
             }
         }
     }
-    if let Err(e) = writer.flush() {
-        drop(writer);
+    let file = match writer.into_inner() {
+        Ok(f) => f,
+        Err(e) => {
+            let err = e.into_error();
+            let _ = fs::remove_file(&part_path);
+            return UpdateStatus::Error(format!("Failed flushing update file: {err}"));
+        }
+    };
+    if let Err(e) = file.sync_all() {
+        drop(file);
         let _ = fs::remove_file(&part_path);
-        return UpdateStatus::Error(format!("Failed flushing update file: {e}"));
+        return UpdateStatus::Error(format!("Failed syncing update file: {e}"));
     }
-    drop(writer);
+    drop(file);
 
     if downloaded < 1024 {
         let _ = fs::remove_file(&part_path);
@@ -1194,7 +1226,24 @@ where
         ));
     }
 
-    if let Err(e) = fs::rename(&part_path, &dest) {
+    let mut rename_err = None;
+    for attempt in 0..6u32 {
+        match fs::rename(&part_path, &dest) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(e) if attempt < 5 => {
+                rename_err = Some(e);
+                std::thread::sleep(Duration::from_millis(50u64 << attempt.min(3)));
+            }
+            Err(e) => {
+                rename_err = Some(e);
+                break;
+            }
+        }
+    }
+    if let Some(e) = rename_err {
         let _ = fs::remove_file(&part_path);
         return UpdateStatus::Error(format!("Could not stage downloaded update: {e}"));
     }
@@ -1302,6 +1351,7 @@ if ($swapped) {{\r\n\
         Set-Content -LiteralPath $errLog -Value $startErr -Encoding UTF8 -ErrorAction SilentlyContinue\r\n\
         Remove-Item -LiteralPath $stageLocal -Force -ErrorAction SilentlyContinue\r\n\
         if ($backedUp -and (Test-Path -LiteralPath $backup)) {{\r\n\
+            if (Test-Path -LiteralPath $target) {{ Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }}\r\n\
             Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
         }}\r\n\
         if (Test-Path -LiteralPath $target) {{\r\n\
@@ -1315,6 +1365,7 @@ if ($swapped) {{\r\n\
     }}\r\n\
     Remove-Item -LiteralPath $stageLocal -Force -ErrorAction SilentlyContinue\r\n\
     if ($backedUp -and (Test-Path -LiteralPath $backup)) {{\r\n\
+        if (Test-Path -LiteralPath $target) {{ Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue }}\r\n\
         Move-Item -LiteralPath $backup -Destination $target -Force -ErrorAction SilentlyContinue\r\n\
     }}\r\n\
     if (Test-Path -LiteralPath $target) {{\r\n\

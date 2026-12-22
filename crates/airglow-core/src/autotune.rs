@@ -216,6 +216,7 @@ pub struct FanTune {
     step_started: Instant,
     chans: Vec<Chan>,
     untested: usize,
+    temp_source: crate::config::TempSource,
     idle_temps: Vec<f32>,
     idle_power_samples: Vec<f32>,
     idle_pct_samples: Vec<f32>,
@@ -330,6 +331,17 @@ impl FanTune {
     /// Starts a run. `tested` are the curve-controlled channels that report RPM; `untested`
     /// counts the curve-controlled ones that do not (they join the thermal stage only).
     pub fn start(tested: Vec<TuneChannelSpec>, untested: usize, now: Instant) -> Self {
+        Self::start_with_source(tested, untested, crate::config::TempSource::Max, now)
+    }
+
+    /// Starts a run aware of the active [`TempSource`] so coolant-based curves stay safely below
+    /// the 55 °C liquid thermal ceiling instead of clamping to CPU/GPU temperatures (80–89 °C).
+    pub fn start_with_source(
+        tested: Vec<TuneChannelSpec>,
+        untested: usize,
+        temp_source: crate::config::TempSource,
+        now: Instant,
+    ) -> Self {
         let chans = tested
             .into_iter()
             .map(|c| Chan {
@@ -351,6 +363,7 @@ impl FanTune {
             step_started: now,
             chans,
             untested,
+            temp_source,
             idle_temps: Vec::new(),
             idle_power_samples: Vec::new(),
             idle_pct_samples: Vec::new(),
@@ -948,7 +961,13 @@ impl FanTune {
     fn build_result(&self, partial: Option<String>, stopped_hot: bool) -> FanTuneResult {
         let (knee, knee_temp) = find_knee(&self.thermal, stopped_hot);
         let knee = knee.max(self.floor);
-        let curve = build_curve(self.floor, knee, knee_temp, self.idle_temp);
+        let curve = build_curve(
+            self.floor,
+            knee,
+            knee_temp,
+            self.idle_temp,
+            self.temp_source,
+        );
         FanTuneResult {
             channels: self.chans.iter().map(|c| c.res.clone()).collect(),
             floor: self.floor,
@@ -1071,14 +1090,34 @@ fn find_knee(points: &[ThermalPoint], stopped_hot: bool) -> (u8, Option<f32>) {
 }
 
 /// Floor at idle, the knee at the load temperature measured there, 100 % before the override.
-fn build_curve(floor: u8, knee: u8, knee_temp: Option<f32>, idle_temp: Option<f32>) -> Vec<CurvePoint> {
-    let knee_t = knee_temp.map_or(70, |t| t.round().clamp(40.0, 84.0) as u8);
-    let idle_t = idle_temp
-        .map_or(40, |t| (t.round() + 3.0).clamp(30.0, 60.0) as u8)
-        .min(knee_t.saturating_sub(5))
-        .max(25);
-    let knee_t = knee_t.max(idle_t + 5);
-    let top_t = (knee_t + 5).clamp(80, 89).max(knee_t + 1);
+fn build_curve(
+    floor: u8,
+    knee: u8,
+    knee_temp: Option<f32>,
+    idle_temp: Option<f32>,
+    temp_source: crate::config::TempSource,
+) -> Vec<CurvePoint> {
+    let (idle_t, knee_t, top_t) = if temp_source == crate::config::TempSource::Liquid {
+        // Coolant safety ceiling is 55 °C (and auto-tune aborts at 50 °C), so keep the
+        // liquid curve well inside 20..=50 °C instead of CPU/GPU 40..=89 °C bounds.
+        let knee_raw = knee_temp.map_or(38, |t| t.round().clamp(28.0, 45.0) as u8);
+        let idle_t = idle_temp
+            .map_or(28, |t| (t.round() + 2.0).clamp(22.0, 36.0) as u8)
+            .min(knee_raw.saturating_sub(4))
+            .max(20);
+        let knee_t = knee_raw.max(idle_t + 4).min(45);
+        let top_t = (knee_t + 5).clamp(44, 50).max(knee_t + 1);
+        (idle_t, knee_t, top_t)
+    } else {
+        let knee_t = knee_temp.map_or(70, |t| t.round().clamp(40.0, 84.0) as u8);
+        let idle_t = idle_temp
+            .map_or(40, |t| (t.round() + 3.0).clamp(30.0, 60.0) as u8)
+            .min(knee_t.saturating_sub(5))
+            .max(25);
+        let knee_t = knee_t.max(idle_t + 5);
+        let top_t = (knee_t + 5).clamp(80, 89).max(knee_t + 1);
+        (idle_t, knee_t, top_t)
+    };
     let floor = floor.max(MIN_FAN_DUTY);
     vec![
         CurvePoint {
@@ -1381,11 +1420,26 @@ mod tests {
         // Every step matters: stay at full speed.
         let steep = [p(100, 60.0), p(80, 64.0), p(65, 68.0)];
         assert_eq!(find_knee(&steep, false).0, 100);
-        let curve = build_curve(20, 100, Some(84.0), Some(70.0));
+        let curve = build_curve(20, 100, Some(84.0), Some(70.0), crate::config::TempSource::Max);
         assert!(curve.windows(2).all(|w| w[0].temp < w[1].temp), "{curve:?}");
         assert!(curve.iter().all(|pt| pt.duty >= MIN_FAN_DUTY && pt.temp < 90));
-        let no_data = build_curve(30, 30, None, None);
+        let no_data = build_curve(30, 30, None, None, crate::config::TempSource::Max);
         assert!(no_data.windows(2).all(|w| w[0].temp < w[1].temp));
+
+        // Coolant-sourced curve must stay strictly below the 55 °C liquid safety override.
+        let liquid = build_curve(
+            25,
+            60,
+            Some(37.0),
+            Some(29.0),
+            crate::config::TempSource::Liquid,
+        );
+        assert!(liquid.windows(2).all(|w| w[0].temp < w[1].temp), "{liquid:?}");
+        assert!(
+            liquid.last().unwrap().temp <= 50,
+            "liquid curve top temp must stay below 55 C safety limit: {liquid:?}"
+        );
+        assert!(liquid[0].temp <= 36, "liquid idle temp too high: {liquid:?}");
     }
 
     #[test]

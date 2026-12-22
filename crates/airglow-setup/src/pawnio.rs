@@ -73,6 +73,13 @@ fn service_is_active(key_exists: bool, delete_flag: Option<u32>) -> bool {
     key_exists && delete_flag != Some(1)
 }
 
+/// True when `HKLM\SYSTEM\CurrentControlSet\Services\PawnIO` exists with `DeleteFlag=1`,
+/// meaning Windows has queued the old kernel service for deletion on the next reboot.
+pub fn service_pending_delete() -> bool {
+    hklm_key_exists(PAWNIO_SERVICE_SUBKEY, false)
+        && read_hklm_dword(PAWNIO_SERVICE_SUBKEY, "DeleteFlag", false) == Some(1)
+}
+
 /// Detects an installed (or partially registered) PawnIO driver by inspecting the
 /// HKLM Uninstall registry keys, the PawnIO kernel driver service, and the canonical
 /// install folder. Returns `None` when no PawnIO installation is present.
@@ -160,6 +167,12 @@ pub fn ensure_from_verified(
     required_version: &str,
     log: &Log,
 ) -> Result<(bool, bool, bool)> {
+    if service_pending_delete() {
+        log.warn(
+            "PawnIO service is marked for deletion pending a Windows restart; skipping reinstall until after reboot.",
+        );
+        return Ok((true, false, true));
+    }
     let preexisting = detect();
     if let Some(existing) = &preexisting {
         if existing.meets(required_version) {

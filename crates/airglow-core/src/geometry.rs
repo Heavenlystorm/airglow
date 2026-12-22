@@ -1,7 +1,6 @@
 //! Zone shapes -> LED positions on the shared 1.6 x 1.0 PC case canvas.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -141,10 +140,10 @@ pub struct ZoneGeometry {
 
 impl ZoneGeometry {
     pub fn from_layout(zone: &ZoneConfig) -> Self {
-        let mut canvas_pos = Vec::new();
-        let mut local = Vec::new();
-        let mut fan_index = Vec::new();
-        let mut fan_rings = Vec::new();
+        let mut canvas_pos: Vec<[f32; 2]>;
+        let mut local: Vec<f32>;
+        let mut fan_index: Vec<usize>;
+        let mut fan_rings: Vec<([f32; 2], f32)>;
 
         match &zone.layout {
             ZoneLayout::Fans {
@@ -158,19 +157,34 @@ impl ZoneGeometry {
             } => {
                 let fan_count = (*fans).min(MAX_ZONE_FANS);
                 let per_fan = (*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
+                let total = fan_count * per_fan;
+                canvas_pos = Vec::with_capacity(total);
+                local = Vec::with_capacity(total);
+                fan_index = Vec::with_capacity(total);
+                fan_rings = Vec::with_capacity(fan_count);
+
+                let (dy, dx) = angle.to_radians().sin_cos();
                 let r = *size * 0.5;
                 let gap = *size * 1.14;
+
+                // Precompute the single-fan LED ring once on the stack (reused across all fans).
+                let mut ring_off = [([0.0f32; 2], 0.0f32); MAX_ZONE_LEDS_PER_FAN];
+                let inv_per = 1.0 / per_fan.max(1) as f32;
+                let step = 2.0 * PI * inv_per;
+                for (i, slot) in ring_off.iter_mut().take(per_fan).enumerate() {
+                    let t = i as f32 * inv_per;
+                    let (s, c) = (-PI * 0.5 + i as f32 * step).sin_cos();
+                    *slot = ([r * c, r * s], t);
+                }
+
+                let half_span = (fan_count as f32 - 1.0) * 0.5;
                 for f in 0..fan_count {
-                    let off = (f as f32 - (fan_count as f32 - 1.0) * 0.5) * gap;
+                    let off = (f as f32 - half_span) * gap;
                     let cx = *x + dx * off;
                     let cy = *y + dy * off;
                     fan_rings.push(([cx, cy], r));
-                    for i in 0..per_fan {
-                        let t = i as f32 / per_fan.max(1) as f32;
-                        let th = -PI * 0.5 + t * 2.0 * PI;
-                        canvas_pos.push([cx + r * th.cos(), cy + r * th.sin()]);
+                    for &([rx, ry], t) in &ring_off[..per_fan] {
+                        canvas_pos.push([cx + rx, cy + ry]);
                         local.push(t);
                         fan_index.push(f);
                     }
@@ -190,18 +204,26 @@ impl ZoneGeometry {
                 reverse,
             } => {
                 let led_count = (*leds).min(MAX_ZONE_STRIP_LEDS);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
+                canvas_pos = Vec::with_capacity(led_count);
+                local = Vec::with_capacity(led_count);
+                fan_index = vec![0; led_count];
+                fan_rings = Vec::new();
+
+                let (dy, dx) = angle.to_radians().sin_cos();
+                let inv_span = if led_count > 1 {
+                    1.0 / (led_count - 1) as f32
+                } else {
+                    0.0
+                };
                 for i in 0..led_count {
                     let t = if led_count > 1 {
-                        i as f32 / (led_count - 1) as f32
+                        i as f32 * inv_span
                     } else {
                         0.5
                     };
                     let off = (t - 0.5) * *length;
                     canvas_pos.push([*x + dx * off, *y + dy * off]);
                     local.push(t);
-                    fan_index.push(0);
                 }
                 if *reverse {
                     canvas_pos.reverse();
@@ -222,49 +244,79 @@ impl ZoneGeometry {
                 let n = (*leds).min(MAX_ZONE_MATRIX_LEDS);
                 let r_cnt = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
                 let c_cnt = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
-                let rad = angle.to_radians();
-                let (dx, dy) = (rad.cos(), rad.sin());
-                let height = *length * r_cnt as f32 / c_cnt as f32;
+                canvas_pos = Vec::with_capacity(n);
+                local = Vec::with_capacity(n);
+                fan_index = vec![0; n];
+                fan_rings = Vec::new();
 
-                let mut cell: HashMap<usize, (usize, usize)> = HashMap::new();
+                let (dy, dx) = angle.to_radians().sin_cos();
+                let inv_c = 1.0 / c_cnt as f32;
+                let inv_r = 1.0 / r_cnt as f32;
+                let inv_c_local = 1.0 / c_cnt.saturating_sub(1).max(1) as f32;
+                let height = *length * (r_cnt as f32 * inv_c);
+                let len = *length;
+                let cx0 = *x;
+                let cy0 = *y;
+
                 if map.is_empty() {
+                    let max_r = r_cnt - 1;
                     for led in 0..n {
-                        let r = (led / c_cnt).min(r_cnt - 1);
+                        let r = (led / c_cnt).min(max_r);
                         let c = led % c_cnt;
-                        cell.insert(led, (r, c));
+                        let ox = ((c as f32 + 0.5) * inv_c - 0.5) * len;
+                        let oy = ((r as f32 + 0.5) * inv_r - 0.5) * height;
+                        canvas_pos.push([cx0 + dx * ox - dy * oy, cy0 + dy * ox + dx * oy]);
+                        local.push(c as f32 * inv_c_local);
                     }
                 } else {
+                    const UNMAPPED: u32 = u32::MAX;
+                    let default_cell = (((r_cnt - 1) as u32) << 16) | ((c_cnt - 1) as u32);
+                    let max_r = r_cnt - 1;
+                    let mut stack_cells = [UNMAPPED; 256];
+                    let mut heap_cells: Vec<u32> = Vec::new();
+                    let cells: &mut [u32] = if n <= stack_cells.len() {
+                        &mut stack_cells[..n]
+                    } else {
+                        heap_cells.resize(n, UNMAPPED);
+                        &mut heap_cells
+                    };
                     for (idx, &led_val) in map.iter().take(MAX_ZONE_MATRIX_MAP_LEN).enumerate() {
                         if led_val >= 0 {
                             let led = led_val as usize;
-                            if led < n {
-                                let r = (idx / c_cnt).min(r_cnt - 1);
+                            if led < n && cells[led] == UNMAPPED {
+                                let r = (idx / c_cnt).min(max_r);
                                 let c = idx % c_cnt;
-                                cell.entry(led).or_insert((r, c));
+                                cells[led] = ((r as u32) << 16) | (c as u32);
                             }
                         }
                     }
-                }
-
-                for led in 0..n {
-                    let (r, c) = cell.get(&led).copied().unwrap_or((r_cnt - 1, c_cnt - 1));
-                    let ox = ((c as f32 + 0.5) / c_cnt as f32 - 0.5) * *length;
-                    let oy = ((r as f32 + 0.5) / r_cnt as f32 - 0.5) * height;
-                    canvas_pos.push([*x + dx * ox - dy * oy, *y + dy * ox + dx * oy]);
-                    local.push(c as f32 / c_cnt.saturating_sub(1).max(1) as f32);
-                    fan_index.push(0);
+                    for &packed in cells.iter() {
+                        let rc = if packed == UNMAPPED { default_cell } else { packed };
+                        let r = (rc >> 16) as usize;
+                        let c = (rc & 0xFFFF) as usize;
+                        let ox = ((c as f32 + 0.5) * inv_c - 0.5) * len;
+                        let oy = ((r as f32 + 0.5) * inv_r - 0.5) * height;
+                        canvas_pos.push([cx0 + dx * ox - dy * oy, cy0 + dy * ox + dx * oy]);
+                        local.push(c as f32 * inv_c_local);
+                    }
                 }
                 if *reverse {
                     canvas_pos.reverse();
                     local.reverse();
-                    fan_index.reverse();
                 }
             }
         }
 
+        const INV_CANVAS_W: f32 = 1.0 / CANVAS_W;
+        const INV_CANVAS_H: f32 = 1.0 / CANVAS_H;
         let norm_pos = canvas_pos
             .iter()
-            .map(|[cx, cy]| [(cx / CANVAS_W).clamp(0.0, 1.0), (cy / CANVAS_H).clamp(0.0, 1.0)])
+            .map(|&[cx, cy]| {
+                [
+                    (cx * INV_CANVAS_W).clamp(0.0, 1.0),
+                    (cy * INV_CANVAS_H).clamp(0.0, 1.0),
+                ]
+            })
             .collect();
 
         Self {

@@ -89,39 +89,126 @@ fn flare_frame(border: &mut Border, shadow: &mut Shadow, accent: Color, pulse: F
     }
 }
 
-/// A tile's button style with the flare applied when the tile is the selected one.
-fn tile_style<'a, S>(
-    base: S,
+/// Evaluates frosted media tile styling using the frame's active `DesignTokens`.
+fn eval_glass_tile_btn(
     active: bool,
-    accent: Color,
-    pulse: FlarePulse,
-) -> impl Fn(&iced::Theme, button::Status) -> button::Style + 'a
-where
-    S: Fn(&iced::Theme, button::Status) -> button::Style + 'a,
-{
-    move |theme, status| {
-        let mut style = base(theme, status);
-        if active {
-            flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+    radius: f32,
+    ring: f32,
+    status: button::Status,
+) -> button::Style {
+    let t = theme::active_tokens();
+    let p = t.p;
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
+    let background = if pressed {
+        Background::Color(theme::glass_shade(0.18))
+    } else if active {
+        Background::Gradient(Gradient::Linear(
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, theme::rgba(p.brass, if hovered { 0.22 } else { 0.17 }))
+                .add_stop(1.0, theme::rgba(p.brass, if hovered { 0.12 } else { 0.08 })),
+        ))
+    } else if hovered {
+        Background::Gradient(Gradient::Linear(
+            Linear::new(Radians(std::f32::consts::PI))
+                .add_stop(0.0, theme::glass_fill(0.15))
+                .add_stop(1.0, theme::glass_fill(0.07)),
+        ))
+    } else {
+        Background::Color(theme::glass_fill(0.04))
+    };
+    let border = if active {
+        Border {
+            color: theme::rgb(p.brass_hi),
+            width: ring,
+            radius: Radius::from(radius),
         }
-        style
+    } else {
+        theme::glass_edge(if hovered { 0.26 } else { 0.075 }, radius)
+    };
+    button::Style {
+        background: Some(background),
+        text_color: theme::rgb(p.ink),
+        border,
+        shadow: iced::Shadow::default(),
+        snap: true,
     }
 }
 
-/// A profile card frame (outside glass) with the flare applied when it is the active one.
-fn profile_frame_style(
-    t: DesignTokens,
+/// Zero-alloc button class for glass gallery tiles (`GLASS_TILE_R`, `GLASS_TILE_RING`),
+/// falling back to a small flare closure only during the brief lighting-change pulse.
+fn glass_gallery_tile_cls(
     active: bool,
     accent: Color,
     pulse: FlarePulse,
-) -> impl Fn(&iced::Theme) -> iced::widget::container::Style {
-    move |theme| {
-        let mut style = theme::profile_card_frame(t, active)(theme);
-        if active {
-            flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
-        }
-        style
+) -> button::StyleFn<'static, iced::Theme> {
+    if !active {
+        return Box::new(|_, status| {
+            eval_glass_tile_btn(false, GLASS_TILE_R, GLASS_TILE_RING, status)
+        });
     }
+    if pulse.glow <= 0.0 && pulse.pop <= 0.0 {
+        return Box::new(|_, status| {
+            eval_glass_tile_btn(true, GLASS_TILE_R, GLASS_TILE_RING, status)
+        });
+    }
+    Box::new(move |_, status| {
+        let mut style = eval_glass_tile_btn(true, GLASS_TILE_R, GLASS_TILE_RING, status);
+        flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        style
+    })
+}
+
+/// Zero-alloc button class for glass quick-profile tiles (`radius = 12.0`, `ring = 1.5`).
+fn glass_profile_tile_cls(
+    active: bool,
+    accent: Color,
+    pulse: FlarePulse,
+) -> button::StyleFn<'static, iced::Theme> {
+    if !active {
+        return Box::new(|_, status| eval_glass_tile_btn(false, 12.0, 1.5, status));
+    }
+    if pulse.glow <= 0.0 && pulse.pop <= 0.0 {
+        return Box::new(|_, status| eval_glass_tile_btn(true, 12.0, 1.5, status));
+    }
+    Box::new(move |_, status| {
+        let mut style = eval_glass_tile_btn(true, 12.0, 1.5, status);
+        flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        style
+    })
+}
+
+/// Zero-alloc button class for standard (non-glass) gallery tiles.
+fn card_tile_cls(
+    active: bool,
+    accent: Color,
+    pulse: FlarePulse,
+) -> button::StyleFn<'static, iced::Theme> {
+    if !active || (pulse.glow <= 0.0 && pulse.pop <= 0.0) {
+        return theme::card_button_cls(active);
+    }
+    Box::new(move |th, status| {
+        let mut style = theme::card_button(theme::active_tokens(), true)(th, status);
+        flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        style
+    })
+}
+
+/// A profile card frame (outside glass) with the flare applied when it is the active one.
+/// Zero-alloc on settled frames.
+fn profile_frame_cls(
+    active: bool,
+    accent: Color,
+    pulse: FlarePulse,
+) -> iced::widget::container::StyleFn<'static, iced::Theme> {
+    if !active || (pulse.glow <= 0.0 && pulse.pop <= 0.0) {
+        return theme::profile_card_frame_cls(active);
+    }
+    Box::new(move |th| {
+        let mut style = theme::profile_card_frame(theme::active_tokens(), true)(th);
+        flare_frame(&mut style.border, &mut style.shadow, accent, pulse);
+        style
+    })
 }
 
 /// Geist Medium: quiet labels and captions that still need a little presence.
@@ -135,54 +222,6 @@ fn ui_medium(design: DesignId) -> iced::Font {
 /// Radius and selection-ring width of the frosted gallery tiles.
 const GLASS_TILE_R: f32 = 14.0;
 const GLASS_TILE_RING: f32 = 2.0;
-
-/// Frosted media tile (glass only): a faint haze at rest, a brighter top-lit sheet on hover
-/// so the tile reads as lifted, and a crisp ring in the live accent when selected.
-fn glass_tile_btn(
-    t: DesignTokens,
-    active: bool,
-    radius: f32,
-    ring: f32,
-) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let p = t.p;
-        let hovered = matches!(status, button::Status::Hovered);
-        let pressed = matches!(status, button::Status::Pressed);
-        let background = if pressed {
-            Background::Color(theme::glass_shade(0.18))
-        } else if active {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(std::f32::consts::PI))
-                    .add_stop(0.0, theme::rgba(p.brass, if hovered { 0.22 } else { 0.17 }))
-                    .add_stop(1.0, theme::rgba(p.brass, if hovered { 0.12 } else { 0.08 })),
-            ))
-        } else if hovered {
-            Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(std::f32::consts::PI))
-                    .add_stop(0.0, theme::glass_fill(0.15))
-                    .add_stop(1.0, theme::glass_fill(0.07)),
-            ))
-        } else {
-            Background::Color(theme::glass_fill(0.04))
-        };
-        let border = if active {
-            Border {
-                color: theme::rgb(p.brass_hi),
-                width: ring,
-                radius: Radius::from(radius),
-            }
-        } else {
-            theme::glass_edge(if hovered { 0.26 } else { 0.075 }, radius)
-        };
-        button::Style {
-            background: Some(background),
-            text_color: theme::rgb(p.ink),
-            border,
-            shadow: iced::Shadow::default(),
-            snap: true,
-        }
-    }
-}
 
 /// Soft smoky recess on glass (secondary colour tray, status strip): darker than the card,
 /// no hard rim, so it sinks into the frost instead of sitting on it as a patch.
@@ -336,7 +375,7 @@ fn glass_secondary_tray<'a>(
                     .align_y(Alignment::Center),
                 )
                 .padding([5, 11])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::SwapLightingColors),
             ]
             .spacing(8)
@@ -442,7 +481,7 @@ fn inspector_pill_slider<'a>(
                     .color(theme::rgb(badge_col)),
             )
             .padding([2, 9])
-            .style(theme::chip_style(t, Some(accent.unwrap_or(p.brass)))),
+            .class(theme::chip_cls(Some(accent.unwrap_or(p.brass)))),
         ]
         .align_y(Alignment::Center),
         slider(min as f32..=max as f32, value as f32, move |v| {
@@ -619,12 +658,7 @@ fn lighting_harmony_grid<'a>(
                     button(column![grad_bar, name_row].spacing(10))
                         .padding([8, 8])
                         .width(Length::Fill)
-                        .style(tile_style(
-                            glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
-                            active,
-                            accent,
-                            pulse,
-                        ))
+                        .class(glass_gallery_tile_cls(active, accent, pulse))
                         .on_press(Message::ApplyHarmony(idx)),
                     row_idx + col_idx,
                     if active { pulse.pop } else { 0.0 },
@@ -659,7 +693,7 @@ fn lighting_harmony_grid<'a>(
                     .padding([8, 12])
                     .height(Length::Fixed(56.0))
                     .width(Length::Fill)
-                    .style(tile_style(theme::card_button(t, active), active, accent, pulse))
+                    .class(card_tile_cls(active, accent, pulse))
                     .on_press(Message::ApplyHarmony(idx)),
                 row_idx + col_idx,
                 if active { pulse.pop } else { 0.0 },
@@ -813,12 +847,7 @@ fn lighting_studio_looks_grid<'a>(
                     button(column![thumb, caption].spacing(8))
                         .padding([6, 6])
                         .width(Length::Fill)
-                        .style(tile_style(
-                            glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
-                            active,
-                            accent,
-                            pulse,
-                        ))
+                        .class(glass_gallery_tile_cls(active, accent, pulse))
                         .on_press(Message::ApplyStudioEffect(saved.id.clone())),
                     row_idx + col_idx,
                     if active { pulse.pop } else { 0.0 },
@@ -857,7 +886,7 @@ fn lighting_studio_looks_grid<'a>(
                                     .color(theme::rgb(p.ink_3)),
                             )
                             .padding([2, 7])
-                            .style(theme::chip_style(t, None)),
+                            .class(theme::chip_cls(None)),
                         ]
                         .spacing(6)
                         .align_y(Alignment::Center),
@@ -866,7 +895,7 @@ fn lighting_studio_looks_grid<'a>(
                 )
                 .padding([8, 9])
                 .width(Length::Fill)
-                .style(tile_style(theme::card_button(t, active), active, accent, pulse))
+                .class(card_tile_cls(active, accent, pulse))
                 .on_press(Message::ApplyStudioEffect(saved.id.clone())),
                 row_idx + col_idx,
                 if active { pulse.pop } else { 0.0 },
@@ -902,7 +931,7 @@ fn lighting_studio_looks_grid<'a>(
         )
         .padding([12, 16])
         .width(Length::Fill)
-        .style(glass_tile_btn(t, false, GLASS_TILE_R, GLASS_TILE_RING))
+        .class(glass_gallery_tile_cls(false, Color::TRANSPARENT, FlarePulse::default()))
         .on_press(Message::SelectTab(crate::Tab::Studio));
         return grid.push(workbench_card).into();
     }
@@ -929,14 +958,14 @@ fn lighting_studio_looks_grid<'a>(
                     .color(theme::rgb(t.data_secondary)),
             )
             .padding([3, 10])
-            .style(theme::chip_style(t, Some(t.data_secondary))),
+            .class(theme::chip_cls(Some(t.data_secondary))),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
     )
     .padding([11, 14])
     .width(Length::Fill)
-    .style(theme::card_button(t, false))
+    .class(theme::card_button_cls(false))
     .on_press(Message::SelectTab(crate::Tab::Studio));
 
     grid.push(workbench_card).into()
@@ -1150,7 +1179,7 @@ pub fn view_lighting<'a>(
                 .color(theme::rgb(p.ink)),
             container(text(stage_stats).size(10.5).font(mono).color(theme::rgb(t.data_primary)))
                 .padding([3, 9])
-                .style(theme::chip_style(t, Some(t.data_primary))),
+                .class(theme::chip_cls(Some(t.data_primary))),
         ]
         .spacing(9)
         .align_y(Alignment::Center)
@@ -1178,7 +1207,7 @@ pub fn view_lighting<'a>(
                 .align_y(Alignment::Center),
             )
             .padding(if t.glass { [7, 12] } else { [5, 11] })
-            .style(theme::btn_secondary(t, is_flashing))
+            .class(theme::btn_secondary_cls(is_flashing))
             .on_press(Message::IdentifyZone(zone_cfg.id.clone())),
         );
         if has_override {
@@ -1206,7 +1235,7 @@ pub fn view_lighting<'a>(
                 .align_y(Alignment::Center),
             )
             .padding(if t.glass { [7, 12] } else { [5, 11] })
-            .style(theme::btn_secondary(t, false))
+            .class(theme::btn_secondary_cls(false))
             .on_press(Message::ClearAllZoneOverrides),
         );
     }
@@ -1256,7 +1285,7 @@ pub fn view_lighting<'a>(
             .align_y(Alignment::Center),
         )
         .padding(if t.glass { [6, 12] } else { [5, 11] })
-        .style(theme::segmented_pill_style(t, whole_rig_active))
+        .class(theme::segmented_pill_cls(whole_rig_active))
         .on_press(Message::SelectWholeRig),
     ]
     .spacing(4)
@@ -1303,7 +1332,7 @@ pub fn view_lighting<'a>(
                 .align_y(Alignment::Center),
             )
             .padding(if t.glass { [6, 11] } else { [5, 10] })
-            .style(theme::segmented_pill_style(t, is_selected))
+            .class(theme::segmented_pill_cls(is_selected))
             .on_press(Message::Stage(StageMessage::SelectZone(Some(zid)))),
         );
     }
@@ -1326,7 +1355,7 @@ pub fn view_lighting<'a>(
                         .width(Length::Fill),
                     button(text("Devices").size(11).font(theme::ui_semibold(t.design)))
                         .padding([3, 10])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::SelectTab(crate::Tab::Devices)),
                 ]
                 .spacing(8)
@@ -1369,7 +1398,7 @@ pub fn view_lighting<'a>(
                     .font(pill_font(on)),
             )
             .padding(if t.glass { [6, 14] } else { [5, 14] })
-            .style(theme::segmented_pill_style(t, on))
+            .class(theme::segmented_pill_cls(on))
             .on_press(Message::SetLightingGalleryTab(idx)),
         );
     }
@@ -1397,7 +1426,7 @@ pub fn view_lighting<'a>(
             .align_y(Alignment::Center),
         )
         .padding([6, 12])
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::SelectTab(crate::Tab::Studio))
         .into(),
         0 => container(
@@ -1407,7 +1436,7 @@ pub fn view_lighting<'a>(
                 .color(theme::rgb(p.ink_3)),
         )
         .padding([3, 10])
-        .style(theme::chip_style(t, None))
+        .class(theme::chip_cls(None))
         .into(),
         1 => container(
             text("10 curated blends")
@@ -1416,7 +1445,7 @@ pub fn view_lighting<'a>(
                 .color(theme::rgb(p.ink_3)),
         )
         .padding([3, 10])
-        .style(theme::chip_style(t, None))
+        .class(theme::chip_cls(None))
         .into(),
         _ => button(
             text("Open Studio →")
@@ -1424,7 +1453,7 @@ pub fn view_lighting<'a>(
                 .font(theme::ui_semibold(t.design)),
         )
         .padding([5, 12])
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::SelectTab(crate::Tab::Studio))
         .into(),
     };
@@ -1508,12 +1537,7 @@ pub fn view_lighting<'a>(
                                 left: 6.0,
                             })
                             .width(Length::Fill)
-                            .style(tile_style(
-                                glass_tile_btn(t, active, GLASS_TILE_R, GLASS_TILE_RING),
-                                active,
-                                accent,
-                                pulse,
-                            ))
+                            .class(glass_gallery_tile_cls(active, accent, pulse))
                             .on_press(Message::SelectEffect(e)),
                             wave,
                             pop,
@@ -1536,7 +1560,7 @@ pub fn view_lighting<'a>(
                         )
                         .padding([6, 8])
                         .width(Length::Fill)
-                        .style(tile_style(theme::card_button(t, active), active, accent, pulse))
+                        .class(card_tile_cls(active, accent, pulse))
                         .on_press(Message::SelectEffect(e)),
                         wave,
                         pop,
@@ -1576,9 +1600,7 @@ pub fn view_lighting<'a>(
     .width(Length::Fill)
     .height(Length::Fill)
     // Glass: neutral frost so the thumbnails carry the colour.
-    .style(theme::rich_instrument_card_style(
-        t,
-        if t.glass { None } else { Some(t.pink_rose) },
+    .class(theme::rich_instrument_card_cls(if t.glass { None } else { Some(t.pink_rose) },
         false,
     ));
 
@@ -1645,7 +1667,7 @@ pub fn view_lighting<'a>(
             let delete_btn = |pad: [u16; 2]| {
                 button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))
                     .padding(pad)
-                    .style(theme::btn_ghost(t, false))
+                    .class(theme::btn_ghost_cls(false))
                     .on_press(Message::DeletePreset(preset.id.clone()))
             };
             // Narrow glass tiles: the delete cross moves onto the effect line so the profile
@@ -1695,12 +1717,7 @@ pub fn view_lighting<'a>(
                 let btn = button(pill_row)
                     .padding([9, 12])
                     .width(Length::Fill)
-                    .style(tile_style(
-                        glass_tile_btn(t, active, 12.0, 1.5),
-                        active,
-                        accent,
-                        pulse,
-                    ))
+                    .class(glass_profile_tile_cls(active, accent, pulse))
                     .on_press(Message::ApplyPreset(preset.id.clone()));
                 r = r.push(if pop > 0.0 {
                     shift(btn, Vector::ZERO, 1.0 + 0.03 * pop)
@@ -1721,7 +1738,7 @@ pub fn view_lighting<'a>(
                     select_btn,
                     button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))
                         .padding([3, 5])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                         .on_press(Message::DeletePreset(preset.id.clone())),
                 ]
                 .spacing(4)
@@ -1734,7 +1751,7 @@ pub fn view_lighting<'a>(
             let card = container(card_body)
                 .padding([7, 10])
                 .width(Length::Fill)
-                .style(profile_frame_style(t, active, accent, pulse));
+                .class(profile_frame_cls(active, accent, pulse));
             r = r.push(if pop > 0.0 {
                 shift(card, Vector::ZERO, 1.0 + 0.03 * pop)
             } else {
@@ -1785,17 +1802,16 @@ pub fn view_lighting<'a>(
             .on_press(Message::SelectTab(crate::Tab::Studio));
 
             let custom_tile: Element<'_, Message> = if t.glass {
-                Element::from(studio_btn.padding([9, 12]).style(tile_style(
-                    glass_tile_btn(t, is_custom, 12.0, 1.5),
-                    is_custom,
-                    accent,
-                    pulse,
-                )))
+                Element::from(
+                    studio_btn
+                        .padding([9, 12])
+                        .class(glass_profile_tile_cls(is_custom, accent, pulse)),
+                )
             } else {
                 container(studio_btn.padding(0).style(theme::btn_frameless(t)))
                     .padding([7, 10])
                     .width(Length::Fill)
-                    .style(profile_frame_style(t, is_custom, accent, pulse))
+                    .class(profile_frame_cls(is_custom, accent, pulse))
                     .into()
             };
             r = r.push(shift(
@@ -1847,7 +1863,7 @@ pub fn view_lighting<'a>(
                     .color(theme::rgb(p.brass_hi)),
             )
             .padding([2, 9])
-            .style(theme::chip_style(t, Some(p.brass))),
+            .class(theme::chip_cls(Some(p.brass))),
         ]
         .spacing(7)
         .align_y(Alignment::Center)
@@ -1907,9 +1923,7 @@ pub fn view_lighting<'a>(
         )
         .padding(t.pad(if t.glass { 16 } else { 14 }))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            if t.glass { None } else { Some(p.brass) },
+        .class(theme::rich_instrument_card_cls(if t.glass { None } else { Some(p.brass) },
             false,
         )),
         t,
@@ -2039,7 +2053,7 @@ pub fn view_lighting<'a>(
                             .align_y(Alignment::Center),
                         )
                         .padding([4, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::SwapLightingColors),
                     ]
                     .spacing(7)
@@ -2123,9 +2137,7 @@ pub fn view_lighting<'a>(
                     .font(theme::ui_semibold(t.design)),
             )
             .padding([4, 10])
-            .style(theme::chip_style(
-                t,
-                if app.selected_zone.is_some() {
+            .class(theme::chip_cls(if app.selected_zone.is_some() {
                     Some(p.brass_hi)
                 } else {
                     Some(t.data_primary)
@@ -2333,9 +2345,7 @@ pub fn view_lighting<'a>(
                     )
                     .padding(if t.glass { [6, 8] } else { [5, 8] })
                         .width(Length::Fill)
-                        .style(theme::segmented_pill_style(
-                            t,
-                            active_params.temp_source == src,
+                        .class(theme::segmented_pill_cls(active_params.temp_source == src,
                         ))
                         .on_press(Message::PatchSceneParams(SceneParamPatch::TempSource(src))),
                 );
@@ -2437,7 +2447,7 @@ pub fn view_lighting<'a>(
                         )
                         .padding(if t.glass { [5, 6] } else { [4, 6] })
                         .width(Length::Fill)
-                        .style(theme::segmented_pill_style(t, is_cur))
+                        .class(theme::segmented_pill_cls(is_cur))
                         .on_press(Message::SeekEffect(start_s)),
                     );
                 }
@@ -2490,7 +2500,7 @@ pub fn view_lighting<'a>(
                     .color(theme::rgb(p.ink_3)),
                     button(icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 12.0))
                         .padding([4, 6])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                         .on_press(Message::SeekEffect(0.0)),
                 ]
                 .spacing(8)
@@ -2663,7 +2673,7 @@ pub fn view_lighting<'a>(
                 .align_y(Alignment::Center),
             )
             .padding(if t.glass { [5, 10] } else { [3, 10] })
-            .style(theme::btn_ghost(t, app.theater_rig))
+            .class(theme::btn_ghost_cls(app.theater_rig))
             .on_press(Message::ToggleTheaterRig),
         ]
         .spacing(if t.glass { 8 } else { 7 })
@@ -2694,9 +2704,7 @@ pub fn view_lighting<'a>(
         } else {
             Length::Fill
         })
-        .style(theme::rich_instrument_card_style(
-            t,
-            if t.glass { None } else { Some(t.data_secondary) },
+        .class(theme::rich_instrument_card_cls(if t.glass { None } else { Some(t.data_secondary) },
             false,
         )),
         t,

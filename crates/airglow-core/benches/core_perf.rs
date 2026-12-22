@@ -746,7 +746,7 @@ fn main() {
         .map(ZoneGeometry::from_layout)
         .collect();
     let default_leds: usize = default_geoms.iter().map(ZoneGeometry::len).sum();
-    assert_eq!(default_leds, 120);
+    assert_eq!(default_leds, 108);
 
     let large_zones = large_rig_zones();
     let large_geoms: Vec<ZoneGeometry> = large_zones

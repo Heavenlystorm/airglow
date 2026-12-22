@@ -3189,6 +3189,7 @@ impl ConfigStore {
         if let Some(py_dir) = default_python_airglow_dir()
             && py_dir.is_dir()
             && let Ok(migrated) = import_python_airglow(&py_dir)
+            && migrated.has_any_imported_data()
         {
             let apply_warnings = apply_migrated_data_with_warnings(&mut cfg, &migrated);
             let total_warnings = migrated.warnings.len() + apply_warnings.len();
@@ -3357,6 +3358,18 @@ impl ConfigWriter {
         self.thread = std::thread::Builder::new()
             .name("airglow-config-writer".to_string())
             .spawn(move || {
+                struct InFlightGuard<'a>(&'a (Mutex<ConfigWriteState>, Condvar));
+                impl Drop for InFlightGuard<'_> {
+                    fn drop(&mut self) {
+                        let (lock, cv) = self.0;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.in_flight {
+                            st.in_flight = false;
+                            st.last_error = Some("config writer worker stopped unexpectedly".to_string());
+                            cv.notify_all();
+                        }
+                    }
+                }
                 let (lock, cv) = &*state;
                 let mut scratch = Vec::with_capacity(32 * 1024);
                 loop {
@@ -3377,6 +3390,7 @@ impl ConfigWriter {
                     let Some((gen_id, cfg)) = job else {
                         break;
                     };
+                    let _guard = InFlightGuard(&state);
                     let err = store.save_with_buf(&cfg, &mut scratch).err().map(|e| e.to_string());
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.in_flight = false;
@@ -3430,8 +3444,24 @@ impl ConfigWriter {
     pub fn flush(&mut self) -> Result<()> {
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while (st.pending.is_some() || st.in_flight) && self.thread.is_some() {
-            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        while (st.pending.is_some() || st.in_flight)
+            && self.thread.as_ref().is_some_and(|h| !h.is_finished())
+        {
+            st = cv
+                .wait_timeout(st, std::time::Duration::from_millis(200))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        if (st.pending.is_some() || st.in_flight)
+            && self.thread.as_ref().is_none_or(|h| h.is_finished())
+        {
+            if let Some((_, pending_cfg)) = st.pending.take() {
+                st.in_flight = false;
+                drop(st);
+                return self.store.save(&pending_cfg);
+            }
+            st.in_flight = false;
+            bail!("config writer worker stopped unexpectedly");
         }
         if let Some(ref err) = st.last_error {
             bail!("{err}");
@@ -3446,8 +3476,14 @@ impl ConfigWriter {
         {
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
             st.pending = None;
-            while st.in_flight && self.thread.is_some() {
-                st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+            while st.in_flight && self.thread.as_ref().is_some_and(|h| !h.is_finished()) {
+                st = cv
+                    .wait_timeout(st, std::time::Duration::from_millis(200))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+            if st.in_flight {
+                st.in_flight = false;
             }
         }
         let res = self.store.save(cfg);
