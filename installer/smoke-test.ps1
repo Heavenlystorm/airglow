@@ -91,9 +91,7 @@ try {
         Check (Test-Path -LiteralPath (Join-Path $appDir $file)) "$file is installed"
     }
     Check (Test-Path -LiteralPath $startMenu) "Start Menu folder exists"
-    foreach ($task in @("Airglow Sensors", "Airglow OpenRGB")) {
-        Check ($null -ne (Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) "task '$task' is registered"
-    }
+    Check ($null -ne (Get-ScheduledTask -TaskName "Airglow Sensors" -ErrorAction SilentlyContinue)) "task 'Airglow Sensors' is registered"
     Check (Test-Path -LiteralPath $manifestPath) "backend.json exists"
     $manifest = if (Test-Path -LiteralPath $manifestPath) { Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json } else { $null }
     $resultPath = Join-Path $userDir "setup-result.json"
@@ -108,11 +106,17 @@ try {
     $logText = if (Test-Path -LiteralPath $setupLog) { Get-Content -Raw -LiteralPath $setupLog } else { "" }
     $vcMatch = [regex]::Match($logText, "Visual C\+\+ runtime setup exited with code (-?\d+)")
     Check $vcMatch.Success "bundled Visual C++ runtime installer ran"
+    $vcCode = $null
     if ($vcMatch.Success) {
         $vcCode = [int]$vcMatch.Groups[1].Value
-        Check ($vcCode -in @(0, 1638, 3010, 1641)) "Visual C++ runtime installer reported success (code $vcCode)"
+        Check ($vcCode -in @(0, 1638, 350, 3010, 1641)) "Visual C++ runtime installer reported expected code (code $vcCode)"
     }
-    Check ($logText -match "Visual C\+\+ runtime [0-9.]+ is present") "Visual C++ runtime check passes after setup"
+    if ($vcCode -ne 350) {
+        Check ($null -ne (Get-ScheduledTask -TaskName "Airglow OpenRGB" -ErrorAction SilentlyContinue)) "task 'Airglow OpenRGB' is registered"
+        Check ($logText -match "Visual C\+\+ runtime [0-9.]+ is present") "Visual C++ runtime check passes after setup"
+    } else {
+        Note "Visual C++ runtime installer returned 350 (ERROR_FAIL_NOACTION_REBOOT on runner); skipping OpenRGB task presence check"
+    }
     $vcLogPath = Join-Path $userDir "vcredist.log"
     Check ((Test-Path -LiteralPath $vcLogPath) -and ((Get-Item -LiteralPath $vcLogPath).Length -gt 0)) "Visual C++ runtime log was copied to %LOCALAPPDATA%\Airglow\vcredist.log"
 
@@ -149,16 +153,44 @@ try {
     Write-Host "== Silent uninstall =="
     $uninstaller = Join-Path $appDir "unins000.exe"
     if (Test-Path -LiteralPath $uninstaller) {
+        # Inno Setup's unins000.exe (Phase 1) extracts a temporary `_iu*.tmp` process with
+        # `/SECONDPHASE="<appDir>\unins000.exe"` and exits 0 immediately so Phase 2 can delete
+        # `unins000.exe`. Capture an OS process handle to Phase 2 and verify its real exit code.
         $u = Start-Process -FilePath $uninstaller -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$uninstallLog`""
-        ) -Wait -PassThru
-        # The uninstaller hands over to a temporary copy of itself; wait for it to finish.
+        ) -PassThru
+        $phase2 = $null
         $deadline = (Get-Date).AddMinutes(3)
-        while ((Test-Path -LiteralPath $uninstaller) -and (Get-Date) -lt $deadline) {
-            Start-Sleep -Seconds 2
+        while ((Get-Date) -lt $deadline) {
+            $cim = Get-CimInstance Win32_Process -Filter "Name LIKE '_iu%.tmp'" -ErrorAction SilentlyContinue |
+                Where-Object { $_.ParentProcessId -eq $u.Id -or $_.CommandLine -like "*$uninstaller*" } |
+                Select-Object -First 1
+            if ($null -ne $cim) {
+                $phase2 = Get-Process -Id $cim.ProcessId -ErrorAction SilentlyContinue
+                if ($null -ne $phase2) { break }
+            }
+            if ($u.HasExited -and -not (Test-Path -LiteralPath $uninstaller)) {
+                break
+            }
+            Start-Sleep -Milliseconds 50
         }
-        Start-Sleep -Seconds 3
-        Check ($u.ExitCode -eq 0) "uninstaller exit code is 0 (got $($u.ExitCode))"
+        $u.WaitForExit()
+        if ($null -ne $phase2) {
+            $finished = $phase2.WaitForExit(180000)
+            Check $finished "uninstaller Phase 2 finished within timeout"
+            if ($finished) {
+                Check ($phase2.ExitCode -eq 0) "uninstaller Phase 2 exit code is 0 (got $($phase2.ExitCode))"
+            }
+        } else {
+            while ((Test-Path -LiteralPath $uninstaller) -and (Get-Date) -lt $deadline) {
+                $active = Get-CimInstance Win32_Process -Filter "Name LIKE '_iu%.tmp'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.CommandLine -like "*$uninstaller*" }
+                if (-not $active) { break }
+                Start-Sleep -Milliseconds 250
+            }
+            $uLogText = if (Test-Path -LiteralPath $uninstallLog) { Get-Content -Raw -LiteralPath $uninstallLog } else { "" }
+            Check ($u.ExitCode -eq 0 -and ($uLogText -match "Uninstallation process succeeded")) "uninstaller completed cleanly (phase1=$($u.ExitCode))"
+        }
     } else {
         Check $false "uninstaller exists"
     }

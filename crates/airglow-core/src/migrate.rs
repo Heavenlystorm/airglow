@@ -70,7 +70,8 @@ struct LhmAuthFile<'a> {
 pub fn load_lhm_auth_header_from(src_dir: &Path) -> Option<String> {
     let path = src_dir.join("lhm-auth.json");
     let raw = fs::read_to_string(path).ok()?;
-    let auth: LhmAuthFile<'_> = serde_json::from_str(&raw).ok()?;
+    let trimmed = raw.trim_start_matches('\u{FEFF}');
+    let auth: LhmAuthFile<'_> = serde_json::from_str(trimmed).ok()?;
     if auth.user.is_empty() || auth.password.is_empty() {
         return None;
     }
@@ -607,12 +608,12 @@ fn parse_zone(id: &str, val: &Value) -> Option<MigratedZone> {
                 .get("fans")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .clamp(1, 32) as usize;
+                .clamp(1, 1_000_000) as usize;
             let leds_per_fan = layout_obj
                 .get("leds_per_fan")
                 .and_then(Value::as_u64)
                 .unwrap_or(8)
-                .clamp(1, 512) as usize;
+                .clamp(1, 1_000_000) as usize;
             let size = layout_obj
                 .get("size")
                 .and_then(as_f32_finite)
@@ -633,12 +634,12 @@ fn parse_zone(id: &str, val: &Value) -> Option<MigratedZone> {
                 .get("rows")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .clamp(1, 64) as usize;
+                .clamp(1, 1_000_000) as usize;
             let cols = layout_obj
                 .get("cols")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .clamp(1, 64) as usize;
+                .clamp(1, 1_000_000) as usize;
             let map: Vec<i32> = layout_obj
                 .get("map")
                 .and_then(Value::as_array)
@@ -648,11 +649,12 @@ fn parse_zone(id: &str, val: &Value) -> Option<MigratedZone> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let default_leds = (rows as u64).saturating_mul(cols as u64);
             let leds = layout_obj
                 .get("leds")
                 .and_then(Value::as_u64)
-                .unwrap_or((rows * cols) as u64)
-                .clamp(1, 2048) as usize;
+                .unwrap_or(default_leds)
+                .clamp(1, 1_000_000) as usize;
             let length = layout_obj
                 .get("length")
                 .and_then(as_f32_finite)
@@ -675,7 +677,7 @@ fn parse_zone(id: &str, val: &Value) -> Option<MigratedZone> {
                 .get("leds")
                 .and_then(Value::as_u64)
                 .unwrap_or(1)
-                .clamp(1, 1024) as usize;
+                .clamp(1, 1_000_000) as usize;
             let length = layout_obj
                 .get("length")
                 .and_then(as_f32_finite)
@@ -1429,6 +1431,17 @@ mod tests {
             r#"{"user":"airglow","password":"secret"}"#,
         )
         .expect("write auth");
+        assert_eq!(
+            load_lhm_auth_header_from(&dir).as_deref(),
+            Some("Basic YWlyZ2xvdzpzZWNyZXQ=")
+        );
+
+        // UTF-8 BOM (written by PowerShell 5.1 Set-Content -Encoding UTF8 / Windows Notepad) must parse cleanly.
+        fs::write(
+            dir.join("lhm-auth.json"),
+            "\u{FEFF}{\"user\":\"airglow\",\"password\":\"secret\"}",
+        )
+        .expect("write BOM auth");
         assert_eq!(
             load_lhm_auth_header_from(&dir).as_deref(),
             Some("Basic YWlyZ2xvdzpzZWNyZXQ=")

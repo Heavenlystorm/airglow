@@ -66,6 +66,7 @@ fn same_shape(a: &[ZoneFrame], b: &[ZoneFrame]) -> bool {
             Arc::ptr_eq(&x.canvas_pos, &y.canvas_pos)
                 && Arc::ptr_eq(&x.fan_rings, &y.fan_rings)
                 && x.enabled == y.enabled
+                && x.zone_name == y.zone_name
                 && x.colors.len() == y.colors.len()
                 && std::mem::discriminant(&x.layout) == std::mem::discriminant(&y.layout)
                 && x.zone_id == y.zone_id
@@ -479,5 +480,26 @@ mod tests {
         s.retarget(&a, t3);
         s.step(t3, true);
         assert_eq!(s.frames(&a, t3)[0].colors[0], mid);
+    }
+
+    #[test]
+    fn zone_rename_detected_as_shape_change_and_refreshes_display_name() {
+        let pos = Arc::new(vec![[0.0, 0.0], [1.0, 0.0]]);
+        let rings = Arc::new(vec![]);
+        let t0 = Instant::now();
+        let mut s = StageSmoother::default();
+        let a = Arc::new(vec![frame([60, 120, 180], &pos, &rings)]);
+        s.retarget(&a, t0);
+        s.step(t0, true);
+        assert_eq!(s.frames(&a, t0)[0].zone_name, "Z");
+
+        let mut renamed = frame([60, 120, 180], &pos, &rings);
+        renamed.zone_name = "Front Intake".into();
+        let b = Arc::new(vec![renamed]);
+        assert!(!same_shape(&a, &b));
+
+        let t1 = t0 + Duration::from_millis(16);
+        s.retarget(&b, t1);
+        assert_eq!(s.frames(&b, t1)[0].zone_name, "Front Intake");
     }
 }

@@ -15,7 +15,10 @@ use crate::effects::{
     BlendMode, EffectId, Layer, LayerKind, LayerStack, SavedStudioEffect, SceneParams,
     default_studio_effects,
 };
-use crate::geometry::ZoneLayout;
+use crate::geometry::{
+    MAX_ZONE_FANS, MAX_ZONE_LEDS_PER_FAN, MAX_ZONE_MATRIX_DIM, MAX_ZONE_MATRIX_LEDS,
+    MAX_ZONE_STRIP_LEDS, ZoneLayout,
+};
 use crate::migrate::{
     MigratedAction, MigratedData, MigratedSceneParams, MigratedTrigger, MigratedZoneLayout,
     default_python_airglow_dir, import_python_airglow,
@@ -586,6 +589,15 @@ pub struct Preset {
 
 const MAX_PRESET_STUDIO_LAYERS: usize = 32;
 const MAX_SCENE_COLORS: usize = 16;
+
+pub const MAX_CONFIG_ZONES: usize = 128;
+pub const MAX_CONFIG_PRESETS: usize = 64;
+pub const MAX_CONFIG_AUTOMATIONS: usize = 128;
+pub const MAX_CONFIG_STUDIO_EFFECTS: usize = 64;
+pub const MAX_CONFIG_SAVED_LOOKS: usize = 64;
+pub const MAX_CONFIG_WORKSPACES: usize = 16;
+pub const MAX_WORKSPACE_TILES: usize = 64;
+pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 fn normalize_scene_params(p: &mut SceneParams) {
     p.speed = p.speed.min(100);
@@ -2169,6 +2181,57 @@ impl AppConfig {
                 *duty = (*duty).clamp(MIN_FAN_DUTY, 100);
             }
         }
+
+        self.zones.truncate(MAX_CONFIG_ZONES);
+        self.presets.truncate(MAX_CONFIG_PRESETS);
+        self.automations.truncate(MAX_CONFIG_AUTOMATIONS);
+        self.studio_effects.truncate(MAX_CONFIG_STUDIO_EFFECTS);
+        self.saved_looks.truncate(MAX_CONFIG_SAVED_LOOKS);
+        self.overview_workspaces.truncate(MAX_CONFIG_WORKSPACES);
+
+        self.scene.brightness = self.scene.brightness.min(100);
+        normalize_scene_params(&mut self.scene.params);
+        normalize_layer_stack(&mut self.scene.studio_stack);
+        for ov in self.scene.zone_overrides.values_mut() {
+            normalize_scene_params(&mut ov.params);
+            if let Some(stack) = &mut ov.studio_stack {
+                normalize_layer_stack(stack);
+            }
+        }
+
+        for preset in &mut self.presets {
+            preset.normalize();
+        }
+
+        for fx in &mut self.studio_effects {
+            normalize_layer_stack(&mut fx.stack);
+        }
+
+        for rule in &mut self.automations {
+            match &mut rule.trigger {
+                Trigger::TimeWindow {
+                    start_hour,
+                    start_min,
+                    end_hour,
+                    end_min,
+                    days_mask,
+                } => {
+                    *start_hour = (*start_hour).min(23);
+                    *start_min = (*start_min).min(59);
+                    *end_hour = (*end_hour).min(23);
+                    *end_min = (*end_min).min(59);
+                    *days_mask &= ALL_DAYS_MASK;
+                }
+                Trigger::AppRunning { exe } => {
+                    *exe = crate::automations::normalize_exe_name(exe);
+                }
+                Trigger::Idle { .. } | Trigger::Locked | Trigger::TempAbove { .. } => {}
+            }
+            if let Action::Dim { brightness } = &mut rule.action {
+                *brightness = (*brightness).min(100);
+            }
+        }
+
         for zone in &mut self.zones {
             zone.layout.normalize();
         }
@@ -2182,6 +2245,7 @@ impl AppConfig {
         for idx in 0..self.overview_workspaces.len() {
             {
                 let ws = &mut self.overview_workspaces[idx];
+                ws.tiles.truncate(MAX_WORKSPACE_TILES);
                 if ws.name.trim().is_empty() {
                     ws.name = format!("Workspace {}", idx + 1);
                 }
@@ -2689,7 +2753,7 @@ fn backup_config(path: &Path, label: &str, move_original: bool) -> Option<PathBu
 }
 
 /// Most entries a config repair may reset or drop before it gives up and loads defaults.
-const MAX_CONFIG_REPAIRS: usize = 48;
+const MAX_CONFIG_REPAIRS: usize = 256;
 
 /// One step into a JSON document: an object key or an array index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2881,10 +2945,63 @@ fn short_serde_reason(err: &serde_json::Error) -> String {
     let text = err.to_string();
     let text = text.split(", expected").next().unwrap_or(&text);
     let mut short: String = text.chars().take(80).collect();
-    if short.len() < text.len() {
+    if short.chars().count() < text.chars().count() {
         short.push('…');
     }
     short
+}
+
+/// Returns `true` when `rel_steps` inside the enclosing list element `elem_steps` refers to a
+/// `#[serde(default)]` optional field that can be removed without invalidating the element.
+fn list_element_field_is_optional(elem_steps: &[JsonStep], rel_steps: &[JsonStep]) -> bool {
+    let Some(JsonStep::Key(first)) = rel_steps.first() else {
+        return false;
+    };
+    let Some(JsonStep::Key(list_key)) = elem_steps.len().checked_sub(2).map(|i| &elem_steps[i])
+    else {
+        return false;
+    };
+    match list_key.as_str() {
+        "zones" => {
+            rel_steps.len() == 2
+                && first == "layout"
+                && matches!(&rel_steps[1], JsonStep::Key(k) if k == "map")
+        }
+        "presets" => match first.as_str() {
+            "description" | "studio_stack" | "zone_overrides" => true,
+            "params" if rel_steps.len() == 2 => matches!(
+                &rel_steps[1],
+                JsonStep::Key(k)
+                    if matches!(
+                        k.as_str(),
+                        "mirror"
+                            | "display"
+                            | "sensitivity"
+                            | "hue_shift"
+                            | "floor"
+                            | "temp_source"
+                            | "hot_color"
+                    )
+            ),
+            _ => false,
+        },
+        "automations" => {
+            rel_steps.len() == 2
+                && first == "trigger"
+                && matches!(&rel_steps[1], JsonStep::Key(k) if k == "days_mask")
+        }
+        "layers" => rel_steps.len() == 1 && first == "react",
+        "saved_looks" => matches!(
+            first.as_str(),
+            "accent_override" | "rig_style" | "firefly_particles"
+        ),
+        "overview_workspaces" => first == "tiles",
+        "tiles" => matches!(
+            first.as_str(),
+            "span" | "rows" | "tall" | "style" | "accent"
+        ),
+        _ => false,
+    }
 }
 
 /// Repairs a config that is valid JSON but does not match the current format, for example an
@@ -2910,13 +3027,14 @@ fn repair_config_json(raw: &str) -> Option<(AppConfig, Vec<String>)> {
             Err(err) => err,
         };
         let steps = resolve_error_path(&doc, err.path());
+        let raw_err_text = err.inner().to_string();
+        let missing_field = raw_err_text
+            .strip_prefix("missing field `")
+            .and_then(|rest| rest.split_once('`').map(|(field, _)| field));
         let reason = short_serde_reason(err.inner());
 
         // A required field is missing: put back the default value if there is one.
-        if let Some(field) = reason
-            .strip_prefix("missing field `")
-            .and_then(|rest| rest.split('`').next())
-        {
+        if let Some(field) = missing_field {
             let mut field_path = steps.clone();
             field_path.push(JsonStep::Key(field.to_string()));
             if !reset_paths.contains(&field_path)
@@ -2930,6 +3048,31 @@ fn repair_config_json(raw: &str) -> Option<(AppConfig, Vec<String>)> {
                     reason,
                 ));
                 reset_paths.push(field_path);
+                continue;
+            }
+            if let Some(idx_pos) = steps.iter().rposition(|s| matches!(s, JsonStep::Index(_)))
+                && !list_element_field_is_optional(
+                    &steps[..=idx_pos],
+                    &field_path[idx_pos + 1..],
+                )
+            {
+                let elem_steps = steps[..=idx_pos].to_vec();
+                let elem_parent = &elem_steps[..idx_pos];
+                let JsonStep::Index(elem_i) = elem_steps[idx_pos] else {
+                    return None;
+                };
+                let Some(serde_json::Value::Array(items)) = json_node_mut(&mut doc, elem_parent)
+                else {
+                    return None;
+                };
+                items.remove(elem_i);
+                let elem_label = json_path_label(&elem_steps);
+                let reason = absorb_notes(&mut notes, &elem_steps).unwrap_or(reason);
+                notes.push((
+                    elem_steps,
+                    format!("removed {elem_label} ({reason})"),
+                    reason,
+                ));
                 continue;
             }
         }
@@ -2960,6 +3103,28 @@ fn repair_config_json(raw: &str) -> Option<(AppConfig, Vec<String>)> {
                         reason,
                     ));
                     reset_paths.push(steps);
+                } else if let Some(idx_pos) =
+                    steps.iter().rposition(|s| matches!(s, JsonStep::Index(_)))
+                    && !list_element_field_is_optional(&steps[..=idx_pos], &steps[idx_pos + 1..])
+                {
+                    let elem_steps = steps[..=idx_pos].to_vec();
+                    let elem_parent = &elem_steps[..idx_pos];
+                    let JsonStep::Index(elem_i) = elem_steps[idx_pos] else {
+                        return None;
+                    };
+                    let Some(serde_json::Value::Array(items)) =
+                        json_node_mut(&mut doc, elem_parent)
+                    else {
+                        return None;
+                    };
+                    items.remove(elem_i);
+                    let elem_label = json_path_label(&elem_steps);
+                    let reason = absorb_notes(&mut notes, &elem_steps).unwrap_or(reason);
+                    notes.push((
+                        elem_steps,
+                        format!("removed {elem_label} ({reason})"),
+                        reason,
+                    ));
                 } else {
                     let Some(serde_json::Value::Object(map)) =
                         json_node_mut(&mut doc, &parent_steps)
@@ -2989,13 +3154,39 @@ fn summarize_repairs(notes: &[String]) -> String {
     }
 }
 
-/// Reads the config, retrying briefly with exponential backoff: at autostart a backup, sync
-/// or antivirus tool may hold the file for a moment, and that must not count as "unreadable".
+fn read_config_bounded_once(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "config.json exceeds 4 MiB safety limit ({} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_CONFIG_FILE_BYTES as usize));
+    file.take(MAX_CONFIG_FILE_BYTES + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "config.json exceeds 4 MiB safety limit",
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Reads the config (enforcing a 4 MiB cap), retrying briefly with exponential backoff: at
+/// autostart a backup, sync or antivirus tool may hold the file for a moment, and that must not
+/// count as "unreadable".
 fn read_config_with_retry(path: &Path) -> std::io::Result<String> {
     const RETRY_DELAYS_MS: [u64; 5] = [20, 40, 80, 150, 300];
     let mut last_err = None;
     for attempt in 0..=RETRY_DELAYS_MS.len() {
-        match fs::read_to_string(path) {
+        match read_config_bounded_once(path) {
             Ok(raw) => return Ok(raw),
             Err(e)
                 if matches!(
@@ -3273,28 +3464,7 @@ impl ConfigStore {
             return Ok(());
         }
 
-        let tmp = unique_config_temp_path(&self.path);
-        let file = match fs::File::create(&tmp) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if let Some(parent) = self.path.parent() {
-                    fs::create_dir_all(parent).context("create config directory")?;
-                }
-                fs::File::create(&tmp).context("create temp config")?
-            }
-            Err(e) => return Err(e).context("create temp config"),
-        };
-        let write_res = (|| -> Result<()> {
-            let mut file = file;
-            file.write_all(buf).context("write temp config")?;
-            file.sync_all().context("sync temp config")?;
-            drop(file);
-            rename_config_with_retry(&tmp, &self.path, 6)
-        })();
-        if let Err(e) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+        write_atomic_durable(&self.path, buf)?;
         if let Ok(mut guard) = self.last_saved_fingerprint.lock() {
             *guard = Some(fp);
         }
@@ -3611,31 +3781,154 @@ fn unique_config_temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
-fn rename_config_with_retry(src: &Path, dest: &Path, attempts: u32) -> Result<()> {
-    let mut last_err = None;
-    for attempt in 0..attempts.max(1) {
-        match fs::rename(src, dest) {
-            Ok(()) => return Ok(()),
-            Err(e) => {
-                last_err = Some(e);
-                std::thread::sleep(std::time::Duration::from_millis(40 + 40 * u64::from(attempt)));
+fn write_atomic_durable(dest: &Path, bytes: &[u8]) -> Result<()> {
+    const RENAME_ATTEMPTS: u32 = 5;
+    let tmp = unique_config_temp_path(dest);
+    let file = match fs::File::create(&tmp) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).context("create config directory")?;
+            }
+            fs::File::create(&tmp).context("create temp config")?
+        }
+        Err(e) => return Err(e).context("create temp config"),
+    };
+    let write_res = (|| -> Result<()> {
+        let mut file = file;
+        file.write_all(bytes).context("write temp config")?;
+        file.sync_all().context("sync temp config")?;
+        drop(file);
+        for attempt in 0..RENAME_ATTEMPTS {
+            match fs::rename(&tmp, dest) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || cfg!(windows) && e.raw_os_error() == Some(32);
+                    if transient && attempt + 1 < RENAME_ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                        continue;
+                    }
+                    return Err(e).context("replace config file");
+                }
+            }
+        }
+        bail!("replace config file")
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn resolve_migrated_fx_stack(
+    raw_effect: &str,
+    studio_effects: &[SavedStudioEffect],
+) -> Option<(String, LayerStack)> {
+    let trimmed = raw_effect.trim();
+    let fx_id = trimmed
+        .strip_prefix("fx:")
+        .or_else(|| trimmed.strip_prefix("FX:"))
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    studio_effects
+        .iter()
+        .find(|e| e.id == fx_id || e.id.eq_ignore_ascii_case(fx_id))
+        .map(|saved| (saved.id.clone(), saved.stack.clone()))
+}
+
+fn parse_migrated_tile_style(raw: Option<&str>) -> TileStyle {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("number" | "num") => TileStyle::Number,
+        Some("gauge" | "dial") => TileStyle::Gauge,
+        Some("graph" | "spark" | "sparkline" | "line") => TileStyle::Graph,
+        Some("bar") => TileStyle::Bar,
+        _ => TileStyle::Auto,
+    }
+}
+
+fn parse_migrated_sensor_tile_kind(raw_sensor: &str, label: Option<&str>) -> OverviewTileKind {
+    let trimmed = raw_sensor.trim();
+    let stripped = trimmed.strip_prefix("auto/").unwrap_or(trimmed);
+    let key = stripped.replace('-', "_").to_ascii_lowercase();
+    match key.as_str() {
+        "cpu_temp" | "cputemp" => OverviewTileKind::CpuTemp,
+        "gpu_temp" | "gputemp" => OverviewTileKind::GpuTemp,
+        "gpu_hotspot" | "gpuhotspot" | "hotspot" => OverviewTileKind::GpuHotspot,
+        "liquid_temp" | "liquidtemp" | "liquid" | "coolant" => OverviewTileKind::LiquidTemp,
+        "cpu_load" | "cpuload" => OverviewTileKind::CpuLoad,
+        "gpu_load" | "gpuload" => OverviewTileKind::GpuLoad,
+        "ram_usage" | "ram" | "memory" => OverviewTileKind::RamUsage,
+        "drive_temp" | "drivetemp" | "ssd_temp" | "nvme_temp" => OverviewTileKind::DriveTemp,
+        "power_draw" | "power" | "wattage" => OverviewTileKind::PowerDraw,
+        "cost_efficiency" | "cost" | "energy" | "energy_cost" => OverviewTileKind::CostEfficiency,
+        "net_down" | "download" => OverviewTileKind::NetDown,
+        "net_up" | "upload" => OverviewTileKind::NetUp,
+        _ => {
+            let lower = trimmed.to_ascii_lowercase();
+            let unit = if lower.contains("temperature") {
+                "°C"
+            } else if lower.contains("fan") {
+                "RPM"
+            } else if lower.contains("load") || lower.contains("control") {
+                "%"
+            } else if lower.contains("power") {
+                "W"
+            } else {
+                ""
+            };
+            OverviewTileKind::CustomSensor {
+                sensor_id: trimmed.to_string(),
+                label: label
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(trimmed)
+                    .to_string(),
+                unit: unit.to_string(),
             }
         }
     }
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("replace config file")))
-    .context("replace config file")
+}
+
+fn convert_migrated_overview_tile(
+    mt: &crate::migrate::MigratedOverviewTile,
+) -> Option<OverviewTile> {
+    let ttype = mt.tile_type.trim().replace('-', "_").to_ascii_lowercase();
+    let kind = match ttype.as_str() {
+        "lighting" | "rig" | "stage" => OverviewTileKind::Lighting,
+        "profiles" | "presets" => OverviewTileKind::Profiles,
+        "fans" | "cooling" => OverviewTileKind::Fans,
+        "hardware" | "devices" => OverviewTileKind::Hardware,
+        "desk_display" | "desk" | "clock" => OverviewTileKind::DeskDisplay,
+        "lookbook" | "harmonies" => OverviewTileKind::Lookbook,
+        "sensor" | "custom_sensor" => {
+            let first_sensor = mt.sensors.first().map(String::as_str).unwrap_or("");
+            if first_sensor.trim().is_empty() {
+                return None;
+            }
+            parse_migrated_sensor_tile_kind(first_sensor, mt.label.as_deref())
+        }
+        other => parse_migrated_sensor_tile_kind(other, mt.label.as_deref()),
+    };
+    let style = parse_migrated_tile_style(mt.style.as_deref());
+    Some(OverviewTile::with_dims(
+        mt.id.clone(),
+        kind,
+        mt.w.clamp(1, 4),
+        mt.h.clamp(1, 3),
+        style,
+    ))
 }
 
 /// Applies migrated Python Airglow settings, zones, presets, curves, fan channels,
-/// automations, active scene, and layered Studio effects onto `cfg`.
+/// automations, active scene, overview layout, and layered Studio effects onto `cfg`.
 pub fn apply_migrated_data(cfg: &mut AppConfig, data: &MigratedData) {
     let _ = apply_migrated_data_with_warnings(cfg, data);
 }
 
 /// Same as [`apply_migrated_data`], returning non-fatal migration warnings (such as
-/// dropped unknown preset fan curves or widened `AppFocused` triggers).
+/// dropped unknown preset fan curves, widened `AppFocused` triggers, or clamped LED counts).
 pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedData) -> Vec<String> {
     let mut warnings = Vec::new();
     if let Some(design) = &data.design {
@@ -3708,204 +4001,8 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
         }
     }
 
-    if !data.zones.is_empty() {
-        cfg.zones.clear();
-        cfg.scene.zone_overrides.clear();
-        for z in &data.zones {
-            let layout = match &z.layout {
-                MigratedZoneLayout::Fans {
-                    fans,
-                    leds_per_fan,
-                    x,
-                    y,
-                    angle,
-                    size,
-                    reverse,
-                } => ZoneLayout::Fans {
-                    fans: *fans,
-                    leds_per_fan: *leds_per_fan,
-                    x: *x,
-                    y: *y,
-                    angle: *angle,
-                    size: *size,
-                    reverse: *reverse,
-                },
-                MigratedZoneLayout::Strip {
-                    leds,
-                    x,
-                    y,
-                    angle,
-                    length,
-                    reverse,
-                } => ZoneLayout::Strip {
-                    leds: *leds,
-                    x: *x,
-                    y: *y,
-                    angle: *angle,
-                    length: *length,
-                    reverse: *reverse,
-                },
-                MigratedZoneLayout::Matrix {
-                    leds,
-                    rows,
-                    cols,
-                    x,
-                    y,
-                    angle,
-                    length,
-                    reverse,
-                    map,
-                } => ZoneLayout::Matrix {
-                    leds: *leds,
-                    rows: *rows,
-                    cols: *cols,
-                    x: *x,
-                    y: *y,
-                    angle: *angle,
-                    length: *length,
-                    reverse: *reverse,
-                    map: map.clone(),
-                },
-            };
-            cfg.zones.push(ZoneConfig {
-                id: z.id.clone(),
-                name: z.name.clone(),
-                enabled: z.enabled,
-                color_order: parse_color_order(&z.color_order),
-                layout,
-            });
-            if let Some(ov) = &z.override_effect {
-                cfg.scene.zone_overrides.insert(
-                    z.id.clone(),
-                    ZoneOverride {
-                        effect: parse_effect_id(&ov.effect),
-                        params: convert_migrated_params(&ov.params),
-                        studio_stack: None,
-                    },
-                );
-            }
-        }
-    }
-
-    if !data.presets.is_empty() {
-        cfg.presets = data
-            .presets
-            .iter()
-            .map(|p| {
-                let fan_curve = match p
-                    .fan_curve
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|c| !c.is_empty())
-                {
-                    None => String::new(),
-                    Some(c) if cfg.fan_curves.contains_key(c) => c.to_string(),
-                    Some(c) => {
-                        warnings.push(format!(
-                            "Preset '{}' referenced unknown fan curve '{c}'; leaving fan curve unchanged.",
-                            p.name
-                        ));
-                        String::new()
-                    }
-                };
-                Preset {
-                    id: p.id.clone(),
-                    name: p.name.clone(),
-                    description: p.description.clone().unwrap_or_default(),
-                    effect: parse_effect_id(&p.effect),
-                    params: convert_migrated_params(&p.params),
-                    brightness: p.brightness.min(100),
-                    fan_curve,
-                    studio_stack: None,
-                    zone_overrides: BTreeMap::new(),
-                }
-            })
-            .collect();
-    }
-
-    if !data.automations.is_empty() {
-        cfg.automations = data
-            .automations
-            .iter()
-            .map(|a| {
-                let trigger = match &a.trigger {
-                    MigratedTrigger::TimeWindow {
-                        start_hour,
-                        start_min,
-                        end_hour,
-                        end_min,
-                        days,
-                    } => {
-                        let mut mask = 0u8;
-                        for &d in days {
-                            if d < 7 {
-                                mask |= 1u8 << d;
-                            }
-                        }
-                        if mask == 0 {
-                            mask = ALL_DAYS_MASK;
-                        }
-                        Trigger::TimeWindow {
-                            start_hour: *start_hour,
-                            start_min: *start_min,
-                            end_hour: *end_hour,
-                            end_min: *end_min,
-                            days_mask: mask,
-                        }
-                    }
-                    MigratedTrigger::AppRunning { exe } => Trigger::AppRunning { exe: exe.clone() },
-                    MigratedTrigger::AppFocused { exe } => {
-                        warnings.push(format!(
-                            "Automation '{}' used foreground-focus trigger for '{exe}'; widened to running-process trigger.",
-                            a.id
-                        ));
-                        Trigger::AppRunning { exe: exe.clone() }
-                    }
-                    MigratedTrigger::Idle { minutes } => Trigger::Idle { minutes: *minutes },
-                    MigratedTrigger::Locked => Trigger::Locked,
-                    MigratedTrigger::TempAbove { source, temp_c } => Trigger::TempAbove {
-                        source: parse_temp_source(source),
-                        temp_c: *temp_c,
-                    },
-                };
-                let action = match &a.action {
-                    MigratedAction::ApplyPreset { preset } => Action::ApplyPreset {
-                        preset: preset.clone(),
-                    },
-                    MigratedAction::LightsOff => Action::LightsOff,
-                    MigratedAction::Dim { brightness } => Action::Dim {
-                        brightness: *brightness,
-                    },
-                    MigratedAction::FanCurve { curve } => Action::FanCurve {
-                        curve: curve.clone(),
-                    },
-                };
-                AutomationRule {
-                    id: a.id.clone(),
-                    enabled: a.enabled,
-                    trigger,
-                    action,
-                }
-            })
-            .collect();
-    }
-
-    if let Some(sc) = &data.active_scene {
-        cfg.scene.on = sc.on;
-        cfg.scene.brightness = sc.brightness.min(100);
-        cfg.scene.effect = parse_effect_id(&sc.effect);
-        cfg.scene.params = convert_migrated_params(&sc.params);
-    }
-
-    if let Some(active_curve) = &data.active_curve
-        && cfg.fan_curves.contains_key(active_curve)
-    {
-        cfg.active_curve = active_curve.clone();
-    }
-    if let Some(active_preset) = &data.active_preset {
-        cfg.active_preset = Some(active_preset.clone());
-    }
-
+    // Convert Studio effects BEFORE zones, presets, and active_scene so `fx:<id>` references
+    // resolve directly to their migrated LayerStack!
     for fx in &data.studio_effects {
         if !fx.is_layered || fx.layers.is_empty() {
             continue;
@@ -3961,22 +4058,330 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
         if layers.is_empty() {
             continue;
         }
+        let mut stack = LayerStack {
+            name: fx.name.clone(),
+            master_speed: 100,
+            layers,
+            next_id,
+        };
+        normalize_layer_stack(&mut stack);
         let saved = SavedStudioEffect {
             id: fx.id.clone(),
             name: fx.name.clone(),
-            stack: LayerStack {
-                name: fx.name.clone(),
-                master_speed: 100,
-                layers,
-                next_id,
-            },
+            stack,
         };
         if let Some(slot) = cfg.studio_effects.iter_mut().find(|e| e.id == saved.id) {
             *slot = saved;
-        } else if cfg.studio_effects.len() < 32 {
+        } else if cfg.studio_effects.len() < MAX_CONFIG_STUDIO_EFFECTS {
             cfg.studio_effects.push(saved);
         }
     }
+
+    if !data.zones.is_empty() {
+        cfg.zones.clear();
+        cfg.scene.zone_overrides.clear();
+        for z in &data.zones {
+            let mut layout = match &z.layout {
+                MigratedZoneLayout::Fans {
+                    fans,
+                    leds_per_fan,
+                    x,
+                    y,
+                    angle,
+                    size,
+                    reverse,
+                } => {
+                    if *fans > MAX_ZONE_FANS || *leds_per_fan > MAX_ZONE_LEDS_PER_FAN {
+                        warnings.push(format!(
+                            "Zone '{}' LED count ({fans} fans × {leds_per_fan} LEDs) exceeded maximum ({MAX_ZONE_FANS}×{MAX_ZONE_LEDS_PER_FAN}); clamped.",
+                            z.name
+                        ));
+                    }
+                    ZoneLayout::Fans {
+                        fans: *fans,
+                        leds_per_fan: *leds_per_fan,
+                        x: *x,
+                        y: *y,
+                        angle: *angle,
+                        size: *size,
+                        reverse: *reverse,
+                    }
+                }
+                MigratedZoneLayout::Strip {
+                    leds,
+                    x,
+                    y,
+                    angle,
+                    length,
+                    reverse,
+                } => {
+                    if *leds > MAX_ZONE_STRIP_LEDS {
+                        warnings.push(format!(
+                            "Zone '{}' LED count ({leds}) exceeded strip maximum ({MAX_ZONE_STRIP_LEDS}); clamped.",
+                            z.name
+                        ));
+                    }
+                    ZoneLayout::Strip {
+                        leds: *leds,
+                        x: *x,
+                        y: *y,
+                        angle: *angle,
+                        length: *length,
+                        reverse: *reverse,
+                    }
+                }
+                MigratedZoneLayout::Matrix {
+                    leds,
+                    rows,
+                    cols,
+                    x,
+                    y,
+                    angle,
+                    length,
+                    reverse,
+                    map,
+                } => {
+                    if *leds > MAX_ZONE_MATRIX_LEDS
+                        || *rows > MAX_ZONE_MATRIX_DIM
+                        || *cols > MAX_ZONE_MATRIX_DIM
+                    {
+                        warnings.push(format!(
+                            "Zone '{}' matrix LED count ({leds}, {rows}×{cols}) exceeded maximum ({MAX_ZONE_MATRIX_LEDS}, {MAX_ZONE_MATRIX_DIM}×{MAX_ZONE_MATRIX_DIM}); clamped.",
+                            z.name
+                        ));
+                    }
+                    ZoneLayout::Matrix {
+                        leds: *leds,
+                        rows: *rows,
+                        cols: *cols,
+                        x: *x,
+                        y: *y,
+                        angle: *angle,
+                        length: *length,
+                        reverse: *reverse,
+                        map: map.clone(),
+                    }
+                }
+            };
+            layout.normalize();
+            cfg.zones.push(ZoneConfig {
+                id: z.id.clone(),
+                name: z.name.clone(),
+                enabled: z.enabled,
+                color_order: parse_color_order(&z.color_order),
+                layout,
+            });
+            if let Some(ov) = &z.override_effect {
+                let studio_stack = resolve_migrated_fx_stack(&ov.effect, &cfg.studio_effects)
+                    .map(|(_, stack)| stack);
+                cfg.scene.zone_overrides.insert(
+                    z.id.clone(),
+                    ZoneOverride {
+                        effect: parse_effect_id(&ov.effect),
+                        params: convert_migrated_params(&ov.params),
+                        studio_stack,
+                    },
+                );
+            }
+        }
+    }
+
+    if !data.presets.is_empty() {
+        cfg.presets = data
+            .presets
+            .iter()
+            .map(|p| {
+                let fan_curve = match p
+                    .fan_curve
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty())
+                {
+                    None => String::new(),
+                    Some(c) if cfg.fan_curves.contains_key(c) => c.to_string(),
+                    Some(c) => {
+                        warnings.push(format!(
+                            "Preset '{}' referenced unknown fan curve '{c}'; leaving fan curve unchanged.",
+                            p.name
+                        ));
+                        String::new()
+                    }
+                };
+                let studio_stack = resolve_migrated_fx_stack(&p.effect, &cfg.studio_effects)
+                    .map(|(_, stack)| stack);
+                Preset {
+                    id: p.id.clone(),
+                    name: p.name.clone(),
+                    description: p.description.clone().unwrap_or_default(),
+                    effect: parse_effect_id(&p.effect),
+                    params: convert_migrated_params(&p.params),
+                    brightness: p.brightness.min(100),
+                    fan_curve,
+                    studio_stack,
+                    zone_overrides: BTreeMap::new(),
+                }
+            })
+            .collect();
+    }
+
+    if !data.automations.is_empty() {
+        cfg.automations = data
+            .automations
+            .iter()
+            .map(|a| {
+                let trigger = match &a.trigger {
+                    MigratedTrigger::TimeWindow {
+                        start_hour,
+                        start_min,
+                        end_hour,
+                        end_min,
+                        days,
+                    } => {
+                        let mut mask = 0u8;
+                        for &d in days {
+                            if d < 7 {
+                                mask |= 1u8 << d;
+                            }
+                        }
+                        if mask == 0 {
+                            mask = ALL_DAYS_MASK;
+                        }
+                        Trigger::TimeWindow {
+                            start_hour: *start_hour,
+                            start_min: *start_min,
+                            end_hour: *end_hour,
+                            end_min: *end_min,
+                            days_mask: mask,
+                        }
+                    }
+                    MigratedTrigger::AppRunning { exe } => Trigger::AppRunning {
+                        exe: crate::automations::normalize_exe_name(exe),
+                    },
+                    MigratedTrigger::AppFocused { exe } => {
+                        warnings.push(format!(
+                            "Automation '{}' used foreground-focus trigger for '{exe}'; widened to running-process trigger.",
+                            a.id
+                        ));
+                        Trigger::AppRunning {
+                            exe: crate::automations::normalize_exe_name(exe),
+                        }
+                    }
+                    MigratedTrigger::Idle { minutes } => Trigger::Idle { minutes: *minutes },
+                    MigratedTrigger::Locked => Trigger::Locked,
+                    MigratedTrigger::TempAbove { source, temp_c } => Trigger::TempAbove {
+                        source: parse_temp_source(source),
+                        temp_c: *temp_c,
+                    },
+                };
+                let action = match &a.action {
+                    MigratedAction::ApplyPreset { preset } => Action::ApplyPreset {
+                        preset: preset.clone(),
+                    },
+                    MigratedAction::LightsOff => Action::LightsOff,
+                    MigratedAction::Dim { brightness } => Action::Dim {
+                        brightness: *brightness,
+                    },
+                    MigratedAction::FanCurve { curve } => Action::FanCurve {
+                        curve: curve.clone(),
+                    },
+                };
+                AutomationRule {
+                    id: a.id.clone(),
+                    enabled: a.enabled,
+                    trigger,
+                    action,
+                }
+            })
+            .collect();
+    }
+
+    if let Some(sc) = &data.active_scene {
+        cfg.scene.on = sc.on;
+        cfg.scene.brightness = sc.brightness.min(100);
+        cfg.scene.effect = parse_effect_id(&sc.effect);
+        cfg.scene.params = convert_migrated_params(&sc.params);
+        if let Some((saved_id, stack)) = resolve_migrated_fx_stack(&sc.effect, &cfg.studio_effects)
+        {
+            cfg.scene.active_studio_effect = Some(saved_id);
+            cfg.scene.studio_stack = stack;
+        } else {
+            cfg.scene.active_studio_effect = None;
+        }
+    }
+
+    if let Some(active_curve) = &data.active_curve
+        && cfg.fan_curves.contains_key(active_curve)
+    {
+        cfg.active_curve = active_curve.clone();
+    }
+    if let Some(active_preset) = &data.active_preset {
+        cfg.active_preset = Some(active_preset.clone());
+    }
+
+    if !data.overview.pins.is_empty() {
+        let mut pins = Vec::with_capacity(data.overview.pins.len());
+        for raw in &data.overview.pins {
+            let trimmed = raw.trim();
+            let key = trimmed.strip_prefix("auto/").unwrap_or(trimmed).trim();
+            if !key.is_empty() && !pins.iter().any(|p| p == key) {
+                pins.push(key.to_string());
+            }
+        }
+        if !pins.is_empty() {
+            cfg.appearance.header_pins = pins;
+        }
+    }
+
+    if let Some(ws_raw) = data
+        .overview
+        .active_workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let target_slug = slugify_id(ws_raw, "default");
+        if let Some(existing) = cfg
+            .overview_workspaces
+            .iter()
+            .find(|w| w.id == ws_raw || w.id == target_slug || w.name.eq_ignore_ascii_case(ws_raw))
+        {
+            cfg.active_workspace_id = existing.id.clone();
+        } else if let Some(tpl) = OverviewWorkspace::starter_templates_slice()
+            .iter()
+            .find(|t| t.id.eq_ignore_ascii_case(ws_raw) || t.name.eq_ignore_ascii_case(ws_raw))
+        {
+            let ws_id = tpl.id.clone();
+            cfg.overview_workspaces.push(tpl.clone());
+            cfg.active_workspace_id = ws_id;
+        } else if cfg.overview_workspaces.len() == 1
+            && cfg.overview_workspaces[0].id == "default"
+            && !data.overview.tiles.is_empty()
+        {
+            cfg.overview_workspaces[0].id = target_slug.clone();
+            cfg.overview_workspaces[0].name = ws_raw.to_string();
+            cfg.active_workspace_id = target_slug;
+        } else {
+            cfg.overview_workspaces.push(OverviewWorkspace {
+                id: target_slug.clone(),
+                name: ws_raw.to_string(),
+                tiles: OverviewWorkspace::default_workspace().tiles,
+            });
+            cfg.active_workspace_id = target_slug;
+        }
+    }
+
+    if !data.overview.tiles.is_empty() {
+        let converted_tiles: Vec<OverviewTile> = data
+            .overview
+            .tiles
+            .iter()
+            .filter_map(convert_migrated_overview_tile)
+            .collect();
+        if !converted_tiles.is_empty() {
+            cfg.active_workspace_mut().tiles = converted_tiles;
+        }
+    }
+
     warnings
 }
 
@@ -5278,5 +5683,324 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].2, "first");
         assert!((SAFETY_TEMP - 95.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn normalize_clamps_scene_presets_studio_automations_and_collection_caps() {
+        let mut cfg = AppConfig::default();
+        cfg.scene.brightness = 250;
+        cfg.scene.params.speed = 200;
+        cfg.scene.params.saturation = 255;
+        cfg.scene.params.angle = 725;
+        cfg.scene.studio_stack.master_speed = 255;
+        cfg.scene.studio_stack.layers[0].opacity = 200;
+        cfg.scene.zone_overrides.insert(
+            "front-intake".to_string(),
+            ZoneOverride {
+                effect: EffectId::Studio,
+                params: SceneParams {
+                    saturation: 250,
+                    speed: 180,
+                    ..SceneParams::default()
+                },
+                studio_stack: Some(LayerStack {
+                    name: "ov".to_string(),
+                    master_speed: 1,
+                    layers: vec![Layer {
+                        opacity: 255,
+                        ..Layer::preset(5, LayerKind::Solid)
+                    }],
+                    next_id: 0,
+                }),
+            },
+        );
+        cfg.presets = (0..80)
+            .map(|i| {
+                let mut p = AppConfig::default().presets[0].clone();
+                p.id = format!("p-{i}");
+                p.brightness = 220;
+                p.params.saturation = 250;
+                p
+            })
+            .collect();
+        cfg.studio_effects = (0..80)
+            .map(|i| {
+                let mut fx = default_studio_effects()[0].clone();
+                fx.id = format!("fx-{i}");
+                fx.stack.master_speed = 250;
+                fx.stack.layers[0].opacity = 240;
+                fx
+            })
+            .collect();
+        cfg.zones = (0..150)
+            .map(|i| {
+                let mut z = cfg.zones[0].clone();
+                z.id = format!("z-{i}");
+                z
+            })
+            .collect();
+        cfg.saved_looks = (0..80)
+            .map(|i| {
+                let mut l = default_saved_looks()[0].clone();
+                l.id = format!("l-{i}");
+                l
+            })
+            .collect();
+        cfg.automations = (0..150)
+            .map(|i| AutomationRule {
+                id: format!("r-{i}"),
+                enabled: true,
+                trigger: if i == 0 {
+                    Trigger::TimeWindow {
+                        start_hour: 99,
+                        start_min: 88,
+                        end_hour: 45,
+                        end_min: 77,
+                        days_mask: 0xFF,
+                    }
+                } else {
+                    Trigger::AppRunning {
+                        exe: r#" "C:\Games\EldenRing\eldenring" "#.to_string(),
+                    }
+                },
+                action: Action::Dim { brightness: 200 },
+            })
+            .collect();
+        cfg.overview_workspaces = (0..20)
+            .map(|i| OverviewWorkspace {
+                id: format!("ws-{i}"),
+                name: format!("WS {i}"),
+                tiles: (0..90)
+                    .map(|t| OverviewTile::new(format!("t-{t}"), OverviewTileKind::CpuTemp))
+                    .collect(),
+            })
+            .collect();
+
+        cfg.normalize();
+
+        assert_eq!(cfg.scene.brightness, 100);
+        assert_eq!(cfg.scene.params.speed, 100);
+        assert_eq!(cfg.scene.params.saturation, 100);
+        assert_eq!(cfg.scene.params.angle, 5);
+        assert_eq!(cfg.scene.studio_stack.master_speed, 200);
+        assert_eq!(cfg.scene.studio_stack.layers[0].opacity, 100);
+        let ov = &cfg.scene.zone_overrides["front-intake"];
+        assert_eq!(ov.params.saturation, 100);
+        assert_eq!(ov.studio_stack.as_ref().unwrap().master_speed, 10);
+        assert_eq!(ov.studio_stack.as_ref().unwrap().layers[0].opacity, 100);
+        assert_eq!(ov.studio_stack.as_ref().unwrap().next_id, 6);
+
+        assert_eq!(cfg.zones.len(), MAX_CONFIG_ZONES);
+        assert_eq!(cfg.presets.len(), MAX_CONFIG_PRESETS);
+        assert_eq!(cfg.presets[0].brightness, 100);
+        assert_eq!(cfg.presets[0].params.saturation, 100);
+        assert_eq!(cfg.studio_effects.len(), MAX_CONFIG_STUDIO_EFFECTS);
+        assert_eq!(cfg.studio_effects[0].stack.master_speed, 200);
+        assert_eq!(cfg.studio_effects[0].stack.layers[0].opacity, 100);
+        assert_eq!(cfg.saved_looks.len(), MAX_CONFIG_SAVED_LOOKS);
+        assert_eq!(cfg.automations.len(), MAX_CONFIG_AUTOMATIONS);
+        assert_eq!(cfg.overview_workspaces.len(), MAX_CONFIG_WORKSPACES);
+        assert_eq!(cfg.overview_workspaces[0].tiles.len(), MAX_WORKSPACE_TILES);
+        assert_eq!(
+            cfg.automations[0].trigger,
+            Trigger::TimeWindow {
+                start_hour: 23,
+                start_min: 59,
+                end_hour: 23,
+                end_min: 59,
+                days_mask: ALL_DAYS_MASK,
+            }
+        );
+        assert_eq!(cfg.automations[0].action, Action::Dim { brightness: 100 });
+        assert_eq!(
+            cfg.automations[1].trigger,
+            Trigger::AppRunning {
+                exe: "eldenring.exe".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn repair_config_removes_100_bad_list_elements_in_single_round_each_and_caps_4_mib_file() {
+        let mut doc = serde_json::to_value(AppConfig::default()).unwrap();
+        let good_zone = doc["zones"][0].clone();
+        let mut zones_arr = Vec::new();
+        for i in 0..100 {
+            zones_arr.push(serde_json::json!({
+                "id": format!("bad-{i}"),
+                "name": "Bad",
+                "enabled": true,
+                "color_order": "RGB",
+                "layout": { "shape": "hologram", "leds": 10 }
+            }));
+        }
+        zones_arr.push(good_zone);
+        doc["zones"] = serde_json::Value::Array(zones_arr);
+        doc["automations"] = serde_json::json!([
+            {
+                "id": "bad-trig",
+                "enabled": true,
+                "trigger": { "type": "telepathy" },
+                "action": { "type": "lights_off" }
+            },
+            {
+                "id": "good-lock",
+                "enabled": true,
+                "trigger": { "type": "locked" },
+                "action": { "type": "lights_off" }
+            }
+        ]);
+
+        let (repaired, notes) =
+            repair_config_json(&doc.to_string()).expect("repairs 101 bad items within 256 rounds");
+        assert_eq!(repaired.zones.len(), 1);
+        assert_eq!(repaired.zones[0].id, "front-intake");
+        assert_eq!(repaired.automations.len(), 1);
+        assert_eq!(repaired.automations[0].id, "good-lock");
+        // Exactly 100 zone removals + 1 automation removal = 101 notes (1 round each!).
+        assert_eq!(notes.len(), 101);
+
+        // Oversized (> 4 MiB) config.json is rejected safely and backed up by ConfigStore::load_with_report.
+        let dir = repair_test_dir("oversize_4mib");
+        fs::write(
+            dir.join("config.json"),
+            vec![b' '; (MAX_CONFIG_FILE_BYTES as usize) + 32],
+        )
+        .unwrap();
+        let outcome = ConfigStore::new(&dir).load_with_report();
+        assert!(outcome.loaded_from_corrupt);
+        assert!(
+            outcome
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("4 MiB")),
+            "notice: {:?}",
+            outcome.notice
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migration_resolves_fx_studio_stacks_applies_overview_and_warns_on_excess_leds() {
+        use crate::migrate::{
+            MigratedOverview, MigratedOverviewTile, MigratedPreset, MigratedScene,
+            MigratedStudioEffect, MigratedStudioLayer, MigratedZone, MigratedZoneOverride,
+        };
+
+        let mut cfg = AppConfig::default();
+        let data = MigratedData {
+            studio_effects: vec![MigratedStudioEffect {
+                id: "me.custom-wave".to_string(),
+                name: "Custom Wave".to_string(),
+                description: None,
+                is_layered: true,
+                layers: vec![MigratedStudioLayer {
+                    kind: "wave".to_string(),
+                    enabled: true,
+                    opacity: 90,
+                    blend: "normal".to_string(),
+                    color: Some([12, 200, 150]),
+                    secondary: None,
+                    colors: Vec::new(),
+                    speed: Some(42),
+                    angle: Some(45),
+                    scale: Some(60),
+                    reverse: false,
+                }],
+                source_path: PathBuf::from("me.custom-wave.html"),
+            }],
+            zones: vec![MigratedZone {
+                id: "big-strip".to_string(),
+                name: "Big Strip".to_string(),
+                enabled: true,
+                color_order: "GRB".to_string(),
+                layout: MigratedZoneLayout::Strip {
+                    leds: 900,
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.8,
+                    reverse: false,
+                },
+                override_effect: Some(MigratedZoneOverride {
+                    effect: "fx:me.custom-wave".to_string(),
+                    params: MigratedSceneParams::default(),
+                }),
+                component_id: None,
+                component_spot: None,
+            }],
+            presets: vec![MigratedPreset {
+                id: "studio-preset".to_string(),
+                name: "Studio Preset".to_string(),
+                effect: "fx:me.custom-wave".to_string(),
+                params: MigratedSceneParams::default(),
+                brightness: 85,
+                fan_curve: None,
+                description: None,
+            }],
+            active_scene: Some(MigratedScene {
+                effect: "fx:me.custom-wave".to_string(),
+                params: MigratedSceneParams::default(),
+                brightness: 95,
+                on: true,
+            }),
+            overview: MigratedOverview {
+                tiles: vec![MigratedOverviewTile {
+                    id: "gpu-t".to_string(),
+                    tile_type: "sensor".to_string(),
+                    w: 2,
+                    h: 1,
+                    sensors: vec!["auto/gpu_temp".to_string()],
+                    style: Some("spark".to_string()),
+                    label: None,
+                }],
+                pins: vec!["auto/gpu_temp".to_string(), "auto/liquid_temp".to_string()],
+                active_workspace: Some("Custom Desk".to_string()),
+            },
+            ..MigratedData::default()
+        };
+
+        let warnings = apply_migrated_data_with_warnings(&mut cfg, &data);
+        assert_eq!(warnings.len(), 1, "warnings: {warnings:?}");
+        assert!(warnings[0].contains("Big Strip") && warnings[0].contains("900"));
+        assert_eq!(cfg.zones[0].layout.total_leds(), MAX_ZONE_STRIP_LEDS);
+
+        // fx:me.custom-wave populated studio_stack across zone override, preset, and active scene!
+        assert_eq!(cfg.scene.effect, EffectId::Studio);
+        assert_eq!(
+            cfg.scene.active_studio_effect.as_deref(),
+            Some("me.custom-wave")
+        );
+        assert_eq!(cfg.scene.studio_stack.name, "Custom Wave");
+        assert_eq!(cfg.scene.studio_stack.layers[0].kind, LayerKind::Wave);
+        assert_eq!(
+            cfg.presets[0]
+                .studio_stack
+                .as_ref()
+                .map(|s| s.name.as_str()),
+            Some("Custom Wave")
+        );
+        assert_eq!(
+            cfg.scene.zone_overrides["big-strip"]
+                .studio_stack
+                .as_ref()
+                .map(|s| s.name.as_str()),
+            Some("Custom Wave")
+        );
+
+        // Overview pins, workspace, and tiles migrated cleanly.
+        assert_eq!(
+            cfg.appearance.header_pins,
+            vec!["gpu_temp".to_string(), "liquid_temp".to_string()]
+        );
+        assert_eq!(cfg.active_workspace_id, "custom-desk");
+        assert_eq!(cfg.active_workspace().name, "Custom Desk");
+        assert_eq!(cfg.active_workspace().tiles.len(), 1);
+        assert_eq!(
+            cfg.active_workspace().tiles[0].kind,
+            OverviewTileKind::GpuTemp
+        );
+        assert_eq!(cfg.active_workspace().tiles[0].style, TileStyle::Graph);
+        assert_eq!(cfg.active_workspace().tiles[0].span, 2);
     }
 }

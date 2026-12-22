@@ -18,6 +18,7 @@ use crate::config::UpdateChannel;
 pub const GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/Heavenlystorm/airglow/releases";
 pub const GITHUB_RELEASES_WEB: &str = "https://github.com/Heavenlystorm/airglow/releases";
+pub const BETA_RELEASES_PER_PAGE: usize = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UpdateStatus {
@@ -50,13 +51,13 @@ pub enum UpdateStatus {
     Error(String),
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
@@ -348,14 +349,107 @@ pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client> {
         .map_err(|msg| anyhow::anyhow!("build HTTPS update client: {msg}"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct CachedReleaseCheck {
     etag: String,
-    status: UpdateStatus,
+    releases: Vec<GitHubRelease>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct PersistedEtagCacheFile {
+    #[serde(default)]
+    stable: Option<CachedReleaseCheck>,
+    #[serde(default)]
+    beta: Option<CachedReleaseCheck>,
+}
+
+const MAX_ETAG_CACHE_BYTES: u64 = 1024 * 1024;
+
+/// Resolves the persistent GitHub ETag + release cache path
+/// (`%LOCALAPPDATA%\Airglow\update-etag-cache.json`, falling back to temp).
+pub fn update_etag_cache_path() -> PathBuf {
+    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    {
+        return local_app_data.join("Airglow").join("update-etag-cache.json");
+    }
+    std::env::temp_dir().join("airglow-update-etag-cache.json")
+}
+
+fn load_etag_cache_from(path: &Path) -> HashMap<UpdateChannel, CachedReleaseCheck> {
+    use std::io::Read;
+
+    let mut out = HashMap::new();
+    let Ok(file) = fs::File::open(path) else {
+        return out;
+    };
+    let Ok(meta) = file.metadata() else {
+        return out;
+    };
+    if meta.len() > MAX_ETAG_CACHE_BYTES {
+        return out;
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_ETAG_CACHE_BYTES as usize));
+    if file
+        .take(MAX_ETAG_CACHE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_ETAG_CACHE_BYTES
+    {
+        return out;
+    }
+    let Ok(parsed) = serde_json::from_slice::<PersistedEtagCacheFile>(&raw) else {
+        return out;
+    };
+    if let Some(stable) = parsed.stable
+        && !stable.etag.is_empty()
+    {
+        out.insert(UpdateChannel::Stable, stable);
+    }
+    if let Some(beta) = parsed.beta
+        && !beta.etag.is_empty()
+    {
+        out.insert(UpdateChannel::Beta, beta);
+    }
+    out
+}
+
+fn save_etag_cache_to(path: &Path, map: &HashMap<UpdateChannel, CachedReleaseCheck>) {
+    let payload = PersistedEtagCacheFile {
+        stable: map.get(&UpdateChannel::Stable).cloned(),
+        beta: map.get(&UpdateChannel::Beta).cloned(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&payload) else {
+        return;
+    };
+    if let Some(parent) = path.parent()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_file_name(format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("update-etag-cache.json"),
+        std::process::id(),
+        unique_file_nonce()
+    ));
+    let ok = (|| -> Result<()> {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if ok.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 fn etag_cache() -> &'static Mutex<HashMap<UpdateChannel, CachedReleaseCheck>> {
     static CACHE: OnceLock<Mutex<HashMap<UpdateChannel, CachedReleaseCheck>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    CACHE.get_or_init(|| Mutex::new(load_etag_cache_from(&update_etag_cache_path())))
 }
 
 /// Checks GitHub Releases for a newer Airglow build on the chosen `channel`.
@@ -366,7 +460,9 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
     };
     let url = match channel {
         UpdateChannel::Stable => format!("{GITHUB_RELEASES_API}/latest"),
-        UpdateChannel::Beta => format!("{GITHUB_RELEASES_API}?per_page=5"),
+        UpdateChannel::Beta => {
+            format!("{GITHUB_RELEASES_API}?per_page={BETA_RELEASES_PER_PAGE}")
+        }
     };
     let cached_etag = etag_cache()
         .lock()
@@ -391,13 +487,12 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         && let Ok(map) = etag_cache().lock()
         && let Some(entry) = map.get(&channel)
     {
-        return match &entry.status {
-            UpdateStatus::UpToDate { current, .. } => UpdateStatus::UpToDate {
-                current: current.clone(),
-                checked_at: now_checked_label(),
-            },
-            other => other.clone(),
-        };
+        return select_release_for_channel(
+            &entry.releases,
+            current_version(),
+            channel,
+            now_checked_label(),
+        );
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return UpdateStatus::Error(
@@ -405,8 +500,12 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         );
     }
     if status.as_u16() == 404 {
-        if let Ok(mut map) = etag_cache().lock() {
-            map.remove(&channel);
+        if let Ok(mut map) = etag_cache().lock()
+            && map.remove(&channel).is_some()
+        {
+            let snapshot = map.clone();
+            drop(map);
+            save_etag_cache_to(&update_etag_cache_path(), &snapshot);
         }
         return UpdateStatus::UpToDate {
             current: current_version().to_string(),
@@ -423,34 +522,26 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let outcome = match channel {
+    let releases = match channel {
         UpdateChannel::Stable => match resp.json::<GitHubRelease>().await {
-            Ok(rel) => select_release_for_channel(
-                std::slice::from_ref(&rel),
-                current_version(),
-                channel,
-                now_checked_label(),
-            ),
+            Ok(rel) => vec![rel],
             Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
         },
         UpdateChannel::Beta => match resp.json::<Vec<GitHubRelease>>().await {
-            Ok(list) => {
-                select_release_for_channel(&list, current_version(), channel, now_checked_label())
-            }
+            Ok(list) => list,
             Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
         },
     };
+    let outcome =
+        select_release_for_channel(&releases, current_version(), channel, now_checked_label());
 
     if let Some(etag) = new_etag
         && let Ok(mut map) = etag_cache().lock()
     {
-        map.insert(
-            channel,
-            CachedReleaseCheck {
-                etag,
-                status: outcome.clone(),
-            },
-        );
+        map.insert(channel, CachedReleaseCheck { etag, releases });
+        let snapshot = map.clone();
+        drop(map);
+        save_etag_cache_to(&update_etag_cache_path(), &snapshot);
     }
     outcome
 }
@@ -461,6 +552,30 @@ fn resolve_local_app_data(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(val))
+    }
+}
+
+/// Resolves the user-writable staging path used when the installed executable folder is
+/// write-protected (e.g. `C:\Program Files\Airglow`): `%LOCALAPPDATA%\Airglow\updates\Airglow.new.exe`.
+pub fn elevated_staged_update_path() -> PathBuf {
+    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    {
+        return local_app_data
+            .join("Airglow")
+            .join("updates")
+            .join("Airglow.new.exe");
+    }
+    std::env::temp_dir()
+        .join("Airglow")
+        .join("updates")
+        .join("Airglow.new.exe")
+}
+
+fn resolve_staging_dest_for_exe(exe_path: Option<&Path>) -> PathBuf {
+    if exe_path.is_some_and(|p| check_install_dir_writable(p).is_ok()) {
+        staged_update_path()
+    } else {
+        elevated_staged_update_path()
     }
 }
 
@@ -553,45 +668,66 @@ pub fn check_current_exe_writable() -> Result<()> {
 }
 
 /// Parses a `SHA256SUMS.txt` file and returns the lowercase 64-hex-char SHA-256 hash matching
-/// `target_filename` (case-insensitive), or a sole standalone 64-hex-char hash (with no filename
-/// token) if only one hash line exists.
+/// `target_filename` (case-insensitive, supporting filenames with spaces, preferring an exact
+/// relative-path match over a basename fallback, and rejecting BSD `SHA256 (...) =` lines), or
+/// a sole standalone 64-hex-char hash (with no filename token) if only one hash line exists.
 pub fn parse_sha256_sums(contents: &str, target_filename: &str) -> Option<String> {
-    let target_lower = target_filename.trim().to_ascii_lowercase();
+    let target_trimmed = target_filename.trim().trim_start_matches('*').trim();
+    if target_trimmed.is_empty() {
+        return None;
+    }
+    let target_rel_lower = target_trimmed
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_ascii_lowercase();
+    let target_base_lower = target_rel_lower
+        .rsplit('/')
+        .next()
+        .unwrap_or(&target_rel_lower);
+
     let mut bare_single_hash: Option<String> = None;
+    let mut basename_match: Option<String> = None;
     let mut hash_count = 0usize;
 
     for raw_line in contents.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{FEFF}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut tokens = line.split_whitespace();
-        let Some(first) = tokens.next() else {
-            continue;
-        };
-        let is_hex64 = first.len() == 64 && first.bytes().all(|b| b.is_ascii_hexdigit());
-        if !is_hex64 {
+        if line.len() < 64 || !line.as_bytes()[..64].iter().all(u8::is_ascii_hexdigit) {
             continue;
         }
-        let digest = first.to_ascii_lowercase();
+        if line.len() > 64 && !line.as_bytes()[64].is_ascii_whitespace() {
+            continue;
+        }
+        let digest = line[..64].to_ascii_lowercase();
         hash_count += 1;
 
-        if let Some(rest) = tokens.next() {
-            let file_token = rest
-                .trim_start_matches('*')
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(rest)
-                .to_ascii_lowercase();
-            if file_token == target_lower {
-                return Some(digest);
-            }
-        } else {
+        let after_ws = line[64..].trim_start_matches(|c: char| c.is_ascii_whitespace());
+        let file_part = after_ws.strip_prefix('*').unwrap_or(after_ws).trim();
+        if file_part.is_empty() {
             bare_single_hash = Some(digest);
+            continue;
+        }
+        let entry_rel_lower = file_part
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_ascii_lowercase();
+        if entry_rel_lower == target_rel_lower {
+            return Some(digest);
+        }
+        let entry_base_lower = entry_rel_lower
+            .rsplit('/')
+            .next()
+            .unwrap_or(&entry_rel_lower);
+        if basename_match.is_none() && entry_base_lower == target_base_lower {
+            basename_match = Some(digest);
         }
     }
 
-    if hash_count == 1 {
+    if let Some(found) = basename_match {
+        Some(found)
+    } else if hash_count == 1 {
         bare_single_hash
     } else {
         None
@@ -950,6 +1086,18 @@ fn unique_file_nonce() -> String {
     }
 }
 
+fn unique_part_path(dest: &Path) -> PathBuf {
+    let base = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Airglow.new.exe".to_string());
+    dest.with_file_name(format!(
+        "{base}.{}.{}.part",
+        std::process::id(),
+        unique_file_nonce()
+    ))
+}
+
 fn write_staged_sha256_sidecar(staged: &Path, digest_hex: &str) -> Result<()> {
     let sidecar = staged_sha256_sidecar_path(staged);
     let tmp = sidecar.with_file_name(format!(
@@ -1055,9 +1203,6 @@ where
     if !s_url.starts_with("https://") {
         return UpdateStatus::Error("Checksum URL must use HTTPS.".to_string());
     }
-    if let Err(e) = check_current_exe_writable() {
-        return UpdateStatus::Error(e.to_string());
-    }
 
     let client = match shared_http_client() {
         Ok(c) => c,
@@ -1129,13 +1274,13 @@ where
     if total_bytes.is_some_and(|n| n > MAX_UPDATE_DOWNLOAD_BYTES) {
         return UpdateStatus::Error("Update download exceeded the 256 MB safety limit.".to_string());
     }
-    let dest = staged_update_path();
+    let dest = resolve_staging_dest_for_exe(std::env::current_exe().ok().as_deref());
     if let Some(parent) = dest.parent()
         && let Err(e) = fs::create_dir_all(parent)
     {
         return UpdateStatus::Error(format!("Could not prepare update folder: {e}"));
     }
-    let part_path = dest.with_extension("exe.part");
+    let part_path = unique_part_path(&dest);
     let file = match fs::File::create(&part_path) {
         Ok(f) => f,
         Err(e) => return UpdateStatus::Error(format!("Could not create staging file: {e}")),
@@ -1276,6 +1421,39 @@ fn swap_script_bytes(script: &str) -> Vec<u8> {
     out
 }
 
+const SAFE_RELAUNCH_FLAGS: &[&str] = &[
+    "--background",
+    "--minimized",
+    "--hidden",
+    "--tray",
+    "--compact",
+    "--mini",
+    "--demo",
+    "--no-hardware",
+    "--fullscreen",
+    "--maximized",
+];
+
+/// Filters startup CLI arguments down to known, safe Airglow flags for post-update relaunch.
+pub fn filter_safe_relaunch_args<I, S>(args: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut out = Vec::new();
+    for raw in args {
+        let trimmed = raw.as_ref().trim();
+        if let Some(&canonical) = SAFE_RELAUNCH_FLAGS
+            .iter()
+            .find(|&&allowed| allowed.eq_ignore_ascii_case(trimmed))
+            && !out.iter().any(|existing| existing == canonical)
+        {
+            out.push(canonical.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn build_swap_script(
     pid: u32,
@@ -1284,32 +1462,52 @@ fn build_swap_script(
     self_script: &Path,
     err_log: &Path,
 ) -> String {
+    let args = filter_safe_relaunch_args(std::env::args().skip(1));
+    build_swap_script_with_args(pid, staged, target, self_script, err_log, &args)
+}
+
+#[cfg(windows)]
+fn build_swap_script_with_args(
+    pid: u32,
+    staged: &Path,
+    target: &Path,
+    self_script: &Path,
+    err_log: &Path,
+    relaunch_args: &[String],
+) -> String {
     let staged_q = ps_single_quote(&staged.to_string_lossy());
+    let staged_sha_q = ps_single_quote(&staged_sha256_sidecar_path(staged).to_string_lossy());
     let target_q = ps_single_quote(&target.to_string_lossy());
     let self_q = ps_single_quote(&self_script.to_string_lossy());
     let err_log_q = ps_single_quote(&err_log.to_string_lossy());
     let backup_q = ps_single_quote(&format!("{}.bak", target.to_string_lossy()));
+    let safe_args = filter_safe_relaunch_args(relaunch_args);
+    let launch_args_q = ps_single_quote(&safe_args.join(" "));
 
     format!(
         "$ErrorActionPreference = 'Stop'\r\n\
 $appPid = {pid}\r\n\
 $staged = {staged_q}\r\n\
+$stagedSha = {staged_sha_q}\r\n\
 $target = {target_q}\r\n\
 $backup = {backup_q}\r\n\
 $self = {self_q}\r\n\
 $errLog = {err_log_q}\r\n\
+$launchArgs = {launch_args_q}\r\n\
 $targetDir = [System.IO.Path]::GetDirectoryName($target)\r\n\
 $errLogDir = [System.IO.Path]::GetDirectoryName($errLog)\r\n\
 $stageLocal = \"$target.new.tmp\"\r\n\
 function Start-AirglowProcess($exePath, $workDir) {{\r\n\
     $psi = New-Object System.Diagnostics.ProcessStartInfo\r\n\
     $psi.FileName = $exePath\r\n\
+    if ($launchArgs) {{ $psi.Arguments = $launchArgs }}\r\n\
     if ($workDir) {{ $psi.WorkingDirectory = $workDir }}\r\n\
     $psi.UseShellExecute = $true\r\n\
     [void][System.Diagnostics.Process]::Start($psi)\r\n\
 }}\r\n\
 for ($i = 0; $i -lt 50; $i++) {{\r\n\
-    if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+    $p = Get-Process -Id $appPid -ErrorAction SilentlyContinue\r\n\
+    if ((-not $p) -or (-not ($p.ProcessName -like 'airglow*'))) {{ break }}\r\n\
     Start-Sleep -Milliseconds 300\r\n\
 }}\r\n\
 Start-Sleep -Milliseconds 300\r\n\
@@ -1344,6 +1542,7 @@ if ($swapped) {{\r\n\
         Start-AirglowProcess $target $targetDir\r\n\
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue\r\n\
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue\r\n\
+        Remove-Item -LiteralPath $stagedSha -Force -ErrorAction SilentlyContinue\r\n\
         Remove-Item -LiteralPath $errLog -Force -ErrorAction SilentlyContinue\r\n\
     }} catch {{\r\n\
         $startErr = $_.Exception.Message\r\n\
@@ -1391,16 +1590,105 @@ fn system_powershell_exe() -> PathBuf {
     }
 }
 
-/// Spawns a detached PowerShell swap script that waits for the current Airglow process to exit,
-/// replaces `current_exe()` with `staged_exe`, and relaunches Airglow cleanly.
-pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
-    let staged = PathBuf::from(staged_exe);
+#[cfg(windows)]
+fn spawn_swap_powershell_elevated(powershell_exe: &Path, script_path: &Path) -> Result<()> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SW_HIDE: i32 = 0;
+    const ERROR_CANCELLED: u32 = 1223;
+
+    #[repr(C)]
+    struct ShellExecuteInfoW {
+        cb_size: u32,
+        f_mask: u32,
+        hwnd: *mut c_void,
+        lp_verb: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show: i32,
+        h_inst_app: *mut c_void,
+        lp_id_list: *mut c_void,
+        lp_class: *const u16,
+        hkey_class: *mut c_void,
+        dw_hot_key: u32,
+        h_icon_or_monitor: *mut c_void,
+        h_process: *mut c_void,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+    }
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file_wide: Vec<u16> = powershell_exe
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let params_str = format!(
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
+        script_path.display()
+    );
+    let params_wide: Vec<u16> = params_str.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut info = ShellExecuteInfoW {
+        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        f_mask: 0,
+        hwnd: std::ptr::null_mut(),
+        lp_verb: verb.as_ptr(),
+        lp_file: file_wide.as_ptr(),
+        lp_parameters: params_wide.as_ptr(),
+        lp_directory: std::ptr::null(),
+        n_show: SW_HIDE,
+        h_inst_app: std::ptr::null_mut(),
+        lp_id_list: std::ptr::null_mut(),
+        lp_class: std::ptr::null(),
+        hkey_class: std::ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: std::ptr::null_mut(),
+        h_process: std::ptr::null_mut(),
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        let code = unsafe { GetLastError() };
+        if code == ERROR_CANCELLED {
+            bail!(
+                "Administrator permission was declined — Airglow needs elevation once to update {}",
+                script_path.display()
+            );
+        }
+        bail!("Could not launch elevated update swapper (Win32 error {code})");
+    }
+    Ok(())
+}
+
+/// Verifies `staged` and spawns the detached PowerShell swap script to replace `target` once the
+/// current Airglow process exits, requesting UAC elevation (`ShellExecuteExW` `"runas"`) ONLY when
+/// `target`'s install folder is not user-writable (e.g. `C:\Program Files\Airglow`).
+pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
     if !staged.is_file() {
         bail!("Staged update binary not found at {}", staged.display());
     }
-    verify_staged_update_sha256(&staged)?;
-    let current = std::env::current_exe().context("resolve current executable path")?;
-    check_install_dir_writable(&current)?;
+    verify_staged_update_sha256(staged)?;
+    let Some(target_dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        bail!("Cannot determine target install folder for {}", target.display());
+    };
+    if !target_dir.is_dir() {
+        bail!(
+            "Target install folder does not exist: {}",
+            target_dir.display()
+        );
+    }
+    let needs_elevation = check_install_dir_writable(target).is_err();
     let pid = std::process::id();
 
     #[cfg(windows)]
@@ -1410,7 +1698,7 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
         let temp_dir = std::env::temp_dir();
         let err_log_path = update_error_log_path();
         let (script_path, mut script_file) = reserve_unique_swap_script(&temp_dir, pid)?;
-        let script = build_swap_script(pid, &staged, &current, &script_path, &err_log_path);
+        let script = build_swap_script(pid, staged, target, &script_path, &err_log_path);
         let write_res = script_file
             .write_all(&swap_script_bytes(&script))
             .and_then(|_| script_file.sync_all());
@@ -1419,31 +1707,47 @@ pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
             let _ = fs::remove_file(&script_path);
             return Err(e).context("write update swap script");
         }
-        let spawn_res = std::process::Command::new(system_powershell_exe())
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-WindowStyle",
-                "Hidden",
-                "-File",
-                &script_path.to_string_lossy(),
-            ])
-            .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
-            .spawn();
-        if let Err(e) = spawn_res {
+
+        let ps_exe = system_powershell_exe();
+        let launch_res = if needs_elevation {
+            spawn_swap_powershell_elevated(&ps_exe, &script_path)
+        } else {
+            std::process::Command::new(&ps_exe)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-File",
+                    &script_path.to_string_lossy(),
+                ])
+                .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
+                .spawn()
+                .map(|_| ())
+                .context("launch detached update swapper")
+        };
+        if let Err(e) = launch_res {
             let _ = fs::remove_file(&script_path);
-            return Err(e).context("launch detached update swapper");
+            return Err(e);
         }
         Ok(())
     }
 
     #[cfg(not(windows))]
     {
-        let _ = (staged, current, pid);
+        let _ = (needs_elevation, pid);
         bail!("In-place restart updates are only supported on Windows")
     }
+}
+
+/// Spawns a detached PowerShell swap script that waits for the current Airglow process to exit,
+/// replaces `current_exe()` with `staged_exe`, and relaunches Airglow cleanly.
+pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
+    let staged = PathBuf::from(staged_exe);
+    let current = std::env::current_exe().context("resolve current executable path")?;
+    launch_staged_update(&staged, &current)
 }
 
 #[cfg(test)]
@@ -1847,6 +2151,119 @@ mod tests {
             drop((f1, f2));
             assert_ne!(p1, p2);
             assert!(p1.is_file() && p2.is_file());
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_sums_supports_spaces_exact_relpath_priority_and_rejects_bsd_lines() {
+        let h1 = "1".repeat(64);
+        let h2 = "2".repeat(64);
+        let h3 = "3".repeat(64);
+        let sums = format!(
+            "SHA256 (Airglow.exe) = {}\n\
+             {h1}  nested/Airglow.exe\n\
+             {h2} *Airglow.exe\n\
+             {h3} *dist/Airglow Portable (windows x64).exe\n",
+            "f".repeat(64)
+        );
+        // Exact top-level match beats nested basename match.
+        assert_eq!(parse_sha256_sums(&sums, "Airglow.exe"), Some(h2));
+        // Exact relative path match selects nested entry.
+        assert_eq!(parse_sha256_sums(&sums, "nested/Airglow.exe"), Some(h1));
+        // Filenames with spaces match both by basename and by relative path.
+        assert_eq!(
+            parse_sha256_sums(&sums, "Airglow Portable (windows x64).exe"),
+            Some(h3.clone())
+        );
+        assert_eq!(
+            parse_sha256_sums(&sums, "dist/Airglow Portable (windows x64).exe"),
+            Some(h3)
+        );
+        // BSD-only manifest is rejected cleanly.
+        let bsd_only = format!("SHA256 (Airglow.exe) = {}\n", "a".repeat(64));
+        assert_eq!(parse_sha256_sums(&bsd_only, "Airglow.exe"), None);
+    }
+
+    #[test]
+    fn etag_cache_persists_to_disk_unique_parts_and_relaunch_arg_filtering() {
+        assert_eq!(BETA_RELEASES_PER_PAGE, 15);
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_etag_persist_{}_{}",
+            std::process::id(),
+            unique_file_nonce()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let dest = dir.join("Airglow.new.exe");
+        let part_a = unique_part_path(&dest);
+        let part_b = unique_part_path(&dest);
+        assert_ne!(part_a, part_b);
+        assert!(part_a.to_string_lossy().ends_with(".part"));
+        assert_ne!(part_a, dest.with_extension("exe.part"));
+
+        // Non-writable target directory stages into %LOCALAPPDATA%\Airglow\updates\Airglow.new.exe.
+        let non_writable = dir.join("missing-program-files").join("Airglow.exe");
+        let staged_for_ro = resolve_staging_dest_for_exe(Some(&non_writable));
+        assert!(
+            staged_for_ro
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("updates")),
+            "staged_for_ro: {}",
+            staged_for_ro.display()
+        );
+
+        let cache_file = dir.join("update-etag-cache.json");
+        let mut map = HashMap::new();
+        map.insert(
+            UpdateChannel::Beta,
+            CachedReleaseCheck {
+                etag: "W/\"etag-123\"".to_string(),
+                releases: vec![GitHubRelease {
+                    tag_name: "v9.0.0-beta.1".to_string(),
+                    body: Some("Notes".to_string()),
+                    html_url: "https://example.com".to_string(),
+                    draft: false,
+                    prerelease: true,
+                    assets: Vec::new(),
+                }],
+            },
+        );
+        save_etag_cache_to(&cache_file, &map);
+        let reloaded = load_etag_cache_from(&cache_file);
+        assert_eq!(reloaded, map);
+
+        // Safe relaunch args filter drops arbitrary/unknown flags and preserves allowlisted ones.
+        let filtered = filter_safe_relaunch_args([
+            "--background",
+            "--evil-flag",
+            "C:\\arbitrary.txt",
+            "--COMPACT",
+            "--background",
+            "--minimized",
+        ]);
+        assert_eq!(filtered, vec!["--background", "--compact", "--minimized"]);
+
+        #[cfg(windows)]
+        {
+            let script = build_swap_script_with_args(
+                777,
+                Path::new(r"C:\Users\demo\AppData\Local\Airglow\updates\Airglow.new.exe"),
+                Path::new(r"C:\Program Files\Airglow\Airglow.exe"),
+                Path::new(r"C:\Temp\swap.ps1"),
+                Path::new(r"C:\Users\demo\AppData\Local\Airglow\update-last-error.log"),
+                &[
+                    "--background".to_string(),
+                    "--injected".to_string(),
+                    "--minimized".to_string(),
+                ],
+            );
+            assert!(script.contains("$launchArgs = '--background --minimized'"));
+            assert!(!script.contains("--injected"));
+            assert!(script.contains("if ($launchArgs) { $psi.Arguments = $launchArgs }"));
+            assert!(script.contains("($p.ProcessName -like 'airglow*')"));
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -98,7 +98,12 @@ fn parse_version_triple(raw: &str) -> (u16, u16, u16) {
 
 fn strip_extended_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
+    if let Some(unc_rest) = s
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| s.strip_prefix(r"\\?\unc\"))
+    {
+        PathBuf::from(format!(r"\\{unc_rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
     } else {
         path.to_path_buf()
@@ -175,17 +180,21 @@ fn compile_with_windres(rc_path: &Path, res_path: &Path) {
     panic!("Could not find windres to compile Windows resources for GNU target");
 }
 
-fn sdk_arch_candidates() -> Vec<&'static str> {
-    let map_arch = |arch: &str| match arch {
+fn map_sdk_arch(arch: &str) -> &'static str {
+    match arch {
         "x86" => "x86",
-        "aarch64" => "arm64",
+        "aarch64" | "arm64" => "arm64",
+        "x86_64" | "x64" | "amd64" => "x64",
         _ => "x64",
-    };
+    }
+}
+
+fn sdk_arch_candidates() -> Vec<&'static str> {
     let mut dirs = Vec::with_capacity(3);
-    // Prefer host architecture so rc.exe executes natively even when cross-compiling.
-    dirs.push(map_arch(std::env::consts::ARCH));
+    // Prefer host architecture first so rc.exe executes natively even when cross-compiling.
+    dirs.push(map_sdk_arch(std::env::consts::ARCH));
     if let Ok(target_arch) = env::var("CARGO_CFG_TARGET_ARCH") {
-        let mapped = map_arch(&target_arch);
+        let mapped = map_sdk_arch(&target_arch);
         if !dirs.contains(&mapped) {
             dirs.push(mapped);
         }
@@ -206,16 +215,18 @@ fn find_rc_exe() -> Option<PathBuf> {
         }
     }
 
-    if let Some(path_var) = env::var_os("PATH") {
-        for dir in env::split_paths(&path_var) {
-            let candidate = dir.join("rc.exe");
+    let arch_dirs = sdk_arch_candidates();
+    let host_arch_dir = map_sdk_arch(std::env::consts::ARCH);
+
+    if let Some(ver_bin) = env::var_os("WindowsSdkVerBinPath") {
+        let base = PathBuf::from(ver_bin);
+        for arch_dir in &arch_dirs {
+            let candidate = base.join(arch_dir).join("rc.exe");
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
-
-    let arch_dirs = sdk_arch_candidates();
 
     if let (Some(sdk_dir), Some(sdk_ver)) = (env::var_os("WindowsSdkDir"), env::var_os("WindowsSDKVersion")) {
         let ver = sdk_ver.to_string_lossy();
@@ -227,6 +238,26 @@ fn find_rc_exe() -> Option<PathBuf> {
                 .join(arch_dir)
                 .join("rc.exe");
             if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let candidate = dir.join("rc.exe");
+            if candidate.is_file() {
+                // If PATH points into a target-arch SDK bin subfolder, prefer the sibling host-arch folder.
+                if let Some(leaf) = dir.file_name().and_then(|n| n.to_str())
+                    && matches!(leaf, "x64" | "arm64" | "x86")
+                    && !leaf.eq_ignore_ascii_case(host_arch_dir)
+                    && let Some(parent) = dir.parent()
+                {
+                    let host_sibling = parent.join(host_arch_dir).join("rc.exe");
+                    if host_sibling.is_file() {
+                        return Some(host_sibling);
+                    }
+                }
                 return Some(candidate);
             }
         }
@@ -244,14 +275,14 @@ fn find_rc_exe() -> Option<PathBuf> {
         if !bin_root.is_dir() {
             continue;
         }
-        let mut versions: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+        let mut versions: Vec<(usize, Vec<u32>, PathBuf)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&bin_root) {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_dir() {
                     continue;
                 }
-                for arch_dir in &arch_dirs {
+                for (arch_rank, arch_dir) in arch_dirs.iter().enumerate() {
                     let rc = p.join(arch_dir).join("rc.exe");
                     if rc.is_file() {
                         let name = entry.file_name();
@@ -260,14 +291,14 @@ fn find_rc_exe() -> Option<PathBuf> {
                             .split('.')
                             .filter_map(|s| s.parse().ok())
                             .collect();
-                        versions.push((parts, rc));
+                        versions.push((arch_rank, parts, rc));
                         break;
                     }
                 }
             }
         }
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
-        if let Some((_, best)) = versions.into_iter().next() {
+        versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        if let Some((_, _, best)) = versions.into_iter().next() {
             return Some(best);
         }
         for arch_dir in &arch_dirs {

@@ -30,7 +30,7 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v3.1.0.md">Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v3.1.1.md">Release Notes</a>
   &nbsp;·&nbsp;
   <a href="docs/FULL_INSTALL.md">Full Install</a>
   &nbsp;·&nbsp;
@@ -63,17 +63,17 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 3.1.0
+## What's new in 3.1.1
+
+3.1.1 is a comprehensive safety, reliability, and usability hardening release across `airglow-core`, `airglow-setup`, `airglow-ui`, and the installer. It fixes multi-GPU / dual-CCD / multi-NVMe thermal rank-tie selection for fan curves and the `95 °C` / `108 °C` emergency ceiling, ensures graceful BIOS and NZXT fan handover before stopping processes or showing crash dialogs, hardens Windows sleep/resume, LibreHardwareMonitor quick-restart and `TempSource::Liquid` fan control, fixes a Windows 10 hidden-overflow tray registration check (`Shell_NotifyIconW(NIM_MODIFY)`) and **Remove backend** UX, eliminates a UTF-8 diagnostics-scrubbing panic on non-ASCII accounts, handles international RPM/decimal locales and `\uXXXX` JSON escapes in `FastLhmParser`, prevents WASAPI buffer over-reads and FFT `INFINITY`/`NaN` auto-gain lockups, adds Windows 11 Dynamic Lighting conflict detection plus touch and keyboard accessibility across toggles and canvases, and hardens Entra ID / AD standard-user preflights, VC++ exit code `350` handling, pre-release helper version checks, and UAC-assisted `Program Files` self-updates.
+
+[Release notes for 3.1.1](docs/RELEASE_NOTES_v3.1.1.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+
+### 3.1.0
 
 3.1.0 is a major performance, clean-Windows compatibility, and reliability release across `airglow-core`, `airglow-setup`, and `airglow-ui`. Effect rendering is **3.4x faster** overall (up to **9.2x** on Aurora, **6.1x** on Heatmap, **3.5x** on Studio, and **8x–9x** on LED matrix geometry), UI tab switching is **321x faster** with zero allocations, stage smoothing and palette search are **3.5x–6.4x faster**, AVX2+FMA backdrops are **2x+ faster**, every view allocates **11%–13% less** per frame, and startup defers backend disk/registry probing off the UI boot path. On clean Windows 10/11 machines (including VMs, RDP sessions, and non-DX12 GPUs), Airglow now probes DXGI/D3D12 at startup and automatically falls back to `tiny-skia` software rendering, forwards the pre-elevation user SID (`--user-sid`) for Entra ID / AzureAD and non-ASCII accounts, verifies `.NET Framework 4.7.2+` before installing LibreHardwareMonitor, adds an in-app **Remove backend** action, and fixes over a dozen latent UI, setup, and core bugs.
 
-[Release notes for 3.1.0](docs/RELEASE_NOTES_v3.1.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
-
-### 3.0.3
-
-3.0.3 is a hardening and reliability release across `airglow-core`, `airglow-setup` and `airglow-ui`. It fixes a UTF-8 byte-indexing crash in the Command Palette, restores full NZXT HID failsafe handover and unthrottled Auto-Tune fan control, unifies the `95 °C` thermal safety ceiling with `NaN` guards, hardens LibreHardwareMonitor shutdown release and OpenRGB stream liveness/probe limits, and secures updater staging, helper-pack atomic downloads and `AirglowSetup` DLL, path-reparse and transaction rollback handling. On the UI side, 3.0.3 adds `Escape`/focus-loss recovery for Bento Grid and Color Wheel drags, responsive narrow-window wrapping, consistent `°F` and angle formatting, and clean `--compact --fullscreen` startup state.
-
-[Release notes for 3.0.3](docs/RELEASE_NOTES_v3.0.3.md)
+[Release notes for 3.1.0](docs/RELEASE_NOTES_v3.1.0.md)
 
 <details>
 <summary>Earlier releases</summary>
@@ -82,6 +82,7 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 | Version | Main change |
 | --- | --- |
+| [3.0.3](docs/RELEASE_NOTES_v3.0.3.md) | Command Palette UTF-8 fix, NZXT/LHM/OpenRGB hardening, updater & setup rollback security |
 | [3.0.2](docs/RELEASE_NOTES_v3.0.2.md) | Fix DX12 cross-adapter leak (#21), HID/LHM/OpenRGB hardening and UI/setup fixes |
 | [3.0.1](docs/RELEASE_NOTES_v3.0.1.md) | Visual C++ runtime install, competing autostart preservation, streamlined installer and one-click fan curve banner |
 | [3.0.0](docs/RELEASE_NOTES_v3.0.0.md) | One-click full installer and managed LibreHardwareMonitor, PawnIO and OpenRGB backend tasks |
@@ -228,8 +229,8 @@ My fans run the curve auto-tune gave me: 20 % until the hotter of CPU and GPU re
 
 ## Getting started
 
-1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.1.0-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, skips the Welcome, folder and Tasks pages (going straight to Ready to Install), enables starting with Windows by default (toggleable in **Settings → General**, or pass `/NOAUTOSTART` / `/DESKTOPICON` to the installer), then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend` (plus Microsoft's Visual C++ runtime 14.52.37025 if OpenRGB needs it). It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and launches Airglow automatically when setup finishes cleanly. Some systems need a reboot before PawnIO or the Visual C++ runtime works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
-2. **Or use the portable exe (or Scoop).** Download `Airglow.exe` (also available as `Airglow-3.1.0-windows-x64-portable.zip`) and run it from any folder, or install via [Scoop](https://github.com/Heavenlystorm/scoop-airglow): `scoop bucket add airglow https://github.com/Heavenlystorm/scoop-airglow` then `scoop install airglow` (which avoids browser Mark-of-the-Web SmartScreen prompts). Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when the sensor backend isn't connected, the same action is **Set up automatically**): Airglow downloads the ~51 MB helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. Airglow itself needs no runtime; **Install everything** installs Microsoft's Visual C++ runtime if OpenRGB needs it. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
+1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.1.1-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, skips the Welcome, folder and Tasks pages (going straight to Ready to Install), enables starting with Windows by default (toggleable in **Settings → General**, or pass `/NOAUTOSTART` / `/DESKTOPICON` to the installer), then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend` (plus Microsoft's Visual C++ runtime 14.52.37025 if OpenRGB needs it). It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and launches Airglow automatically when setup finishes cleanly. Some systems need a reboot before PawnIO or the Visual C++ runtime works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
+2. **Or use the portable exe (or Scoop).** Download `Airglow.exe` (also available as `Airglow-3.1.1-windows-x64-portable.zip`) and run it from any folder, or install via [Scoop](https://github.com/Heavenlystorm/scoop-airglow): `scoop bucket add airglow https://github.com/Heavenlystorm/scoop-airglow` then `scoop install airglow` (which avoids browser Mark-of-the-Web SmartScreen prompts). Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when the sensor backend isn't connected, the same action is **Set up automatically**): Airglow downloads the ~51 MB helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. Airglow itself needs no runtime; **Install everything** installs Microsoft's Visual C++ runtime if OpenRGB needs it. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
 3. **No manual backend setup.** You no longer need to start [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on, or start [OpenRGB](https://openrgb.org/) with its SDK server on; the installer and **Install everything** do both. If you prefer your own copies, point Airglow at them under **Settings → Sensors and devices** (LHM on port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`; OpenRGB SDK on port 6742).
 4. **Updates and uninstall.** Later versions can be installed from **Settings → Updates and about**. To remove Airglow, use **Start Menu → Airglow → Uninstall Airglow** (or Settings → Apps → Installed apps → Airglow → Uninstall); it removes the app, both sign-in tasks and the managed backend, and leaves the PawnIO driver installed by default because other tools can share it (see [Uninstall](docs/FULL_INSTALL.md#uninstall)). Windows may warn you on first run because the executables aren't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
 

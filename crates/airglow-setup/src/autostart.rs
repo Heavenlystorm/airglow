@@ -17,9 +17,9 @@ use crate::log::Log;
 use crate::manifest::{AutostartKind, DisabledAutostart};
 use crate::tasks::decode_oem_bytes;
 use crate::win::{
-    RegRoot, expand_env_vars, filetime_now, path_matches, reg_delete_value, reg_read_binary,
-    reg_read_string, reg_string_values, reg_write_binary, run_hidden, schtasks_exe,
-    system_directory,
+    RegRoot, expand_env_vars, filetime_now, path_matches, profile_image_path_for_sid,
+    reg_delete_value, reg_key_exists, reg_read_binary, reg_read_string, reg_string_values,
+    reg_write_binary, run_hidden, schtasks_exe, system_directory,
 };
 use crate::{LHM_EXE, LHM_TASK_NAME, OPENRGB_EXE, OPENRGB_TASK_NAME};
 
@@ -29,7 +29,6 @@ const APPROVED_BASE: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer
 const SHELL_FOLDERS: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders";
 const USER_SHELL_FOLDERS: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders";
-const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList";
 const DEFAULT_USER_STARTUP: &str =
     r"%USERPROFILE%\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup";
 
@@ -124,41 +123,307 @@ fn xml_unescape(text: &str) -> String {
         .replace("&amp;", "&")
 }
 
+fn skip_xml_non_markup(xml: &str, i: usize) -> Option<Option<usize>> {
+    if xml[i..].starts_with("<!--") {
+        let end = xml[i + 4..].find("-->")?;
+        return Some(Some(i + 4 + end + 3));
+    }
+    if xml[i..].starts_with("<![CDATA[") {
+        let end = xml[i + 9..].find("]]>")?;
+        return Some(Some(i + 9 + end + 3));
+    }
+    if xml[i..].starts_with("<?") {
+        let end = xml[i + 2..].find("?>")?;
+        return Some(Some(i + 2 + end + 2));
+    }
+    Some(None)
+}
+
+fn find_xml_tag_end(xml: &str, from: usize) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let mut i = from;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(i),
+            None => {}
+        }
+        i += xml[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn match_xml_open_tag(xml: &str, at: usize, tag: &str) -> Option<(usize, bool)> {
+    let rest = xml.get(at..)?.strip_prefix('<')?.strip_prefix(tag)?;
+    let next_b = rest.as_bytes().first().copied()?;
+    if !matches!(next_b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let tag_end = find_xml_tag_end(xml, at + 1 + tag.len())?;
+    let slice = &xml[at..=tag_end];
+    let self_closing = slice[..slice.len() - 1].trim_end().ends_with('/');
+    Some((tag_end, self_closing))
+}
+
+fn match_xml_close_tag(xml: &str, at: usize, tag: &str) -> Option<usize> {
+    let rest = xml.get(at..)?.strip_prefix("</")?.strip_prefix(tag)?;
+    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.starts_with('>') {
+        let ws_len = rest.len() - trimmed.len();
+        Some(at + 2 + tag.len() + ws_len + 1)
+    } else {
+        None
+    }
+}
+
+/// Extracts inner slices of all `<{tag}>...</{tag}>` or `<{tag} ...>...</{tag}>` elements
+/// outside `<!-- ... -->` comments and `<![CDATA[...]]>` blocks.
 fn element_texts<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
     let mut out = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after = &rest[start + open.len()..];
-        let Some(end) = after.find(&close) else {
+    let bytes = xml.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match skip_xml_non_markup(xml, i) {
+            Some(Some(next)) => {
+                i = next;
+                continue;
+            }
+            None => break,
+            Some(None) => {}
+        }
+        if let Some((open_end, self_closing)) = match_xml_open_tag(xml, i, tag) {
+            if self_closing {
+                i = open_end + 1;
+                continue;
+            }
+            let body_start = open_end + 1;
+            let mut j = body_start;
+            let mut depth = 1usize;
+            let mut found_close = None;
+            while j < bytes.len() {
+                match skip_xml_non_markup(xml, j) {
+                    Some(Some(next)) => {
+                        j = next;
+                        continue;
+                    }
+                    None => break,
+                    Some(None) => {}
+                }
+                if let Some((nested_end, nested_self)) = match_xml_open_tag(xml, j, tag) {
+                    if !nested_self {
+                        depth += 1;
+                    }
+                    j = nested_end + 1;
+                    continue;
+                }
+                if let Some(close_after) = match_xml_close_tag(xml, j, tag) {
+                    depth -= 1;
+                    if depth == 0 {
+                        found_close = Some((j, close_after));
+                        break;
+                    }
+                    j = close_after;
+                    continue;
+                }
+                j += xml[j..].chars().next().map_or(1, char::len_utf8);
+            }
+            if let Some((close_start, close_after)) = found_close {
+                out.push(&xml[body_start..close_start]);
+                i = close_after;
+                continue;
+            }
             break;
-        };
-        out.push(&after[..end]);
-        rest = &after[end + close.len()..];
+        }
+        i += xml[i..].chars().next().map_or(1, char::len_utf8);
     }
     out
 }
 
-/// Commands of every `<Exec>` action in a task definition, unescaped and env-expanded.
-pub fn task_commands(xml: &str) -> Vec<String> {
+/// Finds the inner text of the first direct (`depth == 0`) child `<{child_tag}>` inside
+/// `parent_body`, ignoring identically named elements nested inside child blocks (such as
+/// `<Enabled>` inside `<IdleSettings>` or `<MaintenanceSettings>`).
+fn direct_child_text<'a>(parent_body: &'a str, child_tag: &str) -> Option<&'a str> {
+    let bytes = parent_body.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match skip_xml_non_markup(parent_body, i) {
+            Some(Some(next)) => {
+                i = next;
+                continue;
+            }
+            None => return None,
+            Some(None) => {}
+        }
+        if bytes[i] == b'<' {
+            if parent_body[i..].starts_with("</") {
+                let tag_end = find_xml_tag_end(parent_body, i + 2)?;
+                depth = depth.saturating_sub(1);
+                i = tag_end + 1;
+                continue;
+            }
+            if parent_body[i..].starts_with("<!") {
+                let tag_end = find_xml_tag_end(parent_body, i + 2)?;
+                i = tag_end + 1;
+                continue;
+            }
+            if depth == 0
+                && let Some((open_end, self_closing)) =
+                    match_xml_open_tag(parent_body, i, child_tag)
+            {
+                if self_closing {
+                    return Some("");
+                }
+                let body_start = open_end + 1;
+                let mut j = body_start;
+                let mut child_depth = 1usize;
+                while j < bytes.len() {
+                    match skip_xml_non_markup(parent_body, j) {
+                        Some(Some(next)) => {
+                            j = next;
+                            continue;
+                        }
+                        None => return None,
+                        Some(None) => {}
+                    }
+                    if let Some((nested_end, nested_self)) =
+                        match_xml_open_tag(parent_body, j, child_tag)
+                    {
+                        if !nested_self {
+                            child_depth += 1;
+                        }
+                        j = nested_end + 1;
+                        continue;
+                    }
+                    if let Some(close_after) = match_xml_close_tag(parent_body, j, child_tag) {
+                        child_depth -= 1;
+                        if child_depth == 0 {
+                            return Some(&parent_body[body_start..j]);
+                        }
+                        j = close_after;
+                        continue;
+                    }
+                    j += parent_body[j..].chars().next().map_or(1, char::len_utf8);
+                }
+                return None;
+            }
+            let tag_end = find_xml_tag_end(parent_body, i + 1)?;
+            let slice = &parent_body[i..=tag_end];
+            if !slice[..slice.len() - 1].trim_end().ends_with('/') {
+                depth += 1;
+            }
+            i = tag_end + 1;
+            continue;
+        }
+        i += parent_body[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+fn expand_env_vars_with_profile(
+    raw: &str,
+    profile_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+    local_appdata_dir: Option<&Path>,
+) -> String {
+    let Some(profile) = profile_dir else {
+        return expand_env_vars(raw);
+    };
+    let profile_str = profile.to_string_lossy();
+    let appdata_fallback = profile.join("AppData").join("Roaming");
+    let appdata_str = appdata_dir
+        .unwrap_or(appdata_fallback.as_path())
+        .to_string_lossy();
+    let local_fallback = profile.join("AppData").join("Local");
+    let local_str = local_appdata_dir
+        .unwrap_or(local_fallback.as_path())
+        .to_string_lossy();
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                if name.eq_ignore_ascii_case("USERPROFILE") {
+                    out.push_str(&profile_str);
+                } else if name.eq_ignore_ascii_case("APPDATA") {
+                    out.push_str(&appdata_str);
+                } else if name.eq_ignore_ascii_case("LOCALAPPDATA") {
+                    out.push_str(&local_str);
+                } else if let Ok(value) = std::env::var(name) {
+                    out.push_str(&value);
+                } else {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn expand_env_vars_for_sid(raw: &str, user_sid: Option<&str>) -> String {
+    let Some(sid) = user_sid else {
+        return expand_env_vars(raw);
+    };
+    let profile = profile_image_path_for_sid(sid);
+    let appdata = reg_read_string(
+        RegRoot::Users,
+        &format!(r"{sid}\{SHELL_FOLDERS}"),
+        "AppData",
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .map(PathBuf::from);
+    let local_appdata = reg_read_string(
+        RegRoot::Users,
+        &format!(r"{sid}\{SHELL_FOLDERS}"),
+        "Local AppData",
+    )
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .map(PathBuf::from);
+    expand_env_vars_with_profile(
+        raw,
+        profile.as_deref(),
+        appdata.as_deref(),
+        local_appdata.as_deref(),
+    )
+}
+
+fn task_commands_for_sid(xml: &str, user_sid: Option<&str>) -> Vec<String> {
     element_texts(xml, "Exec")
         .into_iter()
         .flat_map(|exec| element_texts(exec, "Command"))
-        .map(|cmd| expand_env_vars(xml_unescape(cmd).trim()))
+        .map(|cmd| expand_env_vars_for_sid(xml_unescape(cmd).trim(), user_sid))
         .filter(|cmd| !cmd.is_empty())
         .collect()
+}
+
+/// Commands of every `<Exec>` action in a task definition, unescaped and env-expanded.
+pub fn task_commands(xml: &str) -> Vec<String> {
+    task_commands_for_sid(xml, None)
 }
 
 /// Whether the task itself is enabled (`<Settings><Enabled>`; absent means enabled).
 pub fn task_enabled(xml: &str) -> bool {
     element_texts(xml, "Settings")
         .first()
-        .and_then(|settings| {
-            // Only the Settings block's own <Enabled>, not one inside a nested element
-            // such as <IdleSettings>.
-            element_texts(settings, "Enabled").into_iter().next()
-        })
+        .and_then(|settings| direct_child_text(settings, "Enabled"))
         .is_none_or(|value| !value.trim().eq_ignore_ascii_case("false"))
 }
 
@@ -189,8 +454,82 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Finds a program's full path inside a shortcut's raw bytes (target and relative paths
-/// are stored as ANSI and/or UTF-16 strings), so no COM shell link parsing is needed.
+fn is_valid_exe_terminator(tail: &str) -> bool {
+    let mut chars = tail.chars();
+    let Some(next) = chars.next() else {
+        return true;
+    };
+    if next.is_control() || next.is_whitespace() || matches!(next, '"' | '\'' | '\u{fffd}') {
+        return true;
+    }
+    let rest = chars.as_str().as_bytes();
+    !next.is_ascii_alphanumeric()
+        && !matches!(next, '\\' | '/' | '_' | '-')
+        && rest.len() >= 3
+        && rest[0].is_ascii_alphabetic()
+        && rest[1] == b':'
+        && matches!(rest[2], b'\\' | b'/')
+}
+
+fn is_windows_absolute_path_str(path: &str) -> bool {
+    let b = path.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || path.starts_with(r"\\")
+        || path.starts_with("//")
+}
+
+/// Lexically resolves a potentially relative `.lnk` target path against the Startup
+/// `folder` (collapsing `.` and `..` components) so `..\..\...\Program Files\Airglow\Backend\...`
+/// is recognized by `is_managed`.
+fn normalize_shortcut_path_against_folder(folder: &Path, target: &str) -> String {
+    let candidate = if is_windows_absolute_path_str(target) {
+        PathBuf::from(target.replace('/', "\\"))
+    } else {
+        folder.join(target.replace('/', "\\"))
+    };
+    let mut prefix = String::new();
+    let mut has_root = false;
+    let mut stack: Vec<String> = Vec::new();
+    for comp in candidate.components() {
+        match comp {
+            std::path::Component::Prefix(p) => {
+                prefix = p.as_os_str().to_string_lossy().into_owned();
+            }
+            std::path::Component::RootDir => {
+                has_root = true;
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = stack.pop();
+            }
+            std::path::Component::Normal(seg) => {
+                stack.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let joined = stack.join("\\");
+    if !prefix.is_empty() {
+        if has_root {
+            if joined.is_empty() {
+                format!("{prefix}\\")
+            } else {
+                format!("{prefix}\\{joined}")
+            }
+        } else if joined.is_empty() {
+            prefix
+        } else {
+            format!("{prefix}\\{joined}")
+        }
+    } else if has_root {
+        format!("\\{joined}")
+    } else {
+        joined
+    }
+}
+
+/// Finds a program's path inside a shortcut's raw bytes (target and relative paths are
+/// stored as ANSI and/or UTF-16 strings), requiring a valid filename boundary after `.exe`
+/// and preferring absolute paths over `..\` `RELATIVE_PATH` entries.
 pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'static str, String)> {
     let latin1: String = bytes.iter().map(|&b| b as char).collect();
     let utf16 = |offset: usize| -> String {
@@ -204,10 +543,11 @@ pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'sta
             .collect();
         String::from_utf16_lossy(&units)
     };
+    let mut fallback_relative: Option<(&'static str, String)> = None;
     for text in [utf16(0), utf16(1), latin1] {
         // ASCII-only lowering keeps byte offsets identical between `text` and `lower`.
         let lower = text.to_ascii_lowercase();
-        for program in programs {
+        for &program in programs {
             let needle = program.to_ascii_lowercase();
             let mut from = 0;
             while let Some(found) = lower[from..].find(&needle) {
@@ -217,9 +557,9 @@ pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'sta
                 if before.is_some_and(|c| c != '\\' && c != '/') {
                     continue;
                 }
-                // Walk back over path characters to the start of the path, then trim any
-                // non-path prefix characters (such as a UTF-16 StringData length word that
-                // happens to decode as a printable character right before `C:\...`).
+                if !is_valid_exe_terminator(&text[pos + needle.len()..]) {
+                    continue;
+                }
                 let raw_head: String = text[..pos]
                     .chars()
                     .rev()
@@ -230,11 +570,16 @@ pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'sta
                     .collect();
                 let head = trim_to_windows_path_prefix(&raw_head);
                 let path = format!("{head}{}", &text[pos..pos + needle.len()]);
-                return Some((program, path));
+                if is_windows_absolute_path_str(&path) {
+                    return Some((program, path));
+                }
+                if fallback_relative.is_none() {
+                    fallback_relative = Some((program, path));
+                }
             }
         }
     }
-    None
+    fallback_relative
 }
 
 /// Trims leading garbage characters before a recognizable Windows drive (`C:\`), UNC (`\\`),
@@ -346,7 +691,12 @@ fn csv_first_field(line: &str) -> Option<String> {
     None
 }
 
-fn scan_tasks(programs: &[&'static str], backend_dir: &Path, log: &Log) -> Vec<DisabledAutostart> {
+fn scan_tasks(
+    programs: &[&'static str],
+    backend_dir: &Path,
+    user_sid: Option<&str>,
+    log: &Log,
+) -> Vec<DisabledAutostart> {
     let ours = [format!("\\{LHM_TASK_NAME}"), format!("\\{OPENRGB_TASK_NAME}")];
     let mut out = Vec::new();
     for (name, file) in task_files(log) {
@@ -360,7 +710,7 @@ fn scan_tasks(programs: &[&'static str], backend_dir: &Path, log: &Log) -> Vec<D
         if !task_enabled(&xml) {
             continue;
         }
-        for command in task_commands(&xml) {
+        for command in task_commands_for_sid(&xml, user_sid) {
             let exe = executable_of(&command);
             let Some(program) = match_program(&exe, programs) else {
                 continue;
@@ -402,7 +752,7 @@ fn scan_run_values(
     let mut out = Vec::new();
     for (root, subkey, sid, approved_key) in scopes {
         for (name, data) in reg_string_values(root, &subkey) {
-            let exe = expand_env_vars(&executable_of(&data));
+            let exe = expand_env_vars_for_sid(&executable_of(&data), sid.as_deref());
             let Some(program) = match_program(&exe, programs) else {
                 continue;
             };
@@ -439,23 +789,9 @@ fn user_startup_dir(sid: &str) -> Option<PathBuf> {
     let raw = reg_read_string(RegRoot::Users, &format!(r"{sid}\{USER_SHELL_FOLDERS}"), "Startup")
         .filter(|d| !d.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_USER_STARTUP.to_string());
-    let profile = reg_read_string(
-        RegRoot::LocalMachine,
-        &format!(r"{PROFILE_LIST}\{sid}"),
-        "ProfileImagePath",
-    )?;
-    let with_profile = replace_user_profile(raw.trim(), &expand_env_vars(profile.trim()));
-    Some(PathBuf::from(expand_env_vars(&with_profile)))
-}
-
-/// Replaces `%USERPROFILE%` (any case) with the target account's profile folder, so an
-/// elevated process running as another account still finds the right Startup folder.
-fn replace_user_profile(raw: &str, profile: &str) -> String {
-    const TOKEN: &str = "%userprofile%";
-    match raw.to_ascii_lowercase().find(TOKEN) {
-        Some(pos) => format!("{}{profile}{}", &raw[..pos], &raw[pos + TOKEN.len()..]),
-        None => raw.to_string(),
-    }
+    let profile = profile_image_path_for_sid(sid)?;
+    let expanded = expand_env_vars_with_profile(raw.trim(), Some(&profile), None, None);
+    Some(PathBuf::from(expanded))
 }
 
 fn common_startup_dir() -> Option<PathBuf> {
@@ -530,7 +866,10 @@ fn scan_startup_shortcuts(
             let Some((program, target)) = shortcut_target(&bytes, programs) else {
                 continue;
             };
-            if is_managed(&target, backend_dir) {
+            let expanded_target = expand_env_vars_for_sid(&target, sid.as_deref());
+            let resolved_target =
+                normalize_shortcut_path_against_folder(&folder, &expanded_target);
+            if is_managed(&resolved_target, backend_dir) {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -542,7 +881,7 @@ fn scan_startup_shortcuts(
                 kind: AutostartKind::StartupShortcut,
                 name,
                 program: program_label(program),
-                command: target,
+                command: resolved_target,
                 user_sid: sid.clone(),
                 approved_key: Some("StartupFolder".to_string()),
                 previous_approved: previous.map(|b| to_hex(&b)),
@@ -564,7 +903,7 @@ pub fn scan(
     if programs.is_empty() {
         return Vec::new();
     }
-    let mut found = scan_tasks(programs, backend_dir, log);
+    let mut found = scan_tasks(programs, backend_dir, user_sid, log);
     found.extend(scan_run_values(programs, backend_dir, user_sid));
     found.extend(scan_startup_shortcuts(programs, backend_dir, user_sid));
     found
@@ -652,6 +991,17 @@ pub fn restore(entry: &DisabledAutostart, log: &Log) -> Result<bool> {
             let Some(key) = entry.approved_key.as_deref() else {
                 return Ok(false);
             };
+            if let Some(sid) = entry.user_sid.as_deref()
+                && !reg_key_exists(RegRoot::Users, sid)
+            {
+                log.warn(format!(
+                    "Cannot restore \"{}\" ({}) automatically because user registry hive HKEY_USERS\\{sid} is not loaded (that account is signed out).",
+                    entry.name, entry.program
+                ));
+                bail!(
+                    "user registry hive HKEY_USERS\\{sid} is not loaded (that account is signed out)"
+                );
+            }
             let (root, subkey) = approved_location(entry.user_sid.as_deref(), key);
             let current = reg_read_binary(root, &subkey, &entry.name).map(|b| to_hex(&b));
             if current.is_none() || current != entry.written_approved {
@@ -846,16 +1196,38 @@ mod tests {
     }
 
     #[test]
-    fn replaces_user_profile_in_any_case() {
+    fn expands_user_profile_appdata_and_localappdata_for_target_profile() {
+        let profile = Path::new(r"D:\Profiles\Alex");
         assert_eq!(
-            replace_user_profile(DEFAULT_USER_STARTUP, r"C:\Users\me"),
-            r"C:\Users\me\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+            expand_env_vars_with_profile(DEFAULT_USER_STARTUP, Some(profile), None, None),
+            r"D:\Profiles\Alex\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
         );
         assert_eq!(
-            replace_user_profile(r"%UserProfile%\Startup", r"D:\P"),
-            r"D:\P\Startup"
+            expand_env_vars_with_profile(r"%UserProfile%\Startup", Some(profile), None, None),
+            r"D:\Profiles\Alex\Startup"
         );
-        assert_eq!(replace_user_profile(r"E:\Startup", r"D:\P"), r"E:\Startup");
+        assert_eq!(
+            expand_env_vars_with_profile(
+                r"%APPDATA%\OpenRGB\OpenRGB.exe",
+                Some(profile),
+                None,
+                None
+            ),
+            r"D:\Profiles\Alex\AppData\Roaming\OpenRGB\OpenRGB.exe"
+        );
+        assert_eq!(
+            expand_env_vars_with_profile(
+                r"%LocalAppData%\Microsoft\WinGet\Packages\LHM\LibreHardwareMonitor.exe",
+                Some(profile),
+                None,
+                None
+            ),
+            r"D:\Profiles\Alex\AppData\Local\Microsoft\WinGet\Packages\LHM\LibreHardwareMonitor.exe"
+        );
+        assert_eq!(
+            expand_env_vars_with_profile(r"E:\Startup", Some(profile), None, None),
+            r"E:\Startup"
+        );
     }
 
     #[test]
@@ -924,5 +1296,115 @@ mod tests {
         assert!(read_shortcut_bounded(&subdir).is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shortcut_target_enforces_filename_terminator_and_prefers_absolute_over_relative() {
+        // Rejects `.bak`, `.lnk`, `_helper`, and directory segments named `OpenRGB.exe`.
+        for non_match in [
+            &br"C:\Tools\OpenRGB.exe.bak"[..],
+            &br"C:\Tools\OpenRGB.exe.lnk"[..],
+            &br"C:\Tools\OpenRGB.exe_helper.exe"[..],
+            &br"C:\Tools\OpenRGB.exe\runner.exe"[..],
+            &br"C:\Tools\OpenRGB.exe2"[..],
+        ] {
+            assert!(
+                shortcut_target(non_match, BOTH).is_none(),
+                "unexpectedly matched {:?}",
+                String::from_utf8_lossy(non_match)
+            );
+        }
+
+        // Real `.lnk` layout: ANSI `LocalBasePath` holds the absolute target while UTF-16
+        // `StringData` `RELATIVE_PATH` holds `..\..\...`. Must prefer the absolute path.
+        let mut lnk = vec![0x4c, 0, 0, 0];
+        lnk.extend_from_slice(br"C:\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe");
+        lnk.push(0);
+        if !lnk.len().is_multiple_of(2) {
+            lnk.push(0);
+        }
+        let rel = r"..\..\..\..\..\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe";
+        lnk.extend_from_slice(&(rel.encode_utf16().count() as u16).to_le_bytes());
+        for u in rel.encode_utf16() {
+            lnk.extend_from_slice(&u.to_le_bytes());
+        }
+        lnk.extend_from_slice(&[0, 0]);
+        let (prog, path) = shortcut_target(&lnk, BOTH).unwrap();
+        assert_eq!(prog, OPENRGB_EXE);
+        assert_eq!(
+            path,
+            r"C:\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe"
+        );
+
+        // Even when only a relative path is present, normalizing against the Startup folder
+        // resolves `..` so `is_managed` recognizes the managed backend.
+        let startup_folder =
+            Path::new(r"C:\Users\Alex\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup");
+        let resolved = normalize_shortcut_path_against_folder(
+            startup_folder,
+            r"..\..\..\..\..\..\..\..\..\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe",
+        );
+        assert!(
+            is_managed(&resolved, Path::new(r"C:\Program Files\Airglow\Backend")),
+            "resolved={resolved}"
+        );
+    }
+
+    #[test]
+    fn xml_elements_with_attributes_comments_and_nested_enabled_are_parsed_accurately() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <!-- <Actions><Exec><Command>C:\CommentedOut\OpenRGB.exe</Command></Exec></Actions> -->
+  <Settings xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+    <MaintenanceSettings><Enabled>false</Enabled></MaintenanceSettings>
+    <IdleSettings><Enabled>false</Enabled></IdleSettings>
+    <Enabled >true</Enabled >
+  </Settings>
+  <Actions Context="Author">
+    <Exec id="act1">
+      <Command attr="1">"C:\Tools\OpenRGB\OpenRGB.exe"</Command >
+    </Exec >
+  </Actions>
+</Task>"#;
+        assert!(task_enabled(xml));
+        let cmds = task_commands(xml);
+        assert_eq!(cmds, vec![r#""C:\Tools\OpenRGB\OpenRGB.exe""#.to_string()]);
+
+        // Absent direct <Settings><Enabled> defaults to enabled even when nested blocks say false.
+        let implicit_enabled = xml.replace("    <Enabled >true</Enabled >\n", "");
+        assert!(task_enabled(&implicit_enabled));
+
+        // Direct <Settings><Enabled>false</Enabled> marks the task disabled.
+        let disabled = xml.replace("<Enabled >true</Enabled >", "<Enabled>false</Enabled>");
+        assert!(!task_enabled(&disabled));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn restore_warns_and_errors_when_target_user_hive_is_unloaded() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_unloaded_hive_{}_{}",
+            std::process::id(),
+            crate::win::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("restore.log");
+        let log = Log::new(log_path.clone());
+        let entry = DisabledAutostart {
+            kind: AutostartKind::RunValue,
+            name: "OpenRGB".to_string(),
+            program: "OpenRGB".to_string(),
+            command: r"C:\Tools\OpenRGB\OpenRGB.exe".to_string(),
+            user_sid: Some("S-1-5-21-4242424242-3131313131-2020202020-99999".to_string()),
+            approved_key: Some("Run".to_string()),
+            previous_approved: None,
+            written_approved: Some("030000000000000000000000".to_string()),
+        };
+        let err = restore(&entry, &log).unwrap_err().to_string();
+        assert!(err.contains("not loaded"), "{err}");
+        drop(log);
+        let log_text = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log_text.contains("HKEY_USERS\\S-1-5-21-4242424242"), "{log_text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

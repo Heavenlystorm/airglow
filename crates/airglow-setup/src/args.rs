@@ -51,6 +51,8 @@ pub struct Args {
     pub no_elevate: bool,
     pub no_stop_existing: bool,
     pub remove_pawnio: bool,
+    pub force_vcredist: bool,
+    pub target_standard_user: bool,
     pub json: bool,
 }
 
@@ -72,6 +74,8 @@ impl Default for Args {
             no_elevate: false,
             no_stop_existing: false,
             remove_pawnio: false,
+            force_vcredist: false,
+            target_standard_user: false,
             json: false,
         }
     }
@@ -137,6 +141,8 @@ impl Args {
                 "--no-elevate" => args.no_elevate = true,
                 "--no-stop-existing" => args.no_stop_existing = true,
                 "--remove-pawnio" => args.remove_pawnio = true,
+                "--force-vcredist" => args.force_vcredist = true,
+                "--target-standard-user" => args.target_standard_user = true,
                 "--json" => args.json = true,
                 "--skip-lhm" => {
                     args.components.lhm = false;
@@ -190,6 +196,7 @@ Options:\n\
   --no-elevate          Do not relaunch elevated (used by dry runs and tests)\n\
   --no-stop-existing    Do not stop already-running LibreHardwareMonitor/OpenRGB processes\n\
   --remove-pawnio       With --uninstall, also uninstall the PawnIO driver\n\
+  --force-vcredist      Run the bundled Visual C++ runtime installer even when already present\n\
   --json                Print machine-readable output where supported\n\
   -h, --help            Show this help\n\
   -V, --version         Show the helper version\n"
@@ -296,5 +303,17 @@ mod tests {
         let a = Args::parse(["--install", "--user-sid", "S-1-5-21-100-200-300-1001"]).unwrap();
         assert_eq!(a.user_sid.as_deref(), Some("S-1-5-21-100-200-300-1001"));
         assert!(Args::parse(["--install", "--user-sid"]).is_err());
+    }
+
+    #[test]
+    fn parses_force_vcredist_and_target_standard_user_flags() {
+        let a = Args::parse([
+            "--install",
+            "--force-vcredist",
+            "--target-standard-user",
+        ])
+        .unwrap();
+        assert!(a.force_vcredist);
+        assert!(a.target_standard_user);
     }
 }

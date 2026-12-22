@@ -373,13 +373,15 @@ impl TrayController {
         })
     }
 
-    /// Queries Windows Shell (`Shell_NotifyIconGetRect`) to confirm `NIM_ADD` actually
-    /// registered this tray icon (because `tray-icon` returns `Ok` even when `NIM_ADD`
-    /// fails while Explorer is busy at early logon).
+    /// Probes Windows Shell via `Shell_NotifyIconW(NIM_MODIFY)` (`set_tooltip`) to confirm
+    /// `NIM_ADD` actually registered this tray icon. Unlike `Shell_NotifyIconGetRect`
+    /// (`self.tray.rect()`), `NIM_MODIFY` succeeds even when the icon sits inside Windows 10's
+    /// closed `^` hidden-icons overflow flyout (`S_FALSE`) or before taskbar layout completes,
+    /// returning `Err` only when Explorer rejected `NIM_MODIFY`.
     pub fn is_verified_in_shell(&self) -> bool {
         #[cfg(windows)]
         {
-            self.tray.rect().is_some()
+            self.tray.set_tooltip(Some(self.last_tooltip.as_str())).is_ok()
         }
         #[cfg(not(windows))]
         {
@@ -584,15 +586,24 @@ impl TrayController {
                 || now.saturating_duration_since(t) >= TRAY_TOOLTIP_CADENCE
         });
         if tooltip_due {
-            self.last_tooltip_update = Some(now);
-            self.last_tooltip_cpu = cpu_temp;
-            self.last_tooltip_gpu = gpu_temp;
-            self.last_tooltip_duty = fan_duty;
-            self.last_tooltip_unit = unit_id;
             let tip = make_tooltip();
-            if tip != self.last_tooltip {
+            let push_ok = if tip != self.last_tooltip {
+                self.tray.set_tooltip(Some(tip.as_str())).is_ok()
+            } else {
+                true
+            };
+            if push_ok {
                 self.last_tooltip = tip;
-                let _ = self.tray.set_tooltip(Some(&self.last_tooltip));
+                self.last_tooltip_update = Some(now);
+                self.last_tooltip_cpu = cpu_temp;
+                self.last_tooltip_gpu = gpu_temp;
+                self.last_tooltip_duty = fan_duty;
+                self.last_tooltip_unit = unit_id;
+            } else {
+                // Explorer may be restarting (`TaskbarCreated`); invalidate cache so the next tick
+                // re-pushes the live tooltip immediately once Explorer returns.
+                self.last_tooltip.clear();
+                self.last_tooltip_update = None;
             }
         }
     }
@@ -609,12 +620,16 @@ impl TrayController {
             self.last_icon_update,
             now,
         ) {
-            self.last_tint_key = key;
-            self.last_icon_update = Some(now);
-            self.last_lights_for_icon = lights_on;
             let rgba = brand::tray_mark_rgba(32, target);
             if let Ok(icon) = Icon::from_rgba(rgba, 32, 32) {
-                let _ = self.tray.set_icon(Some(icon));
+                if self.tray.set_icon(Some(icon)).is_ok() {
+                    self.last_tint_key = key;
+                    self.last_icon_update = Some(now);
+                    self.last_lights_for_icon = lights_on;
+                } else {
+                    self.last_tint_key = (u8::MAX, u8::MAX, u8::MAX);
+                    self.last_icon_update = None;
+                }
             }
         } else {
             self.last_lights_for_icon = lights_on;
@@ -624,8 +639,13 @@ impl TrayController {
     fn update_status_at(&mut self, now: Instant, avg_rgb: [u8; 3], lights_on: bool, tooltip: &str) {
         self.update_icon_at(now, avg_rgb, lights_on);
         if tooltip != self.last_tooltip {
-            self.last_tooltip = tooltip.to_string();
-            let _ = self.tray.set_tooltip(Some(tooltip));
+            if self.tray.set_tooltip(Some(tooltip)).is_ok() {
+                self.last_tooltip = tooltip.to_string();
+                self.last_tooltip_update = Some(now);
+            } else {
+                self.last_tooltip.clear();
+                self.last_tooltip_update = None;
+            }
         }
     }
 }

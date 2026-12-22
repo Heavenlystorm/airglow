@@ -2099,4 +2099,23 @@ mod tests {
         let _ = fs::remove_dir_all(&blocker);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn stop_records_save_error_when_persist_fails_while_keeping_session_in_memory() {
+        let dir = temp_dir("stop_save_err");
+        let mut rec = CoolingRecorder::new(&dir);
+        let id = rec.start("memory fallback").unwrap();
+        rec.record_sample_at(sample(61.0), 2.0, 1_700_000_010.0);
+
+        let blocker = dir.join("cooling-sessions.json.tmp");
+        fs::create_dir_all(&blocker).unwrap();
+        let stopped = rec.stop().expect("stop keeps session in memory");
+        assert_eq!(stopped.id, id);
+        assert_eq!(rec.sessions().len(), 1);
+        let err = rec.save_error().expect("save_error must be populated");
+        assert!(err.contains("kept in memory") && err.contains("save failed"), "err: {err}");
+
+        let _ = fs::remove_dir_all(&blocker);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

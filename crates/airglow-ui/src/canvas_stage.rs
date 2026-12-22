@@ -41,16 +41,15 @@ use airglow_core::config::{DesignPalette, RigStyle, TempUnit, ZoneOverride};
 use airglow_core::effects::EffectId;
 use airglow_core::engine::ZoneFrame;
 use airglow_core::geometry::{CANVAS_H, CANVAS_W, ZoneLayout};
-use iced::mouse;
+use iced::{Color, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, touch};
 use iced::widget::canvas::{
     self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path,
     Stroke, gradient, path::Arc,
 };
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::theme::{rgb, rgba};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum StageMessage {
     SelectZone(Option<String>),
     MoveZone { zone_id: String, x: f32, y: f32 },
@@ -146,7 +145,7 @@ type WorldBounds = (f32, f32, f32, f32);
 
 #[derive(Default)]
 pub struct StageDragState {
-    dragging: Option<(String, [f32; 2])>,
+    dragging: Option<(String, [f32; 2], [f32; 2])>,
     hover_pos: Option<Point>,
     hovered_zone_id: Option<String>,
     last_hover_redraw_pos: Option<Point>,
@@ -2590,16 +2589,48 @@ impl canvas::Program<StageMessage> for FlaredStage<'_> {
     }
 }
 
-impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
-    type State = StageDragState;
-
-    fn update(
+impl<'a> CaseStageCanvas<'a> {
+    fn handle_pointer_press(
         &self,
-        state: &mut Self::State,
+        state: &mut StageDragState,
+        bounds: Rectangle,
+        pos: Point,
+    ) -> (Option<StageMessage>, bool, bool) {
+        let (scale, ox, oy, _wb, wb_key) = cached_viewport(
+            state,
+            bounds,
+            self.eyebrow.is_some(),
+            self.show_labels,
+            self.frames,
+            self.arrange_mode,
+        );
+        let hit_zone = {
+            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+            hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
+        };
+        if let Some(zone) = hit_zone {
+            let zid = zone.zone_id.clone();
+            let center = zone_center(zone).unwrap_or([0.5, 0.5]);
+            if self.arrange_mode {
+                let cx = (pos.x - ox) / scale;
+                let cy = (pos.y - oy) / scale;
+                state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy], center));
+            }
+            return (Some(StageMessage::SelectZone(Some(zid))), false, true);
+        }
+        if self.selected_zone.is_some() {
+            return (Some(StageMessage::SelectZone(None)), false, false);
+        }
+        (None, false, false)
+    }
+
+    fn handle_event(
+        &self,
+        state: &mut StageDragState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<Action<StageMessage>> {
+    ) -> (Option<StageMessage>, bool, bool) {
         if !self.arrange_mode && state.dragging.is_some() {
             state.dragging = None;
         }
@@ -2610,22 +2641,28 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 state.hover_pos = None;
                 state.last_hover_redraw_pos = None;
                 if had_drag || had_hover {
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
-                None
+                (None, false, false)
+            }
+            Event::Touch(touch::Event::FingerLost { .. }) => {
+                if state.dragging.take().is_some() {
+                    return (None, true, false);
+                }
+                (None, false, false)
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
                 state.hover_pos = None;
                 state.last_hover_redraw_pos = None;
                 if state.hovered_zone_id.take().is_some() {
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
-                None
+                (None, false, false)
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let pos_in_bounds = cursor.position_in(bounds);
                 if self.arrange_mode
-                    && let Some((zid, offset)) = &state.dragging
+                    && let Some((zid, offset, _)) = &state.dragging
                     && let Some(pos) = cursor.position_from(bounds.position())
                 {
                     let (scale, ox, oy, _wb, _) = cached_viewport(
@@ -2639,25 +2676,26 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     state.hover_pos = pos_in_bounds;
                     let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
                     let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
-                    return Some(
-                        Action::publish(StageMessage::MoveZone {
+                    return (
+                        Some(StageMessage::MoveZone {
                             zone_id: zid.clone(),
                             x: cx,
                             y: cy,
-                        })
-                        .and_capture(),
+                        }),
+                        false,
+                        true,
                     );
                 }
                 if pos_in_bounds == state.hover_pos {
-                    return None;
+                    return (None, false, false);
                 }
                 state.hover_pos = pos_in_bounds;
                 let Some(pos) = pos_in_bounds else {
                     state.last_hover_redraw_pos = None;
                     if state.hovered_zone_id.take().is_some() {
-                        return Some(Action::request_redraw());
+                        return (None, true, false);
                     }
-                    return None;
+                    return (None, false, false);
                 };
                 let (scale, ox, oy, _wb, wb_key) = cached_viewport(
                     state,
@@ -2676,7 +2714,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 if next_id != state.hovered_zone_id.as_deref() {
                     state.hovered_zone_id = next_id.map(str::to_string);
                     state.last_hover_redraw_pos = next_id.map(|_| pos);
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
                 if next_id.is_some() {
                     let moved_enough = state.last_hover_redraw_pos.is_none_or(|prev| {
@@ -2686,51 +2724,133 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     });
                     if moved_enough {
                         state.last_hover_redraw_pos = Some(pos);
-                        return Some(Action::request_redraw());
+                        return (None, true, false);
                     }
                 }
-                None
+                (None, false, false)
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.dragging.take().is_some() {
-                    return Some(Action::request_redraw().and_capture());
-                }
-                None
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let pos = cursor.position_in(bounds)?;
-                let (scale, ox, oy, _wb, wb_key) = cached_viewport(
-                    state,
-                    bounds,
-                    self.eyebrow.is_some(),
-                    self.show_labels,
-                    self.frames,
-                    self.arrange_mode,
-                );
-                let hit_zone = {
-                    let topo =
-                        ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
-                    hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
-                };
-                if let Some(zone) = hit_zone {
-                    let zid = zone.zone_id.clone();
-                    let center = zone_center(zone).unwrap_or([0.5, 0.5]);
-                    if self.arrange_mode {
-                        let cx = (pos.x - ox) / scale;
-                        let cy = (pos.y - oy) / scale;
-                        state.dragging = Some((zid.clone(), [center[0] - cx, center[1] - cy]));
-                    }
-                    return Some(
-                        Action::publish(StageMessage::SelectZone(Some(zid))).and_capture(),
+            Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                if self.arrange_mode
+                    && let Some((zid, offset, _)) = &state.dragging
+                {
+                    let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    let (scale, ox, oy, _wb, _) = cached_viewport(
+                        state,
+                        bounds,
+                        self.eyebrow.is_some(),
+                        self.show_labels,
+                        self.frames,
+                        self.arrange_mode,
+                    );
+                    let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
+                    let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
+                    return (
+                        Some(StageMessage::MoveZone {
+                            zone_id: zid.clone(),
+                            x: cx,
+                            y: cy,
+                        }),
+                        false,
+                        true,
                     );
                 }
-                if self.selected_zone.is_some() {
-                    return Some(Action::publish(StageMessage::SelectZone(None)));
-                }
-                None
+                (None, false, false)
             }
-            _ => None,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                if state.dragging.take().is_some() {
+                    return (None, true, true);
+                }
+                (None, false, false)
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let Some(pos) = cursor.position_in(bounds) else {
+                    return (None, false, false);
+                };
+                self.handle_pointer_press(state, bounds, pos)
+            }
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(*position) {
+                    let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    return self.handle_pointer_press(state, bounds, pos);
+                }
+                (None, false, false)
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape))
+                    && let Some((zid, _, orig)) = state.dragging.take()
+                {
+                    return (
+                        Some(StageMessage::MoveZone {
+                            zone_id: zid,
+                            x: orig[0],
+                            y: orig[1],
+                        }),
+                        true,
+                        true,
+                    );
+                }
+                if self.arrange_mode
+                    && !modifiers.command()
+                    && !modifiers.alt()
+                    && let Some(sel_id) = self.selected_zone
+                    && let Some(zone) = self.frames.iter().find(|z| z.zone_id == sel_id)
+                {
+                    let step = if modifiers.shift() { 0.06 } else { 0.02 };
+                    let delta = match key {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some((-step, 0.0)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some((step, 0.0)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some((0.0, -step)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some((0.0, step)),
+                        _ => None,
+                    };
+                    if let Some((dx, dy)) = delta {
+                        let center = zone_center(zone).unwrap_or([0.5, 0.5]);
+                        let nx = (center[0] + dx).clamp(0.08, CANVAS_W - 0.08);
+                        let ny = (center[1] + dy).clamp(0.08, CANVAS_H - 0.08);
+                        return (
+                            Some(StageMessage::MoveZone {
+                                zone_id: sel_id.to_string(),
+                                x: nx,
+                                y: ny,
+                            }),
+                            true,
+                            true,
+                        );
+                    }
+                }
+                (None, false, false)
+            }
+            _ => (None, false, false),
         }
+    }
+}
+
+impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
+    type State = StageDragState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<StageMessage>> {
+        let (msg, redraw, capture) = self.handle_event(state, event, bounds, cursor);
+        let has_msg = msg.is_some();
+        let mut act = if let Some(m) = msg {
+            Some(Action::publish(m))
+        } else if redraw {
+            Some(Action::request_redraw())
+        } else if capture {
+            Some(Action::capture())
+        } else {
+            None
+        };
+        if capture && (has_msg || redraw) {
+            act = act.map(Action::and_capture);
+        }
+        act
     }
 
     fn draw(
@@ -4705,7 +4825,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         if has_arrange_drag || self.eyebrow.is_some() {
             let mut hud_frame = Frame::new(renderer, bounds.size());
             if self.arrange_mode
-                && let Some((drag_id, _)) = &state.dragging
+                && let Some((drag_id, ..)) = &state.dragging
                 && let Some(dragged) = self.frames.iter().find(|z| &z.zone_id == drag_id)
                 && let Some(dc) = zone_center(dragged)
             {
@@ -5179,5 +5299,95 @@ mod tests {
             Some(on_blue),
         );
         assert_ne!(k_red, k_blue);
+    }
+
+    #[test]
+    fn stage_arrange_supports_touch_drag_escape_revert_and_arrow_nudge() {
+        let frames = vec![ZoneFrame {
+            zone_id: "front".to_string(),
+            zone_name: "Front Fan".to_string(),
+            enabled: true,
+            layout: ZoneLayout::Strip {
+                leds: 2,
+                x: 0.40,
+                y: 0.50,
+                angle: 0.0,
+                length: 0.2,
+                reverse: false,
+            },
+            canvas_pos: Arc::new(vec![[0.40, 0.40], [0.40, 0.60]]),
+            fan_rings: Arc::new(vec![]),
+            colors: vec![[255, 100, 50], [255, 100, 50]],
+        }];
+        let overrides = BTreeMap::new();
+        let bounds = Rectangle::new(Point::new(10.0, 20.0), Size::new(800.0, 320.0));
+        let mut stage = make_stage_for_test(&frames, &overrides, TempUnit::C, None, None, true);
+        stage.arrange_mode = true;
+        stage.selected_zone = Some("front");
+
+        let (scale, ox, oy, _) = viewport(bounds, false, false, &frames, true);
+        let zone_win_pt = Point::new(bounds.x + ox + 0.40 * scale, bounds.y + oy + 0.40 * scale);
+        let mut state = StageDragState::default();
+
+        let (m_sel, _, cap_sel) = stage.handle_event(
+            &mut state,
+            &Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: zone_win_pt,
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(cap_sel);
+        assert_eq!(m_sel, Some(StageMessage::SelectZone(Some("front".into()))));
+        assert!(state.dragging.is_some());
+
+        let (m_move, _, _) = stage.handle_event(
+            &mut state,
+            &Event::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(1),
+                position: Point::new(zone_win_pt.x + 80.0, zone_win_pt.y + 40.0),
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(matches!(m_move, Some(StageMessage::MoveZone { .. })));
+
+        let esc = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (m_rev, _, cap_rev) =
+            stage.handle_event(&mut state, &esc, bounds, mouse::Cursor::Unavailable);
+        assert!(cap_rev);
+        assert!(state.dragging.is_none());
+        let Some(StageMessage::MoveZone { zone_id, x, y }) = m_rev else {
+            panic!("expected MoveZone revert on Escape");
+        };
+        assert_eq!(zone_id, "front");
+        assert!((x - 0.40).abs() < 1e-4 && (y - 0.50).abs() < 1e-4);
+
+        // ArrowRight in arrange_mode nudges selected zone by +0.02
+        let right = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowRight),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowRight),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (m_nudge, _, cap_nudge) =
+            stage.handle_event(&mut state, &right, bounds, mouse::Cursor::Unavailable);
+        assert!(cap_nudge);
+        let Some(StageMessage::MoveZone { x: nx, y: ny, .. }) = m_nudge else {
+            panic!("expected MoveZone on ArrowRight");
+        };
+        assert!((nx - 0.42).abs() < 1e-4 && (ny - 0.50).abs() < 1e-4);
     }
 }

@@ -489,10 +489,12 @@ mod backdrop_avx2 {
     /// `0.000657 LSB` across `[0.0031308, 1.0]`, zero 16 KB LUT gathers).
     #[inline]
     #[target_feature(enable = "avx2,fma")]
-    unsafe fn lin_to_srgb_255_avx2(lin: __m256, dither: __m256) -> __m256i {
+    pub(super) unsafe fn lin_to_srgb_255_avx2(lin: __m256, dither: __m256) -> __m256i {
         let zero = _mm256_setzero_ps();
         let one = _mm256_set1_ps(1.0);
-        let c = _mm256_max_ps(zero, _mm256_min_ps(one, lin));
+        // Variable first, constant bound second: x86 VMINPS/VMAXPS returns operand 2 on NaN,
+        // suppressing NaNs cleanly to 0 instead of propagating NaN -> 0x8000_0000 in cvttps_epi32.
+        let c = _mm256_max_ps(_mm256_min_ps(lin, one), zero);
 
         let thresh = _mm256_set1_ps(0.003_130_8);
         let lo = _mm256_mul_ps(c, _mm256_set1_ps(12.92));
@@ -507,7 +509,7 @@ mod backdrop_avx2 {
         let mask = _mm256_cmp_ps(c, thresh, _CMP_LE_OQ);
         let srgb = _mm256_blendv_ps(hi, lo, mask);
         let scaled = _mm256_fmadd_ps(srgb, _mm256_set1_ps(255.0), dither);
-        let clamped = _mm256_max_ps(zero, _mm256_min_ps(_mm256_set1_ps(255.0), scaled));
+        let clamped = _mm256_max_ps(_mm256_min_ps(scaled, _mm256_set1_ps(255.0)), zero);
         _mm256_cvttps_epi32(clamped)
     }
 
@@ -2895,5 +2897,50 @@ mod tests {
             assert_eq!(px.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);
             assert!(px.as_chunks::<4>().0.iter().all(|c| c[3] == 255));
         }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[test]
+    fn avx2_lin_to_srgb_suppresses_nan_and_clamps_infinities() {
+        if !has_avx2_fma() {
+            return;
+        }
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut out = [0i32; 8];
+        unsafe {
+            let lin = _mm256_setr_ps(
+                f32::NAN,
+                f32::NEG_INFINITY,
+                -0.5,
+                0.0,
+                0.5,
+                1.0,
+                f32::INFINITY,
+                f32::from_bits(0x7FC0_1234),
+            );
+            let dither = _mm256_set1_ps(0.5);
+            let res = backdrop_avx2::lin_to_srgb_255_avx2(lin, dither);
+            _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, res);
+
+            // Also verify NaN dither cannot escape [0, 255]
+            let nan_dither = _mm256_set1_ps(f32::NAN);
+            let res_nan_d = backdrop_avx2::lin_to_srgb_255_avx2(_mm256_set1_ps(0.5), nan_dither);
+            let mut out_nan_d = [0i32; 8];
+            _mm256_storeu_si256(out_nan_d.as_mut_ptr() as *mut __m256i, res_nan_d);
+            assert!(out_nan_d.iter().all(|&v| (0..=255).contains(&v)));
+        }
+        assert!(
+            out.iter().all(|&v| (0..=255).contains(&v)),
+            "expected all lanes in 0..=255, got {out:?}"
+        );
+        assert_eq!(out[1], 0);
+        assert_eq!(out[2], 0);
+        assert_eq!(out[3], 0);
+        assert_eq!(out[5], 255);
+        assert_eq!(out[6], 255);
     }
 }

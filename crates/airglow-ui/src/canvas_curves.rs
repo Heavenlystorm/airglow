@@ -10,12 +10,11 @@ use std::hash::{Hash, Hasher};
 use airglow_core::config::{
     CurvePoint, DesignId, DesignPalette, MIN_FAN_DUTY, SAFETY_TEMP, TempUnit,
 };
-use iced::mouse;
+use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, touch};
 use iced::widget::canvas::{
     self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path,
     Stroke, gradient,
 };
-use iced::{Color, Font, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::theme::{glass_fill, glass_shade, rgb, rgba};
 
@@ -45,7 +44,7 @@ fn glass_pill(frame: &mut Frame, origin: Point, size: Size, radius: f32, edge: C
     frame.stroke(&body, Stroke::default().with_color(edge).with_width(1.0));
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CurveMessage {
     PointsChanged(Vec<CurvePoint>),
 }
@@ -99,6 +98,8 @@ struct LiveProbeKey {
 #[derive(Default)]
 pub struct CurveDragState {
     dragging_idx: Option<usize>,
+    drag_origin: Option<Vec<CurvePoint>>,
+    selected_idx: Option<usize>,
     last_click: Option<(std::time::Instant, Point)>,
     hover_pos: Option<Point>,
     static_cache: canvas::Cache,
@@ -347,33 +348,90 @@ fn safety_short_label(temp_unit: TempUnit) -> String {
     format!("{}+", temp_unit.format_temp(SAFETY_TEMP))
 }
 
-impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
-    type State = CurveDragState;
-
-    fn update(
+impl<'a> FanCurveCanvas<'a> {
+    fn handle_pointer_press(
         &self,
-        state: &mut Self::State,
+        state: &mut CurveDragState,
+        plot: Rectangle,
+        pos: Point,
+        hit_r2: f32,
+    ) -> (Option<CurveMessage>, bool, bool) {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, pt) in self.points.iter().enumerate() {
+            let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
+            let d2 = dist_sq(sp, pos);
+            if d2 <= hit_r2 && best.is_none_or(|(_, bd)| d2 < bd) {
+                best = Some((i, d2));
+            }
+        }
+        if let Some((idx, _)) = best {
+            state.dragging_idx = Some(idx);
+            state.selected_idx = Some(idx);
+            state.drag_origin = Some(self.points.to_vec());
+            state.last_click = None;
+            return (None, true, true);
+        }
+
+        // Double-click / double-tap empty plot area to add a control point (up to 8)
+        let now = std::time::Instant::now();
+        let is_double = state.last_click.is_some_and(|(t, prev)| {
+            now.duration_since(t).as_millis() < 400 && dist_sq(prev, pos) < 16.0 * 16.0
+        });
+        state.last_click = Some((now, pos));
+        if is_double && in_plot(plot, pos) && self.points.len() < 8 {
+            let (new_t, new_d) = from_screen(plot, pos);
+            if !self.points.iter().any(|p| p.temp.abs_diff(new_t) < 2) {
+                let mut updated = self.points.to_vec();
+                updated.push(CurvePoint {
+                    temp: new_t,
+                    duty: new_d,
+                });
+                updated.sort_by_key(|p| p.temp);
+                state.selected_idx = updated.iter().position(|p| p.temp == new_t && p.duty == new_d);
+                state.last_click = None;
+                return (Some(CurveMessage::PointsChanged(updated)), true, true);
+            }
+        }
+
+        if state.selected_idx.take().is_some() {
+            return (None, true, false);
+        }
+        (None, false, false)
+    }
+
+    fn handle_event(
+        &self,
+        state: &mut CurveDragState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<Action<CurveMessage>> {
+    ) -> (Option<CurveMessage>, bool, bool) {
         let plot = plot_rect(bounds);
         let pos_in_bounds = cursor.position_in(bounds);
 
         match event {
             Event::Window(iced::window::Event::Unfocused) => {
                 let had_drag = state.dragging_idx.take().is_some();
+                state.drag_origin = None;
                 let had_hover = state.hover_pos.take().is_some();
-                if had_drag || had_hover {
-                    return Some(Action::request_redraw());
+                let had_sel = state.selected_idx.take().is_some();
+                if had_drag || had_hover || had_sel {
+                    return (None, true, false);
                 }
-                return None;
+                return (None, false, false);
+            }
+            Event::Touch(touch::Event::FingerLost { .. }) => {
+                state.drag_origin = None;
+                if state.dragging_idx.take().is_some() {
+                    return (None, true, false);
+                }
+                return (None, false, false);
             }
             Event::Mouse(mouse::Event::CursorLeft) => {
                 if state.hover_pos.take().is_some() {
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
-                return None;
+                return (None, false, false);
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(idx) = state.dragging_idx
@@ -391,67 +449,151 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         temp: new_temp,
                         duty: new_duty,
                     };
-                    return Some(
-                        Action::publish(CurveMessage::PointsChanged(updated)).and_capture(),
-                    );
+                    return (Some(CurveMessage::PointsChanged(updated)), false, true);
                 }
                 // Only request redraw when cursor moves inside the plot area (or leaves it).
                 let pos_in_plot = pos_in_bounds.filter(|&pt| in_plot(plot, pt));
                 if pos_in_plot != state.hover_pos {
                     state.hover_pos = pos_in_plot;
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
-                return None;
+                return (None, false, false);
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
-                if state.dragging_idx.take().is_some() {
-                    return Some(Action::request_redraw().and_capture());
+            Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                if let Some(idx) = state.dragging_idx
+                    && idx < self.points.len()
+                {
+                    let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    state.hover_pos = Some(Point::new(
+                        pos.x.clamp(plot.x, plot.x + plot.width),
+                        pos.y.clamp(plot.y, plot.y + plot.height),
+                    ));
+                    let (mut new_temp, new_duty) = from_screen(plot, pos);
+                    new_temp = clamp_dragged_temp(self.points, idx, new_temp);
+                    let mut updated = self.points.to_vec();
+                    updated[idx] = CurvePoint {
+                        temp: new_temp,
+                        duty: new_duty,
+                    };
+                    return (Some(CurveMessage::PointsChanged(updated)), false, true);
                 }
-                return None;
+                return (None, false, false);
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. }) => {
+                state.drag_origin = None;
+                if state.dragging_idx.take().is_some() {
+                    return (None, true, true);
+                }
+                return (None, false, false);
+            }
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(*position) {
+                    let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    return self.handle_pointer_press(state, plot, pos, 20.0 * 20.0);
+                }
+                if state.selected_idx.take().is_some() {
+                    return (None, true, false);
+                }
+                return (None, false, false);
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                if matches!(key, keyboard::Key::Named(keyboard::key::Named::Escape)) {
+                    if state.dragging_idx.take().is_some() {
+                        if let Some(orig) = state.drag_origin.take() {
+                            return (Some(CurveMessage::PointsChanged(orig)), true, true);
+                        }
+                        return (None, true, true);
+                    }
+                    if state.selected_idx.take().is_some() {
+                        return (None, true, false);
+                    }
+                    return (None, false, false);
+                }
+
+                let active_for_keys = !self.points.is_empty()
+                    && !modifiers.command()
+                    && !modifiers.alt()
+                    && (pos_in_bounds.is_some() || state.selected_idx.is_some());
+                if active_for_keys {
+                    let len = self.points.len();
+                    if let keyboard::Key::Character(ch) = key.as_ref() {
+                        if ch == "]" {
+                            let next = match state.selected_idx.filter(|&i| i < len) {
+                                Some(i) => (i + 1) % len,
+                                None => 0,
+                            };
+                            state.selected_idx = Some(next);
+                            return (None, true, true);
+                        } else if ch == "[" {
+                            let prev = match state.selected_idx.filter(|&i| i < len) {
+                                Some(0) | None => len - 1,
+                                Some(i) => i - 1,
+                            };
+                            state.selected_idx = Some(prev);
+                            return (None, true, true);
+                        }
+                    }
+
+                    let step: i16 = if modifiers.shift() { 5 } else { 1 };
+                    let delta = match key {
+                        keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => Some((-step, 0i16)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowRight) => Some((step, 0i16)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some((0i16, step)),
+                        keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some((0i16, -step)),
+                        _ => None,
+                    };
+                    if let Some((dt, dd)) = delta {
+                        let hovered_idx = pos_in_bounds.and_then(|hp| {
+                            const HIT_R2: f32 = 14.0 * 14.0;
+                            self.points
+                                .iter()
+                                .enumerate()
+                                .find(|(_, pt)| {
+                                    dist_sq(to_screen(plot, pt.temp as f32, pt.duty as f32), hp)
+                                        <= HIT_R2
+                                })
+                                .map(|(i, _)| i)
+                        });
+                        if let Some(idx) = state
+                            .selected_idx
+                            .filter(|&i| i < len)
+                            .or(hovered_idx)
+                        {
+                            state.selected_idx = Some(idx);
+                            let cur = self.points[idx];
+                            let raw_t = (cur.temp as i16 + dt).clamp(20, 100) as u8;
+                            let new_temp = clamp_dragged_temp(self.points, idx, raw_t);
+                            let new_duty =
+                                (cur.duty as i16 + dd).clamp(MIN_FAN_DUTY as i16, 100) as u8;
+                            let mut updated = self.points.to_vec();
+                            updated[idx] = CurvePoint {
+                                temp: new_temp,
+                                duty: new_duty,
+                            };
+                            return (Some(CurveMessage::PointsChanged(updated)), true, true);
+                        }
+                    }
+                }
+                return (None, false, false);
             }
             _ => {}
         }
 
-        let pos = pos_in_bounds?;
+        let Some(pos) = pos_in_bounds else {
+            if matches!(
+                event,
+                Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            ) && state.selected_idx.take().is_some()
+            {
+                return (None, true, false);
+            }
+            return (None, false, false);
+        };
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                const HIT_R2: f32 = 14.0 * 14.0;
-                let mut best: Option<(usize, f32)> = None;
-                for (i, pt) in self.points.iter().enumerate() {
-                    let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
-                    let d2 = dist_sq(sp, pos);
-                    if d2 <= HIT_R2 && best.is_none_or(|(_, bd)| d2 < bd) {
-                        best = Some((i, d2));
-                    }
-                }
-                if let Some((idx, _)) = best {
-                    state.dragging_idx = Some(idx);
-                    state.last_click = None;
-                    return Some(Action::capture());
-                }
-
-                // Double-click empty plot area to add a control point (up to 8)
-                let now = std::time::Instant::now();
-                let is_double = state.last_click.is_some_and(|(t, prev)| {
-                    now.duration_since(t).as_millis() < 400 && dist_sq(prev, pos) < 12.0 * 12.0
-                });
-                state.last_click = Some((now, pos));
-                if is_double && in_plot(plot, pos) && self.points.len() < 8 {
-                    let (new_t, new_d) = from_screen(plot, pos);
-                    if !self.points.iter().any(|p| p.temp.abs_diff(new_t) < 2) {
-                        let mut updated = self.points.to_vec();
-                        updated.push(CurvePoint {
-                            temp: new_t,
-                            duty: new_d,
-                        });
-                        updated.sort_by_key(|p| p.temp);
-                        state.last_click = None;
-                        return Some(
-                            Action::publish(CurveMessage::PointsChanged(updated)).and_capture(),
-                        );
-                    }
-                }
+                return self.handle_pointer_press(state, plot, pos, 14.0 * 14.0);
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 // Right-click a control point to remove it (min 2 points)
@@ -462,16 +604,51 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         if dist_sq(sp, pos) <= HIT_R2 {
                             let mut updated = self.points.to_vec();
                             updated.remove(i);
-                            return Some(
-                                Action::publish(CurveMessage::PointsChanged(updated)).and_capture(),
-                            );
+                            if let Some(sel) = state.selected_idx {
+                                state.selected_idx = if sel == i {
+                                    None
+                                } else if sel > i {
+                                    Some(sel - 1)
+                                } else {
+                                    Some(sel)
+                                };
+                            }
+                            return (Some(CurveMessage::PointsChanged(updated)), true, true);
                         }
                     }
                 }
             }
             _ => {}
         }
-        None
+        (None, false, false)
+    }
+}
+
+impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
+    type State = CurveDragState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<CurveMessage>> {
+        let (msg, redraw, capture) = self.handle_event(state, event, bounds, cursor);
+        let has_msg = msg.is_some();
+        let mut act = if let Some(m) = msg {
+            Some(Action::publish(m))
+        } else if redraw {
+            Some(Action::request_redraw())
+        } else if capture {
+            Some(Action::capture())
+        } else {
+            None
+        };
+        if capture && (has_msg || redraw) {
+            act = act.map(Action::and_capture);
+        }
+        act
     }
 
     fn draw(
@@ -905,6 +1082,8 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 .map(|(i, _)| i)
         });
 
+        let selected_idx = state.selected_idx.filter(|&i| i < self.points.len());
+
         // Layer 2 (CACHED): Proposed ghost curve, hysteresis band, curve area gradients,
         // 4-pass curve strokes, and all control handles (only redrawn on edit/hover/resize).
         let curve_key = {
@@ -925,6 +1104,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             self.accent_override.hash(&mut h);
             ((self.hysteresis_c * 10.0).round() as i32).hash(&mut h);
             state.dragging_idx.hash(&mut h);
+            selected_idx.hash(&mut h);
             hovered_handle_idx.hash(&mut h);
             self.points.len().hash(&mut h);
             for pt in self.points {
@@ -1146,8 +1326,17 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 // 8. Luminous tactile milled-hardware control handles + live drag readout pill
                 for (i, pt) in self.points.iter().enumerate() {
                     let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
-                    let active = state.dragging_idx == Some(i);
+                    let selected = selected_idx == Some(i);
+                    let active = state.dragging_idx == Some(i) || selected;
                     let hovered = hovered_handle_idx == Some(i);
+                    if selected {
+                        frame.stroke(
+                            &Path::circle(sp, 12.2),
+                            Stroke::default()
+                                .with_color(Color { a: 0.85, ..accent_hi })
+                                .with_width(1.6),
+                        );
+                    }
                     let r = if active {
                         9.2
                     } else if hovered {
@@ -1709,5 +1898,112 @@ mod tests {
             hot_regime_header(88.0, TempUnit::F).as_deref(),
             Some("Hot 185–203°")
         );
+    }
+
+    #[test]
+    fn curve_canvas_supports_escape_revert_touch_drag_and_keyboard_nudging() {
+        let initial = vec![
+            CurvePoint { temp: 35, duty: 25 },
+            CurvePoint { temp: 60, duty: 55 },
+            CurvePoint { temp: 85, duty: 90 },
+        ];
+        let bounds = Rectangle::new(Point::new(20.0, 30.0), Size::new(600.0, 260.0));
+        let plot = plot_rect(bounds);
+        let p1_local = to_screen(plot, 60.0, 55.0);
+        let p1_win = Point::new(bounds.x + p1_local.x, bounds.y + p1_local.y);
+
+        let canvas = FanCurveCanvas {
+            points: &initial,
+            current_temp: Some(50.0),
+            current_duty: 45,
+            temp_unit: TempUnit::C,
+            palette: DesignId::Aurora.palette(),
+            accent_override: None,
+            hysteresis_c: 3.0,
+            anim_t: 0.0,
+            ghost_points: None,
+        };
+        let mut state = CurveDragState::default();
+
+        // Touch-press middle node, drag it to a new position, then press Escape -> reverts to initial!
+        let (m0, _, cap0) = canvas.handle_event(
+            &mut state,
+            &Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: p1_win,
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        assert!(m0.is_none() && cap0);
+        assert_eq!(state.dragging_idx, Some(1));
+        assert_eq!(state.selected_idx, Some(1));
+
+        let moved_local = to_screen(plot, 70.0, 80.0);
+        let (m1, _, _) = canvas.handle_event(
+            &mut state,
+            &Event::Touch(touch::Event::FingerMoved {
+                id: touch::Finger(1),
+                position: Point::new(bounds.x + moved_local.x, bounds.y + moved_local.y),
+            }),
+            bounds,
+            mouse::Cursor::Unavailable,
+        );
+        let Some(CurveMessage::PointsChanged(dragged_pts)) = m1 else {
+            panic!("expected PointsChanged on touch drag");
+        };
+        assert_eq!(dragged_pts[1].temp, 70);
+        assert_eq!(dragged_pts[1].duty, 80);
+
+        let dragged_canvas = FanCurveCanvas {
+            points: &dragged_pts,
+            ..canvas
+        };
+        let esc = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::Escape),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (m_rev, _, cap_rev) =
+            dragged_canvas.handle_event(&mut state, &esc, bounds, mouse::Cursor::Unavailable);
+        assert!(cap_rev);
+        assert_eq!(state.dragging_idx, None);
+        assert_eq!(m_rev, Some(CurveMessage::PointsChanged(initial.clone())));
+
+        // Keyboard ']' cycles selection 1 -> 2, and Shift+ArrowUp nudges duty by +5%
+        let cycle_next = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("]".into()),
+            modified_key: keyboard::Key::Character("]".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::BracketRight),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        });
+        let (_, redraw, cap_cyc) =
+            canvas.handle_event(&mut state, &cycle_next, bounds, mouse::Cursor::Unavailable);
+        assert!(redraw && cap_cyc);
+        assert_eq!(state.selected_idx, Some(2));
+
+        let shift_up = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowUp),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowUp),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        });
+        let (m_nudge, _, cap_nudge) =
+            canvas.handle_event(&mut state, &shift_up, bounds, mouse::Cursor::Unavailable);
+        assert!(cap_nudge);
+        let Some(CurveMessage::PointsChanged(nudged)) = m_nudge else {
+            panic!("expected PointsChanged on Shift+ArrowUp");
+        };
+        assert_eq!(nudged[2].duty, 95);
     }
 }

@@ -530,6 +530,7 @@ fn populate_realistic_snapshot(app: &mut AirglowApp) {
         readings,
         app_cpu_pct: 0.4,
         app_mem_mb: 88.5,
+        ..SensorSnapshot::default()
     });
 
     let hist = |base: f32, amp: f32| -> Arc<Vec<f32>> {

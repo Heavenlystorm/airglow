@@ -13,7 +13,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.1.0 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.1.1 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -37,10 +37,10 @@ All files are on the [latest release page](https://github.com/Heavenlystorm/airg
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.1.0-windows-x64.exe` | Versioned copy of the same 3.1.0 full installer. |
+| `Airglow-Setup-3.1.1-windows-x64.exe` | Versioned copy of the same 3.1.1 full installer. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.1.0-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.1.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
 
 To check a download in PowerShell:
@@ -106,7 +106,7 @@ The installer's finish page lists anything setup wants you to know, such as an e
 turned off or a backend that did not start, and only says everything is running when
 there is nothing to report.
 
-When you install 3.1.0 over Airglow 1.x, the old "Airglow 1.x" entry in **Installed
+When you install 3.1.1 over Airglow 1.x, the old "Airglow 1.x" entry in **Installed
 apps** and the old app's start-with-Windows entry are removed, because they only point at
 the old copy. The old files in `%LOCALAPPDATA%\Airglow` are left in place, and the 1.x
 `Airglow - OpenRGB` sign-in task is turned off like any other copy's entry.
@@ -147,10 +147,12 @@ installer if you want to skip the elevated backend step.)
   in, bound to `127.0.0.1:6742` with `--noautoconnect`, with the same Task Scheduler
   settings as the sensors task.
 
-The sign-in tasks are registered for the account that ran setup. On a shared PC with
-multiple administrator accounts, run setup while signed in as each account that should
-have the backends at sign-in; the installed backend files are shared. Standard (non-admin)
-accounts cannot auto-elevate `LibreHardwareMonitor.exe` through Task Scheduler.
+`Airglow Sensors` and `Airglow OpenRGB` are single-account tasks pointing at the account
+that last ran setup. On a shared PC with multiple administrator accounts, running setup
+under another administrator account updates the sign-in tasks to point at that account
+while sharing the installed backend files in `%ProgramFiles%\Airglow\Backend`. Standard
+(non-admin) accounts cannot auto-elevate `LibreHardwareMonitor.exe` through Task
+Scheduler.
 
 You do not need to open Task Scheduler to use Airglow. The tasks are visible there under
 the names `Airglow Sensors` and `Airglow OpenRGB` if you want to check or restart them.
@@ -162,7 +164,7 @@ off is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
 
 ## Installing step by step
 
-1. Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.1.0-windows-x64.exe`) and
+1. Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.1.1-windows-x64.exe`) and
    run it. If SmartScreen warns, verify the SHA-256 or build provenance and choose **More
    info → Run anyway**. If Airglow is already running, the installer stops it before
    replacing files, so you do not need to close it first.
@@ -209,7 +211,7 @@ The shared flow is:
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.1.0`), falling back to the latest release if that tag is not
+   own version (`v3.1.1`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and
@@ -248,8 +250,9 @@ into the default `--backend-dir` (`%ProgramFiles%\Airglow\Backend`).
 
 The helper finds `payload\` next to `AirglowSetup.exe` automatically; pass
 `--payload-dir <folder>` if the payloads are somewhere else. Use `--components lhm` or
-`--components openrgb` (or `--skip-lhm` / `--skip-openrgb`) to install only one backend;
-note that omitting a component also removes the omitted component's sign-in task.
+`--components openrgb` (or `--skip-lhm` / `--skip-openrgb`) to install or refresh only one
+backend; omitting a component preserves an already-installed component and its sign-in
+task on disk, removing that component's task only when its executable is absent.
 
 ## Where things go
 
@@ -572,7 +575,7 @@ Airglow downloads.
 | `--stop-app` | Stop Airglow processes in the app folder (used by the installer before updating files). |
 | `--install --dry-run` | Verify payloads, extract LHM/OpenRGB and write `LibreHardwareMonitor.config` + `backend.json` into `--backend-dir` without installing PawnIO or touching tasks, processes or ports. Pass `--backend-dir "$env:TEMP\airglow-dry-run"` to avoid overwriting `%ProgramFiles%\Airglow\Backend`. |
 | `--no-elevate` | Stay in the current token; useful for dry runs and tests. |
-| `--components lhm,openrgb` | Install only the selected backends (default: both). `--skip-lhm` / `--skip-openrgb` also work. PawnIO is still installed if needed, because both backends use it. Omitting a component removes that component's sign-in task. |
+| `--components lhm,openrgb` | Install only the selected backends (default: both). `--skip-lhm` / `--skip-openrgb` also work. PawnIO is still installed if needed, because both backends use it. Omitting a component preserves an already-installed component and its sign-in task, removing the task only when that component's executable is absent. |
 | `--backend-dir DIR` | Override the managed backend folder (default: `%ProgramFiles%\Airglow\Backend`). In elevated non-dry-run installs/uninstalls, this path is restricted to subfolders under `%ProgramFiles%\Airglow`. Set `AIRGLOW_BACKEND_DIR` to the same folder so Airglow finds it. |
 | `--payload-dir DIR` | Where `LibreHardwareMonitor.zip`, `OpenRGB.zip`, `PawnIO_setup.exe` and `vc_redist.x64.exe` live. |
 | `--app-dir DIR` | Airglow's program folder, recorded in the manifest. |
@@ -617,4 +620,4 @@ hardware tools may rely on it. You can remove PawnIO separately as described und
 
 ---
 
-**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.1.0](https://github.com/Heavenlystorm/airglow/releases/tag/v3.1.0) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)
+**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.1.1](https://github.com/Heavenlystorm/airglow/releases/tag/v3.1.1) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)

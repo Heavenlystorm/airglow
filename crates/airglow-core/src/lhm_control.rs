@@ -113,88 +113,7 @@ pub fn parse_lhm_fan_channels(
     }
 
     fn parse_val(s: &str) -> Option<f32> {
-        let mut raw = [0u8; 32];
-        let mut raw_len = 0usize;
-        let mut started = false;
-        let mut dots = 0usize;
-        let mut commas = 0usize;
-        let mut last_dot = None;
-        let mut last_comma = None;
-        for ch in s.chars() {
-            if ch.is_ascii_digit() || (ch == '-' && !started) {
-                started = true;
-                if raw_len >= raw.len() {
-                    return None;
-                }
-                raw[raw_len] = ch as u8;
-                raw_len += 1;
-            } else if (ch == '.' || ch == ',') && started {
-                if raw_len >= raw.len() {
-                    return None;
-                }
-                if ch == '.' {
-                    dots += 1;
-                    last_dot = Some(raw_len);
-                } else {
-                    commas += 1;
-                    last_comma = Some(raw_len);
-                }
-                raw[raw_len] = ch as u8;
-                raw_len += 1;
-            } else if started {
-                break;
-            }
-        }
-        while raw_len > 0 && matches!(raw[raw_len - 1], b'.' | b',') {
-            raw_len -= 1;
-            if last_dot == Some(raw_len) {
-                dots = dots.saturating_sub(1);
-                last_dot = raw[..raw_len].iter().rposition(|&b| b == b'.');
-            } else if last_comma == Some(raw_len) {
-                commas = commas.saturating_sub(1);
-                last_comma = raw[..raw_len].iter().rposition(|&b| b == b',');
-            }
-        }
-        if raw_len == 0 || (raw_len == 1 && raw[0] == b'-') {
-            return None;
-        }
-        let decimal_idx = match (last_dot, last_comma) {
-            (Some(d), Some(c)) => Some(d.max(c)),
-            (Some(d), None) if dots == 1 => Some(d),
-            (None, Some(c)) if commas == 1 => {
-                let int_part = &raw[..c];
-                let frac_len = raw_len - c - 1;
-                let int_digits = int_part
-                    .iter()
-                    .filter(|b| b.is_ascii_digit())
-                    .count();
-                let is_zero = int_part == b"0" || int_part == b"-0";
-                if !is_zero && (1..=3).contains(&int_digits) && frac_len == 3 {
-                    None // e.g. "1,234 RPM"
-                } else {
-                    Some(c) // e.g. "45,6 %", "0,500"
-                }
-            }
-            _ => None,
-        };
-        let mut norm = [0u8; 32];
-        let mut norm_len = 0usize;
-        for (i, &b) in raw[..raw_len].iter().enumerate() {
-            if matches!(b, b'.' | b',') {
-                if decimal_idx == Some(i) {
-                    norm[norm_len] = b'.';
-                    norm_len += 1;
-                }
-            } else {
-                norm[norm_len] = b;
-                norm_len += 1;
-            }
-        }
-        std::str::from_utf8(&norm[..norm_len])
-            .ok()?
-            .parse::<f32>()
-            .ok()
-            .filter(|v| v.is_finite())
+        crate::sensors::parse_lhm_number(s)
     }
 
     fn walk<'a>(
@@ -330,21 +249,49 @@ struct ParsedLhmEndpoint {
     base_path: String,
 }
 
+fn validate_lhm_auth_header(auth_header: Option<&str>) -> Result<Option<&str>> {
+    let Some(raw) = auth_header else {
+        return Ok(None);
+    };
+    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        bail!("LHM Authorization header must not contain CR/LF or NUL characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed
+        .bytes()
+        .any(|b| (b < b' ' && b != b'\t') || b == 0x7F)
+    {
+        bail!("LHM Authorization header contains invalid control characters");
+    }
+    Ok(Some(trimmed))
+}
+
 fn parse_lhm_endpoint(lhm_url: &str) -> Result<ParsedLhmEndpoint> {
-    let trimmed = lhm_url.trim().trim_end_matches('/');
-    let host_port_path = trimmed
+    let trimmed = lhm_url.trim();
+    if trimmed.bytes().any(|b| b < b' ' || b == 0x7F) {
+        bail!("Invalid LHM URL (contains control characters)");
+    }
+    let after_scheme = trimmed
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("http://"))
         .map(|_| &trimmed[7..])
         .context("LHM URL must use http://")?;
-    let (host_port, raw_path) = match host_port_path.split_once('/') {
+    let without_qf = after_scheme
+        .split_once(['?', '#'])
+        .map_or(after_scheme, |(before, _)| before)
+        .trim_end_matches('/');
+    let (host_port, raw_path) = match without_qf.split_once('/') {
         Some((hp, p)) => (hp, p),
-        None => (host_port_path, ""),
+        None => (without_qf, ""),
     };
 
     let (addr, host_header) = crate::sensors::resolve_lhm_host_port(host_port)
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let base_path = crate::sensors::normalize_lhm_base_path(raw_path);
+    let base_path = crate::sensors::normalize_lhm_base_path(raw_path)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     Ok(ParsedLhmEndpoint {
         addr,
@@ -359,6 +306,7 @@ fn build_sensor_set_request(
     sensor_id: &str,
     value_param: &str,
 ) -> Result<(SocketAddr, String)> {
+    let valid_auth = validate_lhm_auth_header(auth_header)?;
     let ep = parse_lhm_endpoint(lhm_url)?;
     let query = format!(
         "action=Set&id={}&value={}",
@@ -371,9 +319,9 @@ fn build_sensor_set_request(
         "POST {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n",
         ep.host_header
     );
-    if let Some(auth) = auth_header.filter(|a| !a.trim().is_empty()) {
+    if let Some(auth) = valid_auth {
         req.push_str("Authorization: ");
-        req.push_str(auth.trim());
+        req.push_str(auth);
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
@@ -552,6 +500,10 @@ impl LhmPostClient {
         if let Err(e) = validate_sensor_id(sensor_id) {
             return PostOutcome::Rejected(e);
         }
+        let valid_auth = match validate_lhm_auth_header(auth_header) {
+            Ok(a) => a,
+            Err(e) => return PostOutcome::Rejected(e),
+        };
         if self.cached_url != lhm_url || self.cached_endpoint.is_none() {
             self.cached_url.clear();
             self.cached_url.push_str(lhm_url);
@@ -586,7 +538,7 @@ impl LhmPostClient {
         self.req_buf.extend_from_slice(ep.host_header.as_bytes());
         self.req_buf
             .extend_from_slice(b"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n");
-        if let Some(auth) = auth_header.map(str::trim).filter(|a| !a.is_empty()) {
+        if let Some(auth) = valid_auth {
             self.req_buf.extend_from_slice(b"Authorization: ");
             self.req_buf.extend_from_slice(auth.as_bytes());
             self.req_buf.extend_from_slice(b"\r\n");
@@ -810,6 +762,9 @@ impl LhmPostClient {
                     .extend_from_slice(&self.resp_buf[cursor..cursor + chunk_len]);
                 cursor += chunk_len + 2;
             }
+            if self.resp_buf.len() > cursor {
+                keep_socket = false;
+            }
             Ok(true)
         } else if let Some(cl) = content_length {
             if cl > crate::sensors::LHM_MAX_BODY_BYTES {
@@ -826,6 +781,9 @@ impl LhmPostClient {
                 ) {
                     return outcome;
                 }
+            }
+            if self.resp_buf.len() > target_len {
+                keep_socket = false;
             }
             Ok(false)
         } else {
@@ -2253,5 +2211,122 @@ mod tests {
         assert!((channels[0].duty.unwrap() - 45.6).abs() < 0.01);
         assert_eq!(channels[1].rpm, Some(12345));
         assert!((channels[1].duty.unwrap() - 1234.5).abs() < 0.1);
+    }
+
+    #[test]
+    fn parse_lhm_fan_channels_handles_international_rpm_groupings_and_3dec_commas() {
+        let tree = serde_json::json!({
+            "Text": "Sensor",
+            "Children": [
+                {
+                    "Text": "Nuvoton NCT6798D",
+                    "HardwareId": "/lpc/nct6798d/0",
+                    "Children": [
+                        { "Text": "Fan #1", "SensorId": "/lpc/nct6798d/0/fan/0", "Type": "Fan", "Value": "1.450 RPM" },
+                        { "Text": "Fan #1", "SensorId": "/lpc/nct6798d/0/control/0", "Type": "Control", "Value": "35,250 %" },
+                        { "Text": "Fan #2", "SensorId": "/lpc/nct6798d/0/fan/1", "Type": "Fan", "Value": "1\u{00a0}450 RPM" },
+                        { "Text": "Fan #2", "SensorId": "/lpc/nct6798d/0/control/1", "Type": "Control", "Value": "50,000 %" },
+                        { "Text": "Fan #3", "SensorId": "/lpc/nct6798d/0/fan/2", "Type": "Fan", "Value": "1\u{202f}450 RPM" },
+                        { "Text": "Fan #3", "SensorId": "/lpc/nct6798d/0/control/2", "Type": "Control", "Value": "60 %" },
+                        { "Text": "Fan #4", "SensorId": "/lpc/nct6798d/0/fan/3", "Type": "Fan", "Value": "1'450 RPM" },
+                        { "Text": "Fan #4", "SensorId": "/lpc/nct6798d/0/control/3", "Type": "Control", "Value": "70 %" }
+                    ]
+                }
+            ]
+        });
+
+        let channels = parse_lhm_fan_channels(&tree, &BTreeMap::new());
+        assert_eq!(channels.len(), 4);
+        for ch in &channels {
+            assert_eq!(ch.rpm, Some(1450), "channel {} failed RPM parse", ch.id);
+        }
+        assert!((channels[0].duty.unwrap() - 35.25).abs() < 0.01);
+        assert!((channels[1].duty.unwrap() - 50.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn rejects_crlf_in_auth_header_and_query_or_whitespace_in_url_and_drops_trailing_byte_sockets() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::thread;
+
+        // Header injection via \r or \n in auth_header must be rejected.
+        assert!(
+            build_sensor_set_request(
+                "http://127.0.0.1:8085",
+                Some("Basic abc\r\nX-Injected: 1"),
+                "/lpc/nct6798d/0/control/0",
+                "50"
+            )
+            .is_err()
+        );
+        assert!(
+            build_sensor_set_request(
+                "http://127.0.0.1:8085",
+                Some("Basic abc\n"),
+                "/lpc/nct6798d/0/control/0",
+                "50"
+            )
+            .is_err()
+        );
+
+        // Query/fragment stripped cleanly; whitespace/control chars in path rejected.
+        let (_, req) = build_sensor_set_request(
+            "http://127.0.0.1:8085/lhm/data.json?foo=1/2#bar",
+            Some("Basic dGVzdDp0ZXN0"),
+            "/lpc/nct6798d/0/control/0",
+            "50",
+        )
+        .expect("query/fragment stripped");
+        assert!(req.starts_with("POST /lhm/Sensor?action=Set&id="), "req: {req}");
+
+        assert!(
+            build_sensor_set_request(
+                "http://127.0.0.1:8085/bad path",
+                None,
+                "/lpc/nct6798d/0/control/0",
+                "50"
+            )
+            .is_err()
+        );
+
+        // Server that sends trailing bytes past Content-Length must NOT have its socket reused.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = std::sync::Arc::new(AtomicUsize::new(0));
+        let accepts_srv = std::sync::Arc::clone(&accepts);
+        let server = thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut s, _)) = listener.accept() {
+                    accepts_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 512];
+                    let _ = s.read(&mut buf);
+                    if idx == 0 {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"result\":\"ok\"}GARBAGE",
+                        );
+                    } else {
+                        let _ = s.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"result\":\"ok\"}",
+                        );
+                    }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut client = LhmPostClient::new();
+        assert!(matches!(
+            client.post_sensor_set(&url, None, "/lpc/nct6798d/0/control/0", "50"),
+            PostOutcome::Ok
+        ));
+        assert!(client.conn.is_none(), "socket with trailing bytes must be dropped");
+        assert!(matches!(
+            client.post_sensor_set(&url, None, "/lpc/nct6798d/0/control/1", "55"),
+            PostOutcome::Ok
+        ));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        let _ = server.join();
     }
 }

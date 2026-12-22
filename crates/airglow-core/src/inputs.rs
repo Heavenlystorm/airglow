@@ -851,22 +851,43 @@ impl SpectrumProcessor {
             for &mag in &mags[lo_bin..=hi_bin] {
                 sum += mag;
             }
-            let raw = sum * self.band_scales[b];
+            let raw_unclamped = sum * self.band_scales[b];
+            let raw = if raw_unclamped.is_finite() && raw_unclamped >= 0.0 {
+                raw_unclamped
+            } else {
+                0.0
+            };
+            if !self.peak[b].is_finite() {
+                self.peak[b] = 1e-3;
+            }
             self.peak[b] = raw.max(self.peak[b] * self.peak_decay);
+            if !self.peak[b].is_finite() {
+                self.peak[b] = 1e-3;
+            }
             let n = (raw / self.peak[b].max(1e-4)).clamp(0.0, 1.0);
             *slot = n;
-            self.smooth[b] = if n > self.smooth[b] {
+            let prev_smooth = if self.smooth[b].is_finite() {
+                self.smooth[b]
+            } else {
+                0.0
+            };
+            self.smooth[b] = if n > prev_smooth {
                 n
             } else {
-                self.smooth[b] * self.smooth_decay
+                prev_smooth * self.smooth_decay
             };
         }
 
         let raw_bass = (norm[0] + norm[1] + norm[2] + norm[3]) * 0.25;
-        self.bass = if raw_bass > self.bass {
+        let prev_bass = if self.bass.is_finite() {
+            self.bass
+        } else {
+            0.0
+        };
+        self.bass = if raw_bass > prev_bass {
             raw_bass
         } else {
-            self.bass * self.bass_decay
+            prev_bass * self.bass_decay
         };
         let beat = self.beats.update(raw_bass, now_secs);
         let level = self.smooth.iter().sum::<f32>() * (1.0 / AUDIO_BANDS as f32);
@@ -881,19 +902,36 @@ impl SpectrumProcessor {
 
     /// Smoothly decay bands, bass, and auto-gain peaks toward silence when no audio packets arrive.
     pub fn decay(&mut self) -> AudioFrame {
+        for p in &mut self.peak {
+            if !p.is_finite() {
+                *p = 1e-3;
+            }
+        }
+        for s in &mut self.smooth {
+            if !s.is_finite() {
+                *s = 0.0;
+            }
+        }
+        if !self.bass.is_finite() {
+            self.bass = 0.0;
+        }
         let peaks_at_floor = self.peak.iter().all(|&p| p <= 1e-3);
         if self.bass == 0.0 && peaks_at_floor && self.smooth.iter().all(|&v| v == 0.0) {
             return AudioFrame::default();
         }
         for (s, p) in self.smooth.iter_mut().zip(self.peak.iter_mut()) {
             *s *= self.smooth_decay;
-            if *s < 1e-4 {
+            if *s < 1e-4 || !s.is_finite() {
                 *s = 0.0;
             }
-            *p = (*p * self.peak_decay).max(1e-3);
+            *p = if p.is_finite() {
+                (*p * self.peak_decay).max(1e-3)
+            } else {
+                1e-3
+            };
         }
         self.bass *= self.bass_decay;
-        if self.bass < 1e-4 {
+        if self.bass < 1e-4 || !self.bass.is_finite() {
             self.bass = 0.0;
         }
         if self.bass == 0.0 && self.smooth.iter().all(|&v| v == 0.0) {
@@ -1327,6 +1365,15 @@ fn smooth_screen_grid(dst: &mut [f32], src: &[f32], alpha: f32) {
     }
 }
 
+#[inline(always)]
+fn sanitize_pcm_sample(s: f32) -> f32 {
+    if s.is_finite() {
+        s.clamp(-4.0, 4.0)
+    } else {
+        0.0
+    }
+}
+
 fn compute_real_fft_mags(
     samples: &[f32],
     plan: &RealFftPlan,
@@ -1344,25 +1391,14 @@ fn compute_real_fft_mags(
     let win = &plan.window;
     let bitrev = &plan.bitrev;
     for k in 0..pairs {
-        let s0 = samples[2 * k];
-        let s1 = samples[2 * k + 1];
-        let w0 = if s0.is_finite() { s0 * win[2 * k] } else { 0.0 };
-        let w1 = if s1.is_finite() {
-            s1 * win[2 * k + 1]
-        } else {
-            0.0
-        };
+        let w0 = sanitize_pcm_sample(samples[2 * k]) * win[2 * k];
+        let w1 = sanitize_pcm_sample(samples[2 * k + 1]) * win[2 * k + 1];
         let rev = bitrev[k] as usize;
         re[rev] = w0;
         im[rev] = w1;
     }
     if take % 2 == 1 {
-        let s0 = samples[take - 1];
-        let w0 = if s0.is_finite() {
-            s0 * win[take - 1]
-        } else {
-            0.0
-        };
+        let w0 = sanitize_pcm_sample(samples[take - 1]) * win[take - 1];
         let rev = bitrev[pairs] as usize;
         re[rev] = w0;
     }
@@ -1908,7 +1944,7 @@ mod win_screen {
                         bottom: y + h,
                     };
                 }
-            } else if display > 1 {
+            } else {
                 let mut monitors: Vec<(bool, Rect)> = Vec::new();
                 let ptr = (&mut monitors as *mut Vec<(bool, Rect)>) as isize;
                 let _ = EnumDisplayMonitors(null_mut(), null(), enum_monitor_cb, ptr);
@@ -2124,11 +2160,135 @@ mod win_screen {
     }
 }
 
+const WAVE_FORMAT_PCM: u16 = 1;
+const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WaveGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: WaveGuid = WaveGuid {
+    data1: 0x0000_0003,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+const KSDATAFORMAT_SUBTYPE_PCM: WaveGuid = WaveGuid {
+    data1: 0x0000_0001,
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+};
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct WaveFormatEx {
+    w_format_tag: u16,
+    n_channels: u16,
+    n_samples_per_sec: u32,
+    n_avg_bytes_per_sec: u32,
+    n_block_align: u16,
+    w_bits_per_sample: u16,
+    cb_size: u16,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+struct WaveFormatExtensible {
+    format: WaveFormatEx,
+    w_valid_bits_per_sample: u16,
+    dw_channel_mask: u32,
+    sub_format: WaveGuid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SampleFormat {
+    F32,
+    I16,
+    I24,
+    I32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MixFormat {
+    sample_rate: u32,
+    channels: usize,
+    block_align: usize,
+    sample_format: SampleFormat,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+unsafe fn parse_mix_format(ptr: *const WaveFormatEx) -> Result<MixFormat, String> {
+    if ptr.is_null() {
+        return Err("null WASAPI WaveFormatEx pointer".to_string());
+    }
+    let wfx = unsafe { ptr.read_unaligned() };
+    let tag = wfx.w_format_tag;
+    let bits = wfx.w_bits_per_sample;
+    let raw_channels = wfx.n_channels;
+    if !(1..=32).contains(&raw_channels) {
+        return Err(format!("invalid WASAPI channel count {raw_channels}"));
+    }
+    let sample_rate = wfx.n_samples_per_sec;
+    if sample_rate < 8_000 {
+        return Err(format!("invalid WASAPI sample rate {sample_rate}"));
+    }
+
+    let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
+        true
+    } else if tag == WAVE_FORMAT_PCM {
+        false
+    } else if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cb_size >= 22 {
+        let ext = unsafe { (ptr as *const WaveFormatExtensible).read_unaligned() };
+        let sub = ext.sub_format;
+        if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
+            true
+        } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
+            false
+        } else {
+            return Err(format!("unsupported WASAPI extensible format (bits={bits})"));
+        }
+    } else {
+        return Err(format!("unsupported WASAPI format tag 0x{tag:04X}"));
+    };
+
+    let sample_format = match (is_float, bits) {
+        (true, 32) => SampleFormat::F32,
+        (false, 16) => SampleFormat::I16,
+        (false, 24) => SampleFormat::I24,
+        (false, 32) => SampleFormat::I32,
+        _ => return Err(format!("unsupported WASAPI bit depth {bits}")),
+    };
+
+    let channels = raw_channels as usize;
+    let min_align = channels * (bits as usize / 8);
+    let block_align = wfx.n_block_align as usize;
+    if block_align < min_align {
+        return Err(format!(
+            "invalid WASAPI block_align {block_align} < required {min_align}"
+        ));
+    }
+
+    Ok(MixFormat {
+        sample_rate,
+        channels,
+        block_align,
+        sample_format,
+    })
+}
+
 #[cfg(windows)]
 mod win_audio {
     use super::{
-        AudioFrame, AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, MonoDecimator,
-        SpectrumProcessor,
+        AudioFrame, AudioSharedState, DEFAULT_SAMPLE_RATE, FFT_SIZE, MixFormat, MonoDecimator,
+        SampleFormat, SpectrumProcessor, WaveFormatEx, WaveGuid as Guid, parse_mix_format,
+        sanitize_pcm_sample,
     };
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -2153,20 +2313,7 @@ mod win_audio {
     const AUDCLNT_STREAMFLAGS_EVENTCALLBACK: u32 = 0x0004_0000;
     const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x0000_0002;
 
-    const WAVE_FORMAT_PCM: u16 = 1;
-    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
-    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
-
     const DEVICE_RECHECK_INTERVAL: Duration = Duration::from_secs(3);
-
-    #[repr(C)]
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    struct Guid {
-        data1: u32,
-        data2: u16,
-        data3: u16,
-        data4: [u8; 8],
-    }
 
     const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid {
         data1: 0xBCDE_0395,
@@ -2192,39 +2339,6 @@ mod win_audio {
         data3: 0x48A0,
         data4: [0xA4, 0xDE, 0x18, 0x5C, 0x39, 0x5C, 0xD3, 0x17],
     };
-    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: Guid = Guid {
-        data1: 0x0000_0003,
-        data2: 0x0000,
-        data3: 0x0010,
-        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-    };
-    const KSDATAFORMAT_SUBTYPE_PCM: Guid = Guid {
-        data1: 0x0000_0001,
-        data2: 0x0000,
-        data3: 0x0010,
-        data4: [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
-    };
-
-    #[repr(C, packed)]
-    #[derive(Clone, Copy)]
-    struct WaveFormatEx {
-        w_format_tag: u16,
-        n_channels: u16,
-        n_samples_per_sec: u32,
-        n_avg_bytes_per_sec: u32,
-        n_block_align: u16,
-        w_bits_per_sample: u16,
-        cb_size: u16,
-    }
-
-    #[repr(C, packed)]
-    #[derive(Clone, Copy)]
-    struct WaveFormatExtensible {
-        format: WaveFormatEx,
-        w_valid_bits_per_sample: u16,
-        dw_channel_mask: u32,
-        sub_format: Guid,
-    }
 
     // Minimal COM vtable declarations verified against Windows SDK mmdeviceapi.h & Audioclient.h.
 
@@ -2396,63 +2510,6 @@ mod win_audio {
         }
     }
 
-    #[derive(Clone, Copy)]
-    enum SampleFormat {
-        F32,
-        I16,
-        I24,
-        I32,
-    }
-
-    struct MixFormat {
-        sample_rate: u32,
-        channels: usize,
-        block_align: usize,
-        sample_format: SampleFormat,
-    }
-
-    fn parse_mix_format(ptr: *const WaveFormatEx) -> Result<MixFormat, String> {
-        let wfx = unsafe { ptr.read_unaligned() };
-        let tag = wfx.w_format_tag;
-        let bits = wfx.w_bits_per_sample;
-        let channels = (wfx.n_channels as usize).max(1);
-        let sample_rate = wfx.n_samples_per_sec.max(8_000);
-        let block_align = (wfx.n_block_align as usize).max(channels * (bits as usize / 8).max(1));
-
-        let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT {
-            true
-        } else if tag == WAVE_FORMAT_PCM {
-            false
-        } else if tag == WAVE_FORMAT_EXTENSIBLE && wfx.cb_size >= 22 {
-            let ext = unsafe { (ptr as *const WaveFormatExtensible).read_unaligned() };
-            let sub = ext.sub_format;
-            if sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT {
-                true
-            } else if sub == KSDATAFORMAT_SUBTYPE_PCM {
-                false
-            } else {
-                return Err(format!("unsupported WASAPI extensible format (bits={bits})"));
-            }
-        } else {
-            return Err(format!("unsupported WASAPI format tag 0x{tag:04X}"));
-        };
-
-        let sample_format = match (is_float, bits) {
-            (true, 32) => SampleFormat::F32,
-            (false, 16) => SampleFormat::I16,
-            (false, 24) => SampleFormat::I24,
-            (false, 32) => SampleFormat::I32,
-            _ => return Err(format!("unsupported WASAPI bit depth {bits}")),
-        };
-
-        Ok(MixFormat {
-            sample_rate,
-            channels,
-            block_align,
-            sample_format,
-        })
-    }
-
     fn device_id_string(dev: *mut IMMDevice) -> Option<String> {
         let mut raw_id: *mut u16 = null_mut();
         let hr = unsafe { ((*(*dev).lp_vtbl).get_id)(dev, &mut raw_id) };
@@ -2539,8 +2596,8 @@ mod win_audio {
         match fmt.sample_format {
             SampleFormat::F32 if fmt.channels == 2 && fmt.block_align == 8 => {
                 for f in bytes.as_chunks::<8>().0 {
-                    let l = f32::from_le_bytes([f[0], f[1], f[2], f[3]]);
-                    let r = f32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                    let l = sanitize_pcm_sample(f32::from_le_bytes([f[0], f[1], f[2], f[3]]));
+                    let r = sanitize_pcm_sample(f32::from_le_bytes([f[4], f[5], f[6], f[7]]));
                     push_sample((l + r) * 0.5, decim, block, block_len, &mut on_event);
                 }
             }
@@ -2550,12 +2607,12 @@ mod win_audio {
                     let mut sum = 0.0f32;
                     for ch in 0..ch_count {
                         let off = ch * 4;
-                        sum += f32::from_le_bytes([
+                        sum += sanitize_pcm_sample(f32::from_le_bytes([
                             frame_bytes[off],
                             frame_bytes[off + 1],
                             frame_bytes[off + 2],
                             frame_bytes[off + 3],
-                        ]);
+                        ]));
                     }
                     push_sample(sum * inv_ch, decim, block, block_len, &mut on_event);
                 }
@@ -2732,7 +2789,7 @@ mod win_audio {
             }
             CoTaskMemPtr(raw)
         };
-        let mix_fmt = parse_mix_format(mix_ptr.0)?;
+        let mix_fmt = unsafe { parse_mix_format(mix_ptr.0)? };
 
         // Prefer event-driven WASAPI loopback to avoid 100 Hz polling during silence;
         // fall back cleanly to standard loopback polling if the driver rejects EVENTCALLBACK.
@@ -3333,6 +3390,92 @@ mod tests {
         assert!(
             decayed_peak < high_peak * 0.25,
             "silence decay must lower stale auto-gain peak ({high_peak} -> {decayed_peak})"
+        );
+    }
+
+    #[test]
+    fn parse_mix_format_rejects_short_block_align_bad_channels_and_low_sample_rate() {
+        let valid_ext = WaveFormatExtensible {
+            format: WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_EXTENSIBLE,
+                n_channels: 2,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 48_000 * 8,
+                n_block_align: 8,
+                w_bits_per_sample: 32,
+                cb_size: 22,
+            },
+            w_valid_bits_per_sample: 32,
+            dw_channel_mask: 0x3,
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        };
+        let parsed = unsafe { parse_mix_format(&raw const valid_ext.format) }.expect("valid ext");
+        assert_eq!(parsed.channels, 2);
+        assert_eq!(parsed.block_align, 8);
+        assert_eq!(parsed.sample_rate, 48_000);
+        assert_eq!(parsed.sample_format, SampleFormat::F32);
+
+        // Malformed n_block_align < min_align (would have over-read WASAPI packet buffer!).
+        let mut short_align = valid_ext;
+        short_align.format.n_block_align = 4;
+        assert!(unsafe { parse_mix_format(&raw const short_align.format) }.is_err());
+
+        // n_channels == 0 and n_channels > 32 rejected.
+        let mut zero_ch = valid_ext;
+        zero_ch.format.n_channels = 0;
+        assert!(unsafe { parse_mix_format(&raw const zero_ch.format) }.is_err());
+
+        let mut too_many_ch = valid_ext;
+        too_many_ch.format.n_channels = 33;
+        too_many_ch.format.n_block_align = 33 * 4;
+        assert!(unsafe { parse_mix_format(&raw const too_many_ch.format) }.is_err());
+
+        // Sample rate < 8000 Hz rejected.
+        let mut low_sr = valid_ext;
+        low_sr.format.n_samples_per_sec = 4_000;
+        assert!(unsafe { parse_mix_format(&raw const low_sr.format) }.is_err());
+    }
+
+    #[test]
+    fn spectrum_processor_survives_huge_inf_nan_bursts_and_recovers_immediately() {
+        let mut proc = SpectrumProcessor::new(48_000);
+
+        let toxic: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| match i % 4 {
+                0 => 1e30,
+                1 => f32::INFINITY,
+                2 => f32::NEG_INFINITY,
+                _ => f32::NAN,
+            })
+            .collect();
+        let toxic_frame = proc.process_mono(&toxic, 0.0);
+        for &b in &toxic_frame.bands {
+            assert!(b.is_finite() && (0.0..=1.0).contains(&b), "band poisoned: {b}");
+        }
+        assert!(toxic_frame.bass.is_finite() && (0.0..=1.0).contains(&toxic_frame.bass));
+        assert!(toxic_frame.level.is_finite() && (0.0..=1.0).contains(&toxic_frame.level));
+        for &p in &proc.peak {
+            assert!(p.is_finite() && p < 1e4, "auto-gain peak blown out: {p}");
+        }
+
+        // Also inject direct non-finite peak corruption and verify decay + next frame heal immediately.
+        proc.peak[0] = f32::INFINITY;
+        proc.peak[1] = f32::NAN;
+        let dec = proc.decay();
+        assert!(dec.bass.is_finite() && dec.level.is_finite());
+        assert!(proc.peak.iter().all(|p| p.is_finite()));
+
+        // Normal 120 Hz sine wave right after the 1e30/INF/NaN burst must light up immediately.
+        let normal: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| 0.7 * (2.0 * PI * 120.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let recovered = proc.process_mono(&normal, 0.05);
+        for &b in &recovered.bands {
+            assert!(b.is_finite() && (0.0..=1.0).contains(&b));
+        }
+        assert!(
+            recovered.bass > 0.15 && recovered.level > 0.02,
+            "auto-gain failed to recover immediately after 1e30/INF/NaN frame: {recovered:?}"
         );
     }
 }

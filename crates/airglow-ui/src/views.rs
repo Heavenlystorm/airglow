@@ -424,6 +424,13 @@ fn glass_row_frame_cls(selected: bool) -> iced::widget::container::StyleFn<'stat
     }
 }
 
+pub(crate) const PILL_TOGGLE_FOCUS_ID_STR: &str = "__airglow_pill_toggle__";
+
+pub(crate) fn pill_toggle_focus_id() -> &'static iced::advanced::widget::Id {
+    static ID: std::sync::OnceLock<iced::advanced::widget::Id> = std::sync::OnceLock::new();
+    ID.get_or_init(|| iced::advanced::widget::Id::new(PILL_TOGGLE_FOCUS_ID_STR))
+}
+
 struct PillToggle {
     t: DesignTokens,
     on: bool,
@@ -433,8 +440,23 @@ struct PillToggle {
 #[derive(Default)]
 struct PillToggleState {
     is_pressed: bool,
-    /// `(hovered, pressed)` as last drawn, so a change can request a redraw like iced's button.
-    drawn: Option<(bool, bool)>,
+    is_focused: bool,
+    /// `(hovered, pressed, focused)` as last drawn, so a change can request a redraw like iced's button.
+    drawn: Option<(bool, bool, bool)>,
+}
+
+impl iced::advanced::widget::operation::Focusable for PillToggleState {
+    fn is_focused(&self) -> bool {
+        self.is_focused
+    }
+
+    fn focus(&mut self) {
+        self.is_focused = true;
+    }
+
+    fn unfocus(&mut self) {
+        self.is_focused = false;
+    }
 }
 
 impl Widget<Message, Theme, iced::Renderer> for PillToggle {
@@ -459,6 +481,17 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
         layout::Node::new(limits.resolve(Length::Fixed(42.0), Length::Fixed(22.0), Size::ZERO))
     }
 
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &iced::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        let state = tree.state.downcast_mut::<PillToggleState>();
+        operation.focusable(Some(pill_toggle_focus_id()), layout.bounds(), state);
+    }
+
     fn update(
         &mut self,
         tree: &mut Tree,
@@ -471,24 +504,53 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
         _viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<PillToggleState>();
+        let bounds = layout.bounds();
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if cursor.is_over(layout.bounds()) {
+                if cursor.is_over(bounds) {
                     state.is_pressed = true;
                     shell.capture_event();
                 }
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.is_pressed => {
                 state.is_pressed = false;
-                if cursor.is_over(layout.bounds()) {
+                if cursor.is_over(bounds) {
                     shell.publish(self.on_press.clone());
                 }
                 shell.capture_event();
             }
+            Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(*position) {
+                    state.is_pressed = true;
+                    shell.capture_event();
+                }
+            }
+            Event::Touch(iced::touch::Event::FingerLifted { position, .. }) if state.is_pressed => {
+                state.is_pressed = false;
+                if bounds.contains(*position) {
+                    shell.publish(self.on_press.clone());
+                }
+                shell.capture_event();
+            }
+            Event::Touch(iced::touch::Event::FingerLost { .. })
+            | Event::Window(iced::window::Event::Unfocused) => {
+                state.is_pressed = false;
+            }
+            Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key:
+                    iced::keyboard::Key::Named(
+                        iced::keyboard::key::Named::Space | iced::keyboard::key::Named::Enter,
+                    ),
+                ..
+            }) if state.is_focused && !shell.is_event_captured() => {
+                shell.publish(self.on_press.clone());
+                shell.capture_event();
+                shell.request_redraw();
+            }
             _ => {}
         }
-        // iced redraws reactively: ask for a frame when hover/press changes.
-        let current = (cursor.is_over(layout.bounds()), state.is_pressed);
+        // iced redraws reactively: ask for a frame when hover/press/focus changes.
+        let current = (cursor.is_over(bounds), state.is_pressed, state.is_focused);
         if let Event::Window(iced::window::Event::RedrawRequested(_)) = event {
             state.drawn = Some(current);
         } else if state.drawn.is_some_and(|drawn| drawn != current) {
@@ -526,7 +588,7 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
         let hovered = cursor.is_over(bounds);
         let status = if state.is_pressed && hovered {
             button::Status::Pressed
-        } else if hovered {
+        } else if hovered || state.is_focused {
             button::Status::Hovered
         } else {
             button::Status::Active
@@ -564,6 +626,27 @@ impl Widget<Message, Theme, iced::Renderer> for PillToggle {
                     snap: knob.snap,
                 },
                 bg,
+            );
+        }
+        if state.is_focused {
+            let ring_rad = if self.t.p.square_corners { 0.0 } else { 13.0 };
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle {
+                        x: bounds.x - 2.0,
+                        y: bounds.y - 2.0,
+                        width: bounds.width + 4.0,
+                        height: bounds.height + 4.0,
+                    },
+                    border: iced::Border {
+                        color: theme::rgb(self.t.p.brass_hi),
+                        width: 1.5,
+                        radius: iced::border::Radius::from(ring_rad),
+                    },
+                    shadow: iced::Shadow::default(),
+                    snap: true,
+                },
+                iced::Background::Color(iced::Color::TRANSPARENT),
             );
         }
     }
@@ -1741,10 +1824,11 @@ fn view_add_tile_catalog<'a>(
                     .padding([16, 12]),
                 );
             } else {
+                let temp_unit = app.snapshot.config.settings.temp_unit;
                 for chunk in shown.chunks(2) {
                     let mut r = row![].spacing(8);
                     for &reading in chunk {
-                        let val_str = format_custom_reading(reading.value, &reading.unit);
+                        let val_str = format_custom_reading(reading.value, &reading.unit, temp_unit);
                         r = r.push(
                             container(
                                 row![
@@ -3105,19 +3189,49 @@ struct SensorTileData<'a> {
     default_auto_style: TileStyle,
 }
 
-fn format_custom_reading(val: f32, unit: &str) -> String {
-    let abs = val.abs();
+fn format_custom_reading(val: f32, unit: &str, temp_unit: TempUnit) -> String {
+    let display_val = convert_custom_sensor_temp(val, unit, temp_unit);
+    let display_unit = display_sensor_unit(unit, temp_unit);
+    let abs = display_val.abs();
     let num = if abs >= 100.0 {
-        format!("{val:.0}")
+        format!("{display_val:.0}")
     } else if abs >= 10.0 {
-        format!("{val:.1}")
+        format!("{display_val:.1}")
     } else {
-        format!("{val:.2}")
+        format!("{display_val:.2}")
     };
-    if unit.is_empty() {
+    if display_unit.is_empty() {
         num
     } else {
-        format!("{num} {unit}")
+        format!("{num} {display_unit}")
+    }
+}
+
+fn split_temp_with_entry(
+    raw_c: Option<f32>,
+    unit: TempUnit,
+    entry: f32,
+) -> (Cow<'static, str>, &'static str) {
+    match raw_c {
+        Some(c) => (int_cow_f32(unit.convert(c) * entry), unit.suffix()),
+        None => (Cow::Borrowed("—"), unit.suffix()),
+    }
+}
+
+fn format_custom_tile_number(
+    raw_val: f32,
+    raw_unit: &str,
+    temp_unit: TempUnit,
+    entry: f32,
+) -> Cow<'static, str> {
+    let display_val = convert_custom_sensor_temp(raw_val, raw_unit, temp_unit) * entry;
+    let abs = display_val.abs();
+    if abs >= 100.0 {
+        int_cow_f32(display_val)
+    } else if abs >= 10.0 {
+        Cow::Owned(format!("{display_val:.1}"))
+    } else {
+        Cow::Owned(format!("{display_val:.2}"))
     }
 }
 
@@ -3254,8 +3368,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::GpuHotspot => {
-            let v = s.gpu_hotspot.map(|v| v * entry);
-            let (num, u) = split_temp(v, unit);
+            let (num, u) = split_temp_with_entry(s.gpu_hotspot, unit, entry);
+            let target_frac = temp_frac(s.gpu_hotspot, 30.0, 75.0);
             SensorTileData {
                 title: Cow::Borrowed("Graphics hotspot"),
                 lead_sub: Cow::Borrowed(""),
@@ -3263,8 +3377,8 @@ fn extract_sensor_data<'a>(
                 right_meta: None,
                 num,
                 unit: Cow::Borrowed(u),
-                fraction: temp_frac(v, 30.0, 75.0),
-                target_fraction: temp_frac(s.gpu_hotspot, 30.0, 75.0),
+                fraction: (target_frac * entry).clamp(0.0, 1.0),
+                target_fraction: target_frac,
                 samples: &app.snapshot.gpu_hotspot_history,
                 min_v: 30.0,
                 max_v: 105.0,
@@ -3274,8 +3388,8 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::LiquidTemp => {
-            let v = s.liquid_temp.map(|v| v * entry);
-            let (num, u) = split_temp(v, unit);
+            let (num, u) = split_temp_with_entry(s.liquid_temp, unit, entry);
+            let target_frac = temp_frac(s.liquid_temp, 20.0, 40.0);
             SensorTileData {
                 title: Cow::Borrowed("Liquid coolant"),
                 lead_sub: Cow::Borrowed(""),
@@ -3287,8 +3401,8 @@ fn extract_sensor_data<'a>(
                 right_meta: Some(Cow::Borrowed("AIO loop")),
                 num,
                 unit: Cow::Borrowed(u),
-                fraction: temp_frac(v, 20.0, 40.0),
-                target_fraction: temp_frac(s.liquid_temp, 20.0, 40.0),
+                fraction: (target_frac * entry).clamp(0.0, 1.0),
+                target_fraction: target_frac,
                 samples: &[],
                 min_v: 20.0,
                 max_v: 60.0,
@@ -3510,21 +3624,12 @@ fn extract_sensor_data<'a>(
                 _ => 0.5,
             };
             let (num, sub, frac, target) = if let Some(r) = reading {
-                let value = r.value * entry;
-                let display_val = convert_custom_sensor_temp(value, &r.unit, unit);
-                let abs = display_val.abs();
-                let n = if abs >= 100.0 {
-                    int_cow_f32(display_val)
-                } else if abs >= 10.0 {
-                    Cow::Owned(format!("{display_val:.1}"))
-                } else {
-                    Cow::Owned(format!("{display_val:.2}"))
-                };
+                let target = frac_of(&r.unit, r.value);
                 (
-                    n,
+                    format_custom_tile_number(r.value, &r.unit, unit, entry),
                     truncate_str(&r.hardware, 26),
-                    frac_of(&r.unit, value),
-                    frac_of(&r.unit, r.value),
+                    (target * entry).clamp(0.0, 1.0),
+                    target,
                 )
             } else {
                 (Cow::Borrowed("—"), Cow::Borrowed("Waiting for sensor…"), 0.0, 0.0)
@@ -6671,5 +6776,31 @@ mod tests {
         assert_eq!(display_sensor_unit("°C", TempUnit::C), "°C");
         assert_eq!(display_sensor_unit("°C", TempUnit::F), "°F");
         assert_eq!(display_sensor_unit("RPM", TempUnit::F), "RPM");
+    }
+
+    #[test]
+    fn custom_reading_and_fahrenheit_entrance_count_up_start_from_zero_not_32f() {
+        use super::{format_custom_reading, format_custom_tile_number, split_temp_with_entry};
+        use airglow_core::config::TempUnit;
+
+        // Add-tile catalog formats °C LHM sensors into °F when Fahrenheit is selected.
+        assert_eq!(format_custom_reading(50.0, "°C", TempUnit::C), "50.0 °C");
+        assert_eq!(format_custom_reading(50.0, "°C", TempUnit::F), "122 °F");
+        assert_eq!(format_custom_reading(1200.0, "RPM", TempUnit::F), "1200 RPM");
+
+        // Entrance animation at entry=0.0 in °F starts at 0°F rather than 32°F (0°C).
+        let (h0, hu0) = split_temp_with_entry(Some(50.0), TempUnit::F, 0.0);
+        assert_eq!((h0.as_ref(), hu0), ("0", "°F"));
+        let (h1, hu1) = split_temp_with_entry(Some(50.0), TempUnit::F, 1.0);
+        assert_eq!((h1.as_ref(), hu1), ("122", "°F"));
+
+        assert_eq!(
+            format_custom_tile_number(50.0, "°C", TempUnit::F, 0.0).as_ref(),
+            "0.00"
+        );
+        assert_eq!(
+            format_custom_tile_number(50.0, "°C", TempUnit::F, 1.0).as_ref(),
+            "122"
+        );
     }
 }

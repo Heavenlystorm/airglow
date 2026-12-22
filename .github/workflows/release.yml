@@ -38,6 +38,9 @@ jobs:
           } else {
             $env:REF_NAME
           }
+          if ($tag -notmatch '^v\d+\.\d+\.\d+') {
+            throw "Invalid release tag '$tag': expected vMAJOR.MINOR.PATCH (with optional pre-release suffix)."
+          }
           $ver = $tag -replace '^v', ''
           $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
           if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
@@ -154,7 +157,7 @@ jobs:
           $helper = "dist\Airglow-Helper-windows-x64.zip"
           $portable = "dist\Airglow-$ver-windows-x64-portable.zip"
           $notesFile = "docs\RELEASE_NOTES_$tag.md"
-          $isPrerelease = $tag -match "-(alpha|beta|rc)"
+          $isPrerelease = $ver.Contains('-')
 
           $ghArgs = @(
             "release", "create", $tag,

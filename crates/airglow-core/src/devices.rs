@@ -37,31 +37,37 @@ fn eq_usize_ascii(s: &str, mut n: usize) -> bool {
     s.as_bytes() == &buf[pos..]
 }
 
+/// True when a zone ID carries an explicit hardware-family namespace (`nzxt-hub/`, `asus-aura/`,
+/// or `openrgb:`). Legacy hand-authored or sample zone IDs (e.g. `front-intake`, `strip-1`) do not.
+#[inline]
+pub(crate) fn is_hardware_namespaced_zone_id(id: &str) -> bool {
+    id.starts_with("nzxt-hub/")
+        || id.starts_with("asus-aura/")
+        || id.starts_with("openrgb:")
+}
+
 /// Index of the zone that drives hardware channel `ch` (0-based) of a controller family.
 /// Zones are matched by id (`nzxt-hub/ch3`, `asus-aura/argb2`) so a reordered, disabled or
 /// extended zone list can no longer shift colours onto the wrong header. Configs with no
-/// id for the family at all (hand-built rigs) keep the old positional mapping.
+/// id for the family at all (hand-built rigs) keep the old positional mapping ONLY onto legacy
+/// un-namespaced zone IDs (never hijacking another hardware family or dismissed controller).
 #[cfg(test)]
 fn zone_for_channel(zone_ids: &[String], prefix: &str, ch: usize) -> Option<usize> {
-    let mut any_family = false;
-    let want = ch + 1;
-    for (idx, id) in zone_ids.iter().enumerate() {
-        if let Some(rest) = id.strip_prefix(prefix) {
-            any_family = true;
-            if eq_usize_ascii(rest, want) {
-                return Some(idx);
-            }
-        }
+    if ch >= 8 {
+        return None;
     }
-    if any_family {
-        None
-    } else {
-        (ch < zone_ids.len() || zone_ids.is_empty()).then_some(ch)
-    }
+    resolve_family_channels_with_dismissed(zone_ids, &[], prefix, 8)[ch]
 }
 
 /// Resolves up to 8 hardware channels to zone indices in a single zero-allocation pass.
-fn resolve_family_channels(zone_ids: &[String], prefix: &str, count: usize) -> [Option<usize>; 8] {
+/// Positional fallback when `!any_family` is strictly limited to legacy un-namespaced zone IDs
+/// and skipped whenever the user explicitly dismissed any zone belonging to `prefix`.
+fn resolve_family_channels_with_dismissed(
+    zone_ids: &[String],
+    dismissed_ids: &[String],
+    prefix: &str,
+    count: usize,
+) -> [Option<usize>; 8] {
     let mut map = [None; 8];
     let limit = count.min(8);
     let mut any_family = false;
@@ -78,14 +84,22 @@ fn resolve_family_channels(zone_ids: &[String], prefix: &str, count: usize) -> [
             }
         }
     }
-    if !any_family {
+    let family_dismissed = dismissed_ids.iter().any(|d| d.starts_with(prefix));
+    if !any_family && !family_dismissed {
         for (ch, slot) in map.iter_mut().take(limit).enumerate() {
-            if ch < zone_ids.len() || zone_ids.is_empty() {
+            if let Some(id) = zone_ids.get(ch)
+                && !is_hardware_namespaced_zone_id(id)
+            {
                 *slot = Some(ch);
             }
         }
     }
     map
+}
+
+#[cfg(test)]
+fn resolve_family_channels(zone_ids: &[String], prefix: &str, count: usize) -> [Option<usize>; 8] {
+    resolve_family_channels_with_dismissed(zone_ids, &[], prefix, count)
 }
 
 /// Composes `NZXT_WIRE_ORDER.reorder(order.reorder(rgb))` into a single `ColorOrder`.
@@ -161,6 +175,9 @@ fn for_each_nzxt_stream_packet(
     order: ColorOrder,
     mut emit: impl FnMut(&[u8; 64]) -> bool,
 ) {
+    if channel >= 8 {
+        return;
+    }
     let total = colors.len().min(NZXT_MAX_LEDS);
     let wire_order = compose_nzxt_order(order);
     let mask = 1u8 << channel;
@@ -199,6 +216,7 @@ pub fn nzxt_stream_packets(colors: &[[u8; 3]], channel: u8, order: ColorOrder) -
 }
 
 pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
+    let ports = ports.min(8);
     let mut pkt = [0u8; 64];
     pkt[0] = 0x62;
     pkt[1] = 0x01;
@@ -227,8 +245,9 @@ pub fn nzxt_parse_fans_into(report: &[u8], ports: usize, out: &mut [(u16, u8); 8
 }
 
 pub fn nzxt_parse_fans(report: &[u8], ports: usize) -> Vec<(u16, u8)> {
-    let mut out = Vec::with_capacity(ports.min(8));
-    for i in 0..ports {
+    let limit = ports.min(8);
+    let mut out = Vec::with_capacity(limit);
+    for i in 0..limit {
         let rpm_idx = 24 + i * 2;
         let duty_idx = 40 + i;
         if rpm_idx + 1 < report.len() && duty_idx < report.len() {
@@ -453,6 +472,7 @@ struct OpenHidController {
     dev: hidapi::HidDevice,
     last_sent: Vec<LastSentChannel>,
     max_leds_written: Vec<usize>,
+    active_leds_written: Vec<usize>,
     last_fan_rpms: [(u16, u8); 8],
     last_fan_rpm_len: u8,
     ever_spun_mask: u8,
@@ -460,6 +480,66 @@ struct OpenHidController {
     consecutive_fan_write_failures: u8,
     consecutive_read_failures: u8,
     last_error: Option<String>,
+}
+
+/// Prepares the RGB slice to transmit for one hardware channel, zero-padding/blacking out
+/// trailing LEDs once whenever the mapped LED count shrinks below `prev_active` or unmaps (`None`).
+/// Returns `Some((wire_colors, next_active_leds))` when a write is required, or `None` when the
+/// channel is already dark and unmapped.
+#[inline]
+fn prepare_channel_colors_with_tail_clear<'a>(
+    colors: Option<&'a [[u8; 3]]>,
+    prev_active: usize,
+    max_cap: usize,
+    pad_buf: &'a mut [[u8; 3]],
+) -> Option<(&'a [[u8; 3]], usize)> {
+    let cur_len = colors.map_or(0, |c| c.len().min(max_cap));
+    if cur_len == 0 {
+        if prev_active == 0 {
+            return None;
+        }
+        let clear_len = prev_active.min(max_cap);
+        pad_buf[..clear_len].fill([0, 0, 0]);
+        return Some((&pad_buf[..clear_len], 0));
+    }
+    let slice = &colors?[..cur_len];
+    if cur_len < prev_active {
+        let send_len = prev_active.min(max_cap);
+        pad_buf[..cur_len].copy_from_slice(slice);
+        pad_buf[cur_len..send_len].fill([0, 0, 0]);
+        Some((&pad_buf[..send_len], cur_len))
+    } else {
+        Some((slice, cur_len))
+    }
+}
+
+/// Returns a unique human-readable label for 0-based `port_idx` across multiple hubs.
+/// The first hub reporting `port_idx` keeps `"Fan 1"`..`"Fan 8"`; subsequent hubs receive
+/// `"Fan 1 #2"`, `"Fan 1 #3"`, etc. so multi-hub tachometers never collide.
+#[inline]
+fn deduped_fan_port_label(port_idx: usize, occurrence: u8) -> &'static str {
+    const OCC_0: [&str; 8] = [
+        "Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8",
+    ];
+    const OCC_1: [&str; 8] = [
+        "Fan 1 #2", "Fan 2 #2", "Fan 3 #2", "Fan 4 #2", "Fan 5 #2", "Fan 6 #2", "Fan 7 #2",
+        "Fan 8 #2",
+    ];
+    const OCC_2: [&str; 8] = [
+        "Fan 1 #3", "Fan 2 #3", "Fan 3 #3", "Fan 4 #3", "Fan 5 #3", "Fan 6 #3", "Fan 7 #3",
+        "Fan 8 #3",
+    ];
+    const OCC_3: [&str; 8] = [
+        "Fan 1 #4", "Fan 2 #4", "Fan 3 #4", "Fan 4 #4", "Fan 5 #4", "Fan 6 #4", "Fan 7 #4",
+        "Fan 8 #4",
+    ];
+    let p = port_idx.min(7);
+    match occurrence {
+        0 => OCC_0[p],
+        1 => OCC_1[p],
+        2 => OCC_2[p],
+        _ => OCC_3[p],
+    }
 }
 
 /// Evaluates one frame's per-channel HID write outcome for a controller.
@@ -832,6 +912,7 @@ impl HidOutputManager {
                         dev,
                         last_sent: vec![(Vec::new(), None, None); channel_slots],
                         max_leds_written: vec![default_clear_leds; channel_slots],
+                        active_leds_written: vec![0; channel_slots],
                         last_fan_rpms: [(0, 0); 8],
                         last_fan_rpm_len: 0,
                         ever_spun_mask: 0,
@@ -881,6 +962,7 @@ impl HidOutputManager {
         get_colors: impl Fn(usize) -> Option<&'a [[u8; 3]]>,
         get_order: impl Fn(usize) -> ColorOrder,
         zone_ids: &[String],
+        dismissed_ids: &[String],
     ) {
         if self.controllers.is_empty() {
             return;
@@ -889,6 +971,8 @@ impl HidOutputManager {
         // One map per channel count: hubs in the same rig can expose 0 to 6 RGB channels.
         let mut nzxt_maps: [Option<[Option<usize>; 8]>; 9] = [None; 9];
         let mut aura_map: Option<[Option<usize>; 8]> = None;
+        let mut nzxt_pad = [[0u8; 3]; NZXT_MAX_LEDS];
+        let mut aura_pad = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
 
         for ctrl in &mut self.controllers {
             if ctrl.last_error.is_some() {
@@ -902,26 +986,38 @@ impl HidOutputManager {
                 Family::Nzxt { channels, .. } => {
                     let count = (channels as usize).min(8);
                     let map = *nzxt_maps[count].get_or_insert_with(|| {
-                        resolve_family_channels(zone_ids, "nzxt-hub/ch", count)
+                        resolve_family_channels_with_dismissed(
+                            zone_ids,
+                            dismissed_ids,
+                            "nzxt-hub/ch",
+                            count,
+                        )
                     });
                     for ch in 0..channels.min(8) {
                         let ch_idx = ch as usize;
-                        let Some(zi) = map[ch_idx] else {
+                        let prev_active =
+                            ctrl.active_leds_written.get(ch_idx).copied().unwrap_or(0);
+                        let mapped_zi = map[ch_idx];
+                        let raw_colors = mapped_zi.and_then(&get_colors);
+                        let order = mapped_zi.map(&get_order).unwrap_or(ColorOrder::Rgb);
+                        let Some((wire_colors, next_active)) =
+                            prepare_channel_colors_with_tail_clear(
+                                raw_colors,
+                                prev_active,
+                                NZXT_MAX_LEDS,
+                                &mut nzxt_pad,
+                            )
+                        else {
                             continue;
                         };
-                        let Some(colors) = get_colors(zi) else {
-                            continue;
-                        };
-                        if colors.is_empty() {
-                            continue;
-                        }
-                        let order = get_order(zi);
-                        if let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(ch_idx)
+                        if next_active > 0
+                            && next_active == prev_active
+                            && let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(ch_idx)
                             && channel_frame_unchanged(
                                 prev.as_slice(),
                                 *prev_order,
                                 *prev_ts,
-                                colors,
+                                wire_colors,
                                 order,
                                 now,
                             )
@@ -930,7 +1026,7 @@ impl HidOutputManager {
                         }
                         attempted += 1;
                         let mut write_err: Option<String> = None;
-                        for_each_nzxt_stream_packet(colors, ch, order, |pkt| {
+                        for_each_nzxt_stream_packet(wire_colors, ch, order, |pkt| {
                             if let Err(e) = ctrl.dev.write(pkt) {
                                 write_err = Some(e.to_string());
                                 false
@@ -943,37 +1039,57 @@ impl HidOutputManager {
                             last_err = Some(err);
                             continue;
                         }
+                        if let Some(act_w) = ctrl.active_leds_written.get_mut(ch_idx) {
+                            *act_w = next_active;
+                        }
                         if let Some(max_w) = ctrl.max_leds_written.get_mut(ch_idx) {
-                            *max_w = (*max_w).max(colors.len().min(NZXT_MAX_LEDS));
+                            *max_w = (*max_w).max(wire_colors.len().min(NZXT_MAX_LEDS));
                         }
                         if let Some((prev, prev_order, ts)) = ctrl.last_sent.get_mut(ch_idx) {
                             prev.clear();
-                            prev.extend_from_slice(colors);
-                            *prev_order = Some(order);
-                            *ts = Some(now);
+                            if next_active > 0 {
+                                prev.extend_from_slice(&wire_colors[..next_active]);
+                                *prev_order = Some(order);
+                                *ts = Some(now);
+                            } else {
+                                *prev_order = None;
+                                *ts = None;
+                            }
                         }
                     }
                 }
                 Family::AsusAura => {
-                    let map = *aura_map
-                        .get_or_insert_with(|| resolve_family_channels(zone_ids, "asus-aura/argb", 3));
+                    let map = *aura_map.get_or_insert_with(|| {
+                        resolve_family_channels_with_dismissed(
+                            zone_ids,
+                            dismissed_ids,
+                            "asus-aura/argb",
+                            3,
+                        )
+                    });
                     for (idx, mapped) in map.iter().enumerate().take(3) {
-                        let Some(zi) = *mapped else {
+                        let prev_active = ctrl.active_leds_written.get(idx).copied().unwrap_or(0);
+                        let mapped_zi = *mapped;
+                        let raw_colors = mapped_zi.and_then(&get_colors);
+                        let order = mapped_zi.map(&get_order).unwrap_or(ColorOrder::Rgb);
+                        let Some((wire_colors, next_active)) =
+                            prepare_channel_colors_with_tail_clear(
+                                raw_colors,
+                                prev_active,
+                                ASUS_AURA_MAX_LEDS,
+                                &mut aura_pad,
+                            )
+                        else {
                             continue;
                         };
-                        let Some(colors) = get_colors(zi) else {
-                            continue;
-                        };
-                        if colors.is_empty() {
-                            continue;
-                        }
-                        let order = get_order(zi);
-                        if let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(idx)
+                        if next_active > 0
+                            && next_active == prev_active
+                            && let Some((prev, prev_order, prev_ts)) = ctrl.last_sent.get(idx)
                             && channel_frame_unchanged(
                                 prev.as_slice(),
                                 *prev_order,
                                 *prev_ts,
-                                colors,
+                                wire_colors,
                                 order,
                                 now,
                             )
@@ -982,7 +1098,7 @@ impl HidOutputManager {
                         }
                         attempted += 1;
                         let mut write_err: Option<String> = None;
-                        for_each_aura_direct_packet(idx as u8, colors, order, |pkt| {
+                        for_each_aura_direct_packet(idx as u8, wire_colors, order, |pkt| {
                             if let Err(e) = ctrl.dev.write(pkt) {
                                 write_err = Some(e.to_string());
                                 false
@@ -995,14 +1111,22 @@ impl HidOutputManager {
                             last_err = Some(err);
                             continue;
                         }
+                        if let Some(act_w) = ctrl.active_leds_written.get_mut(idx) {
+                            *act_w = next_active;
+                        }
                         if let Some(max_w) = ctrl.max_leds_written.get_mut(idx) {
-                            *max_w = (*max_w).max(colors.len().min(ASUS_AURA_MAX_LEDS));
+                            *max_w = (*max_w).max(wire_colors.len().min(ASUS_AURA_MAX_LEDS));
                         }
                         if let Some((prev, prev_order, ts)) = ctrl.last_sent.get_mut(idx) {
                             prev.clear();
-                            prev.extend_from_slice(colors);
-                            *prev_order = Some(order);
-                            *ts = Some(now);
+                            if next_active > 0 {
+                                prev.extend_from_slice(&wire_colors[..next_active]);
+                                *prev_order = Some(order);
+                                *ts = Some(now);
+                            } else {
+                                *prev_order = None;
+                                *ts = None;
+                            }
                         }
                     }
                 }
@@ -1030,6 +1154,7 @@ impl HidOutputManager {
             |zi| zone_colors.get(zi).map(Vec::as_slice),
             |zi| zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb),
             zone_ids,
+            &[],
         );
     }
 
@@ -1040,10 +1165,23 @@ impl HidOutputManager {
         zone_orders: &[ColorOrder],
         zone_ids: &[String],
     ) {
+        self.write_zone_frames_with_meta_and_dismissed(frames, zone_orders, zone_ids, &[]);
+    }
+
+    /// Like [`Self::write_zone_frames_with_meta`], additionally honoring `dismissed_ids` so
+    /// dismissing all zones of a controller keeps that controller off instead of falling back.
+    pub fn write_zone_frames_with_meta_and_dismissed(
+        &mut self,
+        frames: &[ZoneFrame],
+        zone_orders: &[ColorOrder],
+        zone_ids: &[String],
+        dismissed_ids: &[String],
+    ) {
         self.write_zone_slices(
             |zi| frames.get(zi).map(|f| f.colors.as_slice()),
             |zi| zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb),
             zone_ids,
+            dismissed_ids,
         );
     }
 
@@ -1056,6 +1194,7 @@ impl HidOutputManager {
             |zi| frames.get(zi).map(|f| f.colors.as_slice()),
             |zi| zones.get(zi).map(|z| z.color_order).unwrap_or(ColorOrder::Rgb),
             &zone_ids,
+            &[],
         );
     }
 
@@ -1125,12 +1264,10 @@ impl HidOutputManager {
             out.clear();
             return true;
         }
-        const FAN_LABELS: [&str; 8] = [
-            "Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8",
-        ];
         let mut buf = [0u8; 64];
         let mut next = [("", 0u16); 16];
         let mut next_len = 0usize;
+        let mut port_seen_counts = [0u8; 8];
 
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
@@ -1178,7 +1315,9 @@ impl HidOutputManager {
                 for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
                     let known_port = (ctrl.ever_spun_mask & (1u8 << i)) != 0;
                     if (rpm > 0 || known_port) && next_len < next.len() {
-                        next[next_len] = (FAN_LABELS[i], rpm);
+                        let occ = port_seen_counts[i];
+                        port_seen_counts[i] = port_seen_counts[i].saturating_add(1);
+                        next[next_len] = (deduped_fan_port_label(i, occ), rpm);
                         next_len += 1;
                     }
                 }
@@ -1224,7 +1363,7 @@ impl HidOutputManager {
             }
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
-                    for ch in 0..channels {
+                    for ch in 0..channels.min(8) {
                         for_each_nzxt_stream_packet(&dark_nzxt, ch, ColorOrder::Grb, |pkt| {
                             let _ = ctrl.dev.write(pkt);
                             true
@@ -1250,6 +1389,12 @@ impl HidOutputManager {
                         );
                     }
                 }
+            }
+            ctrl.active_leds_written.fill(0);
+            for slot in &mut ctrl.last_sent {
+                slot.0.clear();
+                slot.1 = None;
+                slot.2 = None;
             }
         }
     }
@@ -1593,5 +1738,92 @@ mod tests {
         // Simulate transient write error or rescan clearing `last_duty`.
         mgr.last_duty = None;
         assert_eq!(mgr.last_fan_duty(), Some(45));
+    }
+
+    #[test]
+    fn positional_fallback_never_hijacks_cross_family_or_dismissed_controllers() {
+        // Only OpenRGB and ASUS zones exist -> NZXT must NOT hijack them positionally!
+        let cross_family = vec![
+            "openrgb:corsair-ram:i2c-0/z0".to_string(),
+            "asus-aura/argb1".to_string(),
+        ];
+        assert_eq!(resolve_family_channels(&cross_family, "nzxt-hub/ch", 5), [None; 8]);
+        assert_eq!(
+            resolve_family_channels(&cross_family, "asus-aura/argb", 3)[0],
+            Some(1)
+        );
+
+        // Empty zone list -> all channels unmapped (None), never Some(0..count).
+        assert_eq!(resolve_family_channels(&[], "nzxt-hub/ch", 5), [None; 8]);
+
+        // Legacy un-namespaced zones still map positionally unless that controller's zones were dismissed.
+        let legacy = vec!["front-strip".to_string(), "top-strip".to_string()];
+        assert_eq!(resolve_family_channels(&legacy, "asus-aura/argb", 3)[0], Some(0));
+        assert_eq!(resolve_family_channels(&legacy, "asus-aura/argb", 3)[1], Some(1));
+        let dismissed = vec!["asus-aura/argb1".to_string()];
+        assert_eq!(
+            resolve_family_channels_with_dismissed(&legacy, &dismissed, "asus-aura/argb", 3),
+            [None; 8]
+        );
+    }
+
+    #[test]
+    fn tail_clear_pads_shrunk_zones_and_blacks_out_unmapped_channels_once() {
+        let mut pad = [[0u8; 3]; NZXT_MAX_LEDS];
+        let red20 = [[255u8, 0, 0]; 20];
+        let blue8 = [[0u8, 0, 255]; 8];
+
+        // 1) Initial 20 LEDs: sent directly, active_leds becomes 20.
+        let (wire1, act1) =
+            prepare_channel_colors_with_tail_clear(Some(&red20), 0, NZXT_MAX_LEDS, &mut pad)
+                .unwrap();
+        assert_eq!(wire1.len(), 20);
+        assert_eq!(act1, 20);
+
+        // 2) Shrunk to 8 LEDs: sends 8 blue + 12 black (= 20 LEDs) once, active_leds becomes 8.
+        let (wire2, act2) =
+            prepare_channel_colors_with_tail_clear(Some(&blue8), act1, NZXT_MAX_LEDS, &mut pad)
+                .unwrap();
+        assert_eq!(wire2.len(), 20);
+        assert_eq!(act2, 8);
+        assert!(wire2[..8].iter().all(|&c| c == [0, 0, 255]));
+        assert!(wire2[8..20].iter().all(|&c| c == [0, 0, 0]));
+
+        // 3) Next frame at 8 LEDs: no longer padded (wire length 8).
+        let (wire3, act3) =
+            prepare_channel_colors_with_tail_clear(Some(&blue8), act2, NZXT_MAX_LEDS, &mut pad)
+                .unwrap();
+        assert_eq!(wire3.len(), 8);
+        assert_eq!(act3, 8);
+
+        // 4) Unmapped / disabled (`None`): sends 8 black LEDs once, active_leds becomes 0.
+        let (wire4, act4) =
+            prepare_channel_colors_with_tail_clear(None, act3, NZXT_MAX_LEDS, &mut pad).unwrap();
+        assert_eq!(wire4.len(), 8);
+        assert_eq!(act4, 0);
+        assert!(wire4.iter().all(|&c| c == [0, 0, 0]));
+
+        // 5) Subsequent unmapped frame: returns None (zero USB traffic).
+        assert!(prepare_channel_colors_with_tail_clear(None, act4, NZXT_MAX_LEDS, &mut pad).is_none());
+    }
+
+    #[test]
+    fn nzxt_channel_and_port_bounds_guards_and_multi_hub_fan_label_dedup() {
+        // Channel >= 8 must not panic with shift overflow (`1u8 << 8`) and emits 0 packets.
+        assert!(nzxt_stream_packets(&[[255, 0, 0]; 4], 8, ColorOrder::Rgb).is_empty());
+        assert!(nzxt_stream_packets(&[[255, 0, 0]; 4], 255, ColorOrder::Rgb).is_empty());
+
+        // ports > 8 clamps cleanly to 8 without shift overflow or out-of-bounds write.
+        let pkt = nzxt_fan_packet(&[(0, 50), (7, 80), (8, 90), (15, 100)], 12);
+        assert_eq!(pkt[2], 0b1000_0001);
+        assert_eq!(pkt[3], 50);
+        assert_eq!(pkt[10], 80);
+        assert_eq!(pkt[11], 0);
+
+        // Multi-hub fan labels deduplicate cleanly while single-hub keeps "Fan 1".
+        assert_eq!(deduped_fan_port_label(0, 0), "Fan 1");
+        assert_eq!(deduped_fan_port_label(0, 1), "Fan 1 #2");
+        assert_eq!(deduped_fan_port_label(0, 2), "Fan 1 #3");
+        assert_eq!(deduped_fan_port_label(7, 1), "Fan 8 #2");
     }
 }

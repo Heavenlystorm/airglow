@@ -125,6 +125,8 @@ pub enum ExitClass {
     Done,
     /// Installed, but Windows must restart to replace files that were in use.
     DoneRebootRequired,
+    /// Blocked without installing because Windows already has a pending restart (350 = ERROR_FAIL_NOACTION_REBOOT).
+    BlockedByPendingReboot,
     /// Another Windows Installer setup is running (1618); worth retrying.
     Busy,
     Failed(i32),
@@ -134,7 +136,8 @@ pub enum ExitClass {
 pub fn classify_exit_code(code: i32) -> ExitClass {
     match code {
         0 | 1638 => ExitClass::Done,
-        350 | 3010 | 1641 => ExitClass::DoneRebootRequired,
+        3010 | 1641 => ExitClass::DoneRebootRequired,
+        350 => ExitClass::BlockedByPendingReboot,
         1618 => ExitClass::Busy,
         other => ExitClass::Failed(other),
     }
@@ -151,6 +154,21 @@ pub struct EnsureOutcome {
     pub check: RuntimeCheck,
 }
 
+fn outcome_from_class(
+    class: ExitClass,
+    exit_code: Option<i32>,
+    check: RuntimeCheck,
+) -> EnsureOutcome {
+    EnsureOutcome {
+        ran_ok: matches!(class, ExitClass::Done | ExitClass::DoneRebootRequired),
+        reboot_required: matches!(
+            class,
+            ExitClass::DoneRebootRequired | ExitClass::BlockedByPendingReboot
+        ),
+        exit_code,
+        check,
+    }
+}
 fn copy_log_no_reparse(staged_log: &Path, dest_log: &Path) -> std::io::Result<()> {
     reject_reparse_points_for_write(dest_log).map_err(std::io::Error::other)?;
     let bytes = std::fs::read(staged_log)?;
@@ -224,12 +242,7 @@ pub fn ensure_from_verified(setup: &Path, log_dir: &Path, log: &Log) -> EnsureOu
     }
     let check = detect();
     log.info(check.describe());
-    EnsureOutcome {
-        ran_ok: matches!(class, ExitClass::Done | ExitClass::DoneRebootRequired),
-        reboot_required: class == ExitClass::DoneRebootRequired,
-        exit_code,
-        check,
-    }
+    outcome_from_class(class, exit_code, check)
 }
 
 #[cfg(test)]
@@ -240,7 +253,7 @@ mod tests {
     fn classifies_exit_codes() {
         assert_eq!(classify_exit_code(0), ExitClass::Done);
         assert_eq!(classify_exit_code(1638), ExitClass::Done);
-        assert_eq!(classify_exit_code(350), ExitClass::DoneRebootRequired);
+        assert_eq!(classify_exit_code(350), ExitClass::BlockedByPendingReboot);
         assert_eq!(classify_exit_code(3010), ExitClass::DoneRebootRequired);
         assert_eq!(classify_exit_code(1641), ExitClass::DoneRebootRequired);
         assert_eq!(classify_exit_code(1618), ExitClass::Busy);
@@ -323,5 +336,23 @@ mod tests {
         assert!(copy_log_no_reparse(&staged, bad).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn exit_code_350_sets_ran_ok_false_and_reboot_required_true() {
+        let missing = evaluate(&[("msvcp140.dll", None)], "14.44");
+        let blocked = outcome_from_class(classify_exit_code(350), Some(350), missing.clone());
+        assert!(!blocked.ran_ok);
+        assert!(blocked.reboot_required);
+        assert_eq!(blocked.exit_code, Some(350));
+
+        let installed_reboot =
+            outcome_from_class(classify_exit_code(3010), Some(3010), missing.clone());
+        assert!(installed_reboot.ran_ok);
+        assert!(installed_reboot.reboot_required);
+
+        let installed_ok = outcome_from_class(classify_exit_code(1638), Some(1638), missing);
+        assert!(installed_ok.ran_ok);
+        assert!(!installed_ok.reboot_required);
     }
 }

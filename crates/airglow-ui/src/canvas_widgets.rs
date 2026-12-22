@@ -3195,6 +3195,17 @@ fn draw_plain_series_head(
     frame.fill(&Path::circle(head, head_r), col);
 }
 
+pub(crate) fn power_graph_max_watts(peak: f32) -> f32 {
+    if !peak.is_finite() || peak <= 250.0 {
+        250.0
+    } else if peak <= 420.0 {
+        420.0
+    } else {
+        // Dynamic 100 W ceiling tiers with ~8% headroom so 450–1000+ W rigs never clip.
+        ((peak * 1.08 / 100.0).ceil() * 100.0).max(500.0)
+    }
+}
+
 impl<'a> PowerGraphCanvas<'a> {
     /// Draws with motion: both series draw in (GPU a beat after CPU), glide between samples,
     /// and their live heads pulse while ambient motion is allowed.
@@ -3226,7 +3237,7 @@ impl<'a> PowerGraphCanvas<'a> {
         let peak = 250.0_f32
             .max(if self.cpu_w.is_empty() { 0.0 } else { cpu_max })
             .max(if self.gpu_w.is_empty() { 0.0 } else { gpu_max });
-        let max_w: f32 = if peak > 250.0 { 420.0 } else { 250.0 };
+        let max_w: f32 = power_graph_max_watts(peak);
 
         let gutter_r = if w < 210.0 { 44.0 } else { 58.0 };
         let plot_left = 8.0;
@@ -7567,5 +7578,19 @@ mod tests {
         assert!((pre_cliff.0 - safety_t).abs() < 1e-4);
         assert!((pre_cliff.1 - expected_d).abs() < 1e-3);
         assert!(out[..len].iter().all(|&(t, _)| t <= 95.0));
+    }
+
+    #[test]
+    fn power_graph_max_watts_scales_dynamically_for_high_wattage_rigs() {
+        assert_eq!(power_graph_max_watts(180.0), 250.0);
+        assert_eq!(power_graph_max_watts(250.0), 250.0);
+        assert_eq!(power_graph_max_watts(360.0), 420.0);
+        assert_eq!(power_graph_max_watts(420.0), 420.0);
+        assert_eq!(power_graph_max_watts(450.0), 500.0);
+        assert_eq!(power_graph_max_watts(550.0), 600.0);
+        assert_eq!(power_graph_max_watts(720.0), 800.0);
+        assert_eq!(power_graph_max_watts(900.0), 1000.0);
+        assert!(power_graph_max_watts(1000.0) >= 1000.0);
+        assert_eq!(power_graph_max_watts(f32::NAN), 250.0);
     }
 }

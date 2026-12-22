@@ -716,7 +716,7 @@ fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
 #[inline(always)]
 pub(crate) fn fast_floor_i32(x: f32) -> i32 {
     let i = x as i32;
-    i - ((x < i as f32) as i32)
+    i.saturating_sub((x < i as f32) as i32)
 }
 
 /// Fast Euclidean fractional part in `[0.0, 1.0)` for bounded values `|x| < 2e9`.
@@ -1171,6 +1171,12 @@ pub(crate) mod simd {
             }
         }
 
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn cvt_clamped_u8_avx2(v: __m256, zero: __m256, max255: __m256) -> __m256i {
+            _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(v, zero), max255))
+        }
+
         #[target_feature(enable = "avx2,fma")]
         pub(super) unsafe fn finalize_journey_chunk_avx2(
             r: &[f32],
@@ -1186,6 +1192,7 @@ pub(crate) mod simd {
             let n = r.len().min(g.len()).min(b.len());
             let zero = _mm256_setzero_ps();
             let one = _mm256_set1_ps(1.0);
+            let max255 = _mm256_set1_ps(255.0);
             let knee = _mm256_set1_ps(0.85);
             let head = _mm256_set1_ps(0.15);
             let bleed_k = _mm256_set1_ps(0.24);
@@ -1267,9 +1274,9 @@ pub(crate) mod simd {
                     vb0 = _mm256_max_ps(zero, _mm256_min_ps(one, nb));
                 }
 
-                let ir = _mm256_cvttps_epi32(_mm256_fmadd_ps(vr, vb, half));
-                let ig = _mm256_cvttps_epi32(_mm256_fmadd_ps(vg, vb, half));
-                let ib = _mm256_cvttps_epi32(_mm256_fmadd_ps(vb0, vb, half));
+                let ir = unsafe { cvt_clamped_u8_avx2(_mm256_fmadd_ps(vr, vb, half), zero, max255) };
+                let ig = unsafe { cvt_clamped_u8_avx2(_mm256_fmadd_ps(vg, vb, half), zero, max255) };
+                let ib = unsafe { cvt_clamped_u8_avx2(_mm256_fmadd_ps(vb0, vb, half), zero, max255) };
 
                 let mut sr = [0i32; 8];
                 let mut sg = [0i32; 8];
@@ -1307,6 +1314,7 @@ pub(crate) mod simd {
             let n = positions.len();
             let zero = _mm256_setzero_ps();
             let one = _mm256_set1_ps(1.0);
+            let max255 = _mm256_set1_ps(255.0);
             let half = _mm256_set1_ps(0.5);
             let sign_mask = _mm256_set1_ps(-0.0);
 
@@ -1417,15 +1425,27 @@ pub(crate) mod simd {
 
                     let (ir, ig, ib) = if any_star {
                         (
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sr.as_ptr()), vbright, half)),
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sg.as_ptr()), vbright, half)),
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sb.as_ptr()), vbright, half)),
+                            cvt_clamped_u8_avx2(
+                                _mm256_fmadd_ps(_mm256_loadu_ps(sr.as_ptr()), vbright, half),
+                                zero,
+                                max255,
+                            ),
+                            cvt_clamped_u8_avx2(
+                                _mm256_fmadd_ps(_mm256_loadu_ps(sg.as_ptr()), vbright, half),
+                                zero,
+                                max255,
+                            ),
+                            cvt_clamped_u8_avx2(
+                                _mm256_fmadd_ps(_mm256_loadu_ps(sb.as_ptr()), vbright, half),
+                                zero,
+                                max255,
+                            ),
                         )
                     } else {
                         (
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rr, vbright, half)),
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rg, vbright, half)),
-                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rb, vbright, half)),
+                            cvt_clamped_u8_avx2(_mm256_fmadd_ps(rr, vbright, half), zero, max255),
+                            cvt_clamped_u8_avx2(_mm256_fmadd_ps(rg, vbright, half), zero, max255),
+                            cvt_clamped_u8_avx2(_mm256_fmadd_ps(rb, vbright, half), zero, max255),
                         )
                     };
                     let mut ur = [0i32; 8];
@@ -1461,6 +1481,7 @@ pub(crate) mod simd {
             let one = _mm256_set1_ps(1.0);
             let two = _mm256_set1_ps(2.0);
             let three = _mm256_set1_ps(3.0);
+            let max255 = _mm256_set1_ps(255.0);
             let half = _mm256_set1_ps(0.5);
             let vcpu = _mm256_set1_ps(cpu_t);
             let vdtemp = _mm256_set1_ps(d_temp);
@@ -1552,9 +1573,9 @@ pub(crate) mod simd {
                         vb255
                     };
 
-                    let ir = _mm256_cvttps_epi32(_mm256_fmadd_ps(rr, scale, half));
-                    let ig = _mm256_cvttps_epi32(_mm256_fmadd_ps(rg, scale, half));
-                    let ib = _mm256_cvttps_epi32(_mm256_fmadd_ps(rb, scale, half));
+                    let ir = cvt_clamped_u8_avx2(_mm256_fmadd_ps(rr, scale, half), zero, max255);
+                    let ig = cvt_clamped_u8_avx2(_mm256_fmadd_ps(rg, scale, half), zero, max255);
+                    let ib = cvt_clamped_u8_avx2(_mm256_fmadd_ps(rb, scale, half), zero, max255);
                     let mut ur = [0i32; 8];
                     let mut ug = [0i32; 8];
                     let mut ub = [0i32; 8];
@@ -1737,9 +1758,9 @@ pub(crate) mod simd {
                 cb = nb;
             }
             out.push([
-                (cr * bright_255 + 0.5) as u8,
-                (cg * bright_255 + 0.5) as u8,
-                (cb * bright_255 + 0.5) as u8,
+                (cr.clamp(0.0, 1.0) * bright_255 + 0.5).clamp(0.0, 255.0) as u8,
+                (cg.clamp(0.0, 1.0) * bright_255 + 0.5).clamp(0.0, 255.0) as u8,
+                (cb.clamp(0.0, 1.0) * bright_255 + 0.5).clamp(0.0, 255.0) as u8,
             ]);
         }
     }
@@ -2108,6 +2129,7 @@ pub fn render_effect_into(
 ) {
     let n = geom.len();
     out.clear();
+    let brightness = brightness.min(100);
     if !on || brightness == 0 || effect == EffectId::Off {
         out.resize(n, [0, 0, 0]);
         return;
@@ -2115,6 +2137,7 @@ pub fn render_effect_into(
 
     let bright = brightness as f32 * 0.01;
     let bright_255 = bright * 255.0;
+    let sat_pct = params.saturation.min(100);
     out.reserve(n);
 
     match effect {
@@ -2133,12 +2156,12 @@ pub fn render_effect_into(
         }
         EffectId::Cycle => {
             let h = (speed_hz(params.speed, 0.005, 0.25) as f64 * t).rem_euclid(1.0) as f32;
-            let c = hsv_to_rgb(h, params.saturation as f32 * 0.01, 1.0);
+            let c = hsv_to_rgb(h, sat_pct as f32 * 0.01, 1.0);
             out.resize(n, to_u8_bright(c, bright_255));
         }
         EffectId::Rainbow => {
-            let scale = 0.4 + 2.6 * (1.0 - params.size as f32 * 0.01);
-            let sat = params.saturation as f32 * 0.01;
+            let scale = 0.4 + 2.6 * (1.0 - params.size.min(100) as f32 * 0.01);
+            let sat = sat_pct as f32 * 0.01;
             let shift = (speed_hz(params.speed, 0.02, 0.8) as f64 * t).rem_euclid(1.0) as f32;
             let proj = AngleProj::new(params.angle);
             let cx = proj.c * scale;
@@ -2159,9 +2182,9 @@ pub fn render_effect_into(
                     _ => [v_hi, v_lo, v_hi - f * v_sat],
                 };
                 out.push([
-                    (rgb[0] + 0.5) as u8,
-                    (rgb[1] + 0.5) as u8,
-                    (rgb[2] + 0.5) as u8,
+                    (rgb[0] + 0.5).clamp(0.0, 255.0) as u8,
+                    (rgb[1] + 0.5).clamp(0.0, 255.0) as u8,
+                    (rgb[2] + 0.5).clamp(0.0, 255.0) as u8,
                 ]);
             }
         }
@@ -2645,12 +2668,13 @@ pub fn render_effect_into(
             let mut is_first_layer = true;
 
             for layer in &studio.layers {
-                if !layer.enabled || layer.opacity == 0 {
+                let opacity = layer.opacity.min(100);
+                if !layer.enabled || opacity == 0 {
                     continue;
                 }
-                let base_alpha = layer.opacity as f32 * 0.01;
+                let base_alpha = opacity as f32 * 0.01;
                 let alpha = if layer.react > 0 {
-                    let r_mod = layer.react as f32 * 0.01;
+                    let r_mod = layer.react.min(100) as f32 * 0.01;
                     let energy = if aud.beat {
                         1.0
                     } else {
@@ -3343,5 +3367,79 @@ mod tests {
                 "MeteorShower at angle {angle} should illuminate the rig symmetrically (lit={lit})"
             );
         }
+    }
+
+    #[test]
+    fn fast_floor_and_overrange_brightness_saturation_opacity_never_wrap_or_overflow() {
+        // fast_floor_i32 must saturate instead of panicking on i32::MIN - 1 underflow.
+        assert_eq!(fast_floor_i32(-3.0e9_f32), i32::MIN);
+        assert_eq!(fast_floor_i32(f32::NEG_INFINITY), i32::MIN);
+        assert_eq!(fast_floor_i32(-1.25), -2);
+        assert_eq!(fast_floor_i32(1.75), 1);
+
+        // AVX2 / scalar journey finalizer must clamp out-of-range float channels instead of wrapping mod 256.
+        let r = [2.5f32, -1.0, -1.0, 0.8, 5.0, -0.5, 0.99, 1.2, 3.0];
+        let g = [1.5f32, 0.0, 0.0, 0.8, 5.0, 0.5, 1.01, 0.0, -3.0];
+        let b = [0.5f32, 0.8, 2.0, 0.8, 5.0, 1.5, 0.50, 2.2, 1.0];
+        let mut out = Vec::new();
+        simd::finalize_journey_chunk(&r, &g, &b, false, 1.0, 0.0, 0.0, 510.0, &mut out);
+        assert_eq!(out.len(), 9);
+        assert_eq!(out[0], [255, 255, 255]);
+        // Lane 1 has peak=0.80 <= 0.85 (no highlight bleed), 0.80 * 510 = 408 -> saturates to 255.
+        assert_eq!(out[1], [0, 0, 255]);
+        // Lane 2 has peak=2.0 > 0.85 (highlight bleed=0.276 -> 141), blue 506 -> saturates to 255.
+        assert_eq!(out[2], [141, 141, 255]);
+        assert_eq!(out[4], [255, 255, 255]);
+
+        // Unnormalized brightness=255, saturation=255, and Studio layer.opacity=255 must match 100%.
+        let geom = ZoneGeometry::from_layout(&sample_case_zones()[0]);
+        let sensors = SensorSnapshot {
+            cpu_temp: Some(85.0),
+            gpu_temp: Some(85.0),
+            ..SensorSnapshot::default()
+        };
+        let mut over_params = SceneParams {
+            color: [255, 255, 255],
+            saturation: 255,
+            ..SceneParams::default()
+        };
+        let mut clamped_params = over_params.clone();
+        clamped_params.saturation = 100;
+
+        let mut over_stack = LayerStack::default();
+        for l in &mut over_stack.layers {
+            l.opacity = 255;
+            l.color = [255, 255, 255];
+        }
+        let mut clamped_stack = over_stack.clone();
+        for l in &mut clamped_stack.layers {
+            l.opacity = 100;
+        }
+
+        for eff in [
+            EffectId::Solid,
+            EffectId::Rainbow,
+            EffectId::Cycle,
+            EffectId::Aurora,
+            EffectId::Heatmap,
+            EffectId::Studio,
+            EffectId::CelestialOdyssey,
+        ] {
+            let f_over = render_zone(eff, &over_params, &over_stack, &geom, 1.0, 255, true, &sensors);
+            let f_100 = render_zone(
+                eff,
+                &clamped_params,
+                &clamped_stack,
+                &geom,
+                1.0,
+                100,
+                true,
+                &sensors,
+            );
+            assert_eq!(f_over, f_100, "{eff:?} must clamp >100 brightness/saturation/opacity to 100");
+        }
+        // Explicitly keep over_params mut warning silent if unused later.
+        over_params.saturation = 100;
+        assert_eq!(over_params.saturation, 100);
     }
 }

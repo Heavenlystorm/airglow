@@ -6,11 +6,11 @@
 ; and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.1.0"
+  #define AppVersion "3.1.1"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.1.0.0"
+  #define NumericVersion "3.1.1.0"
 #endif
 
 #ifndef StageDir
@@ -47,8 +47,8 @@ DisableDirPage=yes
 DisableProgramGroupPage=yes
 AllowNoIcons=yes
 PrivilegesRequired=lowest
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.17763
 OutputBaseFilename=Airglow-Setup-{#AppVersion}-windows-x64
 SetupIconFile=..\airglow.ico
@@ -72,7 +72,9 @@ Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\FULL_INSTALL.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
+#ifndef NoBackend
 Source: "{#StageDir}\backend\payload\*"; DestDir: "{app}\backend\payload"; Flags: ignoreversion
+#endif
 
 [Icons]
 Name: "{userprograms}\Airglow\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}"; IconFilename: "{app}\airglow.ico"; Comment: "RGB lighting, fan control and hardware telemetry"
@@ -84,7 +86,7 @@ Name: "{userdesktop}\Airglow"; Filename: "{app}\Airglow.exe"; WorkingDir: "{app}
 ; Preserve an existing Run value (for example when Airglow is already set to start at
 ; sign-in or was moved by the updater). On a fresh install, add it and clear any stale
 ; Task Manager StartupApproved disabled override.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Airglow"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Flags: uninsdeletevalue; Check: ShouldInstallAutostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"; ValueType: binary; ValueName: "Airglow"; ValueData: "02 00 00 00 00 00 00 00 00 00 00 00"; Flags: uninsdeletevalue; Check: ShouldResetStartupApproved
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Airglow"; ValueData: """{app}\Airglow.exe"" --background"; Flags: uninsdeletevalue; Check: ShouldInstallAutostart
 
 [Run]
@@ -101,6 +103,7 @@ var
   BackendNotes: String;
   UninstallRebootRequired: Boolean;
   WasAlreadyInstalled: Boolean;
+  HadExistingRunValue: Boolean;
   NotesMemo: TNewMemo;
 
 function HasCmdSwitch(const SwitchName: String): Boolean;
@@ -162,6 +165,15 @@ begin
   Result := not IsFileLocked(FileName);
 end;
 
+function CleanDirArg(const Dir: String): String;
+begin
+  Result := Dir;
+  while (Length(Result) > 0) and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
+  if (Length(Result) = 2) and (Result[2] = ':') then
+    Result := Result + '\\';
+end;
+
 function ShouldInstallAutostart: Boolean;
 var
   Existing: String;
@@ -187,6 +199,31 @@ begin
   end;
 end;
 
+function ShouldResetStartupApproved: Boolean;
+var
+  Approved: AnsiString;
+begin
+  if not ShouldInstallAutostart then
+  begin
+    Result := False;
+    Exit;
+  end;
+  // On upgrades or 1.x migrations where Run\Airglow already existed and the user
+  // disabled it in Task Manager (StartupApproved odd first byte, e.g. 03 00 ...),
+  // update the stale Run path without overwriting their disabled preference.
+  if HadExistingRunValue and
+     RegQueryBinaryValue(HKCU,
+       'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run',
+       'Airglow', Approved) and
+     (Length(Approved) > 0) and ((Ord(Approved[1]) and 1) = 1) then
+  begin
+    Log('Preserving existing disabled StartupApproved\Run\Airglow override.');
+    Result := False;
+    Exit;
+  end;
+  Result := True;
+end;
+
 function IsCleanFinish: Boolean;
 begin
   Result := (BackendOutcome = 'ok') and (BackendNotes = '') and (not HasCmdSwitch('NOBACKEND'));
@@ -194,7 +231,7 @@ end;
 
 function ShouldOfferLaunch: Boolean;
 begin
-  Result := (BackendOutcome <> 'reboot') and (not IsCleanFinish);
+  Result := (BackendOutcome <> 'reboot') and (not IsCleanFinish) and (not HasCmdSwitch('NOLAUNCH'));
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -222,6 +259,7 @@ end;
 procedure InitializeWizard;
 begin
   WasAlreadyInstalled := False;
+  HadExistingRunValue := False;
   // Notes from the backend helper (for example, which other LibreHardwareMonitor/OpenRGB
   // autostarts were turned off) are shown here on the finish page.
   NotesMemo := TNewMemo.Create(WizardForm);
@@ -292,28 +330,43 @@ var
   AppDir: String;
   LegacyDir: String;
   Helper: String;
+  HelperWorkDir: String;
   TargetExe: String;
 begin
   Result := '';
-  AppDir := ExpandConstant('{app}');
-  LegacyDir := ExpandConstant('{localappdata}\Airglow');
-  Helper := AppDir + '\AirglowSetup.exe';
-  TargetExe := AppDir + '\Airglow.exe';
+  AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+  LegacyDir := RemoveBackslashUnlessRoot(ExpandConstant('{localappdata}\Airglow'));
+  Helper := AddBackslash(AppDir) + 'AirglowSetup.exe';
+  HelperWorkDir := AppDir;
+  TargetExe := AddBackslash(AppDir) + 'Airglow.exe';
   WasAlreadyInstalled := FileExists(TargetExe);
+  HadExistingRunValue := RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow');
 
-  // Stop any running tray copy before replacing the executable. When the helper is present,
-  // stop both the target install folder and any legacy %LOCALAPPDATA%\Airglow copy. On upgrades
-  // from a build that predates the helper, fall back to System32 taskkill.exe.
-  if FileExists(Helper) then
+  // Stop any running tray copy gracefully before replacing the executable so Airglow can
+  // release LHM Super I/O fan channels and park NZXT USB fans. When {app}\AirglowSetup.exe
+  // is not on disk yet (fresh install or 1.x migration), extract the bundled helper to {tmp}.
+  if not FileExists(Helper) then
   begin
-    Exec(Helper, '--stop-app --app-dir "' + AppDir + '"',
-      AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if (CompareText(AppDir, LegacyDir) <> 0) and
-       (FileExists(LegacyDir + '\Airglow.exe') or
-        FileExists(LegacyDir + '\Update.exe') or
-        FileExists(LegacyDir + '\current\Airglow.exe')) then
-      Exec(Helper, '--stop-app --app-dir "' + LegacyDir + '"',
-        AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    try
+      ExtractTemporaryFile('AirglowSetup.exe');
+      Helper := ExpandConstant('{tmp}\AirglowSetup.exe');
+      HelperWorkDir := ExpandConstant('{tmp}');
+    except
+      Log('Could not extract temporary AirglowSetup.exe; falling back to taskkill.exe.');
+      Helper := '';
+    end;
+  end;
+
+  if (Helper <> '') and FileExists(Helper) then
+  begin
+    Exec(Helper, '--stop-app --app-dir "' + CleanDirArg(AppDir) + '"',
+      HelperWorkDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    if (CompareText(CleanDirArg(AppDir), CleanDirArg(LegacyDir)) <> 0) and
+       (FileExists(AddBackslash(LegacyDir) + 'Airglow.exe') or
+        FileExists(AddBackslash(LegacyDir) + 'Update.exe') or
+        FileExists(AddBackslash(LegacyDir) + 'current\Airglow.exe')) then
+      Exec(Helper, '--stop-app --app-dir "' + CleanDirArg(LegacyDir) + '"',
+        HelperWorkDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end
   else
   begin
@@ -358,8 +411,8 @@ begin
 
     SummaryFile := ExpandConstant('{tmp}\airglow-backend-summary.txt');
     DeleteFile(SummaryFile);
-    Params := '--install --payload-dir "' + ExpandConstant('{app}\backend\payload') +
-      '" --app-dir "' + ExpandConstant('{app}') + '" --user "' + GetTaskUser('') +
+    Params := '--install --payload-dir "' + CleanDirArg(ExpandConstant('{app}\backend\payload')) +
+      '" --app-dir "' + CleanDirArg(ExpandConstant('{app}')) + '" --user "' + GetTaskUser('') +
       '" --summary-file "' + SummaryFile + '"';
     try
       if not Exec(ExpandConstant('{app}\AirglowSetup.exe'), Params,
@@ -490,14 +543,14 @@ begin
   if CurUninstallStep = usUninstall then
   begin
     UninstallRebootRequired := False;
-    AppDir := ExpandConstant('{app}');
-    Helper := AppDir + '\AirglowSetup.exe';
+    AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
+    Helper := AddBackslash(AppDir) + 'AirglowSetup.exe';
 
     // Stop the installed Airglow instance first (scoped to {app} when the helper is present)
     // so separate portable/dev copies are not killed unnecessarily.
     if FileExists(Helper) then
     begin
-      Exec(Helper, '--stop-app --app-dir "' + AppDir + '"',
+      Exec(Helper, '--stop-app --app-dir "' + CleanDirArg(AppDir) + '"',
         AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
     end
     else
@@ -506,8 +559,8 @@ begin
         SW_HIDE, ewWaitUntilTerminated, ResultCode);
       Sleep(350);
     end;
-    if FileExists(AppDir + '\Airglow.exe') and
-       (not WaitForFileUnlocked(AppDir + '\Airglow.exe', 2500)) then
+    if FileExists(AddBackslash(AppDir) + 'Airglow.exe') and
+       (not WaitForFileUnlocked(AddBackslash(AppDir) + 'Airglow.exe', 2500)) then
     begin
       Log('Airglow.exe is still locked during uninstall.');
       if not UninstallSilent then
@@ -516,8 +569,8 @@ begin
           'Airglow is still running (it may be running as Administrator) and its files cannot be removed yet.' + #13#10 +
           'Quit Airglow from the system tray (or Task Manager), then run uninstall again.';
         SuppressibleMsgBox(Msg, mbError, MB_OK, IDOK);
-        Abort;
       end;
+      Abort;
     end;
 
 #ifndef NoBackend

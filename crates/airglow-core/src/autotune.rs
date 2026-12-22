@@ -1672,4 +1672,55 @@ mod tests {
         // All fans stalled -> Some(0), not None.
         assert_eq!(hub_min_rpm(&expected, &[]), Some(0));
     }
+
+    #[test]
+    fn liquid_source_requires_real_coolant_sensor_and_ignores_cached_fallback_ticks() {
+        use crate::config::TempSource;
+        use crate::fans::source_temp;
+        use crate::sensors::SensorSnapshot;
+
+        // With TempSource::Liquid, missing liquid_temp must fail can_start even if CPU/GPU are present.
+        let no_liquid = SensorSnapshot {
+            cpu_temp: Some(62.0),
+            gpu_temp: Some(54.0),
+            liquid_temp: None,
+            ..Default::default()
+        };
+        assert_eq!(source_temp(&no_liquid, TempSource::Liquid), None);
+        assert!(can_start(source_temp(&no_liquid, TempSource::Liquid), 1, 0).is_err());
+
+        let t0 = Instant::now();
+        let mut tune = FanTune::start(Vec::new(), 1, t0);
+        // Cached grace-window fallback ticks (fresh = false) must not advance baseline samples.
+        for i in 0..5 {
+            tune.tick(
+                &TuneInputs {
+                    fresh: false,
+                    sensors_ok: true,
+                    fan_temp: Some(32.0),
+                    hottest: Some(55.0),
+                    power_w: Some(65.0),
+                    load_pct: Some(20.0),
+                    rpms: Vec::new(),
+                },
+                t0 + Duration::from_secs(i),
+            );
+        }
+        assert_eq!(tune.stage(), FanTuneStage::Baseline);
+
+        // If coolant sensor drops mid-tune (fan_temp = None on a fresh tick), tune stops safely.
+        tune.tick(
+            &TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: source_temp(&no_liquid, TempSource::Liquid),
+                hottest: Some(62.0),
+                power_w: Some(65.0),
+                load_pct: Some(20.0),
+                rpms: Vec::new(),
+            },
+            t0 + Duration::from_secs(6),
+        );
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+    }
 }

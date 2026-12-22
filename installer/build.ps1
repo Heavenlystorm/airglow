@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.1.0",
+    [string]$Version = "3.1.1",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,
@@ -96,6 +96,21 @@ function Assert-MicrosoftSigned([string]$Path) {
     Write-Host "  $(Split-Path -Leaf $Path) is signed by Microsoft"
 }
 
+function Compress-ArchiveWithRetry([string]$SourcePath, [string]$DestinationPath) {
+    for ($attempt = 0; $attempt -lt 8; $attempt++) {
+        if (Test-Path -LiteralPath $DestinationPath) {
+            Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
+        }
+        try {
+            Compress-Archive -Path $SourcePath -DestinationPath $DestinationPath -CompressionLevel Optimal -ErrorAction Stop
+            return
+        } catch {
+            if ($attempt -ge 7) { throw }
+            Start-Sleep -Milliseconds (300 + 250 * $attempt)
+        }
+    }
+}
+
 Write-Host "== Airglow $Version build =="
 $repoAbs = (Resolve-Path -LiteralPath $RepoRoot).Path
 $workspaceCargo = Get-Content -Raw -LiteralPath (Join-Path $repoAbs "Cargo.toml")
@@ -126,8 +141,10 @@ if (-not (Test-Path -LiteralPath $setupExe)) { throw "Missing $setupExe. Run car
 # Clean the staging folders so removed payloads or licenses cannot linger in a build.
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
 if (Test-Path -LiteralPath $helperPackStage) { Remove-Item -LiteralPath $helperPackStage -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
-New-Item -ItemType Directory -Force -Path $payloadCache | Out-Null
+if (-not $SkipBackend) {
+    New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+    New-Item -ItemType Directory -Force -Path $payloadCache | Out-Null
+}
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 $straySetupInDist = Join-Path $dist "AirglowSetup.exe"
@@ -153,47 +170,39 @@ Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $stage "THIRD_PARTY
 Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $stage "FULL_INSTALL.md") -Force
 Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $stage "licenses") -Recurse -Force
 
-Write-Host "Fetching and verifying bundled payloads..."
-Get-Payload -Url $lock.lhm.url -Asset $lock.lhm.asset -ExpectedSha $lock.lhm.sha256 -ExpectedSize $lock.lhm.size
-Get-Payload -Url $lock.openrgb.url -Asset $lock.openrgb.asset -ExpectedSha $lock.openrgb.sha256 -ExpectedSize $lock.openrgb.size
-Get-Payload -Url $lock.pawnio.url -Asset $lock.pawnio.asset -ExpectedSha $lock.pawnio.sha256 -ExpectedSize $lock.pawnio.size
-Get-Payload -Url $lock.vcredist.url -Asset $lock.vcredist.asset -ExpectedSha $lock.vcredist.sha256 -ExpectedSize $lock.vcredist.size
-Assert-MicrosoftSigned (Join-Path $payloadCache $lock.vcredist.asset)
-$payloadAssets = @($lock.lhm.asset, $lock.openrgb.asset, $lock.pawnio.asset, $lock.vcredist.asset)
-foreach ($asset in $payloadAssets) {
-    Copy-Item -LiteralPath (Join-Path $payloadCache $asset) -Destination (Join-Path $payloadDir $asset) -Force
-}
-$payloadLockCopy = Join-Path $payloadDir "payload.lock.json"
-Copy-Item -LiteralPath $lockPath -Destination $payloadLockCopy -Force
-
-Write-Host "Building helper pack..."
-New-Item -ItemType Directory -Force -Path $helperPackStage | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $helperPackStage "payload") | Out-Null
-Copy-Item -LiteralPath $setupExe -Destination (Join-Path $helperPackStage "AirglowSetup.exe") -Force
-Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $helperPackStage "LICENSE") -Force
-Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $helperPackStage "THIRD_PARTY_NOTICES.md") -Force
-Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $helperPackStage "licenses") -Recurse -Force
-Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $helperPackStage "FULL_INSTALL.md") -Force
-foreach ($asset in $payloadAssets) {
-    Copy-Item -LiteralPath (Join-Path $payloadDir $asset) -Destination (Join-Path $helperPackStage "payload\$asset") -Force
-}
-function Compress-ArchiveWithRetry([string]$SourcePath, [string]$DestinationPath) {
-    for ($attempt = 0; $attempt -lt 8; $attempt++) {
-        if (Test-Path -LiteralPath $DestinationPath) {
-            Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
-        }
-        try {
-            Compress-Archive -Path $SourcePath -DestinationPath $DestinationPath -CompressionLevel Optimal -ErrorAction Stop
-            return
-        } catch {
-            if ($attempt -ge 7) { throw }
-            Start-Sleep -Milliseconds (300 + 250 * $attempt)
-        }
+$helperZip = $null
+if (-not $SkipBackend) {
+    Write-Host "Fetching and verifying bundled payloads..."
+    Get-Payload -Url $lock.lhm.url -Asset $lock.lhm.asset -ExpectedSha $lock.lhm.sha256 -ExpectedSize $lock.lhm.size
+    Get-Payload -Url $lock.openrgb.url -Asset $lock.openrgb.asset -ExpectedSha $lock.openrgb.sha256 -ExpectedSize $lock.openrgb.size
+    Get-Payload -Url $lock.pawnio.url -Asset $lock.pawnio.asset -ExpectedSha $lock.pawnio.sha256 -ExpectedSize $lock.pawnio.size
+    Get-Payload -Url $lock.vcredist.url -Asset $lock.vcredist.asset -ExpectedSha $lock.vcredist.sha256 -ExpectedSize $lock.vcredist.size
+    Assert-MicrosoftSigned (Join-Path $payloadCache $lock.vcredist.asset)
+    $payloadAssets = @($lock.lhm.asset, $lock.openrgb.asset, $lock.pawnio.asset, $lock.vcredist.asset)
+    foreach ($asset in $payloadAssets) {
+        Copy-Item -LiteralPath (Join-Path $payloadCache $asset) -Destination (Join-Path $payloadDir $asset) -Force
     }
-}
+    $payloadLockCopy = Join-Path $payloadDir "payload.lock.json"
+    Copy-Item -LiteralPath $lockPath -Destination $payloadLockCopy -Force
 
-$helperZip = Join-Path $dist "Airglow-Helper-windows-x64.zip"
-Compress-ArchiveWithRetry (Join-Path $helperPackStage "*") $helperZip
+    Write-Host "Building helper pack..."
+    New-Item -ItemType Directory -Force -Path $helperPackStage | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $helperPackStage "payload") | Out-Null
+    Copy-Item -LiteralPath $setupExe -Destination (Join-Path $helperPackStage "AirglowSetup.exe") -Force
+    Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $helperPackStage "LICENSE") -Force
+    Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $helperPackStage "THIRD_PARTY_NOTICES.md") -Force
+    Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $helperPackStage "licenses") -Recurse -Force
+    Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $helperPackStage "FULL_INSTALL.md") -Force
+    foreach ($asset in $payloadAssets) {
+        Copy-Item -LiteralPath (Join-Path $payloadDir $asset) -Destination (Join-Path $helperPackStage "payload\$asset") -Force
+    }
+    $helperZip = Join-Path $dist "Airglow-Helper-windows-x64.zip"
+    Compress-ArchiveWithRetry (Join-Path $helperPackStage "*") $helperZip
+} else {
+    $staleHelperZip = Join-Path $dist "Airglow-Helper-windows-x64.zip"
+    if (Test-Path -LiteralPath $staleHelperZip) { Remove-Item -LiteralPath $staleHelperZip -Force }
+    Write-Host "Skipping bundled payload download and helper pack build (-SkipBackend)."
+}
 
 Write-Host "Building portable zip..."
 $portableStage = Join-Path $dist "installer\portable"
@@ -240,7 +249,9 @@ if (-not $SkipInstaller) {
 Write-Host "Writing SHA256SUMS.txt..."
 $sums = @()
 $sums += "$(Get-FileSha256 (Join-Path $dist 'Airglow.exe'))  Airglow.exe"
-$sums += "$(Get-FileSha256 $helperZip)  Airglow-Helper-windows-x64.zip"
+if ($helperZip) {
+    $sums += "$(Get-FileSha256 $helperZip)  Airglow-Helper-windows-x64.zip"
+}
 $sums += "$(Get-FileSha256 $portableZip)  Airglow-$Version-windows-x64-portable.zip"
 if ($installerPath) {
     $sums += "$(Get-FileSha256 $installerPath)  Airglow-Setup-$Version-windows-x64.exe"

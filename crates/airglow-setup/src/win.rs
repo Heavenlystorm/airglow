@@ -59,15 +59,54 @@ pub fn harden_dll_search_order() {
     }
 }
 
+fn is_redirected_file_type(file_type: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE};
+        matches!(file_type, FILE_TYPE_PIPE | FILE_TYPE_DISK)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file_type;
+        false
+    }
+}
+
 /// Attaches to the parent console on Windows so GUI-subsystem CLI invocations
-/// (`--help`, `--version`, `--status`) still print to PowerShell / cmd.exe.
+/// (`--help`, `--version`, `--status`) still print to PowerShell / cmd.exe,
+/// while preserving any pre-existing redirected pipe/file handles (`| ConvertFrom-Json`, `> out.json`).
 pub fn attach_parent_console() {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
-        // SAFETY: Best-effort console attachment; failure is harmless when launched without a console.
+        use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::GetFileType;
+        use windows_sys::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+
+        unsafe fn redirected_std_handle(which: u32) -> Option<HANDLE> {
+            // SAFETY: Standard handle query has no pointer preconditions.
+            let h = unsafe { GetStdHandle(which) };
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            // SAFETY: `GetFileType` returns `FILE_TYPE_UNKNOWN` on invalid handles without UB.
+            let kind = unsafe { GetFileType(h) };
+            is_redirected_file_type(kind).then_some(h)
+        }
+
+        // SAFETY: Best-effort console attachment; pre-existing pipe/file handles are restored afterwards.
         unsafe {
+            let saved_out = redirected_std_handle(STD_OUTPUT_HANDLE);
+            let saved_err = redirected_std_handle(STD_ERROR_HANDLE);
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+            if let Some(h) = saved_out {
+                let _ = SetStdHandle(STD_OUTPUT_HANDLE, h);
+            }
+            if let Some(h) = saved_err {
+                let _ = SetStdHandle(STD_ERROR_HANDLE, h);
+            }
         }
     }
 }
@@ -175,6 +214,243 @@ pub fn program_files_x86_dir() -> Option<PathBuf> {
     }
 }
 
+#[cfg(windows)]
+fn known_folder_path(rfid: *const windows_sys::core::GUID) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `rfid` points to a static KNOWNFOLDERID; `raw` is freed via `CoTaskMemFree` on success.
+    unsafe {
+        let hr = SHGetKnownFolderPath(rfid, 0, std::ptr::null_mut(), &mut raw);
+        if hr != 0 || raw.is_null() {
+            if !raw.is_null() {
+                CoTaskMemFree(raw.cast());
+            }
+            return None;
+        }
+        let text = wide_ptr_to_string(raw);
+        CoTaskMemFree(raw.cast());
+        let trimmed = text.trim();
+        (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+    }
+}
+
+/// Resolves the current token's `FOLDERID_LocalAppData` via `SHGetKnownFolderPath`.
+pub fn known_local_app_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_LocalAppData;
+        known_folder_path(&FOLDERID_LocalAppData)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Resolves the current token's `FOLDERID_RoamingAppData` via `SHGetKnownFolderPath`.
+pub fn known_roaming_app_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_RoamingAppData;
+        known_folder_path(&FOLDERID_RoamingAppData)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Resolves `FOLDERID_ProgramData` via `SHGetKnownFolderPath`.
+pub fn known_program_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::FOLDERID_ProgramData;
+        known_folder_path(&FOLDERID_ProgramData)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// System drive prefix (e.g. `C:`) derived from `windows_directory()`.
+pub fn system_drive_prefix() -> String {
+    let win = windows_directory();
+    let s = win.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        s[..2].to_string()
+    } else {
+        "C:".to_string()
+    }
+}
+
+/// Expands `%SystemDrive%`, `%SystemRoot%`, and `%windir%` from `windows_directory()`
+/// first (immune to wiped or spoofed user env vars), then expands remaining `%VAR%`s.
+pub fn expand_system_root_vars(raw: &str) -> String {
+    let sys_root = windows_directory().to_string_lossy().into_owned();
+    let sys_drive = system_drive_prefix();
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after[..end];
+                if name.eq_ignore_ascii_case("SystemDrive") {
+                    out.push_str(&sys_drive);
+                } else if name.eq_ignore_ascii_case("SystemRoot")
+                    || name.eq_ignore_ascii_case("windir")
+                {
+                    out.push_str(&sys_root);
+                } else if let Ok(val) = std::env::var(name) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(name);
+                    out.push('%');
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Resolves the machine's `C:\Users` profiles root from HKLM `ProfileList\ProfilesDirectory`.
+pub fn profiles_directory() -> PathBuf {
+    if let Some(raw) = read_hklm_string(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        "ProfilesDirectory",
+        false,
+    ) {
+        let expanded = expand_system_root_vars(raw.trim());
+        if !expanded.is_empty() {
+            return PathBuf::from(expanded);
+        }
+    }
+    PathBuf::from(format!("{}\\Users", system_drive_prefix()))
+}
+
+/// Resolves a user SID's profile directory from `HKLM\...\ProfileList\<SID>\ProfileImagePath`.
+pub fn profile_image_path_for_sid(sid: &str) -> Option<PathBuf> {
+    let trimmed = sid.trim();
+    if (!trimmed.starts_with("S-1-") && !trimmed.starts_with("s-1-"))
+        || trimmed.contains(['\\', '/'])
+    {
+        return None;
+    }
+    let raw = read_hklm_string(
+        &format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{trimmed}"),
+        "ProfileImagePath",
+        false,
+    )?;
+    let expanded = expand_system_root_vars(raw.trim());
+    (!expanded.is_empty()).then(|| PathBuf::from(expanded))
+}
+
+/// Creates a new directory with an explicit protected SDDL DACL (`SE_DACL_PROTECTED`),
+/// blocking inherited ACEs from parent folders like `C:\Windows\Temp`.
+pub fn create_protected_dir_with_sddl(path: &Path, sddl: &str) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{GetLastError, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{
+            ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| anyhow::anyhow!("create parent {}: {e}", parent.display()))?;
+        }
+        let sddl_wide = to_wide(OsStr::new(sddl));
+        let path_wide = to_wide(path.as_os_str());
+        // SAFETY: `sd` is allocated by Win32 and always freed via `LocalFree` after `CreateDirectoryW`.
+        unsafe {
+            let mut sd = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                let err = GetLastError();
+                anyhow::bail!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed ({err})");
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let created = CreateDirectoryW(path_wide.as_ptr(), &sa);
+            let err = if created == 0 { GetLastError() } else { 0 };
+            LocalFree(sd);
+            if created == 0 {
+                anyhow::bail!(
+                    "CreateDirectoryW failed for {} (Windows error {err})",
+                    path.display()
+                );
+            }
+        }
+        if is_reparse_point(path) {
+            let _ = std::fs::remove_dir(path);
+            anyhow::bail!(
+                "Created staging directory {} unexpectedly has reparse attribute",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sddl;
+        std::fs::create_dir(path)
+            .map_err(|e| anyhow::anyhow!("create {}: {e}", path.display()))
+    }
+}
+
+/// Creates a brand-new admin-only temporary staging directory:
+/// - When elevated: under `%SystemRoot%\Temp` with protected DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`
+///   so `BUILTIN\Users:(CI)(WD,AD)` is NOT inherited from `C:\Windows\Temp`.
+/// - When non-elevated (tests / dry-run): under `std::env::temp_dir()` with a protected DACL
+///   granting access only to `SYSTEM`, `Administrators`, and the current user SID.
+pub fn create_admin_only_temp_dir(prefix: &str) -> anyhow::Result<PathBuf> {
+    let base = if is_elevated() {
+        windows_directory().join("Temp")
+    } else {
+        std::env::temp_dir()
+    };
+    let dir = base.join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        random_hex(12)
+    ));
+    let sddl = if is_elevated() {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string()
+    } else if let Some(sid) = current_user_sid() {
+        format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})")
+    } else {
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)".to_string()
+    };
+    create_protected_dir_with_sddl(&dir, &sddl)?;
+    Ok(dir)
+}
+
 /// Resolves a system executable under `%SystemRoot%\System32`.
 pub fn system_exe(name: &str) -> PathBuf {
     system_directory().join(name)
@@ -278,18 +554,187 @@ pub fn has_forbidden_device_prefix(path: &Path) -> bool {
         || norm.starts_with(r"\\?\unc\")
 }
 
-/// Rejects writing to `path` if it uses a forbidden device/verbatim prefix or if the file
-/// itself or any existing ancestor directory is a reparse point (NTFS junction or symlink).
-pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
+#[cfg(windows)]
+unsafe fn get_final_path_by_handle(handle: *mut std::ffi::c_void) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    };
+    for vol_flag in [VOLUME_NAME_DOS, VOLUME_NAME_GUID] {
+        let mut final_buf = vec![0u16; 512];
+        let flags = FILE_NAME_NORMALIZED | vol_flag;
+        // SAFETY: `final_buf` is sized as passed and grown if Win32 reports truncation.
+        let mut len = unsafe {
+            GetFinalPathNameByHandleW(
+                handle,
+                final_buf.as_mut_ptr(),
+                final_buf.len() as u32,
+                flags,
+            )
+        } as usize;
+        if len >= final_buf.len() {
+            final_buf.resize(len + 1, 0);
+            // SAFETY: Resized buffer matches `final_buf.len()`.
+            len = unsafe {
+                GetFinalPathNameByHandleW(
+                    handle,
+                    final_buf.as_mut_ptr(),
+                    final_buf.len() as u32,
+                    flags,
+                )
+            } as usize;
+        }
+        if len > 0 && len < final_buf.len() {
+            return Some(String::from_utf16_lossy(&final_buf[..len]));
+        }
+    }
+    None
+}
+
+/// Resolves an existing directory (following volume mount points on it or above it)
+/// to its canonical Win32 final path via `GetFinalPathNameByHandleW`.
+pub fn final_path_of_existing_dir(dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let file = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(0x7)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(dir)
+            .ok()?;
+        // SAFETY: `file` owns the handle for the duration of the call.
+        unsafe { get_final_path_by_handle(file.as_raw_handle()).map(PathBuf::from) }
+    }
+    #[cfg(not(windows))]
+    {
+        dir.exists().then(|| dir.to_path_buf())
+    }
+}
+
+/// Finds the deepest trusted ancestor root above `path` (such as `%LOCALAPPDATA%`,
+/// `%TEMP%`, or HKLM `ProfilesDirectory` `C:\Users`) so legitimate admin-configured
+/// SSD volume mount points on `C:\Users` or `%LOCALAPPDATA%` do not reject valid files
+/// inside `%LOCALAPPDATA%\Airglow`, while any symlink/junction at or below `Airglow`
+/// (or inside `%TEMP%`) is still blocked.
+fn trusted_ancestor_root_for(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let path_str = full_long_path(path).unwrap_or_else(|| path.to_string_lossy().into_owned());
+    #[cfg(not(windows))]
+    let path_str = path.to_string_lossy().into_owned();
+    let path_norm = normalize_windows_path(&path_str);
+    if path_norm.is_empty() {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(lad) = known_local_app_data_dir() {
+        candidates.push(lad.join("Temp"));
+        candidates.push(lad);
+    }
+    if let Some(sid) = current_user_sid()
+        && let Some(prof) = profile_image_path_for_sid(&sid)
+    {
+        let lad = prof.join("AppData").join("Local");
+        candidates.push(lad.join("Temp"));
+        candidates.push(lad);
+    }
+    candidates.push(profiles_directory());
+    candidates.push(program_files_dir());
+    candidates.push(windows_directory().join("Temp"));
+    if !is_elevated() {
+        candidates.push(std::env::temp_dir());
+        if let Some(lad) = std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            candidates.push(lad);
+        }
+    }
+
+    // Forbidden targets that a user-controlled root must never resolve into.
+    let mut forbidden_norms: Vec<String> = Vec::new();
+    let win_dir = windows_directory();
+    let win_temp_norm = normalize_windows_path(&win_dir.join("Temp").to_string_lossy());
+    let pf_dir = program_files_dir();
+    let pf_norm = normalize_windows_path(&pf_dir.to_string_lossy());
+    for sys in [Some(win_dir), program_files_x86_dir(), known_program_data_dir()]
+        .into_iter()
+        .flatten()
+    {
+        forbidden_norms.push(normalize_windows_path(&sys.to_string_lossy()));
+        if let Some(fin) = final_path_of_existing_dir(&sys) {
+            forbidden_norms.push(normalize_windows_path(&fin.to_string_lossy()));
+        }
+    }
+
+    let mut best: Option<(usize, PathBuf)> = None;
+    for cand in candidates {
+        if !cand.is_absolute() {
+            continue;
+        }
+        #[cfg(windows)]
+        let cand_str = full_long_path(&cand).unwrap_or_else(|| cand.to_string_lossy().into_owned());
+        #[cfg(not(windows))]
+        let cand_str = cand.to_string_lossy().into_owned();
+        let cand_norm = normalize_windows_path(&cand_str);
+        if cand_norm.is_empty() || !path_norm.starts_with(&format!("{cand_norm}\\")) {
+            continue;
+        }
+        let Some(final_cand) = final_path_of_existing_dir(&cand) else {
+            continue;
+        };
+        let final_cand_norm = normalize_windows_path(&final_cand.to_string_lossy());
+        let is_win_temp = cand_norm == win_temp_norm;
+        let is_pf = cand_norm == pf_norm;
+        if !is_win_temp
+            && !is_pf
+            && forbidden_norms.iter().any(|f| {
+                !f.is_empty() && (final_cand_norm == *f || final_cand_norm.starts_with(&format!("{f}\\")))
+            })
+        {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(len, _)| cand_norm.len() > *len) {
+            best = Some((cand_norm.len(), PathBuf::from(cand_str)));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn reject_reparse_points_with_root(
+    path: &Path,
+    trusted_root: Option<&Path>,
+) -> anyhow::Result<()> {
     if has_forbidden_device_prefix(path) {
         anyhow::bail!(
             "Refusing to write through device or verbatim namespace path: {}",
             path.display()
         );
     }
+    let root_norm = trusted_root.map(|r| {
+        #[cfg(windows)]
+        let s = full_long_path(r).unwrap_or_else(|| r.to_string_lossy().into_owned());
+        #[cfg(not(windows))]
+        let s = r.to_string_lossy().into_owned();
+        normalize_windows_path(&s)
+    });
     for ancestor in path.ancestors() {
         if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
             continue;
+        }
+        if let Some(rn) = &root_norm {
+            #[cfg(windows)]
+            let anc_s =
+                full_long_path(ancestor).unwrap_or_else(|| ancestor.to_string_lossy().into_owned());
+            #[cfg(not(windows))]
+            let anc_s = ancestor.to_string_lossy().into_owned();
+            let anc_norm = normalize_windows_path(&anc_s);
+            if anc_norm == *rn || rn.starts_with(&format!("{anc_norm}\\")) {
+                break;
+            }
         }
         if is_reparse_point(ancestor) {
             anyhow::bail!(
@@ -301,8 +746,15 @@ pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Rejects writing to `path` if it uses a forbidden device/verbatim prefix or if the file
+/// itself or any untrusted ancestor directory is a reparse point (NTFS junction or symlink).
+pub fn reject_reparse_points_for_write(path: &Path) -> anyhow::Result<()> {
+    let trusted = trusted_ancestor_root_for(path);
+    reject_reparse_points_with_root(path, trusted.as_deref())
+}
+
 /// Resolves the deepest existing ancestor of `path` via `GetFinalPathNameByHandleW`
-/// (normalizing Windows 8.3 short names, `\\?\C:\`, etc. and rejecting reparse points),
+/// (normalizing Windows 8.3 short names, `\\?\C:\`, etc. and rejecting untrusted reparse points),
 /// then re-appends any non-existent trailing path components.
 #[cfg(windows)]
 pub fn resolve_deepest_existing_final_path(path: &Path) -> Option<PathBuf> {
@@ -310,52 +762,49 @@ pub fn resolve_deepest_existing_final_path(path: &Path) -> Option<PathBuf> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, GetFileInformationByHandle,
-        GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle,
     };
+
+    let trusted = trusted_ancestor_root_for(path);
+    let trusted_norm = trusted
+        .as_ref()
+        .map(|r| normalize_windows_path(&r.to_string_lossy()));
 
     for ancestor in path.ancestors() {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
+        let anc_long =
+            full_long_path(ancestor).unwrap_or_else(|| ancestor.to_string_lossy().into_owned());
+        let anc_norm = normalize_windows_path(&anc_long);
+        let is_at_or_above_trusted = trusted_norm
+            .as_ref()
+            .is_some_and(|tn| anc_norm == *tn || tn.starts_with(&format!("{anc_norm}\\")));
+        let flags = if is_at_or_above_trusted {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
+        };
         match std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(0x7)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .custom_flags(flags)
             .open(ancestor)
         {
             Ok(file) => {
                 let handle = file.as_raw_handle();
                 // SAFETY: `info` is plain data initialized to zero; `handle` is owned by `file`.
                 let final_str = unsafe {
-                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
-                    if GetFileInformationByHandle(handle, &mut info) == 0 {
-                        return None;
+                    if !is_at_or_above_trusted {
+                        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                        if GetFileInformationByHandle(handle, &mut info) == 0 {
+                            return None;
+                        }
+                        if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                            return None;
+                        }
                     }
-                    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                        return None;
-                    }
-                    let mut final_buf = vec![0u16; 512];
-                    let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
-                    let mut len = GetFinalPathNameByHandleW(
-                        handle,
-                        final_buf.as_mut_ptr(),
-                        final_buf.len() as u32,
-                        flags,
-                    ) as usize;
-                    if len >= final_buf.len() {
-                        final_buf.resize(len + 1, 0);
-                        len = GetFinalPathNameByHandleW(
-                            handle,
-                            final_buf.as_mut_ptr(),
-                            final_buf.len() as u32,
-                            flags,
-                        ) as usize;
-                    }
-                    if len == 0 || len >= final_buf.len() {
-                        return None;
-                    }
-                    String::from_utf16_lossy(&final_buf[..len])
+                    get_final_path_by_handle(handle)?
                 };
                 let mut resolved = PathBuf::from(final_str);
                 if let Ok(suffix) = path.strip_prefix(ancestor)
@@ -430,15 +879,46 @@ fn full_long_path(path: &Path) -> Option<String> {
     }
 }
 
+#[cfg(windows)]
+fn expected_final_path_with_root(
+    expected_path: &Path,
+    trusted_root: Option<&Path>,
+) -> Option<String> {
+    let expected_long = full_long_path(expected_path)?;
+    if let Some(root) = trusted_root
+        && let Some(root_long) = full_long_path(root)
+        && let Some(root_final) = final_path_of_existing_dir(root)
+    {
+        let exp_norm = normalize_windows_path(&expected_long);
+        let root_norm = normalize_windows_path(&root_long);
+        let prefix = format!("{root_norm}\\");
+        if exp_norm.starts_with(&prefix) {
+            let exp_clean = expected_long.replace('/', "\\");
+            let root_clean = root_long.replace('/', "\\");
+            let root_trimmed = root_clean.trim_end_matches('\\');
+            if exp_clean.len() > root_trimmed.len() {
+                let rel = exp_clean[root_trimmed.len()..].trim_start_matches('\\');
+                if !rel.is_empty() {
+                    return Some(root_final.join(rel).to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    Some(expected_long)
+}
+
 /// Verifies that an already-opened file handle is not itself a reparse point and resolves
 /// to the expected non-redirected path, closing the `GetFileAttributesW` -> `CreateFile`
-/// TOCTOU gap.
+/// TOCTOU gap while allowing canonicalized trusted volume mount points above the folder.
 #[cfg(windows)]
-fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyhow::Result<()> {
+fn verify_handle_no_reparse_with_root(
+    file: &std::fs::File,
+    expected_path: &Path,
+    trusted_root: Option<&Path>,
+) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_NAME_NORMALIZED,
-        GetFileInformationByHandle, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
     };
 
     let handle = file.as_raw_handle();
@@ -464,37 +944,20 @@ fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyho
                 expected_path.display()
             );
         }
-        let mut final_buf = vec![0u16; 512];
-        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
-        let mut len = GetFinalPathNameByHandleW(
-            handle,
-            final_buf.as_mut_ptr(),
-            final_buf.len() as u32,
-            flags,
-        ) as usize;
-        if len >= final_buf.len() {
-            final_buf.resize(len + 1, 0);
-            len = GetFinalPathNameByHandleW(
-                handle,
-                final_buf.as_mut_ptr(),
-                final_buf.len() as u32,
-                flags,
-            ) as usize;
-        }
-        if len == 0 || len >= final_buf.len() {
+        let Some(final_path) = get_final_path_by_handle(handle) else {
             anyhow::bail!(
                 "Could not verify final path for {}",
                 expected_path.display()
             );
-        }
-        let final_path = String::from_utf16_lossy(&final_buf[..len]);
-        let Some(expected_long) = full_long_path(expected_path) else {
+        };
+        let Some(expected_final) = expected_final_path_with_root(expected_path, trusted_root)
+        else {
             anyhow::bail!(
                 "Could not resolve expected path for {}",
                 expected_path.display()
             );
         };
-        if normalize_windows_path(&final_path) != normalize_windows_path(&expected_long) {
+        if normalize_windows_path(&final_path) != normalize_windows_path(&expected_final) {
             anyhow::bail!(
                 "Refusing to write through redirected path {} (resolved to {})",
                 expected_path.display(),
@@ -503,6 +966,53 @@ fn verify_handle_no_reparse(file: &std::fs::File, expected_path: &Path) -> anyho
         }
     }
     Ok(())
+}
+
+fn open_file_no_reparse_with_root(
+    path: &Path,
+    create_new: bool,
+    append: bool,
+    trusted_root: Option<&Path>,
+) -> anyhow::Result<std::fs::File> {
+    use anyhow::Context;
+    reject_reparse_points_with_root(path, trusted_root)?;
+    let mut opts = std::fs::OpenOptions::new();
+    if create_new {
+        opts.write(true).create_new(true);
+    } else if append {
+        opts.create(true).append(true);
+    } else {
+        // Use OPEN_ALWAYS instead of CREATE_ALWAYS so existing files/hard links are not
+        // truncated before `verify_handle_no_reparse_with_root` inspects the opened handle.
+        opts.write(true).create(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
+        if create_new {
+            // `SetFileInformationByHandle(FileDispositionInfo)` requires the `DELETE` right.
+            opts.access_mode(GENERIC_WRITE | DELETE);
+        }
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    #[cfg(windows)]
+    if let Err(e) = verify_handle_no_reparse_with_root(&file, path, trusted_root) {
+        if create_new {
+            let _ = dispose_handle_on_failure(&file);
+        }
+        drop(file);
+        return Err(e);
+    }
+    if !create_new && !append {
+        file.set_len(0)
+            .with_context(|| format!("truncate {}", path.display()))?;
+    }
+    Ok(file)
 }
 
 /// Marks an already-opened handle for deletion on close so cleanup never races on a
@@ -533,45 +1043,8 @@ pub fn open_file_no_reparse(
     create_new: bool,
     append: bool,
 ) -> anyhow::Result<std::fs::File> {
-    use anyhow::Context;
-    reject_reparse_points_for_write(path)?;
-    let mut opts = std::fs::OpenOptions::new();
-    if create_new {
-        opts.write(true).create_new(true);
-    } else if append {
-        opts.create(true).append(true);
-    } else {
-        // Use OPEN_ALWAYS instead of CREATE_ALWAYS so existing files/hard links are not
-        // truncated before `verify_handle_no_reparse` inspects the opened handle.
-        opts.write(true).create(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Foundation::GENERIC_WRITE;
-        use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT};
-        if create_new {
-            // `SetFileInformationByHandle(FileDispositionInfo)` requires the `DELETE` right.
-            opts.access_mode(GENERIC_WRITE | DELETE);
-        }
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
-    let file = opts
-        .open(path)
-        .with_context(|| format!("open {}", path.display()))?;
-    #[cfg(windows)]
-    if let Err(e) = verify_handle_no_reparse(&file, path) {
-        if create_new {
-            let _ = dispose_handle_on_failure(&file);
-        }
-        drop(file);
-        return Err(e);
-    }
-    if !create_new && !append {
-        file.set_len(0)
-            .with_context(|| format!("truncate {}", path.display()))?;
-    }
-    Ok(file)
+    let trusted = trusted_ancestor_root_for(path);
+    open_file_no_reparse_with_root(path, create_new, append, trusted.as_deref())
 }
 
 /// Atomically writes `content` to `path` using a CSPRNG sibling temp file opened with
@@ -747,9 +1220,196 @@ pub fn current_user_sid() -> Option<String> {
     None
 }
 
+/// Resolves `(domain, username)` for the current process token (`LookupAccountSidW` on
+/// `TokenUser`, falling back to `GetUserNameW` + `%USERDOMAIN%`).
+#[cfg(windows)]
+pub fn current_token_user_name() -> Option<(Option<String>, String)> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn GetUserNameW(lp_buffer: *mut u16, pcb_buffer: *mut u32) -> i32;
+    }
+
+    // SAFETY: Buffer lengths are queried first and handles are always closed.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0 {
+            let mut needed = 0u32;
+            GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+            if needed > 0 {
+                let mut buf = vec![0u8; needed as usize];
+                let ok = GetTokenInformation(
+                    token,
+                    TokenUser,
+                    buf.as_mut_ptr().cast(),
+                    needed,
+                    &mut needed,
+                );
+                if ok != 0 {
+                    let user = std::ptr::read_unaligned(buf.as_ptr().cast::<TOKEN_USER>());
+                    if let Some((name, domain, _)) = lookup_account_name_from_sid(user.User.Sid) {
+                        let name = name.trim().to_string();
+                        let domain = domain.trim().to_string();
+                        if !name.is_empty() {
+                            CloseHandle(token);
+                            return Some(((!domain.is_empty()).then_some(domain), name));
+                        }
+                    }
+                }
+            }
+            CloseHandle(token);
+        }
+
+        let mut size = 257u32;
+        let mut name_buf = vec![0u16; size as usize];
+        if GetUserNameW(name_buf.as_mut_ptr(), &mut size) == 0 && size > name_buf.len() as u32 {
+            name_buf.resize(size as usize, 0);
+            if GetUserNameW(name_buf.as_mut_ptr(), &mut size) == 0 {
+                return None;
+            }
+        } else if size == 0 {
+            return None;
+        }
+        let name = wide_to_string(&name_buf).trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let domain = std::env::var("USERDOMAIN")
+            .ok()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty());
+        Some((domain, name))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_token_user_name() -> Option<(Option<String>, String)> {
+    None
+}
+
+pub(crate) fn account_matches_identity(
+    account: &str,
+    token_domain: Option<&str>,
+    token_user: Option<&str>,
+    env_domain: Option<&str>,
+    env_user: Option<&str>,
+    current_sid: Option<&str>,
+) -> bool {
+    let trimmed = account.trim();
+    if trimmed.is_empty() || trimmed == "." {
+        return true;
+    }
+    let want = trimmed.to_lowercase();
+    if let Some(sid) = current_sid
+        && trimmed.eq_ignore_ascii_case(sid.trim())
+    {
+        return true;
+    }
+    for (dom, usr) in [(token_domain, token_user), (env_domain, env_user)] {
+        let Some(u) = usr.map(str::trim).filter(|u| !u.is_empty()) else {
+            continue;
+        };
+        let u_low = u.to_lowercase();
+        if want == u_low || want == format!(".\\{u_low}") {
+            return true;
+        }
+        if let Some(d) = dom.map(str::trim).filter(|d| !d.is_empty())
+            && want == format!("{}\\{u_low}", d.to_lowercase())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when `account` (bare `User`, `.\User`, `DOMAIN\User`, or SID) refers to
+/// the current process user.
+pub fn account_matches_current_user(account: &str) -> bool {
+    let token_id = current_token_user_name();
+    let token_domain = token_id.as_ref().and_then(|(d, _)| d.as_deref());
+    let token_user = token_id.as_ref().map(|(_, u)| u.as_str());
+    let env_domain = std::env::var("USERDOMAIN").ok();
+    let env_user = std::env::var("USERNAME").ok();
+    let sid = current_user_sid();
+    account_matches_identity(
+        account,
+        token_domain,
+        token_user,
+        env_domain.as_deref(),
+        env_user.as_deref(),
+        sid.as_deref(),
+    )
+}
+
+/// Returns true when `sid_str` or `sid_use` (`SID_NAME_USE`) identifies a well-known
+/// system/service account or group/alias/computer SID rather than an interactive user account.
+pub fn is_disallowed_non_user_sid(sid_str: &str, sid_use: Option<u32>) -> bool {
+    const SID_TYPE_USER: u32 = 1;
+    if let Some(kind) = sid_use
+        && kind != SID_TYPE_USER
+    {
+        return true;
+    }
+    let upper = sid_str.trim().to_ascii_uppercase();
+    if !upper.starts_with("S-1-") {
+        return true;
+    }
+    if matches!(
+        upper.as_str(),
+        "S-1-0-0"
+            | "S-1-1-0"
+            | "S-1-2-0"
+            | "S-1-2-1"
+            | "S-1-3-0"
+            | "S-1-3-1"
+            | "S-1-3-4"
+            | "S-1-5-1"
+            | "S-1-5-2"
+            | "S-1-5-3"
+            | "S-1-5-4"
+            | "S-1-5-6"
+            | "S-1-5-7"
+            | "S-1-5-8"
+            | "S-1-5-9"
+            | "S-1-5-10"
+            | "S-1-5-11"
+            | "S-1-5-12"
+            | "S-1-5-13"
+            | "S-1-5-14"
+            | "S-1-5-15"
+            | "S-1-5-17"
+            | "S-1-5-18"
+            | "S-1-5-19"
+            | "S-1-5-20"
+            | "S-1-5-32"
+    ) {
+        return true;
+    }
+    for prefix in [
+        "S-1-5-18-",
+        "S-1-5-19-",
+        "S-1-5-20-",
+        "S-1-5-32-",
+        "S-1-5-80-",
+        "S-1-5-83-",
+        "S-1-5-90-",
+        "S-1-5-96-",
+        "S-1-16-",
+    ] {
+        if upper.starts_with(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Resolves a Windows account name (`DOMAIN\User`, UPN, or SID string) to its
-/// canonical SID string (`S-1-5-21-...`), falling back to the current token user
-/// when `account` matches the current `USERDOMAIN\USERNAME`.
+/// canonical SID string (`S-1-5-21-...` / `S-1-12-1-...`), rejecting non-user
+/// system/group SIDs and falling back to the current token user when `account`
+/// matches the current user.
 #[cfg(windows)]
 pub fn resolve_user_sid(account: &str) -> Option<String> {
     use windows_sys::Win32::Foundation::LocalFree;
@@ -760,7 +1420,7 @@ pub fn resolve_user_sid(account: &str) -> Option<String> {
 
     let trimmed = account.trim();
     if trimmed.is_empty() {
-        return current_user_sid();
+        return current_user_sid().filter(|s| !is_disallowed_non_user_sid(s, None));
     }
     if trimmed.starts_with("S-1-") || trimmed.starts_with("s-1-") {
         let wide = to_wide(OsStr::new(trimmed));
@@ -768,9 +1428,26 @@ pub fn resolve_user_sid(account: &str) -> Option<String> {
         // SAFETY: `wide` is NUL-terminated; returned SID is freed via `LocalFree`.
         let valid = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) != 0 };
         if valid && !sid.is_null() {
-            unsafe { LocalFree(sid) };
-            return Some(trimmed.to_ascii_uppercase());
+            let sid_use = lookup_account_name_from_sid(sid).map(|(_, _, u)| u);
+            let canonical = unsafe {
+                let mut wide_sid: *mut u16 = std::ptr::null_mut();
+                let out =
+                    if ConvertSidToStringSidW(sid, &mut wide_sid) != 0 && !wide_sid.is_null() {
+                        let s = wide_ptr_to_string(wide_sid);
+                        LocalFree(wide_sid.cast());
+                        s
+                    } else {
+                        trimmed.to_ascii_uppercase()
+                    };
+                LocalFree(sid);
+                out
+            };
+            if is_disallowed_non_user_sid(&canonical, sid_use) {
+                return None;
+            }
+            return Some(canonical);
         }
+        return None;
     }
 
     let account_wide = to_wide(OsStr::new(trimmed));
@@ -809,6 +1486,9 @@ pub fn resolve_user_sid(account: &str) -> Option<String> {
                     let sid_str = wide_ptr_to_string(wide_sid);
                     LocalFree(wide_sid.cast());
                     if !sid_str.is_empty() {
+                        if is_disallowed_non_user_sid(&sid_str, Some(use_kind as u32)) {
+                            return None;
+                        }
                         return Some(sid_str);
                     }
                 }
@@ -817,9 +1497,8 @@ pub fn resolve_user_sid(account: &str) -> Option<String> {
     }
 
     // Fallback: if `account` matches the current process's user name, return its token SID.
-    let current = crate::paths::default_user();
-    if trimmed.to_lowercase() == current.to_lowercase() {
-        return current_user_sid();
+    if account_matches_current_user(trimmed) {
+        return current_user_sid().filter(|s| !is_disallowed_non_user_sid(s, None));
     }
     None
 }
@@ -872,6 +1551,78 @@ pub fn current_user_can_elevate() -> Option<bool> {
 #[cfg(not(windows))]
 pub fn current_user_can_elevate() -> Option<bool> {
     None
+}
+
+pub(crate) fn classify_standard_non_admin_token(
+    elevated: bool,
+    elevation_type: i32,
+    admin_group_member: bool,
+) -> bool {
+    const ELEVATION_TYPE_DEFAULT: i32 = 1;
+    // Split-token admins have TokenElevationTypeLimited (3) when un-elevated and
+    // TokenElevationTypeFull (2) when elevated. EnableLUA=0 admins have
+    // TokenElevationTypeDefault (1) with admin_group_member == true (and elevated == true).
+    // Only a true standard non-admin user (local, Entra ID, or AD domain) has
+    // TokenElevationTypeDefault (1) && !elevated && !admin_group_member.
+    !elevated && elevation_type == ELEVATION_TYPE_DEFAULT && !admin_group_member
+}
+
+/// Fast live-token check returning `true` when the current process is running as a
+/// standard (non-administrator) account — works reliably for local, Entra ID (`AzureAD`),
+/// and Active Directory accounts without needing network/SAM group enumeration.
+#[cfg(windows)]
+pub fn current_user_is_standard_non_admin() -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, GetTokenInformation, TOKEN_ELEVATION_TYPE, TOKEN_QUERY,
+        TokenElevationType,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    if is_elevated() {
+        return false;
+    }
+    // SAFETY: Stack buffers match Win32 sizes; handles and SID allocations are freed before returning.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevationType,
+            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            std::mem::size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return false;
+        }
+
+        let admins_wide = to_wide(OsStr::new("S-1-5-32-544"));
+        let mut admins_sid = std::ptr::null_mut();
+        if ConvertStringSidToSidW(admins_wide.as_ptr(), &mut admins_sid) == 0
+            || admins_sid.is_null()
+        {
+            return false;
+        }
+        let mut is_member = 0i32;
+        let check_ok = CheckTokenMembership(std::ptr::null_mut(), admins_sid, &mut is_member) != 0;
+        LocalFree(admins_sid);
+        if !check_ok {
+            return false;
+        }
+        classify_standard_non_admin_token(false, elev_type, is_member != 0)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn current_user_is_standard_non_admin() -> bool {
+    false
 }
 
 fn classify_admin_membership(
@@ -1468,19 +2219,19 @@ pub fn process_snapshot() -> Vec<ProcessInfo> {
     Vec::new()
 }
 
-/// Normalizes a Windows path for prefix/equality comparisons: strips `\\?\`, converts `/`
-/// to `\`, trims trailing separators, and folds Unicode case (matching NTFS case-insensitivity
-/// for non-ASCII usernames and directory names).
+/// Normalizes a Windows path for prefix/equality comparisons: converts `/` to `\`,
+/// maps `\\?\UNC\server\share` (or `//?/UNC/...`, case-insensitive) to `\\server\share`
+/// before stripping `\\?\`, trims trailing separators, and folds Unicode case.
 pub fn normalize_windows_path(raw: &str) -> String {
-    let stripped = raw
-        .trim()
-        .strip_prefix(r"\\?\")
-        .or_else(|| raw.trim().strip_prefix("//?/"))
-        .unwrap_or(raw.trim());
-    stripped
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_lowercase()
+    let slashed = raw.trim().replace('/', "\\");
+    let stripped = if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+        format!(r"\\{}", &slashed[8..])
+    } else if let Some(rest) = slashed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        slashed
+    };
+    stripped.trim_end_matches('\\').to_lowercase()
 }
 
 pub fn path_matches(path: Option<&str>, prefix: Option<&Path>) -> bool {
@@ -1511,8 +2262,114 @@ fn process_image_matches(
     wanted_names.iter().any(|w| w == &image_name) && path_matches(Some(full_path), path_prefix)
 }
 
-/// Terminates matching processes by image name and optional path prefix.
-/// Returns the names of processes successfully asked to terminate.
+#[cfg(windows)]
+struct VerifiedTargetHandle {
+    pid: u32,
+    name: String,
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+fn open_verified_query_handle(
+    pid: u32,
+    name: &str,
+    wanted_names: &[String],
+    path_prefix: Option<&Path>,
+) -> Option<VerifiedTargetHandle> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        QueryFullProcessImageNameW,
+    };
+
+    // SAFETY: Handle is verified via `QueryFullProcessImageNameW` and closed on mismatch.
+    unsafe {
+        let mut handle = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        }
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        let mut len = buf.len() as u32;
+        let matched = if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) != 0 {
+            let full_path = String::from_utf16_lossy(&buf[..len as usize]);
+            process_image_matches(&full_path, wanted_names, path_prefix)
+        } else {
+            false
+        };
+        if !matched {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(VerifiedTargetHandle {
+            pid,
+            name: name.to_string(),
+            handle,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn post_wm_close_to_pids(pids: &[u32]) -> usize {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+    };
+
+    struct CloseCtx<'a> {
+        pids: &'a [u32],
+        posted: usize,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+        // SAFETY: `lparam` points to `CloseCtx` on the caller's stack for the synchronous duration of `EnumWindows`.
+        unsafe {
+            let ctx = &mut *(lparam as *mut CloseCtx<'_>);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid != 0 && ctx.pids.contains(&win_pid) && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0
+            {
+                ctx.posted += 1;
+            }
+        }
+        1
+    }
+
+    if pids.is_empty() {
+        return 0;
+    }
+    let mut ctx = CloseCtx { pids, posted: 0 };
+    // SAFETY: `ctx` outlives `EnumWindows` and `enum_cb` only mutates `ctx.posted`.
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), (&mut ctx as *mut CloseCtx<'_>) as LPARAM);
+    }
+    ctx.posted
+}
+
+#[cfg(windows)]
+fn handle_has_exited(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    const STILL_ACTIVE_CODE: u32 = 259;
+    // SAFETY: `handle` is an open process handle owned by the caller.
+    unsafe {
+        if WaitForSingleObject(handle, 0) == 0 {
+            return true;
+        }
+        let mut exit_code = 0u32;
+        GetExitCodeProcess(handle, &mut exit_code) != 0 && exit_code != STILL_ACTIVE_CODE
+    }
+}
+
+/// Requests a graceful `WM_CLOSE` shutdown for matching processes first (waiting up to
+/// 2.5 s so `Airglow.exe` releases LHM Super I/O fan channels and parks NZXT USB fans,
+/// and `LibreHardwareMonitor.exe` restores Super I/O registers cleanly), then falls back
+/// to `TerminateProcess` only for matching processes still alive after the graceful window.
 pub fn kill_processes(
     names: &[&str],
     path_prefix: Option<&Path>,
@@ -1520,6 +2377,53 @@ pub fn kill_processes(
 ) -> Vec<String> {
     let mut killed = Vec::new();
     let wanted: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    if wanted.is_empty() {
+        return killed;
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::CloseHandle;
+
+        let initial: Vec<ProcessInfo> = process_snapshot()
+            .into_iter()
+            .filter(|proc| {
+                wanted.contains(&proc.name.to_ascii_lowercase())
+                    && path_matches(proc.path.as_deref(), path_prefix)
+            })
+            .collect();
+        if initial.is_empty() {
+            return killed;
+        }
+
+        // Hold verified process handles open across `EnumWindows` so the kernel cannot
+        // recycle any target PID to an unrelated process before `PostMessageW(WM_CLOSE)`.
+        let mut verified_handles = Vec::with_capacity(initial.len());
+        for proc in &initial {
+            if let Some(vh) =
+                open_verified_query_handle(proc.pid, &proc.name, &wanted, path_prefix)
+            {
+                verified_handles.push(vh);
+            }
+        }
+        let verified_pids: Vec<u32> = verified_handles.iter().map(|v| v.pid).collect();
+        let posted = post_wm_close_to_pids(&verified_pids);
+        if posted > 0 {
+            wait_for_processes_to_exit(names, path_prefix, Duration::from_millis(2500));
+        }
+        for vh in verified_handles {
+            if handle_has_exited(vh.handle) {
+                log.info(format!("Stopped {} (PID {})", vh.name, vh.pid));
+                killed.push(vh.name);
+            }
+            // SAFETY: Handle was opened by `open_verified_query_handle` and is closed once here.
+            unsafe {
+                CloseHandle(vh.handle);
+            }
+        }
+    }
+
+    let mut force_terminated = false;
     for proc in process_snapshot() {
         let name_lower = proc.name.to_ascii_lowercase();
         if !wanted.contains(&name_lower) {
@@ -1531,11 +2435,12 @@ pub fn kill_processes(
         if terminate_pid(proc.pid, &wanted, path_prefix) {
             log.info(format!("Stopped {} (PID {})", proc.name, proc.pid));
             killed.push(proc.name);
-        } else {
+            force_terminated = true;
+        } else if processes_running(&[proc.name.as_str()], path_prefix) {
             log.warn(format!("Could not stop {} (PID {})", proc.name, proc.pid));
         }
     }
-    if !killed.is_empty() {
+    if force_terminated {
         wait_for_processes_to_exit(names, path_prefix, Duration::from_secs(3));
     }
     killed
@@ -1590,7 +2495,7 @@ fn terminate_pid(pid: u32, wanted_names: &[String], path_prefix: Option<&Path>) 
         } else {
             false
         };
-        let ok = matched && TerminateProcess(handle, 1) != 0;
+        let ok = matched && (TerminateProcess(handle, 1) != 0 || handle_has_exited(handle));
         CloseHandle(handle);
         ok
     }
@@ -1599,6 +2504,125 @@ fn terminate_pid(pid: u32, wanted_names: &[String], path_prefix: Option<&Path>) 
 #[cfg(not(windows))]
 fn terminate_pid(_pid: u32, _wanted_names: &[String], _path_prefix: Option<&Path>) -> bool {
     false
+}
+
+/// Formats a 4-part Windows file version tuple (`a.b.c.d`), keeping `.d` when `d != 0`.
+pub fn format_version_tuple((a, b, c, d): (u16, u16, u16, u16)) -> String {
+    if d != 0 {
+        format!("{a}.{b}.{c}.{d}")
+    } else {
+        format!("{a}.{b}.{c}")
+    }
+}
+
+/// Reads `StringFileInfo` `ProductVersion` via `VerQueryValueW` (preserving SemVer
+/// pre-release strings such as `3.1.0-beta.1`), falling back to [`file_version`].
+pub fn product_or_file_version(path: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+        };
+        let fixed = file_version(path);
+        let wide = to_wide(path.as_os_str());
+        // SAFETY: `buf` is sized by `GetFileVersionInfoSizeW` and outlives all `VerQueryValueW` pointers.
+        let product_str = unsafe {
+            let mut handle = 0u32;
+            let size = GetFileVersionInfoSizeW(wide.as_ptr(), &mut handle);
+            if size == 0 {
+                None
+            } else {
+                let mut buf = vec![0u8; size as usize];
+                if GetFileVersionInfoW(wide.as_ptr(), 0, size, buf.as_mut_ptr().cast()) == 0 {
+                    None
+                } else {
+                    let mut pairs: Vec<(u16, u16)> = Vec::new();
+                    let mut trans_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                    let mut trans_len = 0u32;
+                    let trans_query = to_wide(OsStr::new(r"\VarFileInfo\Translation"));
+                    if VerQueryValueW(
+                        buf.as_ptr().cast(),
+                        trans_query.as_ptr(),
+                        &mut trans_ptr,
+                        &mut trans_len,
+                    ) != 0
+                        && !trans_ptr.is_null()
+                        && trans_len >= 4
+                    {
+                        let count = (trans_len as usize) / 4;
+                        let bytes =
+                            std::slice::from_raw_parts(trans_ptr.cast::<u8>(), count * 4);
+                        for chunk in bytes.as_chunks::<4>().0 {
+                            let lang = u16::from_le_bytes([chunk[0], chunk[1]]);
+                            let cp = u16::from_le_bytes([chunk[2], chunk[3]]);
+                            pairs.push((lang, cp));
+                        }
+                    }
+                    for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)] {
+                        if !pairs.contains(&fallback) {
+                            pairs.push(fallback);
+                        }
+                    }
+                    let mut found_ver = None;
+                    for (lang, cp) in pairs {
+                        let subblock = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\ProductVersion");
+                        let q_wide = to_wide(OsStr::new(&subblock));
+                        let mut val_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                        let mut val_len = 0u32;
+                        if VerQueryValueW(
+                            buf.as_ptr().cast(),
+                            q_wide.as_ptr(),
+                            &mut val_ptr,
+                            &mut val_len,
+                        ) != 0
+                            && !val_ptr.is_null()
+                            && val_len > 0
+                        {
+                            let mut units = Vec::with_capacity(val_len as usize);
+                            let u16_ptr = val_ptr.cast::<u16>();
+                            for idx in 0..(val_len as usize) {
+                                let ch = std::ptr::read_unaligned(u16_ptr.add(idx));
+                                if ch == 0 {
+                                    break;
+                                }
+                                units.push(ch);
+                            }
+                            let text = String::from_utf16_lossy(&units).trim().to_string();
+                            if parse_version(&text).is_some() {
+                                found_ver = Some(text);
+                                break;
+                            }
+                        }
+                    }
+                    found_ver
+                }
+            }
+        };
+        match (product_str, fixed) {
+            (Some(prod), Some(fv)) => {
+                if prod.contains('-') {
+                    Some(prod)
+                } else if fv.3 != 0 && version_at_least(&format_version_tuple(fv), &prod) {
+                    let fv_str = format_version_tuple(fv);
+                    if version_at_least(&prod, &fv_str) {
+                        Some(prod)
+                    } else {
+                        Some(fv_str)
+                    }
+                } else {
+                    Some(prod)
+                }
+            }
+            (Some(prod), None) => Some(prod),
+            (None, Some(fv)) => Some(format_version_tuple(fv)),
+            (None, None) => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// Reads the fixed file version (`a.b.c.d`) from a Windows PE's version resource.
@@ -1834,11 +2858,14 @@ pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool 
     }
 }
 
-/// Waits for LHM and OpenRGB independently until `deadline`, returning which ports
-/// became ready. Polling both in one loop keeps worst-case setup waiting bounded.
-pub fn wait_for_backends(
+/// Waits for LHM and OpenRGB independently until `timeout`, returning which ports
+/// became ready. When `required_dir` is `Some(dir)` (used with `--no-stop-existing`),
+/// each component must ALSO have a running process inside `dir` so an unmanaged copy
+/// already listening on 8085/6742 cannot spoof readiness of the managed backend.
+pub fn wait_for_backends_in_dir(
     lhm_wanted: bool,
     openrgb_wanted: bool,
+    required_dir: Option<&Path>,
     timeout: Duration,
 ) -> (bool, bool) {
     let start = Instant::now();
@@ -1846,21 +2873,38 @@ pub fn wait_for_backends(
     let mut openrgb = !openrgb_wanted;
     loop {
         if !lhm {
-            lhm = http_ready(
+            let port_ok = http_ready(
                 "127.0.0.1",
                 crate::LHM_PORT,
                 "/data.json",
                 Duration::from_millis(700),
             );
+            let proc_ok = required_dir
+                .is_none_or(|dir| processes_running(&[crate::LHM_EXE], Some(dir)));
+            lhm = port_ok && proc_ok;
         }
         if !openrgb {
-            openrgb = tcp_ready("127.0.0.1", crate::OPENRGB_PORT, Duration::from_millis(700));
+            let port_ok =
+                tcp_ready("127.0.0.1", crate::OPENRGB_PORT, Duration::from_millis(700));
+            let proc_ok = required_dir
+                .is_none_or(|dir| processes_running(&[crate::OPENRGB_EXE], Some(dir)));
+            openrgb = port_ok && proc_ok;
         }
         if (lhm && openrgb) || start.elapsed() >= timeout {
             return (lhm, openrgb);
         }
         std::thread::sleep(Duration::from_millis(350));
     }
+}
+
+/// Waits for LHM and OpenRGB independently until `deadline`, returning which ports
+/// became ready. Polling both in one loop keeps worst-case setup waiting bounded.
+pub fn wait_for_backends(
+    lhm_wanted: bool,
+    openrgb_wanted: bool,
+    timeout: Duration,
+) -> (bool, bool) {
+    wait_for_backends_in_dir(lhm_wanted, openrgb_wanted, None, timeout)
 }
 
 /// Registry root used by the autostart helpers. User keys are reached through
@@ -2052,6 +3096,18 @@ fn reg_open_status_to_option(rc: u32) -> Result<Option<()>, u32> {
     } else {
         Err(rc)
     }
+}
+
+/// Returns true when `subkey` exists under `root` (for example checking whether
+/// `HKEY_USERS\<SID>` is currently loaded).
+#[cfg(windows)]
+pub fn reg_key_exists(root: RegRoot, subkey: &str) -> bool {
+    matches!(reg::open(root, subkey, false), Ok(Some(_)))
+}
+
+#[cfg(not(windows))]
+pub fn reg_key_exists(_root: RegRoot, _subkey: &str) -> bool {
+    false
 }
 
 /// Reads a string value (`REG_SZ` or `REG_EXPAND_SZ`, not expanded).
@@ -2417,5 +3473,342 @@ mod tests {
             normalize_windows_path(r"\\?\C:\Users\MÜLLER\Airglow/Backend/"),
             normalize_windows_path(r"c:\users\müller\airglow\backend")
         );
+    }
+
+    #[test]
+    fn normalize_windows_path_maps_unc_extended_prefix_before_stripping() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\FileServer\Share\Folder\"),
+            r"\\fileserver\share\folder"
+        );
+        assert_eq!(
+            normalize_windows_path(r"//?/unc/FileServer/Share/Folder/"),
+            r"\\fileserver\share\folder"
+        );
+        assert_eq!(
+            normalize_windows_path(r"\\?\UNC\FileServer\Share\Folder"),
+            normalize_windows_path(r"\\FileServer\Share\Folder\")
+        );
+    }
+
+    #[test]
+    fn is_disallowed_non_user_sid_rejects_system_and_group_sids() {
+        for bad in [
+            "S-1-5-18",
+            "s-1-5-18",
+            "S-1-5-19",
+            "S-1-5-20",
+            "S-1-5-32-544",
+            "S-1-5-32-545",
+            "S-1-1-0",
+            "S-1-5-11",
+            "S-1-5-80-12345",
+            "not-a-sid",
+        ] {
+            assert!(is_disallowed_non_user_sid(bad, None), "should reject {bad}");
+        }
+        // Non-user SID_NAME_USE values (Group=2, Alias=4, WellKnownGroup=5, Computer=9) are rejected.
+        for kind in [2u32, 4, 5, 9] {
+            assert!(is_disallowed_non_user_sid(
+                "S-1-5-21-100-200-300-512",
+                Some(kind)
+            ));
+        }
+        assert!(!is_disallowed_non_user_sid("S-1-5-21-100-200-300-1001", None));
+        assert!(!is_disallowed_non_user_sid(
+            "S-1-5-21-100-200-300-1001",
+            Some(1)
+        ));
+        assert!(!is_disallowed_non_user_sid("S-1-12-1-100-200-300-400", None));
+
+        #[cfg(windows)]
+        {
+            assert_eq!(resolve_user_sid("S-1-5-18"), None);
+            assert_eq!(resolve_user_sid("S-1-5-19"), None);
+            assert_eq!(resolve_user_sid("S-1-5-20"), None);
+            assert_eq!(resolve_user_sid("S-1-5-32-544"), None);
+            assert_eq!(
+                resolve_user_sid("S-1-5-21-111111111-222222222-333333333-1001").as_deref(),
+                Some("S-1-5-21-111111111-222222222-333333333-1001")
+            );
+        }
+    }
+
+    #[test]
+    fn classify_standard_non_admin_token_handles_split_token_uac_and_standard_users() {
+        // Split-token admin (un-elevated): TokenElevationTypeLimited (3) => NOT standard user
+        assert!(!classify_standard_non_admin_token(false, 3, false));
+        // Elevated split-token admin: TokenElevationTypeFull (2) => NOT standard user
+        assert!(!classify_standard_non_admin_token(true, 2, true));
+        // EnableLUA=0 admin: TokenElevationTypeDefault (1) + admin group member => NOT standard user
+        assert!(!classify_standard_non_admin_token(false, 1, true));
+        assert!(!classify_standard_non_admin_token(true, 1, false));
+        // True standard non-admin user (local, Entra ID, AD): Default (1) + !elevated + !admin
+        assert!(classify_standard_non_admin_token(false, 1, false));
+    }
+
+    #[test]
+    fn account_matches_identity_matches_self_and_rejects_other_users() {
+        let sid = Some("S-1-12-1-10-20-30-40");
+        assert!(account_matches_identity(
+            "",
+            Some("AzureAD"),
+            Some("Alex"),
+            Some("AzureAD"),
+            Some("alex"),
+            sid
+        ));
+        assert!(account_matches_identity(
+            "alex",
+            Some("AzureAD"),
+            Some("Alex"),
+            None,
+            None,
+            sid
+        ));
+        assert!(account_matches_identity(
+            r"AZUREAD\Alex",
+            Some("AzureAD"),
+            Some("Alex"),
+            None,
+            None,
+            sid
+        ));
+        assert!(account_matches_identity(
+            r".\alex",
+            Some("DESKTOP-1"),
+            Some("Alex"),
+            None,
+            None,
+            sid
+        ));
+        assert!(account_matches_identity(
+            "s-1-12-1-10-20-30-40",
+            Some("AzureAD"),
+            Some("Alex"),
+            None,
+            None,
+            sid
+        ));
+        assert!(!account_matches_identity(
+            r"DESKTOP-1\OtherUser",
+            Some("DESKTOP-1"),
+            Some("Alex"),
+            Some("DESKTOP-1"),
+            Some("Alex"),
+            sid
+        ));
+        assert!(!account_matches_identity(
+            "OtherUser",
+            Some("DESKTOP-1"),
+            Some("Alex"),
+            Some("DESKTOP-1"),
+            Some("Alex"),
+            sid
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trusted_ancestor_root_allows_mounted_parent_but_blocks_child_junction() {
+        use std::io::Write;
+        let sandbox = std::env::temp_dir().join(format!(
+            "airglow_mount_reparse_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        let real_ssd = sandbox.join("real_ssd_volume");
+        let mounted_users = sandbox.join("mounted_users");
+        let evil_target = sandbox.join("evil_target");
+        std::fs::create_dir_all(real_ssd.join("Alex\\AppData\\Local\\Airglow")).unwrap();
+        std::fs::create_dir_all(&evil_target).unwrap();
+
+        // Create an NTFS junction `mounted_users -> real_ssd_volume` (no elevation required).
+        let mk1 = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &mounted_users.to_string_lossy(),
+                &real_ssd.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk1.status.success(), "{mk1:?}");
+
+        let trusted_local_appdata = mounted_users.join("Alex\\AppData\\Local");
+        let valid_log = trusted_local_appdata.join("Airglow\\setup.log");
+
+        // Without trusted-root canonicalization, `mounted_users` is a reparse point and fails.
+        assert!(reject_reparse_points_with_root(&valid_log, None).is_err());
+
+        // With `trusted_local_appdata` as the trusted ancestor root, writing inside `Airglow` succeeds!
+        let mut f =
+            open_file_no_reparse_with_root(&valid_log, true, false, Some(&trusted_local_appdata))
+                .unwrap();
+        f.write_all(b"mounted-ok\n").unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::read(real_ssd.join("Alex\\AppData\\Local\\Airglow\\setup.log")).unwrap(),
+            b"mounted-ok\n"
+        );
+
+        // A junction AT `Airglow` (below `trusted_local_appdata`) MUST still be blocked!
+        std::fs::remove_dir_all(real_ssd.join("Alex\\AppData\\Local\\Airglow")).unwrap();
+        let junction_airglow = trusted_local_appdata.join("Airglow");
+        let mk2 = Command::new("cmd.exe")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction_airglow.to_string_lossy(),
+                &evil_target.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(mk2.status.success(), "{mk2:?}");
+        assert!(
+            open_file_no_reparse_with_root(
+                &junction_airglow.join("setup.log"),
+                true,
+                false,
+                Some(&trusted_local_appdata)
+            )
+            .is_err()
+        );
+        assert!(!evil_target.join("setup.log").exists());
+
+        // Remove junctions safely before deleting target folders.
+        let _ = std::fs::remove_dir(&junction_airglow);
+        let _ = std::fs::remove_dir(&mounted_users);
+        let _ = std::fs::remove_dir_all(&sandbox);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn create_admin_only_temp_dir_applies_protected_dacl() {
+        use windows_sys::Win32::Security::{
+            DACL_SECURITY_INFORMATION, GetFileSecurityW, GetSecurityDescriptorControl,
+            SE_DACL_PROTECTED,
+        };
+        let dir = create_admin_only_temp_dir("airglow-dacl-test").unwrap();
+        assert!(dir.is_dir());
+        std::fs::write(dir.join("probe.txt"), b"ok").unwrap();
+
+        let wide = to_wide(dir.as_os_str());
+        let mut needed = 0u32;
+        unsafe {
+            GetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            assert!(needed > 0);
+            let mut sd = vec![0u8; needed as usize];
+            let ok = GetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION,
+                sd.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            );
+            assert_ne!(ok, 0);
+            let mut control = 0u16;
+            let mut rev = 0u32;
+            let ctrl_ok = GetSecurityDescriptorControl(sd.as_mut_ptr().cast(), &mut control, &mut rev);
+            assert_ne!(ctrl_ok, 0);
+            assert_ne!(
+                control & SE_DACL_PROTECTED,
+                0,
+                "staging dir DACL must have SE_DACL_PROTECTED set to block C:\\Windows\\Temp inheritance"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn product_or_file_version_reads_pe_version_and_pipe_types_are_preserved() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, FILE_TYPE_UNKNOWN,
+        };
+        assert!(is_redirected_file_type(FILE_TYPE_PIPE));
+        assert!(is_redirected_file_type(FILE_TYPE_DISK));
+        assert!(!is_redirected_file_type(FILE_TYPE_CHAR));
+        assert!(!is_redirected_file_type(FILE_TYPE_UNKNOWN));
+
+        let k32 = system_exe("kernel32.dll");
+        let ver = product_or_file_version(&k32).expect("kernel32.dll should carry version info");
+        assert!(version_at_least(&ver, "10.0.0"), "ver={ver}");
+        assert_eq!(format_version_tuple((3, 1, 0, 0)), "3.1.0");
+        assert_eq!(format_version_tuple((3, 1, 0, 7)), "3.1.0.7");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn post_wm_close_delivers_graceful_close_to_verified_process_window() {
+        use std::sync::mpsc;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WM_CLOSE, WS_POPUP,
+        };
+
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || unsafe {
+            let class = to_wide(OsStr::new("STATIC"));
+            let title = to_wide(OsStr::new("AirglowCloseTest"));
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            ready_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut got_close = false;
+            while Instant::now() < deadline {
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_CLOSE {
+                        got_close = true;
+                    }
+                }
+                if got_close {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let _ = DestroyWindow(hwnd);
+            done_tx.send(got_close).unwrap();
+        });
+
+        ready_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let exe_name = exe.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+        let vh = open_verified_query_handle(
+            std::process::id(),
+            &exe_name,
+            std::slice::from_ref(&exe_name),
+            exe.parent(),
+        )
+        .expect("current test binary handle should verify");
+        let posted = post_wm_close_to_pids(&[vh.pid]);
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(vh.handle);
+        }
+        assert!(posted >= 1);
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        handle.join().unwrap();
     }
 }

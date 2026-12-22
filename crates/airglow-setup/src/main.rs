@@ -8,13 +8,14 @@ use airglow_setup::install::{
 };
 use airglow_setup::log::Log;
 use airglow_setup::paths::{
-    current_exe_dir, default_backend_dir, default_log_file, default_result_file, default_user,
-    user_airglow_dir, validate_elevated_output_file,
+    current_exe_dir, default_backend_dir, default_log_file, default_log_file_for_sid,
+    default_result_file_for_sid, default_user, user_airglow_dir, validate_elevated_output_file,
 };
 use airglow_setup::result::SetupResult;
 use airglow_setup::tasks::{TaskQueryState, task_query_state};
 use airglow_setup::win::{
-    ElevationError, attach_parent_console, current_user_sid, harden_dll_search_order, is_elevated,
+    ElevationError, account_matches_current_user, attach_parent_console,
+    current_user_is_standard_non_admin, current_user_sid, harden_dll_search_order, is_elevated,
     reject_reparse_points_for_write, self_elevate_and_wait_status, write_atomic_no_reparse,
 };
 use airglow_setup::{LHM_TASK_NAME, OPENRGB_TASK_NAME, SETUP_EXE_NAME, VERSION};
@@ -50,12 +51,20 @@ fn run() -> i32 {
     }
 }
 
-fn log_path(args: &Args) -> PathBuf {
-    args.log_file.clone().unwrap_or_else(default_log_file)
+fn log_path_for(args: &Args, target_sid: Option<&str>) -> PathBuf {
+    args.log_file
+        .clone()
+        .unwrap_or_else(|| default_log_file_for_sid(target_sid))
 }
 
-fn result_path(args: &Args) -> PathBuf {
-    args.result_file.clone().unwrap_or_else(default_result_file)
+fn result_path_for(args: &Args, target_sid: Option<&str>) -> PathBuf {
+    args.result_file
+        .clone()
+        .unwrap_or_else(|| default_result_file_for_sid(target_sid))
+}
+
+fn log_path(args: &Args) -> PathBuf {
+    args.log_file.clone().unwrap_or_else(default_log_file)
 }
 
 fn resolve_payload_dir(args: &Args, required: bool) -> Result<PathBuf, String> {
@@ -115,6 +124,8 @@ struct ChildTarget<'a> {
     user: &'a str,
     user_sid: Option<&'a str>,
     app_dir: Option<&'a Path>,
+    force_vcredist: bool,
+    target_standard_user: bool,
 }
 
 fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> Vec<String> {
@@ -156,6 +167,12 @@ fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> V
     if args.remove_pawnio {
         child.push("--remove-pawnio".to_string());
     }
+    if target.force_vcredist || args.force_vcredist {
+        child.push("--force-vcredist".to_string());
+    }
+    if target.target_standard_user || args.target_standard_user {
+        child.push("--target-standard-user".to_string());
+    }
     child
 }
 
@@ -168,9 +185,7 @@ fn write_result(result: &SetupResult, path: &Path) {
     }
 }
 
-/// Writes the JSON result and, when asked for, the installer's plain-text summary.
-fn write_outputs(summary_file: Option<&Path>, result: &SetupResult, result_file: &Path) {
-    write_result(result, result_file);
+fn write_summary(summary_file: Option<&Path>, result: &SetupResult) {
     if let Some(summary) = summary_file
         && let Err(e) = result.save_summary(summary)
     {
@@ -179,6 +194,12 @@ fn write_outputs(summary_file: Option<&Path>, result: &SetupResult, result_file:
             summary.display()
         );
     }
+}
+
+/// Writes the JSON result and, when asked for, the installer's plain-text summary.
+fn write_outputs(summary_file: Option<&Path>, result: &SetupResult, result_file: &Path) {
+    write_result(result, result_file);
+    write_summary(summary_file, result);
 }
 
 fn pre_remove_result_file(path: &Path) -> Result<(), String> {
@@ -224,39 +245,69 @@ fn should_skip_elevated_uninstall(backend_dir: &Path, remove_pawnio: bool) -> bo
 }
 
 fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
-    let log_file = log_path(args);
-    let result_file = result_path(args);
+    let user = args.user.clone().unwrap_or_else(default_user);
+    let target_is_current_user = args
+        .user
+        .as_deref()
+        .is_none_or(account_matches_current_user);
+    let user_sid = args
+        .user_sid
+        .clone()
+        .or_else(|| target_is_current_user.then(current_user_sid).flatten());
+    let log_file = log_path_for(args, user_sid.as_deref());
+    let result_file = result_path_for(args, user_sid.as_deref());
     let mut summary_file = args.summary_file.clone();
     let backend_dir = args.backend_dir.clone().unwrap_or_else(default_backend_dir);
-    let user = args.user.clone().unwrap_or_else(default_user);
-    let user_sid = args.user_sid.clone().or_else(|| {
-        if !args.elevated && !is_elevated() {
-            current_user_sid()
-        } else {
-            None
-        }
-    });
     let app_dir = resolve_app_dir(args);
 
-    // Reject system/Program Files/reparse-point output paths before touching disk when elevated.
-    // `--summary-file` is optional UI copy for the installer finish page, so an unsafe path is
-    // dropped with a warning rather than aborting the entire install.
+    // Reject system/Program Files/ProgramData/root/reparse-point output paths before touching
+    // disk when elevated. Validate `--summary-file` first so an early error on `--log-file` or
+    // `--result-file` can still write a valid summary file for the installer's finish page.
     if !args.dry_run && (args.elevated || is_elevated()) {
-        if let Err(e) = validate_elevated_output_file(&log_file) {
-            eprintln!("AirglowSetup: {e}");
-            return 1;
-        }
-        if let Err(e) = validate_elevated_output_file(&result_file) {
-            eprintln!("AirglowSetup: {e}");
-            return 1;
-        }
         if let Some(summary) = summary_file.as_deref()
             && let Err(e) = validate_elevated_output_file(summary)
         {
             eprintln!("AirglowSetup: skipping unsafe summary file path: {e}");
             summary_file = None;
         }
+        if let Err(e) = validate_elevated_output_file(&log_file) {
+            let message = format!("{e}");
+            eprintln!("AirglowSetup: {message}");
+            let result = SetupResult::error(message, 1).with_backend_dir(&backend_dir);
+            if validate_elevated_output_file(&result_file).is_ok() {
+                write_result(&result, &result_file);
+            }
+            write_summary(summary_file.as_deref(), &result);
+            return 1;
+        }
+        if let Err(e) = validate_elevated_output_file(&result_file) {
+            let message = format!("{e}");
+            let log = Log::new(log_file.clone());
+            log.error(&message);
+            eprintln!("AirglowSetup: {message}");
+            let result = SetupResult::error(message, 1)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            write_summary(summary_file.as_deref(), &result);
+            return 1;
+        }
     }
+
+    let current_is_standard_user = target_is_current_user && current_user_is_standard_non_admin();
+    if !uninstall && !args.dry_run && args.components.lhm && (args.target_standard_user || current_is_standard_user) {
+        let message = format!(
+            "The Windows account \"{user}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to install automatic sensors and fan control."
+        );
+        let log = Log::new(log_file.clone());
+        log.error(&message);
+        let result = SetupResult::error(message, 1)
+            .with_backend_dir(&backend_dir)
+            .with_log_file(&log_file);
+        write_outputs(summary_file.as_deref(), &result, &result_file);
+        eprintln!("AirglowSetup: {}", result.message);
+        return 1;
+    }
+
     let payload_dir = match resolve_payload_dir(args, !uninstall) {
         Ok(dir) => (!dir.as_os_str().is_empty()).then_some(dir),
         Err(e) => {
@@ -286,14 +337,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             if args.result_file.is_some() {
                 write_result(&result, &result_file);
             }
-            if let Some(summary) = summary_file.as_deref()
-                && let Err(e) = result.save_summary(summary)
-            {
-                eprintln!(
-                    "AirglowSetup: could not write summary file {}: {e}",
-                    summary.display()
-                );
-            }
+            write_summary(summary_file.as_deref(), &result);
             println!("{}", result.message);
             return 0;
         }
@@ -301,6 +345,10 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
         if let Err(message) = pre_remove_result_file(&result_file) {
             let log = Log::new(log_file.clone());
             log.error(&message);
+            let result = SetupResult::error(message.clone(), 1)
+                .with_backend_dir(&backend_dir)
+                .with_log_file(&log_file);
+            write_summary(summary_file.as_deref(), &result);
             eprintln!("AirglowSetup: {message}");
             return 1;
         }
@@ -312,6 +360,8 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             user: &user,
             user_sid: user_sid.as_deref(),
             app_dir: app_dir.as_deref(),
+            force_vcredist: args.force_vcredist || airglow_setup::vcredist::forced(),
+            target_standard_user: args.target_standard_user || current_is_standard_user,
         };
         let child_args = build_child_args(args, uninstall, &target);
         let exe = match std::env::current_exe() {
@@ -415,6 +465,8 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             components: args.components,
             dry_run: args.dry_run,
             no_stop_existing: args.no_stop_existing,
+            force_vcredist: args.force_vcredist || airglow_setup::vcredist::forced(),
+            target_standard_user: args.target_standard_user || current_is_standard_user,
         };
         install_backend(&opts, &log)
             .map(|outcome| outcome.result)
@@ -531,6 +583,76 @@ mod tests {
         let blocker = dir.join("blocker");
         std::fs::create_dir_all(&blocker).unwrap();
         assert!(pre_remove_result_file(&blocker).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_child_args_forwards_force_vcredist_user_sid_and_standard_user() {
+        let args = Args::parse([
+            "--install",
+            "--no-stop-existing",
+            "--summary-file",
+            r"C:\Temp\summary.txt",
+        ])
+        .unwrap();
+        let target = ChildTarget {
+            backend_dir: Path::new(r"C:\Program Files\Airglow\Backend"),
+            payload_dir: Some(Path::new(r"C:\App\backend\payload")),
+            log_file: Path::new(r"C:\Users\Alex\AppData\Local\Airglow\setup.log"),
+            result_file: Path::new(r"C:\Users\Alex\AppData\Local\Airglow\setup-result.json"),
+            user: r"AzureAD\Alex",
+            user_sid: Some("S-1-12-1-10-20-30-40"),
+            app_dir: Some(Path::new(r"C:\App")),
+            force_vcredist: true,
+            target_standard_user: true,
+        };
+        let child = build_child_args(&args, false, &target);
+        assert!(child.contains(&"--force-vcredist".to_string()), "{child:?}");
+        assert!(
+            child.contains(&"--target-standard-user".to_string()),
+            "{child:?}"
+        );
+        assert!(
+            child.windows(2).any(|w| w == ["--user-sid", "S-1-12-1-10-20-30-40"]),
+            "{child:?}"
+        );
+    }
+
+    #[test]
+    fn early_errors_write_both_result_and_summary_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_early_summary_{}_{}",
+            std::process::id(),
+            airglow_setup::win::random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_file = dir.join("setup.log");
+        let result_file = dir.join("setup-result.json");
+        let summary_file = dir.join("summary.txt");
+
+        let args = Args::parse([
+            "--install",
+            "--no-elevate",
+            "--target-standard-user",
+            "--user",
+            r"AzureAD\StandardUser",
+            "--log-file",
+            &log_file.to_string_lossy(),
+            "--result-file",
+            &result_file.to_string_lossy(),
+            "--summary-file",
+            &summary_file.to_string_lossy(),
+        ])
+        .unwrap();
+        let code = run_install_or_uninstall(&args, false);
+        assert_eq!(code, 1);
+        let res = SetupResult::load(&result_file).expect("result_file written");
+        assert!(!res.ok);
+        assert!(res.message.contains("standard (non-administrator)"));
+        let summary = std::fs::read_to_string(&summary_file).expect("summary_file written");
+        assert!(summary.contains("failed"), "{summary}");
+        assert!(summary.contains("standard (non-administrator)"), "{summary}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

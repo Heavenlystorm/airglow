@@ -81,6 +81,6 @@ jobs:
           name: installer-smoke-logs
           path: |
             ${{ runner.temp }}/airglow-smoke/
-            !${{ runner.temp }}/airglow-smoke/other-copies/
+            !${{ runner.temp }}/airglow-smoke/other-copies/**
           if-no-files-found: ignore
           retention-days: 7
