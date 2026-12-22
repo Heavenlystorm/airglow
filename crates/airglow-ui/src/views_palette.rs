@@ -192,12 +192,38 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Shift<'_, Message> {
     }
 }
 
-/// Transparent wrapper around a `text_input` that publishes [`Message::TextInputClicked`]
-/// whenever the user left-clicks inside its bounds (without consuming the event or changing
-/// layout/state), allowing global keyboard shortcuts (`Ctrl+Z`/`Ctrl+Y`/`Ctrl+1-7`) to stay
-/// out of the way while a text field is focused.
+/// Transparent wrapper around a `text_input` that tracks pointer/touch presses and inner
+/// keyboard `Focusable` focus transitions (e.g. `Tab` / `Shift+Tab` / `Escape`) without
+/// altering layout, keeping global shortcuts out of the way whenever a text field is focused.
 pub(crate) struct WatchTextInput<'a> {
     content: Element<'a, Message>,
+}
+
+#[derive(Default)]
+struct WatchTextInputState {
+    was_focused: bool,
+}
+
+#[derive(Default)]
+struct ProbeInnerFocused {
+    focused: bool,
+}
+
+impl adv_widget::Operation for ProbeInnerFocused {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn adv_widget::Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&adv_widget::Id>,
+        _bounds: Rectangle,
+        state: &mut dyn adv_widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.focused = true;
+        }
+    }
 }
 
 pub(crate) fn watch_text_input<'a>(
@@ -218,19 +244,19 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
     }
 
     fn tag(&self) -> tree::Tag {
-        self.content.as_widget().tag()
+        tree::Tag::of::<WatchTextInputState>()
     }
 
     fn state(&self) -> tree::State {
-        self.content.as_widget().state()
+        tree::State::new(WatchTextInputState::default())
     }
 
     fn children(&self) -> Vec<Tree> {
-        self.content.as_widget().children()
+        vec![Tree::new(&self.content)]
     }
 
     fn diff(&self, tree: &mut Tree) {
-        self.content.as_widget().diff(tree);
+        tree.diff_children(std::slice::from_ref(&self.content));
     }
 
     fn layout(
@@ -239,7 +265,9 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content.as_widget_mut().layout(tree, renderer, limits)
+        self.content
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits)
     }
 
     fn operate(
@@ -251,7 +279,7 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
     ) {
         self.content
             .as_widget_mut()
-            .operate(tree, layout, renderer, operation);
+            .operate(&mut tree.children[0], layout, renderer, operation);
     }
 
     fn update(
@@ -265,28 +293,56 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        let is_key = matches!(
-            event,
-            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
-                if !matches!(
-                    key,
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                )
-        );
-        if matches!(
-            event,
-            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
-        ) && cursor.is_over(layout.bounds())
-        {
+        let bounds = layout.bounds();
+        let pointer_hit = match event {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                cursor.is_over(bounds)
+            }
+            iced::Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
+                bounds.contains(*position)
+            }
+            _ => false,
+        };
+        if pointer_hit {
             shell.publish(Message::TextInputClicked);
         }
-        let was_captured = shell.is_event_captured();
+
         self.content.as_widget_mut().update(
-            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
         );
-        // Also detect keyboard-focused text inputs (e.g. reached via Tab navigation).
-        if is_key && !was_captured && shell.is_event_captured() {
-            shell.publish(Message::TextInputClicked);
+
+        // Query inner Focusable state so Tab-focusing (or programmatic/Escape focus changes)
+        // syncs `text_input_focused` immediately without poisoning `text_input_click_guard`.
+        if matches!(
+            event,
+            iced::Event::Keyboard(_)
+                | iced::Event::Mouse(mouse::Event::ButtonPressed(_))
+                | iced::Event::Touch(iced::touch::Event::FingerPressed { .. })
+                | iced::Event::Window(iced::window::Event::RedrawRequested(_))
+        ) {
+            let mut probe = ProbeInnerFocused::default();
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut probe,
+            );
+            let state = tree.state.downcast_mut::<WatchTextInputState>();
+            if probe.focused != state.was_focused {
+                state.was_focused = probe.focused;
+                if probe.focused && !pointer_hit {
+                    shell.publish(Message::TextInputKeyboardFocused);
+                } else if !probe.focused {
+                    shell.publish(Message::TextInputFocusRecheck);
+                }
+            }
         }
     }
 
@@ -300,7 +356,7 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
     ) -> mouse::Interaction {
         self.content
             .as_widget()
-            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+            .mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
     }
 
     fn overlay<'b>(
@@ -313,7 +369,7 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
         self.content
             .as_widget_mut()
-            .overlay(tree, layout, renderer, viewport, translation)
+            .overlay(&mut tree.children[0], layout, renderer, viewport, translation)
     }
 
     fn draw(
@@ -326,9 +382,15 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content
-            .as_widget()
-            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        self.content.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
     }
 }
 
@@ -2248,8 +2310,61 @@ fn swatch_is_subject(category: &str) -> bool {
     )
 }
 
+pub const PALETTE_SCROLL_ID: &str = "airglow-palette-scroll";
+
 const ROW_H: f32 = 46.0;
 const ROW_GAP: f32 = 2.0;
+
+fn palette_viewport_metrics(count: usize, window_height: f32, compact: bool) -> (usize, f32) {
+    let top_pad = if compact || window_height < 480.0 {
+        12.0
+    } else {
+        (window_height * 0.09).clamp(40.0, 96.0)
+    };
+    let room = (window_height - top_pad - 160.0 - 16.0).max(ROW_H);
+    let max_rows = (((room + ROW_GAP) / (ROW_H + ROW_GAP)).floor().max(1.0) as usize).min(9);
+    let visible_rows = count.clamp(1, max_rows);
+    let list_height = if count == 0 {
+        76.0_f32.min(room)
+    } else {
+        ((visible_rows as f32) * ROW_H + (visible_rows.saturating_sub(1) as f32) * ROW_GAP)
+            .min(room)
+    };
+    (visible_rows, list_height)
+}
+
+/// Computes the vertical scroll offset (in logical pixels) needed to keep `selected` visible
+/// inside the Command Palette result list as `↑` / `↓` moves past the 9-row viewport.
+pub fn palette_scroll_into_view(
+    current_y: f32,
+    selected: usize,
+    count: usize,
+    window_height: f32,
+    compact: bool,
+) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let (visible_rows, list_height) = palette_viewport_metrics(count, window_height, compact);
+    if count <= visible_rows {
+        return 0.0;
+    }
+    let sel = selected.min(count - 1);
+    let stride = ROW_H + ROW_GAP;
+    let content_h = (count as f32) * ROW_H + (count.saturating_sub(1) as f32) * ROW_GAP;
+    let max_scroll = (content_h - list_height).max(0.0);
+    let cur = current_y.clamp(0.0, max_scroll);
+    let row_top = (sel as f32) * stride;
+    let row_bottom = row_top + ROW_H;
+    let next = if row_top < cur {
+        row_top
+    } else if row_bottom > cur + list_height {
+        row_bottom - list_height
+    } else {
+        cur
+    };
+    next.clamp(0.0, max_scroll)
+}
 
 pub fn view_command_palette<'a>(
     app: &'a AirglowApp,
@@ -2519,6 +2634,7 @@ pub fn view_command_palette<'a>(
                         .width(Length::Fill),
                     t,
                 )
+                .id(iced::widget::Id::new(PALETTE_SCROLL_ID))
                 .height(Length::Fixed(list_height)),
             )
             .padding(8),
@@ -3312,5 +3428,31 @@ mod tests {
         push_dynamic_tuned_curve(&mut out, &pq, &map);
         assert_eq!(out.items.len(), 1);
         assert_eq!(out.items[0].title, "Fan curve: Tuned");
+    }
+
+    #[test]
+    fn palette_scroll_into_view_tracks_selection_past_row_9_and_wraparound() {
+        use super::palette_scroll_into_view;
+
+        // 16 results in a 900px tall window -> 9 visible rows (rows 0..=8 fit at y=0).
+        let mut y = 0.0;
+        for sel in 0..=8 {
+            y = palette_scroll_into_view(y, sel, 16, 900.0, false);
+            assert_eq!(y, 0.0, "row {sel} already fits without scrolling");
+        }
+        // Moving down to row 9..=15 scrolls the viewport smoothly downward.
+        y = palette_scroll_into_view(y, 9, 16, 900.0, false);
+        assert!(y > 0.0, "row 9 must scroll down into view");
+        let y_row9 = y;
+        y = palette_scroll_into_view(y, 15, 16, 900.0, false);
+        assert!(y > y_row9, "row 15 scrolls to bottom of list");
+
+        // Wrapping 15 -> 0 scrolls straight back to top (0.0).
+        y = palette_scroll_into_view(y, 0, 16, 900.0, false);
+        assert_eq!(y, 0.0);
+
+        // Wrapping 0 -> 15 via ArrowUp scrolls straight to the bottom row.
+        let wrapped_up = palette_scroll_into_view(0.0, 15, 16, 900.0, false);
+        assert!(wrapped_up > y_row9);
     }
 }

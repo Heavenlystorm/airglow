@@ -55,7 +55,9 @@ use crate::platform::{
 };
 use crate::theme::DesignTokens;
 use crate::tray::{RawTrayEvents, TrayAction, TrayController, TrayMenuState};
-use crate::views_palette::{PALETTE_INPUT_ID, filtered_palette_items};
+use crate::views_palette::{
+    PALETTE_INPUT_ID, PALETTE_SCROLL_ID, filtered_palette_items, palette_scroll_into_view,
+};
 
 static SINGLE_INSTANCE: Mutex<Option<SingleInstanceGuard>> = Mutex::new(None);
 static LAUNCH_FLAGS: OnceLock<LaunchFlags> = OnceLock::new();
@@ -149,6 +151,9 @@ fn install_panic_hook() {
     static PANIC_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        // Release motherboard Super I/O fan headers to BIOS and park NZXT USB fans at safe duty
+        // BEFORE capturing symbols or blocking on a modal Win32 crash dialog.
+        airglow_core::engine::emergency_fan_handover();
         let location = info
             .location()
             .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
@@ -281,15 +286,12 @@ fn text_input_focus_transition(message: &Message) -> Option<bool> {
             | Message::ToggleWorkspaceRename
             | Message::CreateWorkspace
             | Message::ConfirmWorkspaceRename
+            | Message::DeleteWorkspace(_)
             | Message::ToggleCustomizeDrawer
             | Message::OpenCustomizeFromPalette
             | Message::SetStudioLeftTab(_)
             | Message::SetAutoTriggerDraft(_)
-            | Message::SaveCurrentPreset
-            | Message::SaveLook
             | Message::SaveStudioEffect
-            | Message::ApplyAccentHex
-            | Message::ImportRigBundle
     ) {
         Some(false)
     } else {
@@ -515,7 +517,11 @@ pub enum Message {
     AccentTick,
     MotionTick,
     WindowFocusChanged(bool),
+    FocusTab(bool),
     TextInputClicked,
+    TextInputKeyboardFocused,
+    TextInputFocusRecheck,
+    TextInputFocusSynced(bool),
     WindowPointerPressed,
     SetMotion(airglow_core::config::MotionPref),
     DevSnapshotDue(window::Id),
@@ -523,7 +529,7 @@ pub enum Message {
     WindowClosed(window::Id),
     WindowResized(window::Id, Size),
     WindowRescaled(window::Id, f32),
-    WindowMoved,
+    WindowMoved(window::Id),
     CloseRequested(window::Id),
     SelectTab(Tab),
     SetPulseSpan(PulseSpan),
@@ -971,6 +977,7 @@ pub struct AirglowApp {
     browsing_backup_file: bool,
     start_fullscreen: bool,
     start_maximized: bool,
+    start_minimized: bool,
     ui_live_preview_sent: bool,
 
     // Adaptive GPU animation clock, cached backdrop & lazy Firefly artworks
@@ -1009,6 +1016,7 @@ pub struct AirglowApp {
     pub palette_open: bool,
     pub palette_query: String,
     pub palette_selected: usize,
+    palette_scroll_y: f32,
     pub customize_open: bool,
     pub activity_open: bool,
     pub toast: Option<(String, u32, Instant)>,
@@ -1219,10 +1227,72 @@ fn unscale_moved_window_pos(
     let norm = Point::new(pos.x * factor, pos.y * factor);
     let phys_x = norm.x * pri_dpi;
     let phys_y = norm.y * pri_dpi;
-    if norm.x.is_finite() && norm.y.is_finite() && phys_x > -10000.0 && phys_y > -10000.0 {
+    // Allow 3× 4K left-of-primary displays (-11520..-23040 px) while filtering Windows' -32000 minimized sentinel.
+    if norm.x.is_finite() && norm.y.is_finite() && phys_x > -25000.0 && phys_y > -25000.0 {
         Some(norm)
     } else {
         None
+    }
+}
+
+/// Resolves `selected_layer` (preserving the current selection when it still exists in
+/// `target_stack`, otherwise falling back to the first layer) and formats its `#RRGGBB` draft.
+fn resolve_studio_selection_and_hex(
+    current_selected: Option<u64>,
+    target_stack: &LayerStack,
+) -> (Option<u64>, Option<String>) {
+    let sel = current_selected
+        .filter(|&id| target_stack.layers.iter().any(|l| l.id == id))
+        .or_else(|| target_stack.layers.first().map(|l| l.id));
+    let hex = sel
+        .and_then(|id| target_stack.layers.iter().find(|l| l.id == id))
+        .map(|l| format_hex_rgb(l.color));
+    (sel, hex)
+}
+
+fn should_restore_default_endpoints_after_setup(ok: bool, op: setup_ui::SetupOp) -> bool {
+    ok && op == setup_ui::SetupOp::Install
+}
+
+fn setup_finished_toast(
+    outcome: &setup_ui::SetupOutcome,
+    op: setup_ui::SetupOp,
+    ok_col: u32,
+    warm_col: u32,
+) -> (&'static str, u32, bool) {
+    if op == setup_ui::SetupOp::Uninstall {
+        match outcome {
+            Ok(result) if result.ok && result.reboot_required => (
+                "Managed backend removed — restart Windows to finish",
+                warm_col,
+                true,
+            ),
+            Ok(result) if result.ok => ("Managed backend removed", ok_col, true),
+            Ok(_) | Err(_) => (
+                "Backend removal failed — see Sensors and devices",
+                warm_col,
+                false,
+            ),
+        }
+    } else {
+        match outcome {
+            Ok(result) if result.ok && result.reboot_required => (
+                "Full install finished — restart Windows to finish",
+                warm_col,
+                true,
+            ),
+            Ok(result) if result.ok => ("Full install finished", ok_col, true),
+            Ok(_) => (
+                "Full install needs attention — see Sensors and devices",
+                warm_col,
+                false,
+            ),
+            Err(_) => (
+                "Full install failed — see Sensors and devices",
+                warm_col,
+                false,
+            ),
+        }
     }
 }
 
@@ -1307,7 +1377,7 @@ fn compute_resized_window_state(
     ui_scale_pct: u16,
 ) -> (f32, f32, f32, Size, (f32, f32)) {
     let prev = prev_scale.max(0.5);
-    let os_logical_w = (size.width * prev).max(400.0);
+    let os_logical_w = (size.width * prev).max(platform::MIN_WINDOW_LOGICAL_W);
     let os_logical_h = size.height * prev;
     let next_auto =
         resolve_auto_scale_with_hysteresis_for_dpi(os_logical_w, current_auto_scale, os_dpi);
@@ -1398,13 +1468,13 @@ impl AirglowApp {
                 overview_stage_animated: snapshot.config.appearance.overview_stage_animated,
             };
             let mut tray = TrayController::new(&presets, &tray_state);
-            if let Some(ref t) = tray
-                && !t.is_verified_in_shell()
-            {
+            if !tray.as_ref().is_some_and(TrayController::is_verified_in_shell) {
                 let mut verified = false;
                 for _ in 0..4 {
+                    drop(tray.take());
                     std::thread::sleep(Duration::from_millis(25));
-                    if t.is_verified_in_shell() {
+                    tray = TrayController::new(&presets, &tray_state);
+                    if tray.as_ref().is_some_and(TrayController::is_verified_in_shell) {
                         verified = true;
                         break;
                     }
@@ -1580,8 +1650,7 @@ impl AirglowApp {
             snapshot.config.appearance.accent_override
         };
         let backdrop_key = (design, initial_backdrop_accent);
-        let start_in_background =
-            launch.background && tray.as_ref().is_some_and(TrayController::is_verified_in_shell);
+        let start_in_background = launch.background && tray.is_some();
         let (backdrop_art, backdrop_ready) = if start_in_background {
             // Defer 320×180 CPU backdrop synthesis until a window is actually opened.
             (image::Handle::from_rgba(1, 1, vec![0, 0, 0, 0]), false)
@@ -1645,6 +1714,7 @@ impl AirglowApp {
             browsing_backup_file: false,
             start_fullscreen: initial_fullscreen(launch.fullscreen, compact_window),
             start_maximized: launch.maximized || ws.maximized,
+            start_minimized: launch.minimized && !start_in_background,
             ui_live_preview_sent: true,
             boot_instant: Instant::now(),
             anim_t: 0.0,
@@ -1675,6 +1745,7 @@ impl AirglowApp {
             palette_open: launch.palette_open,
             palette_query: launch.palette_query.clone(),
             palette_selected: 0,
+            palette_scroll_y: 0.0,
             customize_open: launch.customize_open,
             activity_open: false,
             toast: None,
@@ -1843,6 +1914,9 @@ impl AirglowApp {
         let cached_title = (design, format!("Airglow — {}", design.label()));
         let last_persisted_window_state = snapshot.config.window_state.clone();
 
+        let headless_win = window::Id::unique();
+        set_tracked_main_window(Some(headless_win));
+
         Self {
             engine,
             snapshot,
@@ -1852,7 +1926,7 @@ impl AirglowApp {
             dismissed_update_banner_key: None,
             tray: None,
             bg_handles,
-            main_window: Some(window::Id::unique()),
+            main_window: Some(headless_win),
             pending_window: None,
             window_focused: true,
             window_minimized: false,
@@ -1881,6 +1955,7 @@ impl AirglowApp {
             browsing_backup_file: false,
             start_fullscreen: false,
             start_maximized: false,
+            start_minimized: false,
             ui_live_preview_sent: true,
             boot_instant: Instant::now(),
             anim_t: 0.0,
@@ -1911,6 +1986,7 @@ impl AirglowApp {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_scroll_y: 0.0,
             customize_open: false,
             activity_open: false,
             toast: None,
@@ -2350,12 +2426,16 @@ impl AirglowApp {
     fn clear_closed_main_window_state(&mut self, id: window::Id) -> bool {
         if self.pending_window.is_some_and(|(pid, _)| pid == id) {
             self.pending_window = None;
+            if self.main_window.is_none() {
+                set_tracked_main_window(None);
+            }
         }
         if self.main_window == Some(id) {
             platform::invalidate_cached_main_window();
             // Closing already flushed; drop anything left so the next window starts clean.
             take_pending_window_pos();
             self.main_window = None;
+            set_tracked_main_window(self.pending_window.map(|(pid, _)| pid));
             reset_closed_window_flags(
                 &mut self.window_focused,
                 &mut self.window_minimized,
@@ -2507,9 +2587,12 @@ impl AirglowApp {
                 .contains_key(airglow_core::engine::TUNED_CURVE),
             overview_stage_animated: self.snapshot.config.appearance.overview_stage_animated,
         };
-        if let Some(tray) = TrayController::new(&presets, &tray_state) {
+        if let Some(tray) = TrayController::new(&presets, &tray_state)
+            && tray.is_verified_in_shell()
+        {
             self.tray = Some(tray);
             self.tray_retry_at = None;
+            self.sync_tray_from_snapshot();
         } else {
             self.tray_retry_at = Some(Instant::now());
         }
@@ -2583,6 +2666,7 @@ impl AirglowApp {
                 }
                 let (id, task) = open_main_window(maximized, size, position);
                 self.pending_window = Some((id, self.last_frame_now));
+                set_tracked_main_window(Some(id));
                 task
             }
         }
@@ -2615,8 +2699,8 @@ impl AirglowApp {
         {
             self.is_maximized = st.maximized;
         }
-        if let Some(pos) = take_pending_window_pos()
-            && self.main_window.is_some()
+        if let Some((moved_win, pos)) = take_pending_window_pos()
+            && self.main_window == Some(moved_win)
             && !self.compact_window
             && !self.is_fullscreen
             && !self.is_maximized
@@ -2949,13 +3033,14 @@ impl AirglowApp {
             self.profile_menu_open = false;
             self.sidebar_peek = false;
         }
+        let prev_text_input_focused = self.text_input_focused;
         if let Some(focused) = text_input_focus_transition(&message) {
             self.text_input_focused = focused;
             if !focused {
                 self.text_input_click_guard = false;
             }
         }
-        let task = self.update_inner(message);
+        let task = self.update_inner(message, prev_text_input_focused);
         self.sync_ui_live_preview();
         self.sync_backdrop();
         self.sync_firefly_assets();
@@ -2963,7 +3048,7 @@ impl AirglowApp {
         task
     }
 
-    fn update_inner(&mut self, message: Message) -> Task<Message> {
+    fn update_inner(&mut self, message: Message, prev_text_input_focused: bool) -> Task<Message> {
         match message {
             Message::Noop => Task::none(),
             Message::EngineDisconnected => {
@@ -3250,9 +3335,11 @@ impl AirglowApp {
                     }
                 }
                 self.main_window = Some(id);
-                self.window_focused = true;
-                self.window_minimized = false;
-                self.motion.focused = true;
+                set_tracked_main_window(Some(id));
+                let start_min = std::mem::take(&mut self.start_minimized);
+                self.window_focused = !start_min;
+                self.window_minimized = start_min;
+                self.motion.focused = !start_min;
                 // Launch reveal: the first page enters like any page change.
                 self.motion.window_opened(self.last_frame_now);
                 self.titlebar_applied = false;
@@ -3291,7 +3378,25 @@ impl AirglowApp {
                 } else {
                     Task::none()
                 };
-                let opened = if self.start_fullscreen && !self.compact_window {
+                let opened = if start_min {
+                    if self.start_fullscreen && !self.compact_window {
+                        self.start_fullscreen = false;
+                        self.is_fullscreen = true;
+                        Task::batch([
+                            window::set_mode(id, window::Mode::Fullscreen),
+                            window::minimize(id, true),
+                        ])
+                    } else if self.start_maximized && !self.compact_window {
+                        self.start_maximized = false;
+                        self.is_maximized = true;
+                        window::minimize(id, true)
+                    } else {
+                        if !self.compact_window {
+                            self.is_maximized = false;
+                        }
+                        window::minimize(id, true)
+                    }
+                } else if self.start_fullscreen && !self.compact_window {
                     self.start_fullscreen = false;
                     self.is_fullscreen = true;
                     Task::batch([
@@ -3356,9 +3461,29 @@ impl AirglowApp {
                 }
                 Task::none()
             }
+            Message::FocusTab(shift) => {
+                let step = if shift {
+                    operation::focus_previous()
+                } else {
+                    operation::focus_next()
+                };
+                step.chain(check_any_text_input_focused_task())
+            }
             Message::TextInputClicked => {
                 self.text_input_focused = true;
                 self.text_input_click_guard = true;
+                Task::none()
+            }
+            Message::TextInputKeyboardFocused => {
+                self.text_input_focused = true;
+                Task::none()
+            }
+            Message::TextInputFocusRecheck => check_any_text_input_focused_task(),
+            Message::TextInputFocusSynced(focused) => {
+                self.text_input_focused = focused;
+                if !focused {
+                    self.text_input_click_guard = false;
+                }
                 Task::none()
             }
             Message::WindowPointerPressed => {
@@ -3468,7 +3593,12 @@ impl AirglowApp {
                 }
                 Task::none()
             }
-            Message::WindowMoved => {
+            Message::WindowMoved(id) => {
+                if self.main_window != Some(id)
+                    && !self.pending_window.is_some_and(|(pid, _)| pid == id)
+                {
+                    return Task::none();
+                }
                 if let Some(st) = platform::query_main_window_state() {
                     self.window_minimized = st.minimized;
                     self.motion.focused = self.window_focused && !self.window_minimized;
@@ -3840,6 +3970,11 @@ impl AirglowApp {
                 Task::none()
             }
             Message::DeleteWorkspace(id) => {
+                self.workspace_rename_open = false;
+                self.workspace_create_open = false;
+                self.workspace_rename_draft.clear();
+                self.text_input_focused = false;
+                self.text_input_click_guard = false;
                 if self.snapshot.config.overview_workspaces.len() > 1 {
                     Arc::make_mut(&mut self.snapshot.config).delete_workspace(&id);
                     if self.send_engine(EngineCommand::DeleteWorkspace(id)) {
@@ -3909,6 +4044,7 @@ impl AirglowApp {
                 }
                 self.palette_query.clear();
                 self.palette_selected = 0;
+                self.palette_scroll_y = 0.0;
                 if self.palette_open {
                     operation::focus(iced::widget::Id::new(PALETTE_INPUT_ID))
                 } else {
@@ -3921,6 +4057,7 @@ impl AirglowApp {
                 self.palette_open = false;
                 self.palette_query.clear();
                 self.palette_selected = 0;
+                self.palette_scroll_y = 0.0;
                 Task::none()
             }
             Message::ToggleShortcuts => {
@@ -3945,6 +4082,7 @@ impl AirglowApp {
                     self.palette_open = false;
                     self.palette_query.clear();
                     self.palette_selected = 0;
+                    self.palette_scroll_y = 0.0;
                     self.text_input_focused = false;
                     self.text_input_click_guard = false;
                 } else if self.show_shortcuts {
@@ -3962,6 +4100,8 @@ impl AirglowApp {
                     self.edit_tiles_mode = false;
                 } else if self.workspaces_bar_open {
                     self.workspaces_bar_open = false;
+                } else if prev_text_input_focused {
+                    return unfocus_all_widgets_task();
                 }
                 Task::none()
             }
@@ -3991,7 +4131,14 @@ impl AirglowApp {
             Message::PaletteQueryChanged(q) => {
                 self.palette_query = q;
                 self.palette_selected = 0;
-                Task::none()
+                self.palette_scroll_y = 0.0;
+                operation::scroll_to(
+                    iced::widget::Id::new(PALETTE_SCROLL_ID),
+                    operation::AbsoluteOffset {
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                )
             }
             Message::PaletteMoveSelection(delta) => {
                 if !self.palette_open {
@@ -4001,6 +4148,21 @@ impl AirglowApp {
                 if len > 0 {
                     let cur = self.palette_selected.min(len - 1) as i32;
                     self.palette_selected = (cur + delta).rem_euclid(len as i32) as usize;
+                    let next_y = palette_scroll_into_view(
+                        self.palette_scroll_y,
+                        self.palette_selected,
+                        len,
+                        self.window_size.height,
+                        self.compact_window,
+                    );
+                    self.palette_scroll_y = next_y;
+                    return operation::scroll_to(
+                        iced::widget::Id::new(PALETTE_SCROLL_ID),
+                        operation::AbsoluteOffset {
+                            x: 0.0,
+                            y: next_y,
+                        },
+                    );
                 }
                 Task::none()
             }
@@ -4117,6 +4279,8 @@ impl AirglowApp {
             }
             Message::ApplyAccentHex => {
                 if let Some(rgb) = parse_hex_rgb(&self.accent_hex_draft) {
+                    self.text_input_focused = false;
+                    self.text_input_click_guard = false;
                     return self.update(Message::SetAccentOverride(Some(rgb)));
                 }
                 self.show_toast("Enter a valid #RRGGBB hex colour", 0xf2b94b);
@@ -4220,9 +4384,13 @@ impl AirglowApp {
             }
             Message::SaveLook => {
                 let name = self.look_name_draft.trim().to_string();
-                if !name.is_empty() && self.send_engine(EngineCommand::SaveLook(name.clone())) {
-                    self.look_name_draft.clear();
-                    self.show_toast(format!("Saved look \"{name}\""), self.current_accent_hex());
+                if !name.is_empty() {
+                    self.text_input_focused = false;
+                    self.text_input_click_guard = false;
+                    if self.send_engine(EngineCommand::SaveLook(name.clone())) {
+                        self.look_name_draft.clear();
+                        self.show_toast(format!("Saved look \"{name}\""), self.current_accent_hex());
+                    }
                 }
                 Task::none()
             }
@@ -4585,11 +4753,16 @@ impl AirglowApp {
             }
             Message::SaveCurrentPreset => {
                 let name = self.preset_name_draft.trim().to_string();
-                if !name.is_empty()
-                    && self.send_engine(EngineCommand::SaveCurrentPreset(name.clone()))
-                {
-                    self.preset_name_draft.clear();
-                    self.show_toast(format!("Saved profile \"{name}\""), self.current_accent_hex());
+                if !name.is_empty() {
+                    self.text_input_focused = false;
+                    self.text_input_click_guard = false;
+                    if self.send_engine(EngineCommand::SaveCurrentPreset(name.clone())) {
+                        self.preset_name_draft.clear();
+                        self.show_toast(
+                            format!("Saved profile \"{name}\""),
+                            self.current_accent_hex(),
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -4602,20 +4775,51 @@ impl AirglowApp {
             Message::AddLayer(kind) => {
                 self.push_studio_undo(StudioUndoKind::Discrete);
                 let next_id = self.snapshot.config.scene.studio_stack.next_id;
+                let new_layer = Layer::preset(next_id, kind);
+                self.studio_hex_draft = format_hex_rgb(new_layer.color);
+                let stack = &mut Arc::make_mut(&mut self.snapshot.config).scene.studio_stack;
+                stack.next_id = next_id + 1;
+                stack.layers.push(new_layer);
                 self.selected_layer = Some(next_id);
                 self.send_engine(EngineCommand::AddStudioLayer(kind));
                 Task::none()
             }
             Message::RemoveLayer(id) => {
                 self.push_studio_undo(StudioUndoKind::Discrete);
+                {
+                    let stack = &mut Arc::make_mut(&mut self.snapshot.config).scene.studio_stack;
+                    stack.layers.retain(|l| l.id != id);
+                }
                 if self.selected_layer == Some(id) {
-                    self.selected_layer = None;
+                    let first = self
+                        .snapshot
+                        .config
+                        .scene
+                        .studio_stack
+                        .layers
+                        .first()
+                        .map(|l| (l.id, l.color));
+                    self.selected_layer = first.map(|(fid, _)| fid);
+                    if let Some((_, col)) = first {
+                        self.studio_hex_draft = format_hex_rgb(col);
+                    }
                 }
                 self.send_engine(EngineCommand::RemoveStudioLayer(id));
                 Task::none()
             }
             Message::MoveLayer(id, up) => {
                 self.push_studio_undo(StudioUndoKind::Discrete);
+                {
+                    let layers =
+                        &mut Arc::make_mut(&mut self.snapshot.config).scene.studio_stack.layers;
+                    if let Some(idx) = layers.iter().position(|l| l.id == id) {
+                        if up && idx > 0 {
+                            layers.swap(idx, idx - 1);
+                        } else if !up && idx + 1 < layers.len() {
+                            layers.swap(idx, idx + 1);
+                        }
+                    }
+                }
                 self.send_engine(EngineCommand::MoveStudioLayer { id, up });
                 Task::none()
             }
@@ -4637,6 +4841,15 @@ impl AirglowApp {
             Message::UpdateSelectedLayer(layer) => {
                 self.studio_hex_draft = format_hex_rgb(layer.color);
                 self.push_studio_undo(StudioUndoKind::LayerEdit(layer.id));
+                if let Some(slot) = Arc::make_mut(&mut self.snapshot.config)
+                    .scene
+                    .studio_stack
+                    .layers
+                    .iter_mut()
+                    .find(|l| l.id == layer.id)
+                {
+                    *slot = layer.clone();
+                }
                 self.send_engine(EngineCommand::UpdateStudioLayer(layer));
                 Task::none()
             }
@@ -4655,6 +4868,7 @@ impl AirglowApp {
                     .or_else(|| self.snapshot.config.scene.studio_stack.layers.first())
                     .cloned()
                 {
+                    self.push_studio_undo(StudioUndoKind::LayerEdit(layer.id));
                     match patch {
                         LayerPatch::Enabled(v) => layer.enabled = v,
                         LayerPatch::Blend(v) => layer.blend = v,
@@ -4670,7 +4884,15 @@ impl AirglowApp {
                         LayerPatch::Reverse(v) => layer.reverse = v,
                         LayerPatch::React(v) => layer.react = v,
                     }
-                    self.push_studio_undo(StudioUndoKind::LayerEdit(layer.id));
+                    if let Some(slot) = Arc::make_mut(&mut self.snapshot.config)
+                        .scene
+                        .studio_stack
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.id == layer.id)
+                    {
+                        *slot = layer.clone();
+                    }
                     self.send_engine(EngineCommand::UpdateStudioLayer(layer));
                 }
                 Task::none()
@@ -4686,8 +4908,18 @@ impl AirglowApp {
                     .find(|l| l.id == id)
                     .cloned()
                 {
+                    self.push_studio_undo(StudioUndoKind::Discrete);
                     layer.enabled = !layer.enabled;
-                    return self.update_inner(Message::UpdateSelectedLayer(layer));
+                    if let Some(slot) = Arc::make_mut(&mut self.snapshot.config)
+                        .scene
+                        .studio_stack
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.id == id)
+                    {
+                        *slot = layer.clone();
+                    }
+                    self.send_engine(EngineCommand::UpdateStudioLayer(layer));
                 }
                 Task::none()
             }
@@ -4707,8 +4939,17 @@ impl AirglowApp {
                     .or_else(|| self.snapshot.config.scene.studio_stack.layers.first())
                     .cloned()
                 {
-                    layer.color = rgb;
                     self.push_studio_undo(StudioUndoKind::ColorPick(layer.id));
+                    layer.color = rgb;
+                    if let Some(slot) = Arc::make_mut(&mut self.snapshot.config)
+                        .scene
+                        .studio_stack
+                        .layers
+                        .iter_mut()
+                        .find(|l| l.id == layer.id)
+                    {
+                        *slot = layer.clone();
+                    }
                     self.send_engine(EngineCommand::UpdateStudioLayer(layer));
                 }
                 Task::none()
@@ -4725,14 +4966,22 @@ impl AirglowApp {
             }
             Message::SetStudioMasterSpeed(v) => {
                 self.push_studio_undo(StudioUndoKind::MasterSpeed);
-                let mut stack = self.snapshot.config.scene.studio_stack.clone();
-                stack.master_speed = v.clamp(10, 200) as u8;
+                let clamped = v.clamp(10, 200) as u8;
+                let stack = {
+                    let st = &mut Arc::make_mut(&mut self.snapshot.config).scene.studio_stack;
+                    st.master_speed = clamped;
+                    st.clone()
+                };
                 self.send_engine(EngineCommand::SetStudioStack(stack));
                 Task::none()
             }
             Message::StudioSurpriseMe => {
                 self.push_studio_undo(StudioUndoKind::Discrete);
                 self.selected_layer = Some(1);
+                {
+                    let st = &mut Arc::make_mut(&mut self.snapshot.config).scene.studio_stack;
+                    st.next_id = st.next_id.wrapping_add(1);
+                }
                 if self.send_engine(EngineCommand::StudioSurpriseMe) {
                     self.show_toast("Generated fresh Studio scene", 0xc59bff);
                 }
@@ -4768,7 +5017,13 @@ impl AirglowApp {
                     let cur = self.snapshot.config.scene.studio_stack.clone();
                     if self.send_engine(EngineCommand::SetStudioStack(prev.clone())) {
                         self.studio_redo.push(cur);
-                        self.selected_layer = prev.layers.first().map(|l| l.id);
+                        let (sel, hex) =
+                            resolve_studio_selection_and_hex(self.selected_layer, &prev);
+                        self.selected_layer = sel;
+                        if let Some(hex) = hex {
+                            self.studio_hex_draft = hex;
+                        }
+                        Arc::make_mut(&mut self.snapshot.config).scene.studio_stack = prev;
                         self.show_toast("Studio undo", self.current_accent_hex());
                     } else {
                         self.studio_undo.push(prev);
@@ -4782,7 +5037,13 @@ impl AirglowApp {
                     let cur = self.snapshot.config.scene.studio_stack.clone();
                     if self.send_engine(EngineCommand::SetStudioStack(next.clone())) {
                         self.studio_undo.push(cur);
-                        self.selected_layer = next.layers.first().map(|l| l.id);
+                        let (sel, hex) =
+                            resolve_studio_selection_and_hex(self.selected_layer, &next);
+                        self.selected_layer = sel;
+                        if let Some(hex) = hex {
+                            self.studio_hex_draft = hex;
+                        }
+                        Arc::make_mut(&mut self.snapshot.config).scene.studio_stack = next;
                         self.show_toast("Studio redo", self.current_accent_hex());
                     } else {
                         self.studio_redo.push(next);
@@ -4809,16 +5070,23 @@ impl AirglowApp {
                 Task::none()
             }
             Message::LoadStudioEffect(id) => {
-                self.push_studio_undo(StudioUndoKind::Discrete);
-                if let Some(saved) = self
+                let saved_opt = self
                     .snapshot
                     .config
                     .studio_effects
                     .iter()
                     .find(|e| e.id == id)
-                {
+                    .cloned();
+                self.push_studio_undo(StudioUndoKind::Discrete);
+                if let Some(saved) = saved_opt {
                     self.studio_save_name = saved.name.clone();
                     self.selected_layer = saved.stack.layers.first().map(|l| l.id);
+                    if let Some(first) = saved.stack.layers.first() {
+                        self.studio_hex_draft = format_hex_rgb(first.color);
+                    }
+                    let cfg = Arc::make_mut(&mut self.snapshot.config);
+                    cfg.scene.studio_stack = saved.stack;
+                    cfg.scene.active_studio_effect = Some(saved.id);
                 }
                 self.send_engine(EngineCommand::ApplyStudioEffect(id));
                 Task::none()
@@ -4867,16 +5135,35 @@ impl AirglowApp {
             }
             Message::SelectFanCurve(name) => {
                 let label = views::cap_first(&name);
-                if self.send_engine(EngineCommand::SelectFanCurve(name)) {
-                    self.show_toast(format!("Fan curve: {label}"), 0xa5dece);
+                let auto_fan_active = !self.snapshot.config.automations_paused
+                    && self.snapshot.automation_status.fan_winner.is_some();
+                Arc::make_mut(&mut self.snapshot.config).active_curve = name.clone();
+                if !auto_fan_active {
+                    self.snapshot.effective_curve = name.clone();
+                }
+                if self.send_engine(EngineCommand::SelectFanCurve(name.clone())) {
+                    if auto_fan_active && self.snapshot.effective_curve != name {
+                        self.show_toast(
+                            format!(
+                                "Default fan curve: {label} (automation running {})",
+                                views::cap_first(&self.snapshot.effective_curve)
+                            ),
+                            0xa5dece,
+                        );
+                    } else {
+                        self.show_toast(format!("Fan curve: {label}"), 0xa5dece);
+                    }
                 }
                 Task::none()
             }
             Message::SelectFanCurveStatic(name) => {
-                self.update_inner(Message::SelectFanCurve(name.to_string()))
+                self.update_inner(Message::SelectFanCurve(name.to_string()), prev_text_input_focused)
             }
             Message::CurveEdited(points) => {
                 let name = self.snapshot.effective_curve.clone();
+                Arc::make_mut(&mut self.snapshot.config)
+                    .fan_curves
+                    .insert(name.clone(), points.clone());
                 self.send_engine(EngineCommand::UpdateFanCurve { name, points });
                 Task::none()
             }
@@ -5339,29 +5626,52 @@ impl AirglowApp {
                     .as_ref()
                     .map(|backend| backend.backend_dir.clone())
                     .unwrap_or_else(setup::install_dir);
-                let Some(helper) = self
+                let existing_helper = self
                     .setup
                     .backend
                     .as_ref()
                     .and_then(|backend| backend.helper.clone())
-                    .or_else(setup::helper_location)
-                else {
-                    self.show_toast(
-                        "Setup helper not found — run Full install or use Windows Settings to uninstall",
-                        self.tokens().p.warm,
-                    );
-                    return Task::none();
-                };
-                self.setup.begin_run("Removing the managed backend…");
+                    .or_else(setup::helper_location);
+                self.setup.begin_uninstall("Removing managed backend…");
+                let phase = Arc::clone(&self.setup.phase);
                 Task::perform(
                     async move {
-                        tokio::task::spawn_blocking(move || {
-                            setup::run_helper_uninstall(&helper, &backend_dir)
-                        })
-                        .await
-                        .map_err(|error| {
-                            format!("The setup worker stopped unexpectedly: {error}")
-                        })?
+                        let runtime = tokio::runtime::Handle::current();
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        std::thread::Builder::new()
+                            .name("airglow-backend-remove".to_string())
+                            .spawn(move || {
+                                let outcome = runtime.block_on(async move {
+                                    let helper = match existing_helper {
+                                        Some(h) => h,
+                                        None => {
+                                            let progress_phase = Arc::clone(&phase);
+                                            setup::ensure_helper_available(move |text, pct| {
+                                                if let Ok(mut shared) = progress_phase.lock() {
+                                                    *shared = setup_ui::format_phase(text, pct);
+                                                }
+                                            })
+                                            .await?
+                                        }
+                                    };
+                                    if let Ok(mut shared) = phase.lock() {
+                                        *shared = "Removing managed backend…".to_string();
+                                    }
+                                    tokio::task::spawn_blocking(move || {
+                                        setup::run_helper_uninstall(&helper, &backend_dir)
+                                    })
+                                    .await
+                                    .map_err(|error| {
+                                        format!("The setup worker stopped unexpectedly: {error}")
+                                    })?
+                                });
+                                let _ = tx.send(outcome);
+                            })
+                            .map_err(|error| {
+                                format!("Could not start the setup worker: {error}")
+                            })?;
+                        rx.await
+                            .map_err(|_| "The setup worker stopped unexpectedly.".to_string())?
                     },
                     Message::SetupFinished,
                 )
@@ -5374,61 +5684,53 @@ impl AirglowApp {
                 if self.setup.busy {
                     return Task::none();
                 }
-                self.setup.refresh_from_disk();
+                self.setup.begin_refresh();
                 let _ = self.send_engine(EngineCommand::RescanHardware);
                 self.show_toast("Setup status refreshed", self.current_accent_hex());
-                Task::none()
+                Task::perform(
+                    async { tokio::task::spawn_blocking(setup::backend_state).await.ok() },
+                    |res| res.map_or(Message::Noop, |b| Message::SetupStateLoaded(Box::new(b))),
+                )
             }
             Message::SetupFinished(outcome) => {
                 let palette = self.tokens().p;
-                let (toast, color, ok) = match &outcome {
-                    Ok(result) if result.ok && result.reboot_required => (
-                        "Full install finished — restart Windows to finish",
-                        palette.warm,
-                        true,
-                    ),
-                    Ok(result) if result.ok => ("Full install finished", palette.ok, true),
-                    Ok(_) => (
-                        "Full install needs attention — see Sensors and devices",
-                        palette.warm,
-                        false,
-                    ),
-                    Err(_) => (
-                        "Full install failed — see Sensors and devices",
-                        palette.warm,
-                        false,
-                    ),
-                };
+                let op = self.setup.op;
+                let (toast, color, ok) =
+                    setup_finished_toast(&outcome, op, palette.ok, palette.warm);
                 self.setup.finish(outcome);
-                self.setup.reload_backend();
                 self.show_toast(toast, color);
                 if ok {
-                    let mut settings = self.snapshot.config.settings.clone();
-                    let mut restored_endpoints = false;
-                    if settings.lhm_url.trim().is_empty() {
-                        settings.lhm_url = "http://127.0.0.1:8085".to_string();
-                        self.lhm_url_draft = settings.lhm_url.clone();
-                        restored_endpoints = true;
-                    }
-                    if settings.openrgb_host.trim().is_empty() {
-                        settings.openrgb_host = "127.0.0.1".to_string();
-                        self.openrgb_host_draft = settings.openrgb_host.clone();
-                        restored_endpoints = true;
-                    }
-                    if settings.openrgb_port == 0 {
-                        settings.openrgb_port = 6742;
-                        self.openrgb_port_draft = settings.openrgb_port.to_string();
-                        restored_endpoints = true;
-                    }
-                    if restored_endpoints {
-                        Arc::make_mut(&mut self.snapshot.config).settings = settings.clone();
-                        let _ = self.send_engine(EngineCommand::UpdateSettings(settings));
+                    if should_restore_default_endpoints_after_setup(ok, op) {
+                        let mut settings = self.snapshot.config.settings.clone();
+                        let mut restored_endpoints = false;
+                        if settings.lhm_url.trim().is_empty() {
+                            settings.lhm_url = "http://127.0.0.1:8085".to_string();
+                            self.lhm_url_draft = settings.lhm_url.clone();
+                            restored_endpoints = true;
+                        }
+                        if settings.openrgb_host.trim().is_empty() {
+                            settings.openrgb_host = "127.0.0.1".to_string();
+                            self.openrgb_host_draft = settings.openrgb_host.clone();
+                            restored_endpoints = true;
+                        }
+                        if settings.openrgb_port == 0 {
+                            settings.openrgb_port = 6742;
+                            self.openrgb_port_draft = settings.openrgb_port.to_string();
+                            restored_endpoints = true;
+                        }
+                        if restored_endpoints {
+                            Arc::make_mut(&mut self.snapshot.config).settings = settings.clone();
+                            let _ = self.send_engine(EngineCommand::UpdateSettings(settings));
+                        }
                     }
                     // The engine's LHM/OpenRGB workers reconnect on their own, but rescanning
-                    // picks up the fresh endpoints immediately.
+                    // picks up the fresh endpoints / removal state immediately.
                     let _ = self.send_engine(EngineCommand::RescanHardware);
                 }
-                Task::none()
+                Task::perform(
+                    async { tokio::task::spawn_blocking(setup::backend_state).await.ok() },
+                    |res| res.map_or(Message::Noop, |b| Message::SetupStateLoaded(Box::new(b))),
+                )
             }
 
             // Settings
@@ -5512,6 +5814,8 @@ impl AirglowApp {
                 if path.is_empty() {
                     self.show_toast("Enter a path to an airglow-rig-backup.json file", 0xf2b94b);
                 } else {
+                    self.text_input_focused = false;
+                    self.text_input_click_guard = false;
                     self.sync_drafts_pending = true;
                     if self.send_engine(EngineCommand::ImportRigBundle(path)) {
                         self.show_toast("Importing Airglow rig backup…", 0xa5dece);
@@ -6429,6 +6733,67 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for MotionS
     }
 }
 
+#[derive(Default)]
+struct UnfocusAllOp;
+
+impl iced::advanced::widget::Operation for UnfocusAllOp {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        _id: Option<&iced::advanced::widget::Id>,
+        _bounds: iced::Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            state.unfocus();
+        }
+    }
+}
+
+fn unfocus_all_widgets_task() -> Task<Message> {
+    iced::advanced::widget::operate(UnfocusAllOp).discard()
+}
+
+#[derive(Default)]
+struct CheckAnyTextInputFocusedOp {
+    focused: bool,
+}
+
+impl iced::advanced::widget::Operation<bool> for CheckAnyTextInputFocusedOp {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<bool>),
+    ) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&iced::advanced::widget::Id>,
+        _bounds: iced::Rectangle,
+        state: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() && id != Some(views::pill_toggle_focus_id()) {
+            self.focused = true;
+        }
+    }
+
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<bool> {
+        iced::advanced::widget::operation::Outcome::Some(self.focused)
+    }
+}
+
+fn check_any_text_input_focused_task() -> Task<Message> {
+    iced::advanced::widget::operate(CheckAnyTextInputFocusedOp::default())
+        .map(Message::TextInputFocusSynced)
+}
+
 /// Latest main-window position from `window::Event::Moved` that the app has not read yet.
 ///
 /// Windows sends a move event for every mouse step while the title bar is dragged. Each message
@@ -6436,17 +6801,30 @@ impl<Message> iced::advanced::Widget<Message, Theme, iced::Renderer> for MotionS
 /// waited for every present and the window trailed the cursor. Moves are parked here instead:
 /// only the first one after a flush becomes a message (to start the save debounce), and
 /// `flush_window_state` takes the newest position.
-static PENDING_WINDOW_POS: Mutex<Option<Point>> = Mutex::new(None);
+static PENDING_WINDOW_POS: Mutex<Option<(window::Id, Point)>> = Mutex::new(None);
+static TRACKED_MAIN_WINDOW: Mutex<Option<window::Id>> = Mutex::new(None);
 
-/// Parks a move and says whether it is the first since the last flush.
-fn park_window_pos(pos: Point) -> bool {
+fn set_tracked_main_window(id: Option<window::Id>) {
+    *TRACKED_MAIN_WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = id;
+}
+
+/// Parks a move for the tracked main window and says whether it is the first since the last flush.
+fn park_window_pos(win: window::Id, pos: Point) -> bool {
+    let tracked = *TRACKED_MAIN_WINDOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if tracked.is_some_and(|main_id| main_id != win) {
+        return false;
+    }
     let mut pending = PENDING_WINDOW_POS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    pending.replace(pos).is_none()
+    pending.replace((win, pos)).is_none()
 }
 
-fn take_pending_window_pos() -> Option<Point> {
+fn take_pending_window_pos() -> Option<(window::Id, Point)> {
     PENDING_WINDOW_POS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -6464,14 +6842,23 @@ fn handle_iced_event(
         Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(win, size)),
         Event::Window(window::Event::Rescaled(scale)) => Some(Message::WindowRescaled(win, scale)),
         Event::Window(window::Event::Moved(pos)) => {
-            park_window_pos(pos).then_some(Message::WindowMoved)
+            park_window_pos(win, pos).then_some(Message::WindowMoved(win))
         }
         Event::Window(window::Event::Focused) => Some(Message::WindowFocusChanged(true)),
         Event::Window(window::Event::Unfocused) => Some(Message::WindowFocusChanged(false)),
-        Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)) => {
+        Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+        | Event::Touch(iced::touch::Event::FingerPressed { .. }) => {
             Some(Message::WindowPointerPressed)
         }
         Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => match key {
+            keyboard::Key::Named(keyboard::key::Named::Tab)
+                if status == iced::event::Status::Ignored
+                    && !modifiers.control()
+                    && !modifiers.alt()
+                    && !modifiers.logo() =>
+            {
+                Some(Message::FocusTab(modifiers.shift()))
+            }
             keyboard::Key::Named(keyboard::key::Named::F11) => {
                 if modifiers.shift() {
                     Some(Message::ToggleTheaterRig)
@@ -6616,6 +7003,7 @@ struct LaunchFlags {
     show_shortcuts: bool,
     fullscreen: bool,
     maximized: bool,
+    minimized: bool,
     theater_rig: bool,
     edit_tiles: bool,
     add_tile: bool,
@@ -6637,6 +7025,7 @@ fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFla
         show_shortcuts: false,
         fullscreen: false,
         maximized: false,
+        minimized: false,
         theater_rig: false,
         edit_tiles: false,
         add_tile: false,
@@ -6692,6 +7081,8 @@ fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFla
             flags.fullscreen = true;
         } else if arg == "--maximized" {
             flags.maximized = true;
+        } else if arg == "--minimized" || arg == "-minimized" {
+            flags.minimized = true;
         } else if arg == "--theater" {
             flags.theater_rig = true;
         } else if arg == "--edit-tiles" {
@@ -6805,6 +7196,13 @@ fn parse_launch_flags() -> LaunchFlags {
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
     {
         flags.background = true;
+    }
+    if !flags.minimized
+        && std::env::var("AIRGLOW_MINIMIZED")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        flags.minimized = true;
     }
     flags
 }
@@ -7500,5 +7898,183 @@ mod tests {
         assert_eq!(apply_hot_temp_threshold(65, 45), (44, 45));
         assert_eq!(apply_hot_temp_threshold(75, 40), (39, 40));
         assert_eq!(apply_hot_temp_threshold(35, 120), (35, 100));
+    }
+
+    #[test]
+    fn launch_flags_parse_minimized_variants() {
+        use super::parse_launch_flags_from;
+
+        let def = parse_launch_flags_from(Vec::<String>::new());
+        assert!(!def.minimized);
+
+        let double_dash = parse_launch_flags_from(["--minimized".to_string()]);
+        assert!(double_dash.minimized);
+
+        let single_dash = parse_launch_flags_from(["-minimized".to_string()]);
+        assert!(single_dash.minimized);
+    }
+
+    #[test]
+    fn moved_window_pos_preserves_triple_4k_left_monitors_and_filters_secondary_windows() {
+        use super::{
+            Event, Message, handle_iced_event, set_tracked_main_window, take_pending_window_pos,
+            unscale_moved_window_pos,
+        };
+        use iced::{Point, window};
+
+        // 3× 4K left-of-primary (-11520 and -23040 physical px) must be preserved (> -25000.0).
+        let triple_4k = unscale_moved_window_pos(Point::new(-23040.0, 120.0), 1.0, 1.0, 1.0)
+            .expect("3x 4K left monitor");
+        assert!((triple_4k.x - -23040.0).abs() < 0.01);
+
+        // Windows minimized sentinel (-32000 physical) is still rejected.
+        assert_eq!(
+            unscale_moved_window_pos(Point::new(-32000.0, -32000.0), 1.0, 1.0, 1.0),
+            None
+        );
+
+        // Moves from non-main windows are ignored and never overwrite PENDING_WINDOW_POS.
+        let main_id = window::Id::unique();
+        let other_id = window::Id::unique();
+        let _ = take_pending_window_pos();
+        set_tracked_main_window(Some(main_id));
+
+        assert!(
+            handle_iced_event(
+                Event::Window(window::Event::Moved(Point::new(500.0, 500.0))),
+                iced::event::Status::Ignored,
+                other_id,
+            )
+            .is_none()
+        );
+        assert!(take_pending_window_pos().is_none());
+
+        let main_ev = handle_iced_event(
+            Event::Window(window::Event::Moved(Point::new(320.0, 180.0))),
+            iced::event::Status::Ignored,
+            main_id,
+        );
+        assert!(matches!(main_ev, Some(Message::WindowMoved(id)) if id == main_id));
+        assert_eq!(
+            take_pending_window_pos(),
+            Some((main_id, Point::new(320.0, 180.0)))
+        );
+        set_tracked_main_window(None);
+    }
+
+    #[test]
+    fn resize_clamps_width_to_platform_min_and_touch_emits_pointer_pressed() {
+        use super::{Event, Message, compute_resized_window_state, handle_iced_event, platform};
+        use iced::{Point, Size, touch, window};
+
+        let (os_w, _, _, _, saved) =
+            compute_resized_window_state(Size::new(300.0, 600.0), 1.0, 1.0, 1.0, 0);
+        assert!((os_w - platform::MIN_WINDOW_LOGICAL_W).abs() < 0.01);
+        assert!((saved.0 - platform::MIN_WINDOW_LOGICAL_W).abs() < 0.01);
+
+        let (exact_min_w, _, _, _, _) =
+            compute_resized_window_state(Size::new(395.0, 600.0), 1.0, 1.0, 1.0, 0);
+        assert!((exact_min_w - 395.0).abs() < 0.01);
+
+        let touch_msg = handle_iced_event(
+            Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::new(100.0, 100.0),
+            }),
+            iced::event::Status::Ignored,
+            window::Id::unique(),
+        );
+        assert!(matches!(touch_msg, Some(Message::WindowPointerPressed)));
+    }
+
+    #[test]
+    fn validation_gated_submissions_do_not_unconditionally_clear_focus_transition() {
+        use super::{Message, text_input_focus_transition};
+
+        // Submissions that can fail validation keep `text_input_focused` untouched in
+        // `text_input_focus_transition` and only clear focus inside their handler on valid input.
+        for msg in [
+            Message::SaveCurrentPreset,
+            Message::SaveLook,
+            Message::ApplyAccentHex,
+            Message::ImportRigBundle,
+        ] {
+            assert_eq!(
+                text_input_focus_transition(&msg),
+                None,
+                "{msg:?} must only clear focus after validation succeeds"
+            );
+        }
+        assert_eq!(
+            text_input_focus_transition(&Message::DeleteWorkspace("ws-2".into())),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn studio_selection_preserved_across_undo_redo_and_syncs_hex_draft() {
+        use super::{Layer, LayerKind, LayerStack, resolve_studio_selection_and_hex};
+
+        let mut l1 = Layer::preset(1, LayerKind::Gradient);
+        l1.color = [0x12, 0x34, 0x56];
+        let mut l2 = Layer::preset(2, LayerKind::Comet);
+        l2.color = [0xAB, 0xCD, 0xEF];
+        let stack = LayerStack {
+            name: "Test".into(),
+            layers: vec![l1, l2],
+            master_speed: 100,
+            next_id: 3,
+        };
+
+        // Layer 2 still exists -> preserved, and hex draft matches layer 2's color!
+        let (sel, hex) = resolve_studio_selection_and_hex(Some(2), &stack);
+        assert_eq!(sel, Some(2));
+        assert_eq!(hex.as_deref(), Some("#ABCDEF"));
+
+        // Removed layer 99 -> falls back to first layer (1) and its color.
+        let (sel_fallback, hex_fallback) = resolve_studio_selection_and_hex(Some(99), &stack);
+        assert_eq!(sel_fallback, Some(1));
+        assert_eq!(hex_fallback.as_deref(), Some("#123456"));
+    }
+
+    #[test]
+    fn setup_finished_uninstall_skips_endpoint_restore_and_uses_removal_toasts() {
+        use super::{
+            setup::BackendSetupResult, setup_finished_toast, setup_ui::SetupOp,
+            should_restore_default_endpoints_after_setup,
+        };
+
+        assert!(should_restore_default_endpoints_after_setup(
+            true,
+            SetupOp::Install
+        ));
+        assert!(!should_restore_default_endpoints_after_setup(
+            true,
+            SetupOp::Uninstall
+        ));
+        assert!(!should_restore_default_endpoints_after_setup(
+            false,
+            SetupOp::Install
+        ));
+
+        let ok_res = Ok(BackendSetupResult::ok("done", 0));
+        let (t_rem, c_rem, ok_rem) = setup_finished_toast(&ok_res, SetupOp::Uninstall, 11, 22);
+        assert_eq!((t_rem, c_rem, ok_rem), ("Managed backend removed", 11, true));
+
+        let mut reboot_res = BackendSetupResult::ok("done", 3010);
+        reboot_res.reboot_required = true;
+        let (t_reb, c_reb, ok_reb) =
+            setup_finished_toast(&Ok(reboot_res), SetupOp::Uninstall, 11, 22);
+        assert_eq!(
+            (t_reb, c_reb, ok_reb),
+            ("Managed backend removed — restart Windows to finish", 22, true)
+        );
+
+        let (t_fail, c_fail, ok_fail) =
+            setup_finished_toast(&Err("declined".into()), SetupOp::Uninstall, 11, 22);
+        assert_eq!(
+            (t_fail, c_fail, ok_fail),
+            ("Backend removal failed — see Sensors and devices", 22, false)
+        );
     }
 }

@@ -68,6 +68,27 @@ impl FanHysteresis {
     }
 }
 
+const LIQUID_REMAP_MIN_C: f32 = 28.0;
+const LIQUID_REMAP_MAX_C: f32 = 48.0;
+
+#[inline]
+fn remap_temp_for_source(sorted: &[CurvePoint], temp: f32, source: TempSource) -> f32 {
+    if source == TempSource::Liquid
+        && sorted.len() >= 2
+        && (sorted[0].temp as f32) >= 35.0
+        && (sorted[sorted.len() - 1].temp as f32) > 60.0
+        && sorted[sorted.len() - 1].temp > sorted[0].temp
+    {
+        let first_t = sorted[0].temp as f32;
+        let last_t = sorted[sorted.len() - 1].temp as f32;
+        let frac = ((temp - LIQUID_REMAP_MIN_C) / (LIQUID_REMAP_MAX_C - LIQUID_REMAP_MIN_C))
+            .clamp(0.0, 1.0);
+        first_t + frac * (last_t - first_t)
+    } else {
+        temp
+    }
+}
+
 #[inline]
 fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32) -> f32 {
     let min_duty = MIN_FAN_DUTY as f32;
@@ -90,30 +111,41 @@ fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32) -> f32 {
         .clamp(min_duty, 100.0)
 }
 
-pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
+/// Evaluates `points` at `temp` for `source`. When `source == TempSource::Liquid` and `points`
+/// is a silicon-domain curve (`first.temp >= 35` and `last.temp > 60`), smoothly remaps coolant
+/// temperatures `[28..48 °C]` across `[first.temp..last.temp]` so built-in curves ramp radiator
+/// fans smoothly before the `55 °C` coolant emergency ceiling.
+pub fn interpolate_curve(points: &[CurvePoint], temp: f32, source: TempSource) -> f32 {
     if points.is_empty() {
         return 50.0;
     }
     if points.windows(2).all(|w| w[0].temp <= w[1].temp) {
-        return curve_duty_sorted(points, temp);
+        let eff = remap_temp_for_source(points, temp, source);
+        return curve_duty_sorted(points, eff);
     }
     if points.len() <= 16 {
         let mut stack = [CurvePoint { temp: 0, duty: 0 }; 16];
         let slice = &mut stack[..points.len()];
         slice.copy_from_slice(points);
         slice.sort_unstable_by_key(|p| p.temp);
-        return curve_duty_sorted(slice, temp);
+        let eff = remap_temp_for_source(slice, temp, source);
+        return curve_duty_sorted(slice, eff);
     }
     let mut sorted = points.to_vec();
     sorted.sort_unstable_by_key(|p| p.temp);
-    curve_duty_sorted(&sorted, temp)
+    let eff = remap_temp_for_source(&sorted, temp, source);
+    curve_duty_sorted(&sorted, eff)
+}
+
+pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
+    interpolate_curve(points, temp, TempSource::Max)
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {
     match source {
         TempSource::Cpu => sensors.cpu_temp,
         TempSource::Gpu => sensors.gpu_temp,
-        TempSource::Liquid => sensors.liquid_temp.or_else(|| max_known(sensors)),
+        TempSource::Liquid => sensors.liquid_temp,
         TempSource::Max => max_known(sensors),
     }
 }
@@ -169,12 +201,24 @@ pub fn target_duty_safe(
     failsafe: u8,
     safety_override: bool,
 ) -> f32 {
+    target_duty_with_temp(points, temp, failsafe, safety_override, TempSource::Max)
+}
+
+/// Source-aware target fan duty calculation (remaps silicon-domain curves onto `[28..48 °C]`
+/// when `source == TempSource::Liquid`).
+pub fn target_duty_with_temp(
+    points: &[CurvePoint],
+    temp: Option<f32>,
+    failsafe: u8,
+    safety_override: bool,
+    source: TempSource,
+) -> f32 {
     if safety_override {
         return 100.0;
     }
     match temp {
         None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
-        Some(t) => curve_duty(points, t),
+        Some(t) => interpolate_curve(points, t, source),
     }
 }
 
@@ -433,5 +477,53 @@ mod tests {
 
         // Cooling down at 5%/s over 2.0 s moves 100% -> 90%.
         assert_eq!(ramp.update(40.0, 5.0, 2.0), 90);
+    }
+
+    #[test]
+    fn liquid_source_never_falls_back_to_die_temp_and_remaps_silicon_curves() {
+        let missing_liquid = SensorSnapshot {
+            cpu_temp: Some(82.0),
+            gpu_temp: Some(74.0),
+            liquid_temp: None,
+            ..Default::default()
+        };
+        // Missing/dropped coolant sensor must yield None so hold_when_blind engages instead of
+        // silently switching to 82 °C CPU die temperature.
+        assert_eq!(source_temp(&missing_liquid, TempSource::Liquid), None);
+        let pts = balanced(); // [(40, 30), (60, 50), (80, 90)]
+        let blind_target = target_duty_with_temp(&pts, None, 40, false, TempSource::Liquid);
+        assert_eq!(blind_target, 40.0);
+        assert_eq!(hold_when_blind(blind_target, None, Some(75)), 75.0);
+
+        // Silicon-domain curve remaps [28..48 °C] smoothly onto [40..80 °C]:
+        assert_eq!(
+            target_duty_with_temp(&pts, Some(28.0), 35, false, TempSource::Liquid),
+            30.0
+        );
+        assert!(
+            (target_duty_with_temp(&pts, Some(38.0), 35, false, TempSource::Liquid) - 50.0).abs()
+                < 0.05
+        );
+        assert!(
+            (target_duty_with_temp(&pts, Some(43.0), 35, false, TempSource::Liquid) - 70.0).abs()
+                < 0.05
+        );
+        assert_eq!(
+            target_duty_with_temp(&pts, Some(48.0), 35, false, TempSource::Liquid),
+            90.0
+        );
+
+        // Native liquid-domain curves (last.temp <= 60) are evaluated directly without remapping.
+        let native_liquid = vec![
+            CurvePoint { temp: 28, duty: 25 },
+            CurvePoint { temp: 38, duty: 55 },
+            CurvePoint { temp: 46, duty: 95 },
+        ];
+        assert!(
+            (target_duty_with_temp(&native_liquid, Some(38.0), 35, false, TempSource::Liquid)
+                - 55.0)
+                .abs()
+                < 0.05
+        );
     }
 }

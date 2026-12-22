@@ -1,7 +1,7 @@
 //! State-based automation rules ("when <trigger>, <action>").
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::config::{Preset, TempSource};
 use crate::fans;
@@ -259,7 +259,8 @@ pub fn in_time_window_on_day(
     end_hm: (u8, u8),
     days_mask: u8,
 ) -> bool {
-    let mask = if days_mask == 0 { ALL_DAYS_MASK } else { days_mask };
+    let masked = days_mask & ALL_DAYS_MASK;
+    let mask = if masked == 0 { ALL_DAYS_MASK } else { masked };
     let now = now_hm.0 as u16 * 60 + now_hm.1 as u16;
     let start = start_hm.0 as u16 * 60 + start_hm.1 as u16;
     let end = end_hm.0 as u16 * 60 + end_hm.1 as u16;
@@ -277,26 +278,51 @@ pub fn in_time_window_on_day(
     }
 }
 
+/// Normalizes a user-supplied executable rule string by trimming whitespace and surrounding
+/// quotes (`"` / `'`), extracting the basename after `\` or `/`, and appending `.exe` when
+/// non-empty and lacking an extension dot.
+pub fn normalize_exe_name(raw: &str) -> String {
+    let unquoted = raw.trim().trim_matches(['"', '\'']).trim();
+    let cleaned = unquoted.trim_end_matches(['\\', '/']);
+    let base = cleaned.rsplit(['\\', '/']).next().unwrap_or(cleaned).trim();
+    if base.is_empty() || base.ends_with(':') {
+        return String::new();
+    }
+    if !base.contains('.') {
+        format!("{base}.exe")
+    } else {
+        base.to_string()
+    }
+}
+
 #[inline]
 fn contains_exe_icase(running_exes: &HashSet<String>, exe: &str) -> bool {
-    let trimmed = exe.trim();
-    if trimmed.is_empty() {
+    let unquoted = exe.trim().trim_matches(['"', '\'']).trim();
+    let cleaned = unquoted.trim_end_matches(['\\', '/']);
+    let base = cleaned.rsplit(['\\', '/']).next().unwrap_or(cleaned).trim();
+    if base.is_empty() || base.ends_with(':') {
         return false;
     }
-    let bytes = trimmed.as_bytes();
-    if !bytes.iter().any(u8::is_ascii_uppercase) {
-        return running_exes.contains(trimmed);
+    let add_ext = !base.contains('.');
+    let bytes = base.as_bytes();
+    if !add_ext && !bytes.iter().any(u8::is_ascii_uppercase) && base.is_ascii() {
+        return running_exes.contains(base);
     }
-    if bytes.len() <= 256 {
-        let mut buf = [0u8; 256];
+    let total_len = bytes.len() + if add_ext { 4 } else { 0 };
+    if base.is_ascii() && total_len <= 260 {
+        let mut buf = [0u8; 260];
         for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes) {
             *dst = src.to_ascii_lowercase();
         }
-        if let Ok(lower) = std::str::from_utf8(&buf[..bytes.len()]) {
+        if add_ext {
+            buf[bytes.len()..total_len].copy_from_slice(b".exe");
+        }
+        if let Ok(lower) = std::str::from_utf8(&buf[..total_len]) {
             return running_exes.contains(lower);
         }
     }
-    running_exes.contains(&trimmed.to_ascii_lowercase())
+    let norm = normalize_exe_name(exe);
+    running_exes.contains(&norm.to_ascii_lowercase()) || running_exes.contains(&norm.to_lowercase())
 }
 
 pub fn is_rule_active(
@@ -332,16 +358,18 @@ pub fn is_rule_active(
     }
 }
 
-/// Allocation-minimizing companion to [`evaluate_rules`] that reuses `out` and updates
-/// `prev_active` in place. Returns `true` when `out` changed compared to its previous value.
-pub fn evaluate_rules_into(
+fn evaluate_rules_into_impl<F>(
     rules: &[AutomationRule],
     paused: bool,
     ctx: &AutomationContext<'_>,
     prev_active: &mut HashSet<String>,
     presets: &[Preset],
+    curve_is_valid: F,
     out: &mut AutomationStatus,
-) -> bool {
+) -> bool
+where
+    F: Fn(&str) -> bool,
+{
     if paused {
         let changed = !out.paused
             || !out.active_ids.is_empty()
@@ -388,13 +416,15 @@ pub fn evaluate_rules_into(
                     if light_winner.is_none() && found.is_some() {
                         light_winner = Some(rule.id.as_str());
                     }
-                    if fan_winner.is_none() && found.is_some_and(|p| !p.fan_curve.is_empty()) {
+                    if fan_winner.is_none()
+                        && found.is_some_and(|p| curve_is_valid(p.fan_curve.as_str()))
+                    {
                         fan_winner = Some(rule.id.as_str());
                     }
                 }
             }
-            Action::FanCurve { .. } => {
-                if fan_winner.is_none() {
+            Action::FanCurve { curve } => {
+                if fan_winner.is_none() && curve_is_valid(curve.as_str()) {
                     fan_winner = Some(rule.id.as_str());
                 }
             }
@@ -434,6 +464,65 @@ pub fn evaluate_rules_into(
     prev_active.clear();
     prev_active.extend(out.active_ids.iter().cloned());
     true
+}
+
+/// Same as [`evaluate_rules_into`], additionally verifying that any `Action::FanCurve` or
+/// `Action::ApplyPreset` fan curve actually exists in `fan_curves` before claiming `fan_winner`.
+pub fn evaluate_rules_into_with_curves<V>(
+    rules: &[AutomationRule],
+    paused: bool,
+    ctx: &AutomationContext<'_>,
+    prev_active: &mut HashSet<String>,
+    presets: &[Preset],
+    fan_curves: &BTreeMap<String, V>,
+    out: &mut AutomationStatus,
+) -> bool {
+    evaluate_rules_into_impl(
+        rules,
+        paused,
+        ctx,
+        prev_active,
+        presets,
+        |curve| !curve.is_empty() && fan_curves.contains_key(curve),
+        out,
+    )
+}
+
+/// Allocation-minimizing companion to [`evaluate_rules`] that reuses `out` and updates
+/// `prev_active` in place. Returns `true` when `out` changed compared to its previous value.
+pub fn evaluate_rules_into(
+    rules: &[AutomationRule],
+    paused: bool,
+    ctx: &AutomationContext<'_>,
+    prev_active: &mut HashSet<String>,
+    presets: &[Preset],
+    out: &mut AutomationStatus,
+) -> bool {
+    evaluate_rules_into_impl(
+        rules,
+        paused,
+        ctx,
+        prev_active,
+        presets,
+        |curve| !curve.is_empty(),
+        out,
+    )
+}
+
+/// Same as [`evaluate_rules`], additionally verifying that any `Action::FanCurve` or
+/// `Action::ApplyPreset` fan curve exists in `fan_curves` before claiming `fan_winner`.
+pub fn evaluate_rules_with_curves<V>(
+    rules: &[AutomationRule],
+    paused: bool,
+    ctx: &AutomationContext<'_>,
+    prev_active: &HashSet<String>,
+    presets: &[Preset],
+    fan_curves: &BTreeMap<String, V>,
+) -> AutomationStatus {
+    let mut prev = prev_active.clone();
+    let mut out = AutomationStatus::default();
+    evaluate_rules_into_with_curves(rules, paused, ctx, &mut prev, presets, fan_curves, &mut out);
+    out
 }
 
 pub fn evaluate_rules(
@@ -641,5 +730,109 @@ mod tests {
         let status = evaluate_rules(&rules, false, &ctx, &HashSet::new(), &cfg.presets);
         assert_eq!(status.light_winner.as_deref(), Some("r-dim"));
         assert_eq!(status.fan_winner.as_deref(), Some("r-game"));
+    }
+
+    #[test]
+    fn normalize_exe_name_and_matching_handles_paths_quotes_and_omitted_ext() {
+        assert_eq!(
+            normalize_exe_name(r#"  "C:\Program Files\Games\My.Game\Cyberpunk2077.exe"  "#),
+            "Cyberpunk2077.exe"
+        );
+        assert_eq!(
+            normalize_exe_name(" 'D:/Steam/app.v2/eldenring' "),
+            "eldenring.exe"
+        );
+        assert_eq!(normalize_exe_name("blender"), "blender.exe");
+        assert_eq!(normalize_exe_name("   "), "");
+        assert_eq!(normalize_exe_name(r#""""#), "");
+        assert_eq!(normalize_exe_name(r"C:\"), "");
+
+        let mut running = HashSet::new();
+        running.insert("cyberpunk2077.exe".to_string());
+        let sensors = SensorSnapshot::default();
+        let ctx = AutomationContext {
+            running_exes: &running,
+            local_hm: (12, 0),
+            weekday_mon0: 0,
+            idle_secs: 0,
+            locked: false,
+            sensors: &sensors,
+        };
+        for raw in [
+            "Cyberpunk2077.exe",
+            "cyberpunk2077",
+            r#""C:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe""#,
+            "'C:/Games/Cyberpunk.2077/Cyberpunk2077'",
+        ] {
+            let rule = AutomationRule {
+                id: "g".to_string(),
+                enabled: true,
+                trigger: Trigger::AppRunning {
+                    exe: raw.to_string(),
+                },
+                action: Action::LightsOff,
+            };
+            assert!(is_rule_active(&rule, &ctx, false), "failed to match {raw}");
+        }
+    }
+
+    #[test]
+    fn high_bit_days_mask_and_missing_fan_curves_do_not_deadlock_rules() {
+        // High bit 0x80 with bits 0..6 zero must mask to 0 and default to ALL_DAYS_MASK.
+        assert!(in_time_window_on_day((23, 30), 2, (23, 0), (7, 0), 0x80));
+
+        let mut cfg = AppConfig::default();
+        cfg.presets[0].id = "stale-fan-preset".to_string();
+        cfg.presets[0].fan_curve = "deleted-curve".to_string();
+
+        let rules = vec![
+            AutomationRule {
+                id: "r-stale-preset".to_string(),
+                enabled: true,
+                trigger: Trigger::Locked,
+                action: Action::ApplyPreset {
+                    preset: "stale-fan-preset".to_string(),
+                },
+            },
+            AutomationRule {
+                id: "r-missing-curve".to_string(),
+                enabled: true,
+                trigger: Trigger::Locked,
+                action: Action::FanCurve {
+                    curve: "nonexistent-curve".to_string(),
+                },
+            },
+            AutomationRule {
+                id: "r-valid-curve".to_string(),
+                enabled: true,
+                trigger: Trigger::Locked,
+                action: Action::FanCurve {
+                    curve: "performance".to_string(),
+                },
+            },
+        ];
+        let exes = HashSet::new();
+        let sensors = SensorSnapshot::default();
+        let ctx = AutomationContext {
+            running_exes: &exes,
+            local_hm: (12, 0),
+            weekday_mon0: 1,
+            idle_secs: 0,
+            locked: true,
+            sensors: &sensors,
+        };
+        let mut prev = HashSet::new();
+        let mut status = AutomationStatus::default();
+        assert!(evaluate_rules_into_with_curves(
+            &rules,
+            false,
+            &ctx,
+            &mut prev,
+            &cfg.presets,
+            &cfg.fan_curves,
+            &mut status,
+        ));
+        assert_eq!(status.light_winner.as_deref(), Some("r-stale-preset"));
+        assert_eq!(status.fan_winner.as_deref(), Some("r-valid-curve"));
     }
 }

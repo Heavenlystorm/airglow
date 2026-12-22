@@ -15,6 +15,7 @@ use std::time::Instant;
 use airglow_core::config::{DesignId, DesignPalette};
 use airglow_core::effects::hsv_to_rgb;
 use iced::mouse;
+use iced::touch;
 use iced::widget::canvas::{
     self, Action, Event, Geometry, LineCap, Path, Stroke, path::Arc,
 };
@@ -67,7 +68,7 @@ fn hsv_wheel_handle() -> &'static image::Handle {
     })
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ColorWheelMessage {
     PickRgb([u8; 3]),
 }
@@ -337,6 +338,7 @@ fn wheel<'a>(
 #[derive(Default)]
 pub struct ColorWheelState {
     dragging: bool,
+    drag_origin_rgb: Option<[u8; 3]>,
     wheel_cache: canvas::Cache,
     wheel_key: Cell<Option<WheelStaticKey>>,
     puck_cache: canvas::Cache,
@@ -426,16 +428,14 @@ fn static_cache_key(
     }
 }
 
-impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
-    type State = ColorWheelState;
-
-    fn update(
+impl ColorWheelCanvas {
+    fn handle_event(
         &self,
-        state: &mut Self::State,
+        state: &mut ColorWheelState,
         event: &Event,
         bounds: Rectangle,
         cursor: mouse::Cursor,
-    ) -> Option<Action<ColorWheelMessage>> {
+    ) -> (Option<ColorWheelMessage>, bool, bool) {
         match event {
             // Every frame starts here: notice a new colour and keep frames coming while the
             // puck travels. Picks from dragging on the wheel follow the pointer at once.
@@ -445,7 +445,7 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
                     && k.to == self.rgb
                     && k.since.is_none()
                 {
-                    return None;
+                    return (None, false, false);
                 }
                 let now = Instant::now();
                 let knob = match state.knob {
@@ -468,51 +468,120 @@ impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
                     Knob { since: None, ..knob }
                 });
                 if travelling {
-                    return Some(Action::request_redraw());
+                    return (None, true, false);
                 }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                let pos = cursor.position_in(bounds)?;
-                let (center, radius) = wheel_geometry(bounds);
-                let dx = pos.x - center.x;
-                let dy = pos.y - center.y;
-                let max_r = radius + 6.0;
-                if dx * dx + dy * dy <= max_r * max_r {
-                    state.dragging = true;
-                    return Some(
-                        Action::publish(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos)))
-                            .and_capture(),
-                    );
+                if let Some(pos) = cursor.position_in(bounds) {
+                    let (center, radius) = wheel_geometry(bounds);
+                    let dx = pos.x - center.x;
+                    let dy = pos.y - center.y;
+                    let max_r = radius + 6.0;
+                    if dx * dx + dy * dy <= max_r * max_r {
+                        state.dragging = true;
+                        state.drag_origin_rgb = Some(self.rgb);
+                        return (
+                            Some(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos))),
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+            Event::Touch(touch::Event::FingerPressed { position, .. }) => {
+                if bounds.contains(*position) {
+                    let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                    let (center, radius) = wheel_geometry(bounds);
+                    let dx = pos.x - center.x;
+                    let dy = pos.y - center.y;
+                    let max_r = radius + 6.0;
+                    if dx * dx + dy * dy <= max_r * max_r {
+                        state.dragging = true;
+                        state.drag_origin_rgb = Some(self.rgb);
+                        return (
+                            Some(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos))),
+                            false,
+                            true,
+                        );
+                    }
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if state.dragging
                     && let Some(pos) = cursor.position_from(bounds.position())
                 {
-                    return Some(
-                        Action::publish(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos)))
-                            .and_capture(),
+                    return (
+                        Some(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos))),
+                        false,
+                        true,
                     );
                 }
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
-                state.dragging = false;
-                return Some(Action::capture());
+            Event::Touch(touch::Event::FingerMoved { position, .. }) if state.dragging => {
+                let pos = Point::new(position.x - bounds.x, position.y - bounds.y);
+                return (
+                    Some(ColorWheelMessage::PickRgb(pick_rgb_at(bounds, pos))),
+                    false,
+                    true,
+                );
             }
-            Event::Window(window::Event::Unfocused) if state.dragging => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. })
+                if state.dragging =>
+            {
                 state.dragging = false;
-                return Some(Action::request_redraw());
+                state.drag_origin_rgb = None;
+                return (None, false, true);
+            }
+            Event::Window(window::Event::Unfocused)
+            | Event::Touch(touch::Event::FingerLost { .. })
+                if state.dragging =>
+            {
+                state.dragging = false;
+                state.drag_origin_rgb = None;
+                return (None, true, false);
             }
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key: keyboard::Key::Named(keyboard::key::Named::Escape),
                 ..
             }) if state.dragging => {
                 state.dragging = false;
-                return Some(Action::request_redraw().and_capture());
+                if let Some(orig) = state.drag_origin_rgb.take() {
+                    return (Some(ColorWheelMessage::PickRgb(orig)), false, true);
+                }
+                return (None, true, true);
             }
             _ => {}
         }
-        None
+        (None, false, false)
+    }
+}
+
+impl canvas::Program<ColorWheelMessage> for ColorWheelCanvas {
+    type State = ColorWheelState;
+
+    fn update(
+        &self,
+        state: &mut Self::State,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<Action<ColorWheelMessage>> {
+        let (msg, redraw, capture) = self.handle_event(state, event, bounds, cursor);
+        let has_msg = msg.is_some();
+        let mut act = if let Some(m) = msg {
+            Some(Action::publish(m))
+        } else if redraw {
+            Some(Action::request_redraw())
+        } else if capture {
+            Some(Action::capture())
+        } else {
+            None
+        };
+        if capture && (has_msg || redraw) {
+            act = act.map(Action::and_capture);
+        }
+        act
     }
 
     fn draw(
@@ -805,14 +874,30 @@ mod tests {
         assert!(act.is_some());
 
         state.dragging = true;
-        let act = <ColorWheelCanvas as canvas::Program<ColorWheelMessage>>::update(
-            &wheel,
+        state.drag_origin_rgb = Some([12, 34, 56]);
+        let (msg, _, cap) = wheel.handle_event(&mut state, &esc, bounds, mouse::Cursor::Unavailable);
+        assert!(!state.dragging);
+        assert!(cap);
+        assert_eq!(msg, Some(ColorWheelMessage::PickRgb([12, 34, 56])));
+
+        // Touch drag + Escape revert works even when canvas bounds are offset in the window
+        let offset_bounds = Rectangle::new(Point::new(50.0, 80.0), iced::Size::new(200.0, 200.0));
+        let (pick_msg, _, pick_cap) = wheel.handle_event(
             &mut state,
-            &esc,
-            bounds,
+            &Event::Touch(touch::Event::FingerPressed {
+                id: touch::Finger(1),
+                position: Point::new(150.0, 180.0),
+            }),
+            offset_bounds,
             mouse::Cursor::Unavailable,
         );
+        assert!(state.dragging);
+        assert!(pick_cap);
+        assert!(pick_msg.is_some());
+
+        let (rev_msg, _, _) =
+            wheel.handle_event(&mut state, &esc, offset_bounds, mouse::Cursor::Unavailable);
         assert!(!state.dragging);
-        assert!(act.is_some());
+        assert_eq!(rev_msg, Some(ColorWheelMessage::PickRgb([255, 128, 64])));
     }
 }

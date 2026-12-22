@@ -45,11 +45,19 @@ pub enum HelperSource {
     NeedsDownload,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupOp {
+    #[default]
+    Install,
+    Uninstall,
+}
+
 /// UI-side state for the full-install card and one-click entry points.
 #[derive(Debug, Clone)]
 pub struct SetupUiState {
     pub backend: Option<BackendState>,
     pub busy: bool,
+    pub op: SetupOp,
     /// Shared with the background setup task; the task writes phase text here and
     /// `HousekeepingTick` copies it into `phase_line` while busy.
     pub phase: Arc<Mutex<String>>,
@@ -59,6 +67,8 @@ pub struct SetupUiState {
     /// True when `result` came from a run in this app session (rather than the
     /// persisted `setup-result.json` loaded at boot or on "Check again").
     result_fresh: bool,
+    /// True while an async `RefreshSetupState` disk probe is in flight.
+    refresh_pending: bool,
 }
 
 impl Default for SetupUiState {
@@ -66,11 +76,13 @@ impl Default for SetupUiState {
         Self {
             backend: None,
             busy: false,
+            op: SetupOp::Install,
             phase: Arc::new(Mutex::new(String::new())),
             phase_line: String::new(),
             last_error: None,
             result: None,
             result_fresh: false,
+            refresh_pending: false,
         }
     }
 }
@@ -87,9 +99,17 @@ impl SetupUiState {
         }
     }
 
-    /// Hydrates initial backend state loaded asynchronously off the boot thread.
-    /// Does not clobber a setup run or result already started in this session.
+    /// Hydrates initial or post-run backend state loaded asynchronously off the UI thread.
+    /// Does not clobber a setup run or result already started in this session, except when a
+    /// manual "Check again" refresh (`begin_refresh`) requested `apply_refreshed_backend`.
     pub fn apply_loaded_backend(&mut self, backend: BackendState) {
+        if self.refresh_pending {
+            self.refresh_pending = false;
+            if !self.busy {
+                self.apply_refreshed_backend(backend);
+                return;
+            }
+        }
         if self.busy || self.result_fresh {
             self.backend = Some(backend);
             return;
@@ -100,9 +120,26 @@ impl SetupUiState {
         self.backend = Some(backend);
     }
 
+    /// Marks an async "Check again" refresh as pending for the next `SetupStateLoaded`.
+    pub fn begin_refresh(&mut self) {
+        self.refresh_pending = true;
+    }
+
     /// Marks a full-install run as started and clears any previous task error.
     pub fn begin_run(&mut self, initial_phase: impl Into<String>) {
+        self.op = SetupOp::Install;
         self.busy = true;
+        self.refresh_pending = false;
+        self.last_error = None;
+        self.result_fresh = false;
+        self.set_phase(initial_phase.into());
+    }
+
+    /// Marks a managed-backend removal run as started and clears any previous task error.
+    pub fn begin_uninstall(&mut self, initial_phase: impl Into<String>) {
+        self.op = SetupOp::Uninstall;
+        self.busy = true;
+        self.refresh_pending = false;
         self.last_error = None;
         self.result_fresh = false;
         self.set_phase(initial_phase.into());
@@ -132,7 +169,10 @@ impl SetupUiState {
     /// Phase text shown while busy; falls back to a sensible starting line.
     pub fn phase_text(&self) -> &str {
         if self.phase_line.trim().is_empty() {
-            "Preparing the full install…"
+            match self.op {
+                SetupOp::Install => "Preparing the full install…",
+                SetupOp::Uninstall => "Removing managed backend…",
+            }
         } else {
             self.phase_line.as_str()
         }
@@ -171,6 +211,7 @@ impl SetupUiState {
     /// Pure state transition for `refresh_from_disk`, separated so unit tests do not
     /// depend on `%LOCALAPPDATA%`.
     pub fn apply_refreshed_backend(&mut self, backend: BackendState) {
+        self.refresh_pending = false;
         self.last_error = None;
         let prev_fresh_ts = self
             .result_fresh
@@ -186,6 +227,9 @@ impl SetupUiState {
                 self.result = None;
                 self.result_fresh = false;
             }
+        }
+        if !self.result_fresh {
+            self.op = SetupOp::Install;
         }
         self.backend = Some(backend);
     }
@@ -213,20 +257,17 @@ impl SetupUiState {
     /// Success copy for the card, with the helper's reboot sentence removed because
     /// the card shows a dedicated "Restart Windows to finish" note instead.
     pub fn success_notice_message(&self) -> String {
+        let default_copy = match self.op {
+            SetupOp::Install => "Airglow full install finished.",
+            SetupOp::Uninstall => "Managed backend removed.",
+        };
         let raw = self
             .success_result()
             .map(|result| result.message.trim())
             .filter(|message| !message.is_empty())
-            .unwrap_or("Airglow full install finished.");
-        let cleaned = raw
-            .replace(
-                " Restart Windows to finish removing the previous PawnIO driver, then run full install again.",
-                "",
-            )
-            .replace(
-                "Restart Windows to finish removing the previous PawnIO driver, then run full install again.",
-                "",
-            )
+            .unwrap_or(default_copy);
+        let without_pawnio_remove = strip_pawnio_remove_restart_sentence(raw);
+        let cleaned = without_pawnio_remove
             .replace(" Restart Windows to finish activating PawnIO.", "")
             .replace("Restart Windows to finish activating PawnIO.", "")
             .replace(
@@ -240,7 +281,7 @@ impl SetupUiState {
             .trim()
             .to_string();
         if cleaned.is_empty() {
-            "Airglow full install finished.".to_string()
+            default_copy.to_string()
         } else {
             cleaned
         }
@@ -260,19 +301,28 @@ impl SetupUiState {
 
     pub fn result_title(&self) -> &'static str {
         if self.last_error.is_some() {
-            return "Setup didn't finish";
+            return match self.op {
+                SetupOp::Install => "Setup didn't finish",
+                SetupOp::Uninstall => "Backend removal failed",
+            };
         }
         match self.result.as_ref() {
             Some(result) if result.ok => {
                 if self.result_fresh {
-                    "Setup complete"
+                    match self.op {
+                        SetupOp::Install => "Setup complete",
+                        SetupOp::Uninstall => "Backend removed",
+                    }
                 } else {
                     "Last setup result"
                 }
             }
             Some(_) => {
                 if self.result_fresh {
-                    "Setup needs attention"
+                    match self.op {
+                        SetupOp::Install => "Setup needs attention",
+                        SetupOp::Uninstall => "Backend removal failed",
+                    }
                 } else {
                     "Last setup error"
                 }
@@ -430,10 +480,32 @@ pub fn helper_source(state: &BackendState) -> HelperSource {
     )
 }
 
+fn strip_pawnio_remove_restart_sentence(raw: &str) -> String {
+    const MARKER: &str = "Restart Windows to finish removing the previous PawnIO driver";
+    let mut out = raw.to_string();
+    while let Some(pos) = out.find(MARKER) {
+        let start = if pos > 0 && out.as_bytes()[pos - 1] == b' ' {
+            pos - 1
+        } else {
+            pos
+        };
+        let tail = &out[pos..];
+        let end = match tail.find(". ") {
+            Some(rel) => pos + rel + 1,
+            None => tail.rfind('.').map_or(out.len(), |rel| pos + rel + 1),
+        };
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
 /// Primary button copy. The busy state always wins so the action is visibly disabled.
-pub fn primary_label(state: Option<&BackendState>, busy: bool) -> &'static str {
+pub fn primary_label(state: Option<&BackendState>, busy: bool, op: SetupOp) -> &'static str {
     if busy {
-        return "Installing…";
+        return match op {
+            SetupOp::Install => "Installing…",
+            SetupOp::Uninstall => "Removing…",
+        };
     }
     match state {
         Some(state) if state.installed && state.needs_update => "Update backend",
@@ -452,10 +524,14 @@ pub fn primary_is_emphasized(summary: SetupSummary) -> bool {
 pub fn fans_setup_label(
     state: Option<&BackendState>,
     busy: bool,
+    op: SetupOp,
     reboot_pending: bool,
 ) -> &'static str {
     if busy {
-        return "Installing…";
+        return match op {
+            SetupOp::Install => "Installing…",
+            SetupOp::Uninstall => "Removing…",
+        };
     }
     if reboot_pending {
         return "Run setup again";
@@ -471,6 +547,7 @@ pub fn fans_setup_label(
 pub fn summarize(
     state: Option<&BackendState>,
     busy: bool,
+    op: SetupOp,
     lhm_connected: bool,
     openrgb_connected: bool,
     openrgb_enabled: bool,
@@ -478,7 +555,10 @@ pub fn summarize(
 ) -> SetupSummary {
     if busy {
         return SetupSummary {
-            headline: "Installing…",
+            headline: match op {
+                SetupOp::Install => "Installing…",
+                SetupOp::Uninstall => "Removing managed backend…",
+            },
             tone: SetupTone::Info,
         };
     }
@@ -988,51 +1068,53 @@ mod tests {
     #[test]
     fn primary_labels_follow_install_state() {
         let mut state = base_state();
-        assert_eq!(primary_label(None, false), "Install everything");
-        assert_eq!(primary_label(Some(&state), false), "Install everything");
+        assert_eq!(primary_label(None, false, SetupOp::Install), "Install everything");
+        assert_eq!(primary_label(Some(&state), false, SetupOp::Install), "Install everything");
 
         state.installed = true;
-        assert_eq!(primary_label(Some(&state), false), "Repair full install");
-        assert_eq!(primary_label(Some(&state), true), "Installing…");
+        assert_eq!(primary_label(Some(&state), false, SetupOp::Install), "Repair full install");
+        assert_eq!(primary_label(Some(&state), true, SetupOp::Install), "Installing…");
+        assert_eq!(primary_label(Some(&state), true, SetupOp::Uninstall), "Removing…");
 
         state.needs_update = true;
-        assert_eq!(primary_label(Some(&state), false), "Update backend");
-        assert_eq!(primary_label(Some(&state), true), "Installing…");
+        assert_eq!(primary_label(Some(&state), false, SetupOp::Install), "Update backend");
+        assert_eq!(primary_label(Some(&state), true, SetupOp::Install), "Installing…");
 
         // A needs_update flag without an installed backend still offers a fresh install.
         let odd = BackendState {
             needs_update: true,
             ..base_state()
         };
-        assert_eq!(primary_label(Some(&odd), false), "Install everything");
+        assert_eq!(primary_label(Some(&odd), false, SetupOp::Install), "Install everything");
     }
 
     #[test]
     fn fans_action_labels() {
         let mut state = base_state();
-        assert_eq!(fans_setup_label(None, false, false), "Set up automatically");
+        assert_eq!(fans_setup_label(None, false, SetupOp::Install, false), "Set up automatically");
         assert_eq!(
-            fans_setup_label(Some(&state), false, false),
+            fans_setup_label(Some(&state), false, SetupOp::Install, false),
             "Set up automatically"
         );
-        assert_eq!(fans_setup_label(Some(&state), true, false), "Installing…");
+        assert_eq!(fans_setup_label(Some(&state), true, SetupOp::Install, false), "Installing…");
+        assert_eq!(fans_setup_label(Some(&state), true, SetupOp::Uninstall, false), "Removing…");
 
         state.installed = true;
         assert_eq!(
-            fans_setup_label(Some(&state), false, false),
+            fans_setup_label(Some(&state), false, SetupOp::Install, false),
             "Repair full install"
         );
         assert_eq!(
-            fans_setup_label(Some(&state), false, true),
+            fans_setup_label(Some(&state), false, SetupOp::Install, true),
             "Run setup again"
         );
 
         state.needs_update = true;
         assert_eq!(
-            fans_setup_label(Some(&state), false, false),
+            fans_setup_label(Some(&state), false, SetupOp::Install, false),
             "Update backend"
         );
-        assert_eq!(fans_setup_label(Some(&state), true, true), "Installing…");
+        assert_eq!(fans_setup_label(Some(&state), true, SetupOp::Install, true), "Installing…");
     }
 
     #[test]
@@ -1042,31 +1124,31 @@ mod tests {
             tone: SetupTone::Neutral,
         };
         assert_eq!(
-            summarize(None, false, false, false, true, false),
+            summarize(None, false, SetupOp::Install, false, false, true, false),
             not_set_up
         );
         assert_eq!(
-            summarize(Some(&base_state()), false, false, false, true, false),
+            summarize(Some(&base_state()), false, SetupOp::Install, false, false, true, false),
             not_set_up
         );
 
         let installed = installed_state();
         assert_eq!(
-            summarize(Some(&installed), false, true, true, true, false),
+            summarize(Some(&installed), false, SetupOp::Install, true, true, true, false),
             SetupSummary {
                 headline: "Full install ready",
                 tone: SetupTone::Ok,
             }
         );
         assert_eq!(
-            summarize(Some(&installed), false, false, true, true, false),
+            summarize(Some(&installed), false, SetupOp::Install, false, true, true, false),
             SetupSummary {
                 headline: "Installed — sensors offline",
                 tone: SetupTone::Warm,
             }
         );
         assert_eq!(
-            summarize(Some(&installed), false, true, false, true, false),
+            summarize(Some(&installed), false, SetupOp::Install, true, false, true, false),
             SetupSummary {
                 headline: "Installed — OpenRGB offline",
                 tone: SetupTone::Warm,
@@ -1074,23 +1156,30 @@ mod tests {
         );
         // A bridge disabled in Settings is expected to be offline, so the install is ready.
         assert_eq!(
-            summarize(Some(&installed), false, true, false, false, false),
+            summarize(Some(&installed), false, SetupOp::Install, true, false, false, false),
             SetupSummary {
                 headline: "Full install ready",
                 tone: SetupTone::Ok,
             }
         );
         assert_eq!(
-            summarize(Some(&installed), false, true, true, true, true),
+            summarize(Some(&installed), false, SetupOp::Install, true, true, true, true),
             SetupSummary {
                 headline: "Restart Windows to finish",
                 tone: SetupTone::Warm,
             }
         );
         assert_eq!(
-            summarize(Some(&installed), true, true, true, true, false),
+            summarize(Some(&installed), true, SetupOp::Install, true, true, true, false),
             SetupSummary {
                 headline: "Installing…",
+                tone: SetupTone::Info,
+            }
+        );
+        assert_eq!(
+            summarize(Some(&installed), true, SetupOp::Uninstall, true, true, true, false),
+            SetupSummary {
+                headline: "Removing managed backend…",
                 tone: SetupTone::Info,
             }
         );
@@ -1100,7 +1189,7 @@ mod tests {
             ..installed.clone()
         };
         assert_eq!(
-            summarize(Some(&partial), false, true, true, true, false),
+            summarize(Some(&partial), false, SetupOp::Install, true, true, true, false),
             SetupSummary {
                 headline: "Partially set up",
                 tone: SetupTone::Warm,
@@ -1112,7 +1201,7 @@ mod tests {
             ..installed.clone()
         };
         assert_eq!(
-            summarize(Some(&missing_pawnio), false, true, true, true, false),
+            summarize(Some(&missing_pawnio), false, SetupOp::Install, true, true, true, false),
             SetupSummary {
                 headline: "Partially set up",
                 tone: SetupTone::Warm,
@@ -1124,7 +1213,7 @@ mod tests {
             ..installed
         };
         assert_eq!(
-            summarize(Some(&update), false, true, true, true, false),
+            summarize(Some(&update), false, SetupOp::Install, true, true, true, false),
             SetupSummary {
                 headline: "Backend update available",
                 tone: SetupTone::Info,
@@ -1818,6 +1907,34 @@ mod tests {
             pawnio_uninstall_state.reboot_detail_text(),
             "Click Repair full install after the restart to finish installing PawnIO."
         );
+        assert_eq!(
+            pawnio_uninstall_state.success_notice_message(),
+            "Airglow full install finished."
+        );
+    }
+
+    #[test]
+    fn uninstall_op_tracks_removing_copy_and_completion_titles() {
+        let mut ui = SetupUiState::default();
+        ui.begin_uninstall("");
+        assert!(ui.busy);
+        assert_eq!(ui.op, SetupOp::Uninstall);
+        assert_eq!(ui.phase_text(), "Removing managed backend…");
+
+        ui.finish(Ok(SetupResult::ok("Managed backend removed.", 0)));
+        assert!(!ui.busy);
+        assert_eq!(ui.result_title(), "Backend removed");
+        assert_eq!(ui.success_notice_message(), "Managed backend removed.");
+
+        let mut fail_helper = SetupUiState::default();
+        fail_helper.begin_uninstall("Removing managed backend…");
+        fail_helper.finish(Ok(SetupResult::error("Service stop timed out.", 1)));
+        assert_eq!(fail_helper.result_title(), "Backend removal failed");
+
+        let mut fail_task = SetupUiState::default();
+        fail_task.begin_uninstall("Removing managed backend…");
+        fail_task.finish(Err("Administrator permission was declined.".into()));
+        assert_eq!(fail_task.result_title(), "Backend removal failed");
     }
 
     #[test]

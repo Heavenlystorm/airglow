@@ -7,8 +7,12 @@ use anyhow::{Result, bail};
 use crate::{
     BACKEND_MANIFEST_NAME, HELPER_PACK_ASSET, LHM_DIR_NAME, OPENRGB_DIR_NAME,
     win::{
-        has_any_reparse_point, has_forbidden_device_prefix, normalize_windows_path,
-        program_files_dir, program_files_x86_dir, resolve_deepest_existing_final_path,
+        current_token_user_name, current_user_sid, expand_system_root_vars,
+        final_path_of_existing_dir, has_any_reparse_point, has_forbidden_device_prefix,
+        is_elevated, is_reparse_point, known_local_app_data_dir, known_program_data_dir,
+        known_roaming_app_data_dir, normalize_windows_path, profile_image_path_for_sid,
+        program_files_dir, program_files_x86_dir, read_hklm_string, reject_reparse_points_for_write,
+        resolve_deepest_existing_final_path, resolve_user_sid, system_drive_prefix,
         windows_directory,
     },
 };
@@ -101,9 +105,58 @@ fn path_is_within_forbidden_roots<'a>(norm: &str, forbidden: &'a [PathBuf]) -> O
     })
 }
 
+/// Collects all candidate `%ProgramData%` directories (from HKLM `ProfileList`,
+/// `SHGetKnownFolderPath(FOLDERID_ProgramData)`, `%ProgramData%`, and `<SystemDrive>\ProgramData`).
+pub fn program_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && p.is_absolute() {
+            let n = normalize_windows_path(&p.to_string_lossy());
+            if !n.is_empty()
+                && !dirs
+                    .iter()
+                    .any(|existing: &PathBuf| normalize_windows_path(&existing.to_string_lossy()) == n)
+            {
+                dirs.push(p);
+            }
+        }
+    };
+    if let Some(raw) = read_hklm_string(
+        r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList",
+        "ProgramData",
+        false,
+    ) {
+        let expanded = expand_system_root_vars(raw.trim());
+        if !expanded.is_empty() {
+            push_unique(PathBuf::from(expanded));
+        }
+    }
+    if let Some(known) = known_program_data_dir() {
+        push_unique(known);
+    }
+    for var in ["ProgramData", "ALLUSERSPROFILE"] {
+        if let Some(p) = env_path(var) {
+            push_unique(p);
+        }
+    }
+    push_unique(PathBuf::from(format!("{}\\ProgramData", system_drive_prefix())));
+    push_unique(PathBuf::from(r"C:\ProgramData"));
+    dirs
+}
+
+/// Returns true when `path` is a drive/UNC root itself (e.g. `C:\`, `\\server\share`) or
+/// a file placed directly in a drive/UNC root with no subdirectory (e.g. `C:\evil.log`).
+fn is_drive_root_or_direct_root_file(path: &Path) -> bool {
+    let normal_count = path
+        .components()
+        .filter(|c| matches!(c, Component::Normal(_)))
+        .count();
+    normal_count < 2
+}
+
 /// Validates `--log-file` and `--result-file` paths in elevated non-dry-run mode so a
-/// caller cannot direct elevated writes or rotations into Windows, Program Files, device
-/// namespaces, or 8.3 short-name aliases of forbidden roots.
+/// caller cannot direct elevated writes or rotations into Windows, Program Files,
+/// ProgramData, drive roots, device namespaces, or 8.3 short-name aliases of forbidden roots.
 pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         bail!(
@@ -126,16 +179,27 @@ pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
             path.display()
         );
     }
-    if has_any_reparse_point(path) {
+    if is_drive_root_or_direct_root_file(path) {
         bail!(
-            "Refusing elevated output file path involving a symlink/junction: {}",
+            "Refusing elevated output file path at drive or share root: {}",
             path.display()
         );
     }
-    let mut forbidden = vec![windows_directory(), program_files_dir()];
+    reject_reparse_points_for_write(path)?;
+
+    let mut base_forbidden = vec![windows_directory(), program_files_dir()];
     if let Some(x86) = program_files_x86_dir() {
-        forbidden.push(x86);
+        base_forbidden.push(x86);
     }
+    base_forbidden.extend(program_data_dirs());
+    let mut forbidden = Vec::with_capacity(base_forbidden.len() * 2);
+    for dir in base_forbidden {
+        if let Some(fin) = final_path_of_existing_dir(&dir) {
+            forbidden.push(fin);
+        }
+        forbidden.push(dir);
+    }
+
     let norm = normalize_windows_path(&path.to_string_lossy());
     if let Some(root) = path_is_within_forbidden_roots(&norm, &forbidden) {
         bail!(
@@ -145,7 +209,7 @@ pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
         );
     }
     // Resolve the deepest existing ancestor via GetFinalPathNameByHandleW to catch
-    // Windows 8.3 short names (e.g. C:\PROGRA~1\...) and redirected volumes.
+    // Windows 8.3 short names (e.g. C:\PROGRA~1\..., C:\PROGRA~3\...) and redirected volumes.
     let Some(final_path) = resolve_deepest_existing_final_path(path) else {
         bail!(
             "Refusing elevated output file path whose ancestor could not be verified: {}",
@@ -153,6 +217,12 @@ pub fn validate_elevated_output_file(path: &Path) -> Result<()> {
         );
     };
     let final_norm = normalize_windows_path(&final_path.to_string_lossy());
+    if is_drive_root_or_direct_root_file(&final_path) {
+        bail!(
+            "Refusing elevated output file path resolving to drive or share root: {}",
+            path.display()
+        );
+    }
     if let Some(root) = path_is_within_forbidden_roots(&final_norm, &forbidden) {
         bail!(
             "Refusing elevated output file path resolving inside system directory {}: {}",
@@ -189,17 +259,27 @@ pub fn validate_uninstall_backend_dir(path: &Path) -> Result<()> {
 }
 
 pub fn local_app_data() -> PathBuf {
-    std::env::var_os("LOCALAPPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+    env_path("LOCALAPPDATA")
+        .or_else(known_local_app_data_dir)
+        .or_else(|| {
+            current_user_sid()
+                .and_then(|sid| profile_image_path_for_sid(&sid))
+                .map(|p| p.join("AppData").join("Local"))
+        })
+        .or_else(|| env_path("USERPROFILE").map(|p| p.join("AppData").join("Local")))
+        .unwrap_or_else(|| windows_directory().join("Temp"))
 }
 
 pub fn app_data() -> PathBuf {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
+    env_path("APPDATA")
+        .or_else(known_roaming_app_data_dir)
+        .or_else(|| {
+            current_user_sid()
+                .and_then(|sid| profile_image_path_for_sid(&sid))
+                .map(|p| p.join("AppData").join("Roaming"))
+        })
+        .or_else(|| env_path("USERPROFILE").map(|p| p.join("AppData").join("Roaming")))
+        .unwrap_or_else(|| windows_directory().join("Temp"))
 }
 
 /// `%LOCALAPPDATA%\Airglow` — logs, result files and the portable helper-pack cache.
@@ -207,12 +287,40 @@ pub fn user_airglow_dir() -> PathBuf {
     local_app_data().join("Airglow")
 }
 
+/// Resolves `<ProfileImagePath>\AppData\Local\Airglow` for `target_sid` when running
+/// elevated under a different user token (Over-The-Shoulder UAC / `runas`) and that
+/// `Airglow` directory already exists cleanly on disk; otherwise returns [`user_airglow_dir`].
+pub fn user_airglow_dir_for_sid(target_sid: Option<&str>) -> PathBuf {
+    if is_elevated()
+        && let Some(raw_sid) = target_sid
+        && let Some(resolved_sid) = resolve_user_sid(raw_sid)
+        && current_user_sid()
+            .as_deref()
+            .is_none_or(|cur| !cur.eq_ignore_ascii_case(&resolved_sid))
+        && let Some(profile) = profile_image_path_for_sid(&resolved_sid)
+    {
+        let candidate = profile.join("AppData").join("Local").join("Airglow");
+        if candidate.is_dir() && !is_reparse_point(&candidate) {
+            return candidate;
+        }
+    }
+    user_airglow_dir()
+}
+
 pub fn default_log_file() -> PathBuf {
     user_airglow_dir().join("setup.log")
 }
 
+pub fn default_log_file_for_sid(target_sid: Option<&str>) -> PathBuf {
+    user_airglow_dir_for_sid(target_sid).join("setup.log")
+}
+
 pub fn default_result_file() -> PathBuf {
     user_airglow_dir().join("setup-result.json")
+}
+
+pub fn default_result_file_for_sid(target_sid: Option<&str>) -> PathBuf {
+    user_airglow_dir_for_sid(target_sid).join("setup-result.json")
 }
 
 /// Folder where the downloaded helper pack is unpacked and run from.
@@ -239,9 +347,18 @@ pub fn current_exe_dir() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf))
 }
 
-/// Account passed to the sign-in tasks. `USERDOMAIN\USERNAME` is the form Task
-/// Scheduler expects and works for both local and domain accounts.
+/// Account passed to the sign-in tasks. Resolves `DOMAIN\User` directly from the current
+/// process token (`LookupAccountSidW` on `TokenUser`, falling back to `GetUserNameW` and
+/// environment variables) so it cannot be spoofed or drop to `"."` when `USERNAME` is unset.
 pub fn default_user() -> String {
+    if let Some((domain, user)) = current_token_user_name()
+        && !user.is_empty()
+    {
+        return match domain {
+            Some(d) if !d.is_empty() => format!("{d}\\{user}"),
+            _ => user,
+        };
+    }
     let user = std::env::var("USERNAME").unwrap_or_default();
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     if user.is_empty() {
@@ -277,10 +394,8 @@ mod tests {
     fn default_user_has_domain_separator_when_available() {
         let user = default_user();
         assert!(!user.is_empty());
-        if let (Ok(u), Ok(d)) = (std::env::var("USERNAME"), std::env::var("USERDOMAIN"))
-            && !u.is_empty()
-            && !d.is_empty()
-        {
+        assert_ne!(user, ".");
+        if let Some((Some(d), u)) = current_token_user_name() {
             assert_eq!(user, format!("{d}\\{u}"));
         }
     }
@@ -333,5 +448,37 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn elevated_output_file_rejects_program_data_and_drive_roots() {
+        for pd in program_data_dirs() {
+            assert!(validate_elevated_output_file(&pd.join("Airglow\\setup.log")).is_err());
+        }
+        if Path::new(r"C:\PROGRA~3").exists() {
+            assert!(
+                validate_elevated_output_file(Path::new(r"C:\PROGRA~3\Airglow\setup.log")).is_err()
+            );
+        }
+        assert!(validate_elevated_output_file(Path::new(r"C:\")).is_err());
+        assert!(validate_elevated_output_file(Path::new(r"C:\evil.log")).is_err());
+        assert!(validate_elevated_output_file(Path::new(r"\\localhost\C$\evil.log")).is_err());
+        assert!(
+            validate_elevated_output_file(&std::env::temp_dir().join("airglow-backend-summary.txt"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn local_and_roaming_app_data_never_fallback_to_users_public() {
+        let public = normalize_windows_path(r"C:\Users\Public");
+        assert_ne!(
+            normalize_windows_path(&local_app_data().to_string_lossy()),
+            public
+        );
+        assert_ne!(
+            normalize_windows_path(&app_data().to_string_lossy()),
+            public
+        );
     }
 }

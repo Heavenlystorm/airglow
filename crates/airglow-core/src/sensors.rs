@@ -65,6 +65,8 @@ pub struct LhmFanReading {
 pub struct SensorSnapshot {
     pub online: bool,
     pub lhm_connected: bool,
+    pub is_cached_fallback: bool,
+    pub recovered_from_miss: bool,
     pub cpu_temp: Option<f32>,
     pub gpu_temp: Option<f32>,
     pub gpu_hotspot: Option<f32>,
@@ -93,6 +95,8 @@ impl Default for SensorSnapshot {
         Self {
             online: false,
             lhm_connected: false,
+            is_cached_fallback: false,
+            recovered_from_miss: false,
             cpu_temp: None,
             gpu_temp: None,
             gpu_hotspot: None,
@@ -269,25 +273,30 @@ impl LhmKeepAliveClient {
             self.cached_url.clear();
             self.cached_url.push_str(base_url);
             self.cached_auth = auth_header.map(str::to_string);
-            self.cached_target = Some(parse_lhm_url(base_url).map(|(addr, host, path)| {
+            self.cached_target = Some((|| {
+                if let Some(auth) = auth_header
+                    && auth.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err(
+                        "Invalid LHM Authorization header (contains control characters)"
+                            .to_string(),
+                    );
+                }
+                let (addr, host, path) = parse_lhm_url(base_url)?;
                 let mut req = Vec::with_capacity(128);
                 req.extend_from_slice(b"GET ");
                 req.extend_from_slice(path.as_bytes());
                 req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
                 req.extend_from_slice(host.as_bytes());
                 req.extend_from_slice(b"\r\nConnection: keep-alive\r\n");
-                if let Some(auth) = auth_header
-                    && !auth.is_empty()
-                    && !auth.contains('\r')
-                    && !auth.contains('\n')
-                {
+                if let Some(auth) = auth_header.map(str::trim).filter(|a| !a.is_empty()) {
                     req.extend_from_slice(b"Authorization: ");
                     req.extend_from_slice(auth.as_bytes());
                     req.extend_from_slice(b"\r\n");
                 }
                 req.extend_from_slice(b"\r\n");
-                (addr, req)
-            }));
+                Ok((addr, req))
+            })());
         }
         match self.cached_target.as_ref() {
             Some(Ok((addr, _))) => Ok(*addr),
@@ -567,6 +576,9 @@ impl LhmKeepAliveClient {
                     .extend_from_slice(&self.raw_buf[cursor..cursor + chunk_len]);
                 cursor += chunk_len + 2;
             }
+            if self.raw_buf.len() > cursor {
+                keep_socket = false;
+            }
             BodySlice::Chunked
         } else if let Some(cl) = content_length {
             if cl > LHM_MAX_BODY_BYTES {
@@ -593,6 +605,9 @@ impl LhmKeepAliveClient {
                         Err(e) => return Err(classify_io_error("reading from", &e)),
                     }
                 }
+            }
+            if self.raw_buf.len() > target_len {
+                keep_socket = false;
             }
             BodySlice::Raw(body_start..target_len)
         } else {
@@ -658,6 +673,9 @@ pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, Stri
     if host_port.is_empty() {
         return Err("LHM URL is missing a host".to_string());
     }
+    if host_port.bytes().any(|b| b <= b' ' || b == 0x7F) {
+        return Err("Invalid LHM URL host (contains whitespace or control characters)".to_string());
+    }
 
     let (host_part, port_opt) = if let Some(rest) = host_port.strip_prefix('[') {
         let Some((ipv6, after)) = rest.split_once(']') else {
@@ -717,12 +735,19 @@ pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, Stri
     Ok((addr, host_port.to_string()))
 }
 
-/// Strips a trailing `/data.json` (or `data.json`) path segment so pasting the full JSON URL
+/// Strips `?`/`#` query or fragment components, rejects embedded whitespace/control characters,
+/// and strips a trailing `/data.json` (or `data.json`) path segment so pasting the full JSON URL
 /// into Settings still resolves cleanly for both `GET /data.json` and `POST /Sensor`.
-pub(crate) fn normalize_lhm_base_path(raw_path: &str) -> String {
-    let trimmed = raw_path.trim().trim_matches('/');
+pub(crate) fn normalize_lhm_base_path(raw_path: &str) -> Result<String, String> {
+    let without_qf = raw_path
+        .split_once(['?', '#'])
+        .map_or(raw_path, |(path, _)| path);
+    if without_qf.bytes().any(|b| b <= b' ' || b == 0x7F) {
+        return Err("Invalid LHM URL path (contains whitespace or control characters)".to_string());
+    }
+    let trimmed = without_qf.trim_matches('/');
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("data.json") {
-        return String::new();
+        return Ok(String::new());
     }
     const SUFFIX: &str = "/data.json";
     if let Some(split_at) = trimmed.len().checked_sub(SUFFIX.len())
@@ -731,27 +756,34 @@ pub(crate) fn normalize_lhm_base_path(raw_path: &str) -> String {
             .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
     {
         let prefix = trimmed[..split_at].trim_matches('/');
-        return if prefix.is_empty() {
+        return Ok(if prefix.is_empty() {
             String::new()
         } else {
             format!("/{prefix}")
-        };
+        });
     }
-    format!("/{trimmed}")
+    Ok(format!("/{trimmed}"))
 }
 
 fn parse_lhm_url(base_url: &str) -> Result<(SocketAddr, String, String), String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let Some(host_port_path) = trimmed
+    let trimmed = base_url.trim();
+    if trimmed.bytes().any(|b| b < b' ' || b == 0x7F) {
+        return Err("Invalid LHM URL (contains control characters)".to_string());
+    }
+    let Some(after_scheme) = trimmed
         .get(..7)
         .filter(|p| p.eq_ignore_ascii_case("http://"))
         .map(|_| &trimmed[7..])
     else {
         return Err("Invalid LHM URL (must start with http://)".to_string());
     };
-    let (host_port, base_path) = match host_port_path.split_once('/') {
-        Some((hp, p)) => (hp, normalize_lhm_base_path(p)),
-        None => (host_port_path, String::new()),
+    let without_qf = after_scheme
+        .split_once(['?', '#'])
+        .map_or(after_scheme, |(before, _)| before)
+        .trim_end_matches('/');
+    let (host_port, base_path) = match without_qf.split_once('/') {
+        Some((hp, p)) => (hp, normalize_lhm_base_path(p)?),
+        None => (without_qf, String::new()),
     };
     let (addr, host_header) = resolve_lhm_host_port(host_port)?;
     let path = format!("{base_path}/data.json");
@@ -1266,6 +1298,8 @@ impl SensorPoller {
                     }
                     snap.app_cpu_pct = app_cpu_pct;
                     snap.app_mem_mb = app_mem_mb;
+                    snap.is_cached_fallback = false;
+                    snap.recovered_from_miss = self.missed_lhm_polls > 0;
                     self.ever_connected_lhm = true;
                     self.missed_lhm_polls = 0;
                     let arc = Arc::new(snap);
@@ -1295,6 +1329,8 @@ impl SensorPoller {
                 && let Some(prev_arc) = self.last_lhm_snap.as_ref()
             {
                 let mut prev = (**prev_arc).clone();
+                prev.is_cached_fallback = true;
+                prev.recovered_from_miss = false;
                 prev.cpu_load = cpu_load;
                 prev.ram_load = ram_load;
                 prev.ram_used_gb = ram_used_gb;
@@ -1361,6 +1397,7 @@ impl SensorPoller {
                 readings: Vec::new(),
                 app_cpu_pct,
                 app_mem_mb,
+                ..SensorSnapshot::default()
             });
         }
 
@@ -1520,35 +1557,167 @@ fn ends_with_ascii_icase(haystack: &str, suffix_lower: &str) -> bool {
 }
 
 #[inline]
-fn ends_with_voltage_unit(bytes: &[u8]) -> bool {
-    let mut end = bytes.len();
-    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-        end -= 1;
+fn skip_leading_number_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == 0xC2 && i + 1 < bytes.len() && bytes[i + 1] == 0xA0 {
+            // U+00A0 NO-BREAK SPACE
+            i += 2;
+        } else if b == 0xE2
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == 0x80
+            && matches!(bytes[i + 2], 0xAF | 0x89)
+        {
+            // U+202F NARROW NO-BREAK SPACE or U+2009 THIN SPACE
+            i += 3;
+        } else {
+            break;
+        }
     }
-    end >= 2 && matches!(bytes[end - 1], b'V' | b'v') && bytes[end - 2].is_ascii_whitespace()
+    i
+}
+
+#[inline]
+fn trim_trailing_number_ws(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 0 {
+        if bytes[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        } else if end >= 2 && bytes[end - 2] == 0xC2 && bytes[end - 1] == 0xA0 {
+            end -= 2;
+        } else if end >= 3
+            && bytes[end - 3] == 0xE2
+            && bytes[end - 2] == 0x80
+            && matches!(bytes[end - 1], 0xAF | 0x89)
+        {
+            end -= 3;
+        } else {
+            break;
+        }
+    }
+    &bytes[..end]
+}
+
+/// Checks if `bytes[i..]` starts with a locale thousands grouping separator (`' '`, `'\''`,
+/// NBSP `U+00A0`, NNBSP `U+202F`, thin space `U+2009`, right single quote `U+2019`) followed by
+/// exactly 3 ASCII digits and a non-digit boundary. Returns the byte length of the separator.
+#[inline]
+fn grouping_sep_len(bytes: &[u8], i: usize) -> usize {
+    let sep_len = match bytes.get(i).copied() {
+        Some(b' ' | b'\'') => 1,
+        Some(0xC2) if bytes.get(i + 1) == Some(&0xA0) => 2,
+        Some(0xE2)
+            if bytes.get(i + 1) == Some(&0x80)
+                && matches!(bytes.get(i + 2), Some(0xAF | 0x89 | 0x99)) =>
+        {
+            3
+        }
+        _ => return 0,
+    };
+    let d_start = i + sep_len;
+    if d_start + 3 <= bytes.len()
+        && bytes[d_start].is_ascii_digit()
+        && bytes[d_start + 1].is_ascii_digit()
+        && bytes[d_start + 2].is_ascii_digit()
+        && !bytes
+            .get(d_start + 3)
+            .is_some_and(|next| next.is_ascii_digit())
+    {
+        sep_len
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn extract_unit_token(bytes: &[u8], after_num_idx: usize) -> &[u8] {
+    if after_num_idx >= bytes.len() {
+        return b"";
+    }
+    let start = skip_leading_number_ws(bytes, after_num_idx);
+    trim_trailing_number_ws(&bytes[start..])
+}
+
+#[inline]
+fn is_rpm_unit(unit: &[u8]) -> bool {
+    unit.eq_ignore_ascii_case(b"rpm")
+}
+
+/// Units that LibreHardwareMonitor formats as grouped integers rather than 3-decimal quantities.
+/// For every other unit (e.g. `V`, `A`, `W`, `GB`, `MB`, `MB/s`, `%`, `°C`, or unitless `Factor`),
+/// a single comma followed by 3 digits (`"1,250 A"`, `"1,500 MB/s"`, `"1,050"`) is a European
+/// decimal point (`1.25`, `1.5`, `1.05`).
+#[inline]
+fn is_integer_grouped_comma_unit(unit: &[u8]) -> bool {
+    unit.eq_ignore_ascii_case(b"rpm")
+        || unit.eq_ignore_ascii_case(b"mhz")
+        || unit.eq_ignore_ascii_case(b"khz")
+        || unit.eq_ignore_ascii_case(b"hz")
+        || unit.eq_ignore_ascii_case(b"mwh")
+        || unit.eq_ignore_ascii_case(b"wh")
+        || unit.eq_ignore_ascii_case(b"b/s")
 }
 
 #[cold]
 fn parse_number_fallback_bytes(bytes: &[u8]) -> Option<f32> {
+    let mut i = skip_leading_number_ws(bytes, 0);
+    if i >= bytes.len() {
+        return None;
+    }
     let mut raw = [0u8; 48];
     let mut raw_len = 0usize;
+    if bytes[i] == b'-' || bytes[i] == b'+' {
+        if bytes[i] == b'-' {
+            raw[raw_len] = b'-';
+            raw_len += 1;
+        }
+        i += 1;
+    } else if bytes[i] == 0xE2
+        && i + 2 < bytes.len()
+        && bytes[i + 1] == 0x88
+        && bytes[i + 2] == 0x92
+    {
+        // U+2212 MINUS SIGN
+        raw[raw_len] = b'-';
+        raw_len += 1;
+        i += 3;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
+    }
+
     let mut started = false;
     let mut dots = 0usize;
     let mut commas = 0usize;
     let mut last_dot = None;
     let mut last_comma = None;
     let mut exp_pos = None;
-    let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_digit() || (b == b'-' && !started) {
+        if b.is_ascii_digit() {
             started = true;
             if raw_len >= raw.len() {
                 return None;
             }
             raw[raw_len] = b;
             raw_len += 1;
+            i += 1;
+        } else if started && dots == 0 && commas == 0 && exp_pos.is_none() && {
+            let glen = grouping_sep_len(bytes, i);
+            if glen > 0 {
+                i += glen;
+                true
+            } else {
+                false
+            }
+        } {
+            continue;
         } else if (b == b'.' || b == b',') && started && exp_pos.is_none() {
+            if i + 1 >= bytes.len() || !bytes[i + 1].is_ascii_digit() {
+                break;
+            }
             if raw_len >= raw.len() {
                 return None;
             }
@@ -1561,6 +1730,7 @@ fn parse_number_fallback_bytes(bytes: &[u8]) -> Option<f32> {
             }
             raw[raw_len] = b;
             raw_len += 1;
+            i += 1;
         } else if (b == b'e' || b == b'E') && started && exp_pos.is_none() {
             // Only accept scientific notation if followed by optional sign + digit.
             let mut next = i + 1;
@@ -1582,32 +1752,38 @@ fn parse_number_fallback_bytes(bytes: &[u8]) -> Option<f32> {
                     raw_len += 1;
                     i += 1;
                 }
+                i += 1;
             } else {
                 break;
             }
-        } else if started {
+        } else {
             break;
         }
-        i += 1;
     }
+    let unit = extract_unit_token(bytes, i);
     let mantissa_end = exp_pos.unwrap_or(raw_len);
-    let mut m_len = mantissa_end;
-    while m_len > 0 && matches!(raw[m_len - 1], b'.' | b',') {
-        m_len -= 1;
-        if last_dot == Some(m_len) {
-            dots = dots.saturating_sub(1);
-            last_dot = raw[..m_len].iter().rposition(|&b| b == b'.');
-        } else if last_comma == Some(m_len) {
-            commas = commas.saturating_sub(1);
-            last_comma = raw[..m_len].iter().rposition(|&b| b == b',');
-        }
-    }
+    let m_len = mantissa_end;
     if m_len == 0 || (m_len == 1 && raw[0] == b'-') {
         return None;
     }
     let decimal_idx = match (last_dot, last_comma) {
         (Some(d), Some(c)) => Some(d.max(c)),
-        (Some(d), None) if dots == 1 => Some(d),
+        (Some(d), None) if dots == 1 => {
+            let int_part = &raw[..d];
+            let frac_len = m_len - d - 1;
+            let int_digits = int_part.iter().filter(|b| b.is_ascii_digit()).count();
+            let is_zero = int_part == b"0" || int_part == b"-0";
+            if !is_zero
+                && (1..=3).contains(&int_digits)
+                && frac_len == 3
+                && exp_pos.is_none()
+                && is_rpm_unit(unit)
+            {
+                None // e.g. "1.450 RPM"
+            } else {
+                Some(d)
+            }
+        }
         (None, Some(c)) if commas == 1 => {
             let int_part = &raw[..c];
             let frac_len = m_len - c - 1;
@@ -1617,11 +1793,11 @@ fn parse_number_fallback_bytes(bytes: &[u8]) -> Option<f32> {
                 && (1..=3).contains(&int_digits)
                 && frac_len == 3
                 && exp_pos.is_none()
-                && !ends_with_voltage_unit(bytes)
+                && is_integer_grouped_comma_unit(unit)
             {
-                None // e.g. "1,450 RPM"
+                None // e.g. "1,450 RPM" or "1,234 MHz"
             } else {
-                Some(c) // e.g. "45,6 %", "0,500", "1,180 V"
+                Some(c) // e.g. "45,6 %", "1,250 A", "1,500 MB/s", "1,050", "1,180 V"
             }
         }
         _ => None,
@@ -1659,19 +1835,25 @@ fn parse_number_bytes(bytes: &[u8]) -> Option<f32> {
     const POW10_INV: [f64; 10] = [
         1.0, 1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6, 1e-7, 1e-8, 1e-9,
     ];
-    let mut i = 0usize;
-    while i < bytes.len() && !bytes[i].is_ascii_digit() && bytes[i] != b'-' {
-        i += 1;
-    }
+    let mut i = skip_leading_number_ws(bytes, 0);
     if i >= bytes.len() {
         return None;
     }
-    let neg = bytes[i] == b'-';
-    if neg {
+    let mut neg = false;
+    if bytes[i] == b'-' || bytes[i] == b'+' {
+        neg = bytes[i] == b'-';
         i += 1;
-        if i >= bytes.len() || !bytes[i].is_ascii_digit() {
-            return None;
-        }
+    } else if bytes[i] == 0xE2
+        && i + 2 < bytes.len()
+        && bytes[i + 1] == 0x88
+        && bytes[i + 2] == 0x92
+    {
+        // U+2212 MINUS SIGN
+        neg = true;
+        i += 3;
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return None;
     }
     let mut int_part: u64 = 0;
     let mut int_digits = 0usize;
@@ -1682,12 +1864,19 @@ fn parse_number_bytes(bytes: &[u8]) -> Option<f32> {
         int_digits += 1;
         i += 1;
     }
+    if i < bytes.len() && grouping_sep_len(bytes, i) > 0 {
+        return parse_number_fallback_bytes(bytes);
+    }
     let mut digits = int_digits;
     let mut frac_part: u64 = 0;
     let mut frac_digits = 0usize;
-    let mut sep_is_comma = false;
-    if i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b',') {
-        sep_is_comma = bytes[i] == b',';
+    let mut sep_byte = 0u8;
+    if i < bytes.len()
+        && (bytes[i] == b'.' || bytes[i] == b',')
+        && i + 1 < bytes.len()
+        && bytes[i + 1].is_ascii_digit()
+    {
+        sep_byte = bytes[i];
         i += 1;
         while i < bytes.len() && bytes[i].is_ascii_digit() {
             if frac_digits < 9 {
@@ -1707,14 +1896,18 @@ fn parse_number_bytes(bytes: &[u8]) -> Option<f32> {
     if digits > 15 || (i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E')) {
         return parse_number_fallback_bytes(bytes);
     }
-    // Single comma grouping separator (e.g. "1,450 RPM" or "1,234 MHz") vs European decimal
-    // ("62,5 °C", "0,500", "1,180 V"). Matches `lhm_control::parse_val`.
-    let mut val = if sep_is_comma
-        && int_part != 0
-        && (1..=3).contains(&int_digits)
-        && frac_digits == 3
-        && !ends_with_voltage_unit(bytes)
-    {
+    let grouped_thousands = if frac_digits == 3 && int_part != 0 && (1..=3).contains(&int_digits) {
+        if sep_byte == b',' {
+            is_integer_grouped_comma_unit(extract_unit_token(bytes, i))
+        } else if sep_byte == b'.' {
+            is_rpm_unit(extract_unit_token(bytes, i))
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let mut val = if grouped_thousands {
         (int_part * 1000 + frac_part) as f64
     } else {
         let mut v = int_part as f64;
@@ -1730,16 +1923,19 @@ fn parse_number_bytes(bytes: &[u8]) -> Option<f32> {
 }
 
 #[inline]
+pub(crate) fn parse_lhm_number(s: &str) -> Option<f32> {
+    parse_number_bytes(s.as_bytes())
+}
+
+#[inline]
 fn parse_number(s: &str) -> Option<f32> {
     parse_number_bytes(s.as_bytes())
 }
 
 #[inline]
-fn throughput_multiplier_bytes(b: &[u8]) -> f32 {
-    let mut end = b.len();
-    while end > 0 && b[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
+fn throughput_multiplier_bytes(raw: &[u8]) -> f32 {
+    let b = trim_trailing_number_ws(raw);
+    let end = b.len();
     if end < 4 || !b[end - 1].eq_ignore_ascii_case(&b's') {
         return 1.0;
     }
@@ -1773,19 +1969,21 @@ fn throughput_multiplier(val_str: &str) -> f32 {
 }
 
 #[inline]
-fn value_is_fahrenheit_bytes(b: &[u8]) -> bool {
-    let mut end = b.len();
-    while end > 0 && b[end - 1].is_ascii_whitespace() {
-        end -= 1;
-    }
+fn value_is_fahrenheit_bytes(raw: &[u8]) -> bool {
+    let b = trim_trailing_number_ws(raw);
+    let end = b.len();
     if end < 2 || !matches!(b[end - 1], b'F' | b'f') {
         return false;
     }
     if b[end - 2].is_ascii_whitespace() {
         return true;
     }
-    // Raw UTF-8 "°F" (`0xC2 0xB0`)
-    if end >= 3 && b[end - 3] == 0xC2 && b[end - 2] == 0xB0 {
+    // Raw UTF-8 "°F" (`0xC2 0xB0`) or NBSP + "F" (`0xC2 0xA0`)
+    if end >= 3 && b[end - 3] == 0xC2 && matches!(b[end - 2], 0xB0 | 0xA0) {
+        return true;
+    }
+    // NNBSP / thin space + "F" (`0xE2 0x80 0xAF` / `0x89`)
+    if end >= 4 && b[end - 4] == 0xE2 && b[end - 3] == 0x80 && matches!(b[end - 2], 0xAF | 0x89) {
         return true;
     }
     // JSON-escaped "\u00b0F" / "\u00B0F"
@@ -1815,14 +2013,7 @@ fn sensor_unit(sensor_type: &str) -> &'static str {
 
 #[inline]
 fn value_is_fahrenheit(val_str: &str) -> bool {
-    let trimmed = val_str.trim_end();
-    if trimmed.ends_with("°F") || trimmed.ends_with("°f") {
-        return true;
-    }
-    let bytes = trimmed.as_bytes();
-    bytes.len() >= 2
-        && matches!(bytes[bytes.len() - 1], b'F' | b'f')
-        && bytes[bytes.len() - 2].is_ascii_whitespace()
+    value_is_fahrenheit_bytes(val_str.as_bytes())
 }
 
 fn is_igpu_name(name: &str) -> bool {
@@ -2487,6 +2678,8 @@ impl<'de> DeserializeSeed<'de> for LhmNodeSeed<'_> {
     }
 }
 
+const SILICON_TEMP_SANITY_RANGE_C: std::ops::RangeInclusive<f32> = 1.0..=150.0;
+
 #[derive(Clone, Copy)]
 struct BestPick {
     rank: u8,
@@ -2505,9 +2698,6 @@ impl BestPick {
 
     #[inline]
     fn consider(&mut self, name: &str, value: f32, prefer: &[&str]) {
-        if self.rank == 0 {
-            return;
-        }
         if self.consider_strict(name, value, prefer) {
             return;
         }
@@ -2520,21 +2710,25 @@ impl BestPick {
     }
 
     /// Matches only sensors whose name contains one of `prefer` (never falls back to unrelated
-    /// sensors of the same type). Returns `true` if a preferred keyword matched.
+    /// sensors of the same type). Ties at the same rank resolve to the higher value so multi-CCD
+    /// CPUs, multi-GPU workstations, and multi-NVMe systems always report the hottest active die.
     #[inline]
     fn consider_strict(&mut self, name: &str, value: f32, prefer: &[&str]) -> bool {
-        if self.rank == 0 {
-            return false;
-        }
         for (idx, word) in prefer.iter().enumerate() {
             let idx_u8 = idx as u8;
-            if idx_u8 >= self.rank {
+            if idx_u8 > self.rank {
                 break;
             }
             if contains_ascii_icase(name, word) {
-                self.rank = idx_u8;
-                self.val = value;
-                self.found = true;
+                if idx_u8 < self.rank
+                    || (idx_u8 == self.rank
+                        && (!self.found
+                            || value.total_cmp(&self.val) == std::cmp::Ordering::Greater))
+                {
+                    self.rank = idx_u8;
+                    self.val = value;
+                    self.found = true;
+                }
                 return true;
             }
         }
@@ -2567,7 +2761,7 @@ impl GpuPicks {
 
     #[inline]
     fn consider_temp(&mut self, name: &str, value: f32) {
-        if self.temp.rank == 0 && self.hotspot.rank == 0 {
+        if !SILICON_TEMP_SANITY_RANGE_C.contains(&value) {
             return;
         }
         let is_memory = contains_ascii_icase(name, "memory");
@@ -2578,12 +2772,12 @@ impl GpuPicks {
 
         // GPU die hotspot must strictly match a real hotspot/junction sensor and NEVER fall back
         // to GPU Core or GDDR Memory Junction.
-        if !is_memory && self.hotspot.rank > 0 {
+        if !is_memory {
             self.hotspot
                 .consider_strict(name, value, &["hot spot", "hotspot", "junction"]);
         }
         // GPU core temp prefers core/edge and never falls back to hotspot, VRAM, or VRM temps.
-        if !is_hotspot_name && !is_memory && !is_vrm && self.temp.rank > 0 {
+        if !is_hotspot_name && !is_memory && !is_vrm {
             self.temp
                 .consider(name, value, &["gpu core", "edge", "core"]);
         }
@@ -2601,7 +2795,112 @@ fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
         .is_some_and(|rest| rest == suffix)
 }
 
-/// Zero-copy recursive-descent byte scanner for LibreHardwareMonitor `/data.json`.
+#[inline]
+fn decode_hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
+    }
+}
+
+/// Decodes JSON backslash escapes (including `\uXXXX` BMP codepoints) into `scratch`.
+/// Bails with `Err(())` on invalid escapes, surrogate pairs, or values exceeding `scratch.len()`,
+/// allowing `parse_lhm_bytes` to fall back cleanly to `serde_json`.
+#[inline]
+fn decode_json_value_escapes<'b>(
+    raw: &'b [u8],
+    scratch: &'b mut [u8; 128],
+) -> Result<&'b [u8], ()> {
+    let mut out_len = 0usize;
+    let mut i = 0usize;
+    while i < raw.len() {
+        let c = raw[i];
+        if c != b'\\' {
+            if out_len >= scratch.len() {
+                return Err(());
+            }
+            scratch[out_len] = c;
+            out_len += 1;
+            i += 1;
+            continue;
+        }
+        if i + 1 >= raw.len() {
+            return Err(());
+        }
+        match raw[i + 1] {
+            b'"' | b'\\' | b'/' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = raw[i + 1];
+                out_len += 1;
+                i += 2;
+            }
+            b'b' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = 0x08;
+                out_len += 1;
+                i += 2;
+            }
+            b'f' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = 0x0C;
+                out_len += 1;
+                i += 2;
+            }
+            b'n' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = b'\n';
+                out_len += 1;
+                i += 2;
+            }
+            b'r' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = b'\r';
+                out_len += 1;
+                i += 2;
+            }
+            b't' => {
+                if out_len >= scratch.len() {
+                    return Err(());
+                }
+                scratch[out_len] = b'\t';
+                out_len += 1;
+                i += 2;
+            }
+            b'u' => {
+                if i + 6 > raw.len() {
+                    return Err(());
+                }
+                let h0 = decode_hex_nibble(raw[i + 2]).ok_or(())?;
+                let h1 = decode_hex_nibble(raw[i + 3]).ok_or(())?;
+                let h2 = decode_hex_nibble(raw[i + 4]).ok_or(())?;
+                let h3 = decode_hex_nibble(raw[i + 5]).ok_or(())?;
+                let code = (h0 << 12) | (h1 << 8) | (h2 << 4) | h3;
+                let ch = char::from_u32(code).ok_or(())?;
+                let needed = ch.len_utf8();
+                if out_len + needed > scratch.len() {
+                    return Err(());
+                }
+                ch.encode_utf8(&mut scratch[out_len..out_len + needed]);
+                out_len += needed;
+                i += 6;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(&scratch[..out_len])
+}
 /// Handles unescaped keys/fields and raw `"Value"` strings (including `\u00b0C`/`\u00b0F` escapes)
 /// directly in place with zero intermediate serde state, falling back cleanly to `LhmNodeSeed`
 /// whenever a non-`Value` string contains backslash escapes or unexpected structure.
@@ -2689,11 +2988,17 @@ impl<'a> FastLhmParser<'a> {
             return Err(());
         }
         if b[self.pos] == b'"' {
-            let (raw, _escaped) = self.scan_string_raw()?;
+            let (raw, escaped) = self.scan_string_raw()?;
+            let mut scratch = [0u8; 128];
+            let decoded = if escaped {
+                decode_json_value_escapes(raw, &mut scratch)?
+            } else {
+                raw
+            };
             Ok(ParsedLhmValue {
-                num: parse_number_bytes(raw),
-                throughput_mult: throughput_multiplier_bytes(raw),
-                is_fahrenheit: value_is_fahrenheit_bytes(raw),
+                num: parse_number_bytes(decoded),
+                throughput_mult: throughput_multiplier_bytes(decoded),
+                is_fahrenheit: value_is_fahrenheit_bytes(decoded),
             })
         } else if b[self.pos..].starts_with(b"null") {
             self.pos += 4;
@@ -3216,8 +3521,9 @@ fn finalize_lhm_snapshot(parsed: LhmParseOutput) -> SensorSnapshot {
                     cpu_name_idx = Some(i);
                 }
                 if is_temp {
-                    // Never pick Intel's inverted "Distance to TjMax" headroom sensor as CPU temp.
-                    if cpu_temp.rank > 0
+                    // Never pick Intel's inverted "Distance to TjMax" headroom sensor or out-of-range
+                    // SMBus/D3cold glitches (0.0 °C or 215–255 °C) as CPU temp.
+                    if SILICON_TEMP_SANITY_RANGE_C.contains(&r.value)
                         && !contains_ascii_icase(&r.name, "tjmax")
                         && !contains_ascii_icase(&r.name, "distance")
                     {
@@ -3228,10 +3534,8 @@ fn finalize_lhm_snapshot(parsed: LhmParseOutput) -> SensorSnapshot {
                         );
                     }
                 } else if is_load {
-                    if cpu_load.rank > 0 {
-                        cpu_load.consider(&r.name, r.value, &["total"]);
-                    }
-                } else if is_power && cpu_power.rank > 0 {
+                    cpu_load.consider(&r.name, r.value, &["total"]);
+                } else if is_power {
                     cpu_power.consider(&r.name, r.value, &["package"]);
                 }
             }
@@ -4047,6 +4351,216 @@ mod tests {
         assert_eq!(parse_lhm_bytes(b1).unwrap().cpu_temp, Some(55.0));
         let b2 = client.fetch_bytes(&url, None).expect("reused socket after trailer");
         assert_eq!(parse_lhm_bytes(b2).unwrap().cpu_temp, Some(55.0));
+        let _ = server.join();
+    }
+
+    #[test]
+    fn best_pick_breaks_rank_ties_for_multi_gpu_dual_ccd_multi_nvme_and_rejects_glitches() {
+        let json = serde_json::json!({
+            "Text": "Computer",
+            "Children": [
+                {
+                    "Text": "AMD Ryzen 9 9950X",
+                    "HardwareId": "/amdcpu/0",
+                    "Children": [
+                        { "SensorId": "/amdcpu/0/temperature/0", "Text": "CCD1 (Tdie)", "Type": "Temperature", "Value": "58.0 °C" },
+                        { "SensorId": "/amdcpu/0/temperature/1", "Text": "CCD2 (Tdie)", "Type": "Temperature", "Value": "96.0 °C" },
+                        { "SensorId": "/amdcpu/0/temperature/9", "Text": "Package", "Type": "Temperature", "Value": "215.0 °C" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 4060",
+                    "HardwareId": "/gpu-nvidia/0",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "0.0 °C" },
+                        { "SensorId": "/gpu-nvidia/0/temperature/1", "Text": "GPU Core", "Type": "Temperature", "Value": "35.0 °C" },
+                        { "SensorId": "/gpu-nvidia/0/temperature/2", "Text": "GPU Hot Spot", "Type": "Temperature", "Value": "42.0 °C" },
+                        { "SensorId": "/gpu-nvidia/0/load/0", "Text": "GPU Core", "Type": "Load", "Value": "2.0 %" },
+                        { "SensorId": "/gpu-nvidia/0/power/0", "Text": "GPU Package", "Type": "Power", "Value": "11.0 W" }
+                    ]
+                },
+                {
+                    "Text": "NVIDIA GeForce RTX 4090",
+                    "HardwareId": "/gpu-nvidia/1",
+                    "Children": [
+                        { "SensorId": "/gpu-nvidia/1/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "99.0 °C" },
+                        { "SensorId": "/gpu-nvidia/1/temperature/2", "Text": "GPU Hot Spot", "Type": "Temperature", "Value": "112.0 °C" },
+                        { "SensorId": "/gpu-nvidia/1/temperature/3", "Text": "GPU Hot Spot", "Type": "Temperature", "Value": "255.0 °C" },
+                        { "SensorId": "/gpu-nvidia/1/load/0", "Text": "GPU Core", "Type": "Load", "Value": "98.0 %" },
+                        { "SensorId": "/gpu-nvidia/1/power/0", "Text": "GPU Package", "Type": "Power", "Value": "425.0 W" }
+                    ]
+                },
+                {
+                    "Text": "Samsung 980 PRO",
+                    "HardwareId": "/nvme/0",
+                    "Children": [
+                        { "SensorId": "/nvme/0/temperature/0", "Text": "Composite Temperature", "Type": "Temperature", "Value": "39.0 °C" }
+                    ]
+                },
+                {
+                    "Text": "WD Black SN850X",
+                    "HardwareId": "/nvme/1",
+                    "Children": [
+                        { "SensorId": "/nvme/1/temperature/0", "Text": "Composite Temperature", "Type": "Temperature", "Value": "71.0 °C" }
+                    ]
+                }
+            ]
+        });
+        let snap = parse_lhm_bytes(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(snap.cpu_temp, Some(96.0));
+        assert_eq!(snap.gpu_temp, Some(99.0));
+        assert_eq!(snap.gpu_hotspot, Some(112.0));
+        assert_eq!(snap.gpu_load, 98.0);
+        assert_eq!(snap.gpu_power_w, Some(425.0));
+        assert_eq!(snap.ssd_temp, Some(71.0));
+
+        // Sole Optimus dGPU asleep in D3cold at 0.0 °C + SMBus 215 °C glitch must both be rejected.
+        let sleeping_dgpu = serde_json::json!({
+            "Text": "Computer",
+            "Children": [{
+                "Text": "NVIDIA GeForce RTX 4070 Laptop GPU",
+                "HardwareId": "/gpu-nvidia/0",
+                "Children": [
+                    { "SensorId": "/gpu-nvidia/0/temperature/0", "Text": "GPU Core", "Type": "Temperature", "Value": "0.0 °C" },
+                    { "SensorId": "/gpu-nvidia/0/temperature/1", "Text": "GPU Hot Spot", "Type": "Temperature", "Value": "215.0 °C" }
+                ]
+            }]
+        });
+        let snap_sleep = parse_lhm_bytes(&serde_json::to_vec(&sleeping_dgpu).unwrap()).unwrap();
+        assert_eq!(snap_sleep.gpu_temp, None);
+        assert_eq!(snap_sleep.gpu_hotspot, None);
+    }
+
+    #[test]
+    fn fast_lhm_parser_decodes_unicode_escapes_identically_to_serde_seed_and_handles_locales() {
+        // Raw JSON containing \u2014 (em-dash), "NaN \u00b0C", and "\u22125.0 \u00b0C" (Unicode minus).
+        let raw_fast = br#"{
+            "Text": "Computer",
+            "Children": [{
+                "Text": "Test Board",
+                "HardwareId": "/lpc/test/0",
+                "Children": [
+                    { "SensorId": "/lpc/test/0/temperature/0", "Text": "Temp Dash", "Type": "Temperature", "Value": "\u2014" },
+                    { "SensorId": "/lpc/test/0/temperature/1", "Text": "Temp NaN", "Type": "Temperature", "Value": "NaN \u00b0C" },
+                    { "SensorId": "/lpc/test/0/temperature/2", "Text": "Subzero", "Type": "Temperature", "Value": "\u22125.0 \u00b0C" },
+                    { "SensorId": "/lpc/test/0/fan/0", "Text": "Fan #1", "Type": "Fan", "Value": "1\u00a0450 RPM" },
+                    { "SensorId": "/lpc/test/0/control/0", "Text": "Fan #1", "Type": "Control", "Value": "\u2014" }
+                ]
+            }]
+        }"#;
+        // Same tree with an escaped Hardware Text to force the serde_json LhmNodeSeed fallback.
+        let raw_serde = br#"{
+            "Text": "Computer",
+            "Children": [{
+                "Text": "Test \"Board\"",
+                "HardwareId": "/lpc/test/0",
+                "Children": [
+                    { "SensorId": "/lpc/test/0/temperature/0", "Text": "Temp Dash", "Type": "Temperature", "Value": "\u2014" },
+                    { "SensorId": "/lpc/test/0/temperature/1", "Text": "Temp NaN", "Type": "Temperature", "Value": "NaN \u00b0C" },
+                    { "SensorId": "/lpc/test/0/temperature/2", "Text": "Subzero", "Type": "Temperature", "Value": "\u22125.0 \u00b0C" },
+                    { "SensorId": "/lpc/test/0/fan/0", "Text": "Fan #1", "Type": "Fan", "Value": "1\u00a0450 RPM" },
+                    { "SensorId": "/lpc/test/0/control/0", "Text": "Fan #1", "Type": "Control", "Value": "\u2014" }
+                ]
+            }]
+        }"#;
+        assert!(parse_lhm_fast(raw_fast).is_ok(), "fast parser must handle Value escapes");
+        assert!(parse_lhm_fast(raw_serde).is_err(), "escaped Text forces serde fallback");
+
+        let snap_fast = parse_lhm_bytes(raw_fast).unwrap();
+        let snap_serde = parse_lhm_bytes(raw_serde).unwrap();
+        assert_eq!(snap_fast.readings.len(), 2);
+        assert_eq!(snap_serde.readings.len(), 2);
+        assert_eq!(snap_fast.readings[0].id, "/lpc/test/0/temperature/2");
+        assert_eq!(snap_fast.readings[0].value, -5.0);
+        assert_eq!(snap_serde.readings[0].value, -5.0);
+        assert_eq!(snap_fast.lhm_fan_channels[0].rpm, Some(1450));
+        assert_eq!(snap_serde.lhm_fan_channels[0].rpm, Some(1450));
+        assert_eq!(snap_fast.lhm_fan_channels[0].duty, None);
+        assert_eq!(snap_serde.lhm_fan_channels[0].duty, None);
+
+        // Locale number parsing cases across RPM grouping & 3-decimal European commas.
+        assert_eq!(parse_number("\u{2212}5.0 °C"), Some(-5.0));
+        assert_eq!(parse_number("1.450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1,450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1 450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1\u{00a0}450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1\u{202f}450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1'450 RPM"), Some(1450.0));
+        assert_eq!(parse_number("1,250 A"), Some(1.25));
+        assert_eq!(parse_number("1,250 GB"), Some(1.25));
+        assert_eq!(parse_number("1,500 MB/s"), Some(1.5));
+        assert_eq!(parse_number("0,850 W"), Some(0.85));
+        assert_eq!(parse_number("1,050"), Some(1.05));
+        assert_eq!(parse_number("1,180 V"), Some(1.18));
+        assert_eq!(parse_number("NaN °C"), None);
+        assert_eq!(parse_number("—"), None);
+    }
+
+    #[test]
+    fn poller_flags_cached_fallback_and_recovered_from_miss_and_hardens_urls() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        assert_eq!(
+            normalize_lhm_base_path("/lhm/data.json?token=abc#frag").unwrap(),
+            "/lhm"
+        );
+        assert!(normalize_lhm_base_path("/lhm/bad path").is_err());
+        assert!(normalize_lhm_base_path("/lhm\r\nX-Inject: 1").is_err());
+        let (_, _, path_q) =
+            parse_lhm_url("http://127.0.0.1:8085/sub/data.json?x=1/2#top").unwrap();
+        assert_eq!(path_q, "/sub/data.json");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = br#"{"Text":"Computer","Children":[{"Text":"AMD Ryzen","HardwareId":"/amdcpu/0","Children":[{"SensorId":"/amdcpu/0/temperature/2","Text":"Core (Tctl/Tdie)","Type":"Temperature","Value":"52.0 C"}]}]}"#;
+
+        let server = thread::spawn(move || {
+            // Poll 1: valid 200 OK
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+            }
+            // Poll 2: transient failure (drop immediately)
+            if let Ok((s, _)) = listener.accept() {
+                drop(s);
+            }
+            // Poll 3: LHM quick-restarted (< 4 s) and answers 200 OK again
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes());
+                let _ = s.write_all(body);
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let mut poller = SensorPoller::new();
+        let s1 = poller.poll_arc(&url, None, false, 1.0);
+        assert!(s1.lhm_connected);
+        assert!(!s1.is_cached_fallback);
+        assert!(!s1.recovered_from_miss);
+
+        let s2 = poller.poll_arc(&url, None, false, 3.0);
+        assert!(s2.lhm_connected);
+        assert!(s2.is_cached_fallback);
+        assert!(!s2.recovered_from_miss);
+
+        let s3 = poller.poll_arc(&url, None, false, 5.0);
+        assert!(s3.lhm_connected);
+        assert!(!s3.is_cached_fallback);
+        assert!(s3.recovered_from_miss);
+
         let _ = server.join();
     }
 }

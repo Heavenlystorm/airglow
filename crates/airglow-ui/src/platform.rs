@@ -260,8 +260,8 @@ pub fn resolve_window_rect(
         {
             let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(mon));
             let mon_scale = mon.safe_scale();
-            let outer_pw = clamped_size.0 * mon_scale;
-            let outer_ph = clamped_size.1 * mon_scale;
+            let outer_pw = (clamped_size.0 + FRAME_MARGIN_LOGICAL_W) * mon_scale;
+            let outer_ph = (clamped_size.1 + FRAME_MARGIN_LOGICAL_H) * mon_scale;
             let min_lx = mon.left as f32 / primary_dpi;
             let max_lx = ((mon.right as f32 - outer_pw).max(mon.left as f32)) / primary_dpi;
             let min_ly = mon.top as f32 / primary_dpi;
@@ -2253,13 +2253,13 @@ mod tests {
             is_primary: false,
         };
         let (_, pos_a, dpi_a) = resolve_window_rect(
-            Some((4000.0 / 1.5, 120.0 / 1.5)),
+            Some((4000.0 / 1.5, 80.0 / 1.5)),
             (1440.0, 900.0),
             &[primary_4k, right_1080],
         );
         let (ax, ay) = pos_a.expect("pos_a");
         assert!((ax * 1.5 - 4000.0).abs() < 0.5);
-        assert!((ay * 1.5 - 120.0).abs() < 0.5);
+        assert!((ay * 1.5 - 80.0).abs() < 0.5);
         assert!((dpi_a - 1.0).abs() < 0.01);
 
         // Case B: Primary 1080p @ 100% (0..1920) + right 4K @ 150% (1920..5760)
@@ -2301,13 +2301,13 @@ mod tests {
             is_primary: false,
         };
         let (_, pos_c, dpi_c) = resolve_window_rect(
-            Some((-1600.0 / 1.5, 100.0 / 1.5)),
+            Some((-1600.0 / 1.5, 80.0 / 1.5)),
             (1440.0, 900.0),
             &[primary_4k, left_1080],
         );
         let (cx, cy) = pos_c.expect("pos_c");
         assert!((cx * 1.5 - -1600.0).abs() < 0.5);
-        assert!((cy * 1.5 - 100.0).abs() < 0.5);
+        assert!((cy * 1.5 - 80.0).abs() < 0.5);
         assert!((dpi_c - 1.0).abs() < 0.01);
     }
 
@@ -2427,13 +2427,13 @@ mod tests {
         assert!((0.0..1920.0).contains(&x), "x={x} should lie inside primary");
         assert!((0.0..1040.0).contains(&y), "y={y} should lie inside primary");
 
-        // Connected right monitor -> preserves saved position
+        // Connected right monitor -> preserves in-bounds saved position (y=80 keeps 900+56 outer frame <= 1040)
         let (_, pos_right, _) = resolve_window_rect(
-            Some((2100.0, 120.0)),
+            Some((2100.0, 80.0)),
             (1440.0, 900.0),
             &[primary, right_secondary],
         );
-        assert_eq!(pos_right, Some((2100.0, 120.0)));
+        assert_eq!(pos_right, Some((2100.0, 80.0)));
 
         // Connected left monitor (negative coordinates) -> preserves saved position
         let (_, pos_left, _) = resolve_window_rect(
@@ -2442,6 +2442,37 @@ mod tests {
             &[primary, left_secondary],
         );
         assert_eq!(pos_left, Some((-1700.0, 80.0)));
+    }
+
+    #[test]
+    fn resolve_window_rect_accounts_for_outer_frame_margins_above_taskbar() {
+        use super::{
+            FRAME_MARGIN_LOGICAL_H, FRAME_MARGIN_LOGICAL_W, MonitorWorkArea, resolve_window_rect,
+        };
+
+        let primary = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        // Request a position flush against (1920 - 1440, 1040 - 900) = (480, 140), which would
+        // push the outer Win32 titlebar/border frame underneath the taskbar without margins.
+        let ((w, h), pos, _) =
+            resolve_window_rect(Some((480.0, 140.0)), (1440.0, 900.0), &[primary]);
+        let (x, y) = pos.expect("clamped position");
+        assert!(
+            x + w + FRAME_MARGIN_LOGICAL_W <= 1920.0 + 0.01,
+            "outer right {} exceeded work area 1920",
+            x + w + FRAME_MARGIN_LOGICAL_W
+        );
+        assert!(
+            y + h + FRAME_MARGIN_LOGICAL_H <= 1040.0 + 0.01,
+            "outer bottom {} exceeded work area 1040",
+            y + h + FRAME_MARGIN_LOGICAL_H
+        );
     }
 
     #[test]

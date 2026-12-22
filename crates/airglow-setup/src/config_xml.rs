@@ -13,9 +13,65 @@ const SETTINGS: [(&str, &str); 6] = [
     ("minCloseMenuItem", "true"),
 ];
 
+/// Decodes `LibreHardwareMonitor.config` bytes supporting UTF-8 (with or without BOM),
+/// UTF-16LE (with BOM or ASCII `<` heuristic), and UTF-16BE (with BOM or ASCII `<` heuristic).
+pub fn decode_config_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|e| format!("invalid UTF-8 after BOM: {e}"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        if !rest.len().is_multiple_of(2) {
+            return Err("truncated UTF-16LE byte stream (odd length)".to_string());
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).map_err(|e| format!("invalid UTF-16LE: {e}"));
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        if !rest.len().is_multiple_of(2) {
+            return Err("truncated UTF-16BE byte stream (odd length)".to_string());
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).map_err(|e| format!("invalid UTF-16BE: {e}"));
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[0] == b'<' && bytes[1] == 0 {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).map_err(|e| format!("invalid UTF-16LE: {e}"));
+    }
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes[0] == 0 && bytes[1] == b'<' {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16(&units).map_err(|e| format!("invalid UTF-16BE: {e}"));
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|e| format!("invalid UTF-8: {e}"))
+}
+
 /// Merges Airglow's managed LibreHardwareMonitor settings into an existing config,
 /// preserving unrelated settings, comments, newline style, and user-configured auth.
-/// Duplicate managed keys are deduplicated so a later `<add>` cannot override `127.0.0.1`.
+/// Duplicate managed keys and `<remove>` entries for managed keys are cleaned up, and
+/// managed keys are always placed after any `<clear />` so `.NET` sees the managed values.
 pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
     let port_text = port.to_string();
     let mut overrides: Vec<(&str, &str)> = SETTINGS.to_vec();
@@ -28,32 +84,56 @@ pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
         .unwrap_or("");
     let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
 
-    if !source.contains("<configuration") {
-        return fresh_config(&overrides, nl);
-    }
-
-    let Some(app_settings) = find_app_settings(source) else {
+    let Some(cfg_span) = find_element_span(source, "configuration") else {
         return fresh_config(&overrides, nl);
     };
 
-    match app_settings {
-        AppSettingsSpan::SelfClosing { start, end } => {
-            let mut block = format!("<appSettings>{nl}");
-            for (key, value) in &overrides {
-                block.push_str(&format!(
-                    "    <add key=\"{}\" value=\"{}\" />{nl}",
-                    escape_xml(key),
-                    escape_xml(value)
-                ));
+    if let ElementSpan::SelfClosing { start, end } = cfg_span {
+        let block = render_app_settings_block(&overrides, nl);
+        let replacement = format!("<configuration>{nl}  {block}{nl}</configuration>");
+        let mut out = String::with_capacity(source.len() + replacement.len());
+        out.push_str(&source[..start]);
+        out.push_str(&replacement);
+        out.push_str(&source[end..]);
+        return ensure_trailing_newline(out, nl);
+    }
+
+    let Some(app_settings) = find_element_span(source, "appSettings") else {
+        let ElementSpan::Block {
+            close_start: cfg_close_start,
+            ..
+        } = cfg_span
+        else {
+            return fresh_config(&overrides, nl);
+        };
+        let block = render_app_settings_block(&overrides, nl);
+        let mut out = String::with_capacity(source.len() + block.len() + 16);
+        out.push_str(&source[..cfg_close_start]);
+        if !out.is_empty() && !out.ends_with('\n') {
+            let trimmed_len = out.trim_end_matches([' ', '\t']).len();
+            if trimmed_len < out.len() && out[..trimmed_len].ends_with('\n') {
+                out.truncate(trimmed_len);
+            } else {
+                out.push_str(nl);
             }
-            block.push_str("  </appSettings>");
+        }
+        out.push_str("  ");
+        out.push_str(&block);
+        out.push_str(nl);
+        out.push_str(&source[cfg_close_start..]);
+        return ensure_trailing_newline(out, nl);
+    };
+
+    match app_settings {
+        ElementSpan::SelfClosing { start, end } => {
+            let block = render_app_settings_block(&overrides, nl);
             let mut out = String::with_capacity(source.len() + block.len());
             out.push_str(&source[..start]);
             out.push_str(&block);
             out.push_str(&source[end..]);
             ensure_trailing_newline(out, nl)
         }
-        AppSettingsSpan::Block {
+        ElementSpan::Block {
             body_start,
             close_start,
         } => {
@@ -68,38 +148,83 @@ pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
     }
 }
 
-enum AppSettingsSpan {
+fn render_app_settings_block(overrides: &[(&str, &str)], nl: &str) -> String {
+    let mut block = format!("<appSettings>{nl}");
+    for (key, value) in overrides {
+        block.push_str(&format!(
+            "    <add key=\"{}\" value=\"{}\" />{nl}",
+            escape_xml(key),
+            escape_xml(value)
+        ));
+    }
+    block.push_str("  </appSettings>");
+    block
+}
+
+enum ElementSpan {
     SelfClosing { start: usize, end: usize },
     Block { body_start: usize, close_start: usize },
 }
 
-/// Finds the first non-comment `<appSettings>` element in `text`.
-fn find_app_settings(text: &str) -> Option<AppSettingsSpan> {
+/// Skips `<!-- ... -->` XML comments and `<![CDATA[ ... ]]>` sections at `text[i..]`.
+/// Returns `Ok(Some(next_index))` if skipped, `Ok(None)` if not at a comment/CDATA,
+/// or `Err(())` if an unclosed comment/CDATA reaches EOF.
+fn skip_comment_or_cdata(text: &str, i: usize) -> Result<Option<usize>, ()> {
+    if text[i..].starts_with("<!--") {
+        let end_rel = text[i + 4..].find("-->").ok_or(())?;
+        return Ok(Some(i + 4 + end_rel + 3));
+    }
+    if text[i..].starts_with("<![CDATA[") {
+        let end_rel = text[i + 9..].find("]]>").ok_or(())?;
+        return Ok(Some(i + 9 + end_rel + 3));
+    }
+    Ok(None)
+}
+
+/// Matches `</{tag_name}` followed by optional ASCII whitespace and `'>'` at `text[at..]`,
+/// returning the byte offset immediately after `'>'`.
+fn match_closing_tag(text: &str, at: usize, tag_name: &str) -> Option<usize> {
+    let rest = text.get(at..)?.strip_prefix("</")?.strip_prefix(tag_name)?;
+    let trimmed = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if trimmed.starts_with('>') {
+        let ws_len = rest.len() - trimmed.len();
+        Some(at + 2 + tag_name.len() + ws_len + 1)
+    } else {
+        None
+    }
+}
+
+/// Finds the first non-comment, non-CDATA `<{tag_name}>` element in `text`.
+fn find_element_span(text: &str, tag_name: &str) -> Option<ElementSpan> {
     let bytes = text.as_bytes();
+    let open_prefix = format!("<{tag_name}");
     let mut i = 0usize;
     while i < bytes.len() {
-        if text[i..].starts_with("<!--") {
-            let end_rel = text[i + 4..].find("-->")?;
-            i += 4 + end_rel + 3;
-            continue;
+        match skip_comment_or_cdata(text, i) {
+            Ok(Some(next)) => {
+                i = next;
+                continue;
+            }
+            Err(()) => return None,
+            Ok(None) => {}
         }
-        if text[i..].starts_with("<appSettings") {
-            let after_name = i + "<appSettings".len();
+        if text[i..].starts_with(&open_prefix) {
+            let after_name = i + open_prefix.len();
             let boundary_ok = bytes
                 .get(after_name)
                 .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
             if boundary_ok {
                 let tag_end = find_tag_end(text, after_name)?;
                 let open_slice = &text[i..=tag_end];
-                if open_slice.trim_end().ends_with("/>") {
-                    return Some(AppSettingsSpan::SelfClosing {
+                if open_slice[..open_slice.len() - 1].trim_end().ends_with('/') {
+                    return Some(ElementSpan::SelfClosing {
                         start: i,
                         end: tag_end + 1,
                     });
                 }
                 let body_start = tag_end + 1;
-                let close_start = find_closing_tag_outside_comments(text, body_start, "</appSettings>")?;
-                return Some(AppSettingsSpan::Block {
+                let (close_start, _) = find_closing_tag_span(text, body_start, tag_name)?;
+                return Some(ElementSpan::Block {
                     body_start,
                     close_start,
                 });
@@ -110,16 +235,19 @@ fn find_app_settings(text: &str) -> Option<AppSettingsSpan> {
     None
 }
 
-fn find_closing_tag_outside_comments(text: &str, start: usize, needle: &str) -> Option<usize> {
+fn find_closing_tag_span(text: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
     let mut i = start;
     while i < text.len() {
-        if text[i..].starts_with("<!--") {
-            let end_rel = text[i + 4..].find("-->")?;
-            i += 4 + end_rel + 3;
-            continue;
+        match skip_comment_or_cdata(text, i) {
+            Ok(Some(next)) => {
+                i = next;
+                continue;
+            }
+            Err(()) => return None,
+            Ok(None) => {}
         }
-        if text[i..].starts_with(needle) {
-            return Some(i);
+        if let Some(close_end) = match_closing_tag(text, i, tag_name) {
+            return Some((i, close_end));
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
@@ -196,44 +324,66 @@ fn extract_attr<'a>(tag: &'a str, attr_name: &str) -> Option<&'a str> {
     None
 }
 
-struct AddElement<'a> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsItemKind {
+    Add,
+    Remove,
+    Clear,
+}
+
+struct SettingsItem<'a> {
+    kind: SettingsItemKind,
     start: usize,
     end: usize,
     key: Option<&'a str>,
     value: Option<&'a str>,
 }
 
-/// Scans `<add ... />` and `<add ...>...</add>` elements inside an `<appSettings>` body,
-/// skipping XML comments (`<!-- ... -->`) and handling `>` before `/>` accurately.
-fn scan_add_elements(body: &str) -> Vec<AddElement<'_>> {
+/// Scans `<add ...>`, `<remove ...>`, and `<clear ...>` elements inside an `<appSettings>`
+/// body, skipping XML comments (`<!-- ... -->`) and `<![CDATA[ ... ]]>` sections and
+/// accepting optional whitespace before `>` in closing tags (`</add >`).
+fn scan_settings_items(body: &str) -> Vec<SettingsItem<'_>> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if body[i..].starts_with("<!--") {
-            if let Some(end_rel) = body[i + 4..].find("-->") {
-                i += 4 + end_rel + 3;
+        match skip_comment_or_cdata(body, i) {
+            Ok(Some(next)) => {
+                i = next;
                 continue;
             }
-            break;
+            Err(()) => break,
+            Ok(None) => {}
         }
-        if body[i..].starts_with("<add") {
-            let after_name = i + 4;
-            let boundary_ok = bytes
-                .get(after_name)
-                .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
-            if boundary_ok && let Some(tag_end) = find_tag_end(body, after_name) {
+        let matched_tag = [
+            ("add", SettingsItemKind::Add),
+            ("remove", SettingsItemKind::Remove),
+            ("clear", SettingsItemKind::Clear),
+        ]
+        .into_iter()
+        .find(|(name, _)| {
+            let pfx_len = 1 + name.len();
+            body[i..].starts_with('<')
+                && body[i + 1..].starts_with(name)
+                && bytes
+                    .get(i + pfx_len)
+                    .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'))
+        });
+        if let Some((tag_name, kind)) = matched_tag {
+            let after_name = i + 1 + tag_name.len();
+            if let Some(tag_end) = find_tag_end(body, after_name) {
                 let open_tag = &body[i..=tag_end];
                 let elem_end = if open_tag[..open_tag.len() - 1].trim_end().ends_with('/') {
                     tag_end + 1
-                } else if let Some(close_at) =
-                    find_closing_tag_outside_comments(body, tag_end + 1, "</add>")
+                } else if let Some((_, close_end)) =
+                    find_closing_tag_span(body, tag_end + 1, tag_name)
                 {
-                    close_at + "</add>".len()
+                    close_end
                 } else {
                     tag_end + 1
                 };
-                out.push(AddElement {
+                out.push(SettingsItem {
+                    kind,
                     start: i,
                     end: elem_end,
                     key: extract_attr(open_tag, "key"),
@@ -248,20 +398,50 @@ fn scan_add_elements(body: &str) -> Vec<AddElement<'_>> {
     out
 }
 
+fn trim_removed_element_span(body: &str, cursor: usize, start: usize, end: usize) -> (usize, usize) {
+    let mut trim_start = start;
+    while trim_start > cursor && matches!(body.as_bytes()[trim_start - 1], b' ' | b'\t') {
+        trim_start -= 1;
+    }
+    let mut trim_end = end;
+    if body[trim_end..].starts_with("\r\n") {
+        trim_end += 2;
+    } else if body[trim_end..].starts_with('\n') {
+        trim_end += 1;
+    }
+    (trim_start, trim_end)
+}
+
 fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -> String {
-    let elements = scan_add_elements(body);
+    let items = scan_settings_items(body);
+    let last_clear_end = items
+        .iter()
+        .filter(|it| it.kind == SettingsItemKind::Clear)
+        .map(|it| it.end)
+        .next_back()
+        .unwrap_or(0);
     let mut written = vec![false; overrides.len()];
     let mut out = String::with_capacity(body.len() + 256);
     let mut cursor = 0usize;
 
-    for elem in elements {
+    for elem in items {
+        if elem.kind == SettingsItemKind::Clear {
+            continue;
+        }
         let Some(key) = elem.key else {
             continue;
         };
         let Some(idx) = overrides.iter().position(|(k, _)| *k == key) else {
             continue;
         };
-        if !written[idx] {
+        let should_remove =
+            elem.kind == SettingsItemKind::Remove || elem.start < last_clear_end || written[idx];
+        if should_remove {
+            let (trim_start, trim_end) =
+                trim_removed_element_span(body, cursor, elem.start, elem.end);
+            out.push_str(&body[cursor..trim_start]);
+            cursor = trim_end;
+        } else {
             out.push_str(&body[cursor..elem.start]);
             out.push_str(&format!(
                 "<add key=\"{}\" value=\"{}\" />",
@@ -270,22 +450,6 @@ fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -
             ));
             written[idx] = true;
             cursor = elem.end;
-        } else {
-            // Remove duplicate managed entry (and its surrounding indentation/line ending if standalone).
-            let mut trim_start = elem.start;
-            while trim_start > cursor
-                && matches!(body.as_bytes()[trim_start - 1], b' ' | b'\t')
-            {
-                trim_start -= 1;
-            }
-            let mut trim_end = elem.end;
-            if body[trim_end..].starts_with("\r\n") {
-                trim_end += 2;
-            } else if body[trim_end..].starts_with('\n') {
-                trim_end += 1;
-            }
-            out.push_str(&body[cursor..trim_start]);
-            cursor = trim_end;
         }
     }
     out.push_str(&body[cursor..]);
@@ -302,6 +466,14 @@ fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -
     }
     if !insertions.is_empty() {
         if !out.is_empty() && !out.ends_with('\n') {
+            let trimmed_len = out.trim_end_matches([' ', '\t']).len();
+            if trimmed_len < out.len() && out[..trimmed_len].ends_with('\n') {
+                let trailing_ws = out[trimmed_len..].to_string();
+                out.truncate(trimmed_len);
+                out.push_str(&insertions);
+                out.push_str(&trailing_ws);
+                return out;
+            }
             out.push_str(nl);
         }
         out.push_str(&insertions);
@@ -346,21 +518,25 @@ fn escape_xml(value: &str) -> String {
     out
 }
 
-/// Returns the effective (last-wins, comment-ignoring) `<add>` value for `key` inside `<appSettings>`.
+/// Returns the effective (`.NET` `<clear>`/`<remove>`/`<add>` order, comment/CDATA-ignoring)
+/// value for `key` inside `<appSettings>`.
 fn config_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let source = text.trim_start_matches('\u{feff}');
-    let AppSettingsSpan::Block {
+    let ElementSpan::Block {
         body_start,
         close_start,
-    } = find_app_settings(source)?
+    } = find_element_span(source, "appSettings")?
     else {
         return None;
     };
     let body = &source[body_start..close_start];
     let mut found = None;
-    for elem in scan_add_elements(body) {
-        if elem.key == Some(key) {
-            found = elem.value;
+    for elem in scan_settings_items(body) {
+        match elem.kind {
+            SettingsItemKind::Clear => found = None,
+            SettingsItemKind::Remove if elem.key == Some(key) => found = None,
+            SettingsItemKind::Add if elem.key == Some(key) => found = elem.value,
+            _ => {}
         }
     }
     found
@@ -473,5 +649,75 @@ mod tests {
     fn accepts_dotnet_capitalized_true_written_on_lhm_exit() {
         let dotnet_saved = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<configuration>\r\n  <appSettings>\r\n    <add value=\"True\" key=\"runWebServerMenuItem\" />\r\n    <add key=\"listenerIp\" value=\"127.0.0.1\" />\r\n    <add key=\"listenerPort\" value=\"8085\" />\r\n  </appSettings>\r\n</configuration>\r\n";
         assert!(lhm_config_is_managed(dotnet_saved, 8085));
+    }
+
+    #[test]
+    fn inserts_app_settings_before_closing_configuration_when_absent() {
+        let existing = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\r\n<configuration>\r\n  <startup><supportedRuntime version=\"v4.0\" /></startup>\r\n</configuration >\r\n";
+        let xml = merge_lhm_config(Some(existing), 8085);
+        assert!(xml.contains("<startup><supportedRuntime version=\"v4.0\" /></startup>"));
+        assert!(xml.contains("<appSettings>\r\n"));
+        assert!(lhm_config_is_managed(&xml, 8085));
+        let app_pos = xml.find("<appSettings>").unwrap();
+        let close_cfg = xml.find("</configuration").unwrap();
+        assert!(app_pos < close_cfg);
+
+        // Self-closing <configuration /> is also expanded without losing the prolog.
+        let self_closing = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<configuration />";
+        let expanded = merge_lhm_config(Some(self_closing), 8085);
+        assert!(lhm_config_is_managed(&expanded, 8085));
+        assert!(expanded.contains("</configuration>"));
+    }
+
+    #[test]
+    fn removes_managed_remove_tags_and_places_managed_keys_after_clear() {
+        let existing = "<configuration>\n  <appSettings >\n    <add key=\"listenerIp\" value=\"0.0.0.0\" />\n    <add key=\"earlyCustom\" value=\"1\" />\n    <clear />\n    <add key=\"afterClearCustom\" value=\"2\" />\n    <remove key=\"earlyCustom\" />\n    <remove key=\"listenerIp\" />\n    <remove key=\"runWebServerMenuItem\" ></remove >\n  </appSettings >\n</configuration>\n";
+        assert!(!lhm_config_is_managed(existing, 8085));
+        let xml = merge_lhm_config(Some(existing), 8085);
+        assert!(lhm_config_is_managed(&xml, 8085));
+        assert!(xml.contains("<add key=\"earlyCustom\" value=\"1\" />"));
+        assert!(xml.contains("<add key=\"afterClearCustom\" value=\"2\" />"));
+        assert!(xml.contains("<remove key=\"earlyCustom\" />"));
+        assert!(!xml.contains("<remove key=\"listenerIp\""));
+        assert!(!xml.contains("<remove key=\"runWebServerMenuItem\""));
+        let clear_pos = xml.find("<clear />").unwrap();
+        let ip_pos = xml.find("key=\"listenerIp\"").unwrap();
+        assert!(ip_pos > clear_pos, "managed keys must sit after <clear />: {xml}");
+    }
+
+    #[test]
+    fn skips_cdata_and_accepts_whitespace_before_closing_angle_bracket() {
+        let existing = "<configuration>\n  <appSettings>\n    <![CDATA[<add key=\"listenerIp\" value=\"0.0.0.0\" />]]>\n    <add key=\"listenerIp\" value=\"0.0.0.0\" >content</add  >\n    <add key=\"theme\" value=\"dark\" />\n  </appSettings \n>\n</configuration >\n";
+        let xml = merge_lhm_config(Some(existing), 8085);
+        assert!(xml.contains("<![CDATA[<add key=\"listenerIp\" value=\"0.0.0.0\" />]]>"));
+        assert!(xml.contains("<add key=\"theme\" value=\"dark\" />"));
+        assert!(lhm_config_is_managed(&xml, 8085));
+        assert_eq!(config_value(&xml, "listenerIp"), Some("127.0.0.1"));
+    }
+
+    #[test]
+    fn decodes_utf8_utf16le_and_utf16be_configs_and_rejects_corrupt_bytes() {
+        let sample = "<?xml version=\"1.0\"?><configuration><appSettings /></configuration>";
+        assert_eq!(decode_config_bytes(sample.as_bytes()).unwrap(), sample);
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(sample.as_bytes());
+        assert_eq!(decode_config_bytes(&utf8_bom).unwrap(), sample);
+
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in sample.encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_config_bytes(&utf16le).unwrap(), sample);
+
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in sample.encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_config_bytes(&utf16be).unwrap(), sample);
+
+        // Odd-length UTF-16LE and invalid UTF-8 are rejected cleanly.
+        assert!(decode_config_bytes(&[0xFF, 0xFE, 0x3C]).is_err());
+        assert!(decode_config_bytes(&[0x80, 0xFF, 0xFE]).is_err());
     }
 }

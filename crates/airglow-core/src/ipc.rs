@@ -213,15 +213,19 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 
 /// Loads an existing per-install bearer token from `<dir>/ipc.token`, or generates a new
 /// 32-byte CSPRNG hex token and persists it durably to `<dir>/ipc.token`.
+/// Strips any leading UTF-8 BOM (`\u{FEFF}`) and propagates transient non-`NotFound` read errors
+/// without overwriting an existing token file.
 pub fn load_or_create_ipc_token(dir: &Path) -> io::Result<String> {
     let path = dir.join(IPC_TOKEN_FILENAME);
-    if path.is_file()
-        && let Ok(raw) = fs::read_to_string(&path)
-    {
-        let existing = raw.trim();
-        if existing.len() >= 32 && existing.bytes().all(|b| b.is_ascii_graphic()) {
-            return Ok(existing.to_string());
+    match fs::read_to_string(&path) {
+        Ok(raw) => {
+            let existing = raw.trim().trim_start_matches('\u{FEFF}').trim();
+            if existing.len() >= 32 && existing.bytes().all(|b| b.is_ascii_graphic()) {
+                return Ok(existing.to_string());
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
     fs::create_dir_all(dir)?;
@@ -438,7 +442,7 @@ impl IpcServerHandle {
         let security = Arc::new(IpcSecurityConfig {
             bound_port: bound_addr.port(),
             auth_token: auth_token
-                .map(|t| t.trim().to_string())
+                .map(|t| t.trim().trim_start_matches('\u{FEFF}').trim().to_string())
                 .filter(|t| !t.is_empty()),
         });
 
@@ -554,6 +558,8 @@ fn accept_loop(
             counter: Arc::clone(&active_conns),
         };
 
+        workers.retain(|h| !h.is_finished());
+
         let should_spawn = {
             let (lock, cv) = &*pool;
             let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -595,26 +601,34 @@ fn accept_loop(
                         let Some((stream, _guard)) = job else {
                             break;
                         };
-                        handle_connection(
-                            stream,
-                            &w_sec,
-                            &w_tx,
-                            &w_rx,
-                            &w_stop,
-                            &w_pool,
-                            &w_active,
-                            &mut read_buf,
-                            &mut resp_buf,
-                            &mut json_buf,
-                        );
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle_connection(
+                                stream,
+                                &w_sec,
+                                &w_tx,
+                                &w_rx,
+                                &w_stop,
+                                &w_pool,
+                                &w_active,
+                                &mut read_buf,
+                                &mut resp_buf,
+                                &mut json_buf,
+                            );
+                        }));
                         if read_buf.capacity() > 16 * 1024 {
                             read_buf = Vec::with_capacity(2048);
+                        } else {
+                            read_buf.clear();
                         }
                         if resp_buf.capacity() > 16 * 1024 {
                             resp_buf = Vec::with_capacity(1024);
+                        } else {
+                            resp_buf.clear();
                         }
                         if json_buf.capacity() > 16 * 1024 {
                             json_buf = Vec::with_capacity(512);
+                        } else {
+                            json_buf.clear();
                         }
                     }
                 })
@@ -685,6 +699,11 @@ fn parse_fast_head(head: &[u8]) -> Result<(&str, &str, FastHeaders<'_>), HttpPar
             let key = k.trim();
             let val = v.trim();
             if key.eq_ignore_ascii_case("host") {
+                if headers.host.is_some() {
+                    return Err(HttpParseError::Malformed(
+                        "Duplicate Host header".to_string(),
+                    ));
+                }
                 headers.host = Some(val);
             } else if key.eq_ignore_ascii_case("origin") {
                 headers.has_origin = true;
@@ -693,8 +712,23 @@ fn parse_fast_head(head: &[u8]) -> Result<(&str, &str, FastHeaders<'_>), HttpPar
             } else if key.eq_ignore_ascii_case("content-type") {
                 headers.content_type = Some(val);
             } else if key.eq_ignore_ascii_case("content-length") {
+                if headers.content_length.is_some() {
+                    return Err(HttpParseError::Malformed(
+                        "Duplicate Content-Length header".to_string(),
+                    ));
+                }
                 headers.content_length = Some(val);
             } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                if headers.transfer_encoding.is_some() {
+                    return Err(HttpParseError::Malformed(
+                        "Duplicate Transfer-Encoding header".to_string(),
+                    ));
+                }
+                if !val.eq_ignore_ascii_case("chunked") {
+                    return Err(HttpParseError::Malformed(format!(
+                        "Unsupported Transfer-Encoding \"{val}\""
+                    )));
+                }
                 headers.transfer_encoding = Some(val);
             } else if key.eq_ignore_ascii_case("expect") {
                 headers.expect = Some(val);
@@ -702,6 +736,11 @@ fn parse_fast_head(head: &[u8]) -> Result<(&str, &str, FastHeaders<'_>), HttpPar
                 headers.connection = Some(val);
             }
         }
+    }
+    if headers.transfer_encoding.is_some() && headers.content_length.is_some() {
+        return Err(HttpParseError::Malformed(
+            "Conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
     }
 
     Ok((method, normalize_path_slice(target), headers))
@@ -1031,6 +1070,7 @@ fn handle_connection(
             body,
             cmd_tx,
             watch_rx,
+            stop,
             keep_alive,
             resp_buf,
             json_buf,
@@ -1337,6 +1377,29 @@ fn validate_request_security(
     true
 }
 
+fn recv_engine_reply(
+    reply_rx: &mpsc::Receiver<IpcCommandReply>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Option<IpcCommandReply> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let slice = (deadline - now).min(Duration::from_millis(50));
+        match reply_rx.recv_timeout(slice) {
+            Ok(reply) => return Some(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_fast_request_validated(
     is_get: bool,
@@ -1346,6 +1409,7 @@ fn route_fast_request_validated(
     body: &[u8],
     cmd_tx: &mpsc::Sender<EngineCommand>,
     watch_rx: &watch::Receiver<EngineSnapshot>,
+    stop: &AtomicBool,
     keep_alive: bool,
     resp_buf: &mut Vec<u8>,
     json_buf: &mut Vec<u8>,
@@ -1408,8 +1472,8 @@ fn route_fast_request_validated(
                 );
                 return;
             }
-            match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
-                Ok(IpcCommandReply::PresetApplied { active_preset }) => {
+            match recv_engine_reply(&reply_rx, stop, ENGINE_REPLY_TIMEOUT) {
+                Some(IpcCommandReply::PresetApplied { active_preset }) => {
                     let json = serialize_into_json_buf(
                         json_buf,
                         &PresetAppliedBody {
@@ -1419,7 +1483,7 @@ fn route_fast_request_validated(
                     );
                     write_http_json_response(resp_buf, 200, "OK", json, None, None, keep_alive);
                 }
-                Ok(IpcCommandReply::PresetNotFound { query, presets }) => {
+                Some(IpcCommandReply::PresetNotFound { query, presets }) => {
                     let err_msg = format!("Unknown preset \"{query}\"");
                     let json = serialize_into_json_buf(
                         json_buf,
@@ -1477,8 +1541,8 @@ fn route_fast_request_validated(
                 );
                 return;
             }
-            match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
-                Ok(IpcCommandReply::PaletteApplied {
+            match recv_engine_reply(&reply_rx, stop, ENGINE_REPLY_TIMEOUT) {
+                Some(IpcCommandReply::PaletteApplied {
                     mode,
                     primary,
                     secondary,
@@ -1536,8 +1600,8 @@ fn route_fast_request_validated(
                 );
                 return;
             }
-            match reply_rx.recv_timeout(ENGINE_REPLY_TIMEOUT) {
-                Ok(IpcCommandReply::ModeApplied {
+            match recv_engine_reply(&reply_rx, stop, ENGINE_REPLY_TIMEOUT) {
+                Some(IpcCommandReply::ModeApplied {
                     mode,
                     active_preset,
                 }) => {
@@ -1731,8 +1795,30 @@ fn parse_request_head(head: &[u8]) -> Result<(String, String, HashMap<String, St
             continue;
         }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if matches!(
+                key.as_str(),
+                "host" | "content-length" | "transfer-encoding"
+            ) && headers.contains_key(&key)
+            {
+                return Err(HttpParseError::Malformed(format!(
+                    "Duplicate {} header",
+                    k.trim()
+                )));
+            }
+            if key == "transfer-encoding" && !val.eq_ignore_ascii_case("chunked") {
+                return Err(HttpParseError::Malformed(format!(
+                    "Unsupported Transfer-Encoding \"{val}\""
+                )));
+            }
+            headers.insert(key, val.to_string());
         }
+    }
+    if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+        return Err(HttpParseError::Malformed(
+            "Conflicting Transfer-Encoding and Content-Length headers".to_string(),
+        ));
     }
 
     Ok((method, normalize_path_slice(target).to_string(), headers))
@@ -1743,10 +1829,12 @@ fn read_http_body<R: Read>(
     headers: &HashMap<String, String>,
     leftover: &[u8],
 ) -> Result<Vec<u8>, HttpParseError> {
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-    {
+    if let Some(te) = headers.get("transfer-encoding") {
+        if !te.trim().eq_ignore_ascii_case("chunked") {
+            return Err(HttpParseError::Malformed(format!(
+                "Unsupported Transfer-Encoding \"{te}\""
+            )));
+        }
         return read_chunked_body(reader, leftover);
     }
 
@@ -2527,5 +2615,114 @@ mod tests {
             remaining_read_timeout(now + KEEP_ALIVE_POLL_SLICE + Duration::from_secs(1), now),
             Some(KEEP_ALIVE_POLL_SLICE)
         );
+    }
+
+    #[test]
+    fn shutdown_aborts_pending_engine_reply_wait_within_200ms_instead_of_2s_deadlock() {
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (cmd_tx, _cmd_rx_unanswered) = mpsc::channel();
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let mut ipc =
+            IpcServerHandle::spawn_on("127.0.0.1:0".parse().unwrap(), cmd_tx, watch_rx)
+                .expect("start ipc");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let client = thread::spawn(move || {
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let body = r#"{"mode":"gaming"}"#;
+            let req = format!(
+                "POST /mode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(req.as_bytes()).expect("write");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+
+        // Give the worker thread a moment to enqueue EngineCommand::IpcSetMode and enter reply wait.
+        thread::sleep(Duration::from_millis(35));
+        let t0 = Instant::now();
+        ipc.shutdown();
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "ipc.shutdown() stalled for {elapsed:?} waiting on ENGINE_REPLY_TIMEOUT"
+        );
+        let resp = client.join().expect("client finished");
+        assert!(resp.starts_with("HTTP/1.1 503"), "resp: {resp}");
+    }
+
+    #[test]
+    fn rejects_smuggled_duplicate_headers_and_handles_bom_and_non_notfound_token_reads() {
+        // 1) Duplicate Host, duplicate Content-Length, simultaneous TE + CL, and non-chunked TE -> 400.
+        let cfg = AppConfig::default();
+        let snap = crate::engine::build_initial_snapshot_for_test(&cfg);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (_watch_tx, watch_rx) = watch::channel(snap);
+        let mut ipc =
+            IpcServerHandle::spawn_on("127.0.0.1:0".parse().unwrap(), cmd_tx, watch_rx)
+                .expect("start ipc");
+        let addr = ipc.local_addr();
+        let port = addr.port();
+
+        let bad_requests = [
+            format!("GET /status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n"),
+            format!(
+                "POST /mode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}"
+            ),
+            format!(
+                "POST /mode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n0\r\n\r\n"
+            ),
+            format!(
+                "POST /mode HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"
+            ),
+        ];
+
+        for raw_req in &bad_requests {
+            assert!(
+                matches!(
+                    parse_http_request(&mut Cursor::new(raw_req.as_bytes())),
+                    Err(HttpParseError::Malformed(_))
+                ),
+                "parse_http_request must reject: {raw_req}"
+            );
+            let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(raw_req.as_bytes()).expect("write");
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).expect("read");
+            assert!(
+                resp.starts_with("HTTP/1.1 400 Bad Request") && resp.contains("Connection: close"),
+                "live IPC must reject with 400 + Connection: close, got: {resp}"
+            );
+        }
+        ipc.shutdown();
+
+        // 2) UTF-8 BOM in ipc.token is stripped cleanly without overwriting the token.
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_ipc_bom_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let expected_tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        fs::write(
+            dir.join(IPC_TOKEN_FILENAME),
+            format!("\u{FEFF}{expected_tok}\r\n"),
+        )
+        .unwrap();
+        let loaded = load_or_create_ipc_token(&dir).expect("BOM token loads");
+        assert_eq!(loaded, expected_tok);
+
+        // 3) Non-NotFound read error (e.g. ipc.token is a directory / locked) returns Err instead of clobbering.
+        let _ = fs::remove_file(dir.join(IPC_TOKEN_FILENAME));
+        fs::create_dir_all(dir.join(IPC_TOKEN_FILENAME)).unwrap();
+        assert!(load_or_create_ipc_token(&dir).is_err());
+        assert!(dir.join(IPC_TOKEN_FILENAME).is_dir());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

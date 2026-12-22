@@ -786,9 +786,7 @@ fn connect_and_handshake(
             break;
         };
         let (meta, direct_mode_bytes) = parse_controller_data(idx, &body, protocol);
-        let owned_by_native_hid = meta
-            .usb_vid_pid
-            .is_some_and(|vp| native_hid_vid_pids.contains(&vp));
+        let owned_by_native_hid = meta.matches_native_hid(native_hid_vid_pids);
         if !owned_by_native_hid {
             if let (Some(mode_idx), Some(raw_bytes)) = (meta.direct_mode_index, direct_mode_bytes) {
                 let mode_payload = encode_update_mode(mode_idx, &raw_bytes);
@@ -1068,6 +1066,39 @@ impl OpenRgbClient {
         status
     }
 
+    /// Builds a per-controller skip mask covering both controllers owned by native USB HID and
+    /// controllers whose zones were explicitly dismissed by the user (with no active zones left).
+    pub fn build_skip_mask_with_dismissed(
+        &self,
+        native_hid_vid_pids: &[(u16, u16)],
+        active_zone_ids: &[String],
+        dismissed_zone_ids: &[String],
+    ) -> Vec<bool> {
+        let matches_ctrl = |id: &str, m: &OpenRgbControllerMeta| -> bool {
+            let Some(rest) = id.strip_prefix("openrgb:") else {
+                return false;
+            };
+            let Some((prefix, _znum)) = rest.rsplit_once("/z") else {
+                return false;
+            };
+            match prefix.split_once(':') {
+                Some((s, l)) => s == m.slug && l == m.location_key,
+                None => prefix == m.slug,
+            }
+        };
+        self.controller_meta
+            .iter()
+            .map(|m| {
+                if m.matches_native_hid(native_hid_vid_pids) {
+                    return true;
+                }
+                let has_active = active_zone_ids.iter().any(|id| matches_ctrl(id, m));
+                let has_dismissed = dismissed_zone_ids.iter().any(|id| matches_ctrl(id, m));
+                !has_active && has_dismissed
+            })
+            .collect()
+    }
+
     fn sync_controller_slugs(&mut self) {
         if self.controller_slugs.len() != self.controllers.len() {
             self.controller_slugs = self.controllers.iter().map(|c| slugify(&c.name)).collect();
@@ -1287,13 +1318,25 @@ impl OpenRgbClient {
                         continue;
                     }
                     let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
-                    self.scratch_rgb.clear();
-                    if order == ColorOrder::Rgb {
-                        self.scratch_rgb.extend_from_slice(&frame.colors);
+                    let target_leds = meta
+                        .and_then(|m| m.zones.get(znum as usize))
+                        .map_or(0, |z| z.led_count);
+                    if target_leds > 0 && frame.colors.len() != target_leds {
+                        resample_colors_into(&frame.colors, target_leds, &mut self.scratch_rgb);
+                        if order != ColorOrder::Rgb {
+                            for c in &mut self.scratch_rgb {
+                                *c = reorder_rgb(*c, order);
+                            }
+                        }
                     } else {
-                        self.scratch_rgb.reserve(frame.colors.len());
-                        for &c in &frame.colors {
-                            self.scratch_rgb.push(reorder_rgb(c, order));
+                        self.scratch_rgb.clear();
+                        if order == ColorOrder::Rgb {
+                            self.scratch_rgb.extend_from_slice(&frame.colors);
+                        } else {
+                            self.scratch_rgb.reserve(frame.colors.len());
+                            for &c in &frame.colors {
+                                self.scratch_rgb.push(reorder_rgb(c, order));
+                            }
                         }
                     }
                     let (prev_slice, prev_at) = self
@@ -2919,6 +2962,8 @@ mod tests {
 
         assert_eq!(p_resized_z0.1, PKT_UPDATE_ZONE_LEDS);
         assert_eq!(u32::from_le_bytes(p_resized_z0.2[4..8].try_into().unwrap()), 0);
+        // Resized z0 (2 logical LEDs on a 4-LED hardware zone) must resample to 4 hardware LEDs.
+        assert_eq!(u16::from_le_bytes(p_resized_z0.2[8..10].try_into().unwrap()), 4);
         assert_eq!(p_resized_z1.1, PKT_UPDATE_ZONE_LEDS);
         assert_eq!(u32::from_le_bytes(p_resized_z1.2[4..8].try_into().unwrap()), 1);
 
@@ -3163,5 +3208,63 @@ mod tests {
         let keys: std::collections::HashSet<&str> =
             metas.iter().map(|m| m.location_key.as_str()).collect();
         assert_eq!(keys.len(), 3, "duplicate controllers must get unique keys: {metas:?}");
+    }
+
+    #[test]
+    fn build_skip_mask_with_dismissed_skips_dismissed_and_name_matched_native_hid_controllers() {
+        let mk_meta =
+            |idx: u32, name: &str, slug: &str, loc: &str, loc_key: &str| OpenRgbControllerMeta {
+                index: idx,
+                device_type: 0,
+                name: name.to_string(),
+                slug: slug.to_string(),
+                vendor: String::new(),
+                description: String::new(),
+                version: String::new(),
+                serial: String::new(),
+                location: loc.to_string(),
+                location_key: loc_key.to_string(),
+                led_count: 8,
+                zones: Vec::new(),
+                active_mode: 0,
+                direct_mode_index: Some(0),
+                has_direct_mode: true,
+                usb_vid_pid: None, // No VID/PID parsed -> relies on matches_native_hid name heuristic!
+            };
+
+        let mut client = OpenRgbClient::new();
+        client.controller_meta = vec![
+            mk_meta(
+                0,
+                "ASUS Aura LED Controller",
+                "asus-aura-led-controller",
+                "HID: \\\\?\\hid#aura",
+                "hid-0",
+            ),
+            mk_meta(
+                1,
+                "Corsair Vengeance RGB",
+                "corsair-vengeance-rgb",
+                "I2C: 0x58",
+                "i2c-0",
+            ),
+            mk_meta(
+                2,
+                "Corsair Vengeance RGB",
+                "corsair-vengeance-rgb",
+                "I2C: 0x59",
+                "i2c-1",
+            ),
+        ];
+
+        let active = vec!["openrgb:corsair-vengeance-rgb:i2c-0/z0".to_string()];
+        let dismissed = vec!["openrgb:corsair-vengeance-rgb:i2c-1/z0".to_string()];
+        let mask = client.build_skip_mask_with_dismissed(
+            &[(crate::devices::ASUS_VID, 0x19AF)],
+            &active,
+            &dismissed,
+        );
+        // Slot 0 skipped via matches_native_hid, slot 1 active (false), slot 2 dismissed (true).
+        assert_eq!(mask, vec![true, false, true]);
     }
 }

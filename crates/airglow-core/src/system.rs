@@ -201,6 +201,59 @@ pub struct CloseConflictResult {
     pub services: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WindowsDynamicLightingState {
+    pub ambient_lighting_enabled: bool,
+    pub controlled_by_foreground: bool,
+}
+
+/// Pure helper that converts a queried Windows 11 Dynamic Lighting state into a `ConflictingApp`
+/// warning when `ambient_lighting_enabled` is true AND `lit_vendors` is `Some` and non-empty
+/// (keeping unit tests and `lit_vendors: None` diagnostics scans deterministic across hosts).
+pub fn windows_dynamic_lighting_conflict_for_state(
+    state: WindowsDynamicLightingState,
+    lit_vendors: Option<&[&str]>,
+) -> Option<ConflictingApp> {
+    if !state.ambient_lighting_enabled || !lit_vendors.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    let conflicts_with = if !state.controlled_by_foreground {
+        "compatible RGB devices (foreground app control is off in Windows Dynamic Lighting)"
+            .to_string()
+    } else {
+        "compatible RGB devices while Airglow runs in the background".to_string()
+    };
+    Some(ConflictingApp {
+        name: "Windows Dynamic Lighting".to_string(),
+        conflicts_with,
+        exes: Vec::new(),
+        is_service: true,
+    })
+}
+
+/// Queries `HKCU\Software\Microsoft\Lighting` (`AmbientLightingEnabled` and `ControlledByForeground`).
+pub fn query_windows_dynamic_lighting() -> WindowsDynamicLightingState {
+    #[cfg(windows)]
+    {
+        win_reg::read_dynamic_lighting_state()
+    }
+    #[cfg(not(windows))]
+    {
+        WindowsDynamicLightingState::default()
+    }
+}
+
+/// Checks whether Windows 11 native Dynamic Lighting is enabled and actively competing with
+/// Airglow's lit hardware (`lit_vendors` must be `Some` and non-empty).
+pub fn detect_windows_dynamic_lighting_conflict(
+    lit_vendors: Option<&[&str]>,
+) -> Option<ConflictingApp> {
+    if !lit_vendors.is_some_and(|v| !v.is_empty()) {
+        return None;
+    }
+    windows_dynamic_lighting_conflict_for_state(query_windows_dynamic_lighting(), lit_vendors)
+}
+
 #[inline]
 fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
     let hb = haystack.as_bytes();
@@ -645,6 +698,11 @@ mod win_proc {
                 }
                 app.is_service |= conflict.is_service;
             }
+            if let Some(dyn_light) = super::detect_windows_dynamic_lighting_conflict(lit_vendors) {
+                found
+                    .entry("Windows Dynamic Lighting")
+                    .or_insert(dyn_light);
+            }
             found.into_values().collect()
         });
 
@@ -830,6 +888,11 @@ pub fn detect_conflicting_apps_from_refreshed_system(
         }
         app.is_service |= entry.is_service;
     }
+    if let Some(dyn_light) = detect_windows_dynamic_lighting_conflict(lit_vendors) {
+        found
+            .entry("Windows Dynamic Lighting")
+            .or_insert(dyn_light);
+    }
     found.into_values().collect()
 }
 
@@ -869,6 +932,13 @@ pub fn detect_conflicting_apps_from_list(
 /// (user-initiated). Windows services are left untouched and listed in `services`.
 pub fn close_conflicting_process(name: &str) -> Result<CloseConflictResult> {
     let needle = name.trim();
+    if needle.eq_ignore_ascii_case("Windows Dynamic Lighting") {
+        return Ok(CloseConflictResult {
+            closed: Vec::new(),
+            failed: Vec::new(),
+            services: vec!["Windows Dynamic Lighting".to_string()],
+        });
+    }
     let targets: Vec<&KnownConflict> = KNOWN_CONFLICTS
         .iter()
         .filter(|c| c.name.eq_ignore_ascii_case(needle) || c.exe.eq_ignore_ascii_case(needle))
@@ -1123,13 +1193,9 @@ fn normalize_path_for_compare(path: &Path) -> String {
     s.replace('/', "\\").to_ascii_lowercase()
 }
 
-fn is_ephemeral_or_dev_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
+fn is_temp_or_archive_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
     let norm = normalize_path_for_compare(path);
-    if norm.contains(r"\target\debug\")
-        || norm.contains(r"\target\release\")
-        || norm.contains(r"\appdata\local\temp\")
-        || norm.contains(r"\windows\temp\")
-    {
+    if norm.contains(r"\appdata\local\temp\") || norm.contains(r"\windows\temp\") {
         return true;
     }
     if let Some(tmp) = temp_dir {
@@ -1145,7 +1211,41 @@ fn is_ephemeral_or_dev_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
             return true;
         }
     }
+    if let Some(parent) = path.parent() {
+        for comp in parent.components() {
+            let seg = comp.as_os_str().to_string_lossy().to_ascii_lowercase();
+            if seg.ends_with(".zip")
+                || seg.ends_with(".7z")
+                || seg.ends_with(".rar")
+                || seg.ends_with(".tar")
+                || seg.ends_with(".gz")
+                || seg.ends_with(".tgz")
+                || seg.starts_with("rar$ex")
+            {
+                return true;
+            }
+        }
+    }
     false
+}
+
+pub(crate) fn validate_autostart_exe_path(exe_path: &Path, temp_dir: Option<&Path>) -> Result<()> {
+    if is_temp_or_archive_exe_path(exe_path, temp_dir) {
+        bail!(
+            "Cannot enable Start with Windows while Airglow is running from a temporary or \
+             unextracted archive folder ({}). Extract Airglow.exe to a permanent folder first.",
+            exe_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn is_ephemeral_or_dev_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
+    let norm = normalize_path_for_compare(path);
+    if norm.contains(r"\target\debug\") || norm.contains(r"\target\release\") {
+        return true;
+    }
+    is_temp_or_archive_exe_path(path, temp_dir)
 }
 
 fn is_legacy_airglow_1x_path(path: &Path) -> bool {
@@ -1240,17 +1340,25 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(windows)]
 mod win_reg {
-    use super::to_wide_null;
+    use super::{WindowsDynamicLightingState, to_wide_null};
     use anyhow::{Result, bail};
 
     type HKey = isize;
-    const HKEY_CURRENT_USER: HKey = 0x80000001u32 as i32 as isize;
+    pub const HKEY_CURRENT_USER: HKey = 0x80000001u32 as i32 as isize;
+    pub const HKEY_LOCAL_MACHINE: HKey = 0x80000002u32 as i32 as isize;
     const KEY_READ: u32 = 0x20019;
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const REG_DWORD: u32 = 4;
     const REG_OPTION_NON_VOLATILE: u32 = 0;
     const ERROR_SUCCESS: i32 = 0;
     const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+    }
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -1322,13 +1430,98 @@ mod win_reg {
         0,
     ];
 
-    /// Checks whether Windows Task Manager / Startup Apps (`StartupApproved\Run\Airglow`) has
-    /// disabled Airglow. Returns `true` when enabled or when no `StartupApproved` entry exists.
-    pub fn is_airglow_startup_approved() -> bool {
+    /// `Software\Microsoft\Lighting` in UTF-16.
+    const LIGHTING_SUBKEY_WIDE: &[u16] = &[
+        b'S' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'w' as u16, b'a' as u16, b'r' as u16,
+        b'e' as u16, b'\\' as u16, b'M' as u16, b'i' as u16, b'c' as u16, b'r' as u16, b'o' as u16,
+        b's' as u16, b'o' as u16, b'f' as u16, b't' as u16, b'\\' as u16, b'L' as u16, b'i' as u16,
+        b'g' as u16, b'h' as u16, b't' as u16, b'i' as u16, b'n' as u16, b'g' as u16, 0,
+    ];
+    const AMBIENT_LIGHTING_ENABLED_WIDE: &[u16] = &[
+        b'A' as u16, b'm' as u16, b'b' as u16, b'i' as u16, b'e' as u16, b'n' as u16, b't' as u16,
+        b'L' as u16, b'i' as u16, b'g' as u16, b'h' as u16, b't' as u16, b'i' as u16, b'n' as u16,
+        b'g' as u16, b'E' as u16, b'n' as u16, b'a' as u16, b'b' as u16, b'l' as u16, b'e' as u16,
+        b'd' as u16, 0,
+    ];
+    const CONTROLLED_BY_FOREGROUND_WIDE: &[u16] = &[
+        b'C' as u16, b'o' as u16, b'n' as u16, b't' as u16, b'r' as u16, b'o' as u16, b'l' as u16,
+        b'l' as u16, b'e' as u16, b'd' as u16, b'B' as u16, b'y' as u16, b'F' as u16, b'o' as u16,
+        b'r' as u16, b'e' as u16, b'g' as u16, b'r' as u16, b'o' as u16, b'u' as u16, b'n' as u16,
+        b'd' as u16, 0,
+    ];
+
+    fn query_dword(hkey: HKey, value_wide: &[u16]) -> Option<u32> {
+        let mut reg_type: u32 = 0;
+        let mut val: u32 = 0;
+        let mut size_bytes: u32 = std::mem::size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                value_wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                (&mut val as *mut u32).cast::<u8>(),
+                &mut size_bytes,
+            )
+        };
+        if rc == ERROR_SUCCESS && reg_type == REG_DWORD && size_bytes == 4 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    pub fn read_dynamic_lighting_state() -> WindowsDynamicLightingState {
         let mut hkey: HKey = 0;
         let rc = unsafe {
             RegOpenKeyExW(
                 HKEY_CURRENT_USER,
+                LIGHTING_SUBKEY_WIDE.as_ptr(),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
+            return WindowsDynamicLightingState::default();
+        }
+        let ambient = query_dword(hkey, AMBIENT_LIGHTING_ENABLED_WIDE) == Some(1);
+        let fg = query_dword(hkey, CONTROLLED_BY_FOREGROUND_WIDE).unwrap_or(1) != 0;
+        unsafe { RegCloseKey(hkey) };
+        WindowsDynamicLightingState {
+            ambient_lighting_enabled: ambient,
+            controlled_by_foreground: fg,
+        }
+    }
+
+    pub(crate) fn expand_env_strings_win32(raw: &str) -> String {
+        if !raw.contains('%') {
+            return raw.to_string();
+        }
+        let src = to_wide_null(raw);
+        let needed = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), std::ptr::null_mut(), 0) };
+        if needed == 0 || needed > 32_768 {
+            return raw.to_string();
+        }
+        let mut dst = vec![0u16; needed as usize];
+        let written = unsafe { ExpandEnvironmentStringsW(src.as_ptr(), dst.as_mut_ptr(), needed) };
+        if written == 0 || (written as usize) > dst.len() {
+            return raw.to_string();
+        }
+        let mut slice = &dst[..written as usize];
+        while slice.last() == Some(&0) {
+            slice = &slice[..slice.len() - 1];
+        }
+        String::from_utf16_lossy(slice)
+    }
+
+    /// Checks whether Windows Task Manager / Startup Apps (`StartupApproved\Run\Airglow`) in `hive`
+    /// has disabled Airglow. Returns `true` when enabled or when no `StartupApproved` entry exists.
+    pub fn is_airglow_startup_approved_in(hive: HKey) -> bool {
+        let mut hkey: HKey = 0;
+        let rc = unsafe {
+            RegOpenKeyExW(
+                hive,
                 STARTUP_APPROVED_SUBKEY_WIDE.as_ptr(),
                 0,
                 KEY_READ,
@@ -1359,6 +1552,10 @@ mod win_reg {
         super::is_startup_approved_bytes_enabled(&buf[..n])
     }
 
+    pub fn is_airglow_startup_approved() -> bool {
+        is_airglow_startup_approved_in(HKEY_CURRENT_USER)
+    }
+
     /// Removes any Task Manager disabled override in `StartupApproved\Run\Airglow` so re-enabling
     /// autostart in Airglow actually takes effect at next logon.
     pub fn clear_airglow_startup_disabled() {
@@ -1381,7 +1578,7 @@ mod win_reg {
         }
     }
 
-    pub fn read_run_value(value_name: &str) -> Option<String> {
+    pub fn read_run_value_in(hive: HKey, value_name: &str) -> Option<String> {
         let name_wide;
         let name_ptr = if value_name == super::AUTOSTART_VALUE_NAME {
             AIRGLOW_VAL_WIDE.as_ptr()
@@ -1392,7 +1589,7 @@ mod win_reg {
         let mut hkey: HKey = 0;
         let rc = unsafe {
             RegOpenKeyExW(
-                HKEY_CURRENT_USER,
+                hive,
                 SUBKEY_WIDE.as_ptr(),
                 0,
                 KEY_READ,
@@ -1414,7 +1611,10 @@ mod win_reg {
                 &mut size_bytes,
             )
         };
-        if rc_len != ERROR_SUCCESS || size_bytes < 2 {
+        if rc_len != ERROR_SUCCESS
+            || size_bytes < 2
+            || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ)
+        {
             unsafe { RegCloseKey(hkey) };
             return None;
         }
@@ -1430,13 +1630,22 @@ mod win_reg {
             )
         };
         unsafe { RegCloseKey(hkey) };
-        if rc_val != ERROR_SUCCESS {
+        if rc_val != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) {
             return None;
         }
         while buf.last() == Some(&0) {
             buf.pop();
         }
-        Some(String::from_utf16_lossy(&buf))
+        let raw = String::from_utf16_lossy(&buf);
+        if reg_type == REG_EXPAND_SZ {
+            Some(expand_env_strings_win32(&raw))
+        } else {
+            Some(raw)
+        }
+    }
+
+    pub fn read_run_value(value_name: &str) -> Option<String> {
+        read_run_value_in(HKEY_CURRENT_USER, value_name)
     }
 
     pub fn set_run_value(value_name: &str, command: &str) -> Result<()> {
@@ -1534,24 +1743,72 @@ pub fn current_autostart_command() -> Option<String> {
     }
 }
 
-/// Returns `true` when Airglow is registered to start with Windows, is not disabled in
-/// Windows Startup Apps (`StartupApproved\Run`), and its configured executable still exists.
+pub(crate) fn resolve_autostart_enabled<F>(
+    hkcu_cmd: Option<&str>,
+    hkcu_approved: bool,
+    hklm_cmd: Option<&str>,
+    hklm_approved: bool,
+    is_file: F,
+) -> bool
+where
+    F: Fn(&Path) -> bool,
+{
+    if let Some(cmd) = hkcu_cmd {
+        if !hkcu_approved {
+            return false;
+        }
+        if extract_exe_path_from_command(cmd).is_some_and(|p| is_file(&p)) {
+            return true;
+        }
+    }
+    if let Some(cmd) = hklm_cmd {
+        return hkcu_approved
+            && hklm_approved
+            && extract_exe_path_from_command(cmd).is_some_and(|p| is_file(&p));
+    }
+    false
+}
+
+/// Returns `true` when Airglow is registered to start with Windows (checking `HKCU\...\Run` first,
+/// falling back to `HKLM\...\Run`), is not disabled in Windows Startup Apps
+/// (`StartupApproved\Run`), and its configured executable still exists.
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
-        let Some(cmd) = win_reg::read_run_value(AUTOSTART_VALUE_NAME) else {
-            return false;
-        };
-        if !win_reg::is_airglow_startup_approved() {
+        let hkcu_cmd = win_reg::read_run_value_in(win_reg::HKEY_CURRENT_USER, AUTOSTART_VALUE_NAME);
+        let hkcu_approved = win_reg::is_airglow_startup_approved_in(win_reg::HKEY_CURRENT_USER);
+        if hkcu_cmd.is_some() && !hkcu_approved {
             return false;
         }
-        extract_exe_path_from_command(&cmd).is_some_and(|p| p.is_file())
+        if let Some(ref cmd) = hkcu_cmd
+            && extract_exe_path_from_command(cmd).is_some_and(|p| p.is_file())
+        {
+            return true;
+        }
+        let hklm_cmd =
+            win_reg::read_run_value_in(win_reg::HKEY_LOCAL_MACHINE, AUTOSTART_VALUE_NAME);
+        let hklm_approved = if hklm_cmd.is_some() {
+            win_reg::is_airglow_startup_approved_in(win_reg::HKEY_LOCAL_MACHINE)
+        } else {
+            true
+        };
+        resolve_autostart_enabled(
+            hkcu_cmd.as_deref(),
+            hkcu_approved,
+            hklm_cmd.as_deref(),
+            hklm_approved,
+            |p| p.is_file(),
+        )
     }
     #[cfg(not(windows))]
     {
-        current_autostart_command()
-            .and_then(|cmd| extract_exe_path_from_command(&cmd))
-            .is_some_and(|p| p.is_file())
+        resolve_autostart_enabled(
+            current_autostart_command().as_deref(),
+            true,
+            None,
+            true,
+            |p| p.is_file(),
+        )
     }
 }
 
@@ -1595,6 +1852,9 @@ pub fn set_autostart(enabled: bool) -> Result<()> {
 
 /// Enables or disables Start-with-Windows for an explicit executable path.
 pub fn set_autostart_for_exe(enabled: bool, exe_path: &Path) -> Result<()> {
+    if enabled {
+        validate_autostart_exe_path(exe_path, Some(&std::env::temp_dir()))?;
+    }
     #[cfg(windows)]
     {
         if enabled {
@@ -1626,18 +1886,102 @@ fn collect_env_secrets() -> Vec<String> {
         "APPDATA",
         "ONEDRIVE",
     ] {
+        let min_len = if key == "USERNAME" { 2 } else { 3 };
         if let Ok(val) = std::env::var(key)
-            && val.len() > 2
+            && val.len() >= min_len
         {
             set.insert(val.clone());
             set.insert(val.replace('\\', "/"));
             set.insert(val.replace('\\', "\\\\"));
         }
     }
-    let mut list: Vec<String> = set.into_iter().filter(|s| s.len() > 2).collect();
+    let mut list: Vec<String> = set.into_iter().filter(|s| s.len() >= 2).collect();
     // Longest first so full paths are redacted before bare usernames.
     list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     list
+}
+
+#[inline]
+fn is_word_boundary_blocker(c: char, short_token: bool) -> bool {
+    c.is_alphanumeric() || (short_token && c == '_')
+}
+
+fn check_unicode_word_boundaries(text: &str, start: usize, end: usize, short_token: bool) -> bool {
+    let before_ok = text[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|c| !is_word_boundary_blocker(c, short_token));
+    let after_ok = text[end..]
+        .chars()
+        .next()
+        .is_none_or(|c| !is_word_boundary_blocker(c, short_token));
+    before_ok && after_ok
+}
+
+fn replace_unicode_case_insensitive(
+    text: &str,
+    needle: &str,
+    replacement: &str,
+    require_word_boundaries: bool,
+    short_token: bool,
+) -> Option<String> {
+    let needle_lower = needle.to_lowercase();
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let mut hay_lower = String::with_capacity(text.len());
+    let mut boundaries: Vec<(usize, usize)> = Vec::with_capacity(text.len() + 1);
+    for (orig_idx, ch) in text.char_indices() {
+        boundaries.push((hay_lower.len(), orig_idx));
+        for lc in ch.to_lowercase() {
+            hay_lower.push(lc);
+        }
+    }
+    boundaries.push((hay_lower.len(), text.len()));
+
+    let first = hay_lower.find(&needle_lower)?;
+    let mut out = String::with_capacity(text.len());
+    let mut orig_pos = 0usize;
+    let mut next_match = Some(first);
+    let mut replaced_any = false;
+
+    while let Some(lower_abs) = next_match {
+        let lower_end = lower_abs + needle_lower.len();
+        let mapped = match (
+            boundaries.binary_search_by_key(&lower_abs, |&(l, _)| l),
+            boundaries.binary_search_by_key(&lower_end, |&(l, _)| l),
+        ) {
+            (Ok(si), Ok(ei)) => Some((boundaries[si].1, boundaries[ei].1)),
+            _ => None,
+        };
+        if let Some((orig_abs, orig_end)) = mapped
+            && orig_abs >= orig_pos
+            && (!require_word_boundaries
+                || check_unicode_word_boundaries(text, orig_abs, orig_end, short_token))
+        {
+            out.push_str(&text[orig_pos..orig_abs]);
+            out.push_str(replacement);
+            orig_pos = orig_end;
+            replaced_any = true;
+            next_match = hay_lower[lower_end..]
+                .find(&needle_lower)
+                .map(|rel| lower_end + rel);
+        } else {
+            let step = hay_lower[lower_abs..]
+                .chars()
+                .next()
+                .map_or(1, char::len_utf8);
+            let search_from = lower_abs + step;
+            next_match = hay_lower[search_from..]
+                .find(&needle_lower)
+                .map(|rel| search_from + rel);
+        }
+    }
+    if !replaced_any {
+        return None;
+    }
+    out.push_str(&text[orig_pos..]);
+    Some(out)
 }
 
 fn replace_ascii_case_insensitive_in_place(
@@ -1650,28 +1994,35 @@ fn replace_ascii_case_insensitive_in_place(
     if needle.is_empty() {
         return;
     }
-    if hay_lower.len() != text.len() {
-        // Fallback for non-ASCII case changes: exact match
-        if text.contains(needle) {
-            *text = text.replace(needle, replacement);
+    let short_token = require_word_boundaries && needle.chars().count() <= 2;
+    if !needle.is_ascii() {
+        if let Some(updated) = replace_unicode_case_insensitive(
+            text,
+            needle,
+            replacement,
+            require_word_boundaries,
+            short_token,
+        ) {
+            *text = updated;
             *hay_lower = text.to_ascii_lowercase();
         }
         return;
+    }
+    if hay_lower.len() != text.len() {
+        *hay_lower = text.to_ascii_lowercase();
     }
     let needle_lower = needle.to_ascii_lowercase();
     let Some(first) = hay_lower.find(&needle_lower) else {
         return;
     };
-    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut next_match = Some(first);
     let mut replaced_any = false;
     while let Some(abs) = next_match {
-        let end = abs + needle.len();
+        let end = abs + needle_lower.len();
         let boundary_ok = !require_word_boundaries
-            || ((abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric())
-                && (end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()));
+            || check_unicode_word_boundaries(text, abs, end, short_token);
         if boundary_ok {
             out.push_str(&text[pos..abs]);
             out.push_str(replacement);
@@ -1679,7 +2030,8 @@ fn replace_ascii_case_insensitive_in_place(
             replaced_any = true;
             next_match = hay_lower[pos..].find(&needle_lower).map(|rel| pos + rel);
         } else {
-            let search_from = abs + 1;
+            let step = hay_lower[abs..].chars().next().map_or(1, char::len_utf8);
+            let search_from = abs + step;
             next_match = hay_lower[search_from..]
                 .find(&needle_lower)
                 .map(|rel| search_from + rel);
@@ -1691,6 +2043,68 @@ fn replace_ascii_case_insensitive_in_place(
     out.push_str(&text[pos..]);
     *text = out;
     *hay_lower = text.to_ascii_lowercase();
+}
+
+/// Redacts `http(s)://user:pass@host` URL userinfo credentials to `http(s)://<redacted>@host`.
+fn scrub_url_userinfo(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let mut changed = false;
+
+    while pos < text.len() {
+        let rem = &lower[pos..];
+        let next_http = rem.find("http://");
+        let next_https = rem.find("https://");
+        let (rel, scheme_len) = match (next_http, next_https) {
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, "http://".len())
+                } else {
+                    (b, "https://".len())
+                }
+            }
+            (Some(a), None) => (a, "http://".len()),
+            (None, Some(b)) => (b, "https://".len()),
+            (None, None) => break,
+        };
+        let scheme_start = pos + rel;
+        let auth_start = scheme_start + scheme_len;
+        let after_scheme = &text[auth_start..];
+        if let Some(rest_after_redacted) = after_scheme.strip_prefix("<redacted>@") {
+            let skip_to = text.len() - rest_after_redacted.len();
+            out.push_str(&text[pos..skip_to]);
+            pos = skip_to;
+            continue;
+        }
+        let auth_len = after_scheme
+            .find(|c: char| {
+                matches!(c, '/' | '?' | '#' | '"' | '\'' | '<' | '>')
+                    || c.is_whitespace()
+                    || c.is_control()
+            })
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..auth_len];
+        if let Some(at_rel) = authority.rfind('@') {
+            let userinfo = &authority[..at_rel];
+            let host = &authority[at_rel + 1..];
+            if !userinfo.is_empty() && !host.is_empty() {
+                out.push_str(&text[pos..auth_start]);
+                out.push_str("<redacted>@");
+                pos = auth_start + at_rel + 1;
+                changed = true;
+                continue;
+            }
+        }
+        out.push_str(&text[pos..auth_start]);
+        pos = auth_start;
+    }
+
+    if !changed {
+        return text.to_string();
+    }
+    out.push_str(&text[pos..]);
+    out
 }
 
 /// Deterministic 64-bit FNV-1a short hex digest (8 hex chars) for anonymizing OpenRGB serials
@@ -1745,11 +2159,12 @@ pub fn scrub_diagnostics_text(text: &str) -> String {
     scrub_diagnostics_with_secrets(text, &secrets)
 }
 
-/// Scrubs explicit secret strings (longest-first recommended) and OpenRGB serial numbers.
+/// Scrubs explicit secret strings (longest-first recommended), URL userinfo credentials,
+/// and OpenRGB serial numbers.
 pub fn scrub_diagnostics_with_secrets(text: &str, secrets: &[String]) -> String {
-    let mut ordered: Vec<&String> = secrets.iter().filter(|s| s.len() > 2).collect();
+    let mut cleaned = scrub_url_userinfo(text);
+    let mut ordered: Vec<&String> = secrets.iter().filter(|s| s.len() >= 2).collect();
     ordered.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    let mut cleaned = text.to_string();
     let mut hay_lower = cleaned.to_ascii_lowercase();
     for secret in ordered {
         let is_bare_token = !secret.contains('\\') && !secret.contains('/');
@@ -1764,9 +2179,9 @@ pub fn scrub_diagnostics_with_secrets(text: &str, secrets: &[String]) -> String 
     scrub_openrgb_serials(&cleaned)
 }
 
-/// Recursively scrubs only `Value::String` leaves in a JSON document, guaranteeing that JSON
-/// structure, object keys, booleans (`true`/`false`), `null`, and numbers are never corrupted
-/// even when `%USERNAME%` or `%COMPUTERNAME%` matches a JSON keyword or field name.
+/// Recursively scrubs `Value::String` leaves and dynamic `Value::Object` map keys (whenever a key
+/// changes under scrubbing) across a JSON document, guaranteeing that JSON structure, booleans
+/// (`true`/`false`), `null`, and numbers are never corrupted.
 pub fn scrub_diagnostics_json_with_secrets(value: &mut Value, secrets: &[String]) {
     match value {
         Value::String(s) => {
@@ -1780,6 +2195,30 @@ pub fn scrub_diagnostics_json_with_secrets(value: &mut Value, secrets: &[String]
         Value::Object(map) => {
             for val in map.values_mut() {
                 scrub_diagnostics_json_with_secrets(val, secrets);
+            }
+            let any_key_changed = map
+                .keys()
+                .any(|k| scrub_diagnostics_with_secrets(k, secrets) != *k);
+            if any_key_changed {
+                let old = std::mem::take(map);
+                let mut rebuilt = serde_json::Map::with_capacity(old.len());
+                for (k, v) in old {
+                    let scrubbed_k = scrub_diagnostics_with_secrets(&k, secrets);
+                    let final_k = if !rebuilt.contains_key(&scrubbed_k) {
+                        scrubbed_k
+                    } else {
+                        let mut suffix = 2usize;
+                        loop {
+                            let cand = format!("{scrubbed_k}_{suffix}");
+                            if !rebuilt.contains_key(&cand) {
+                                break cand;
+                            }
+                            suffix += 1;
+                        }
+                    };
+                    rebuilt.insert(final_k, v);
+                }
+                *map = rebuilt;
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => {}
@@ -1826,15 +2265,40 @@ fn local_timestamp_compact() -> (String, String) {
     (format!("{secs}"), format!("{secs}"))
 }
 
+fn rename_durable_with_retry(tmp: &Path, dest: &Path) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = 5;
+    for attempt in 0..ATTEMPTS {
+        match fs::rename(tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = e.kind() == std::io::ErrorKind::PermissionDenied
+                    || cfg!(windows) && e.raw_os_error() == Some(32);
+                if transient && attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
+                let _ = fs::remove_file(tmp);
+                return Err(e);
+            }
+        }
+    }
+    unreachable!()
+}
+
 fn write_file_durable(tmp: &Path, dest: &Path, bytes: &[u8], label: &str) -> Result<()> {
-    let mut file =
-        fs::File::create(tmp).with_context(|| format!("create temp {label}"))?;
-    file.write_all(bytes)
-        .with_context(|| format!("write temp {label}"))?;
-    file.sync_all()
-        .with_context(|| format!("sync temp {label}"))?;
-    drop(file);
-    fs::rename(tmp, dest).with_context(|| format!("save {label}"))?;
+    let write_res = (|| -> Result<()> {
+        let mut file = fs::File::create(tmp).with_context(|| format!("create temp {label}"))?;
+        file.write_all(bytes)
+            .with_context(|| format!("write temp {label}"))?;
+        file.sync_all()
+            .with_context(|| format!("sync temp {label}"))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(tmp);
+        return Err(e);
+    }
+    rename_durable_with_retry(tmp, dest).with_context(|| format!("save {label}"))?;
     Ok(())
 }
 
@@ -2161,17 +2625,41 @@ pub fn export_rig_bundle_to_dir(cfg: &AppConfig, dir: &Path) -> Result<PathBuf> 
         .context("flush temp rig backup")?;
     file.sync_all().context("sync temp rig backup")?;
     drop(file);
-    fs::rename(&tmp, &path).context("save rig backup")?;
+    rename_durable_with_retry(&tmp, &path).context("save rig backup")?;
     Ok(path)
 }
 
+/// Maximum size (4 MiB) accepted when importing a rig backup bundle or raw config JSON.
+pub const MAX_RIG_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Imports an `AppConfig` from either an `airglow-rig-bundle` backup JSON or a raw `config.json`,
-/// normalizing all fields before returning.
+/// enforcing a 4 MiB size cap and normalizing all fields before returning.
 pub fn import_rig_bundle(path: &Path) -> Result<AppConfig> {
+    use std::io::Read;
+
     let file =
         fs::File::open(path).with_context(|| format!("read rig backup {}", path.display()))?;
-    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
-    let mut val: Value = serde_json::from_reader(reader).context("parse rig backup JSON")?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("stat rig backup {}", path.display()))?;
+    if meta.len() > MAX_RIG_BUNDLE_BYTES {
+        bail!(
+            "Rig backup {} exceeds the 4 MiB safety limit ({} bytes)",
+            path.display(),
+            meta.len()
+        );
+    }
+    let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_RIG_BUNDLE_BYTES as usize));
+    file.take(MAX_RIG_BUNDLE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read rig backup {}", path.display()))?;
+    if raw.len() as u64 > MAX_RIG_BUNDLE_BYTES {
+        bail!(
+            "Rig backup {} exceeds the 4 MiB safety limit",
+            path.display()
+        );
+    }
+    let mut val: Value = serde_json::from_slice(&raw).context("parse rig backup JSON")?;
     let mut cfg: AppConfig = if let Some(inner) = val.get_mut("config").map(Value::take) {
         serde_json::from_value(inner).context("decode rig backup config payload")?
     } else {
@@ -2449,14 +2937,18 @@ mod tests {
         assert!(scrubbed.contains("openrgb:keychron-k2-he:s"));
         assert!(scrubbed.contains("/z0"));
 
-        // JSON-tree scrubbing must never corrupt keys, booleans, or unrelated words even when
-        // %USERNAME% matches a JSON literal or short word like "true", "os", or "max".
+        // JSON-tree scrubbing must never corrupt booleans, numbers, or unrelated words even when
+        // %USERNAME% matches a JSON literal or short word like "true", "os", or "max", while
+        // scrubbing dynamic map keys (OpenRGB serials, user paths, or matching secret names).
         let mut doc = json!({
-            "os": "windows",
+            "host_os": "macos",
             "autostart_enabled": true,
             "maximum_rpm": 1800,
             "path": r"C:\Users\true\AppData\Airglow-rs",
-            "owner": "true"
+            "owner": "true",
+            "openrgb:keychron-k2-he:1d0068000b51343436363936/z0": {
+                "effect": "solid"
+            }
         });
         let tricky_secrets = vec![
             r"C:\Users\true".to_string(),
@@ -2468,10 +2960,168 @@ mod tests {
         let encoded = serde_json::to_string(&doc).expect("valid JSON");
         let parsed: Value = serde_json::from_str(&encoded).expect("remains valid JSON");
         assert_eq!(parsed["autostart_enabled"], json!(true));
-        assert_eq!(parsed["os"], json!("windows"));
+        assert_eq!(parsed["host_os"], json!("macos"));
         assert_eq!(parsed["maximum_rpm"], json!(1800));
         assert_eq!(parsed["owner"], json!("<redacted>"));
         assert_eq!(parsed["path"], json!(r"<redacted>\AppData\Airglow-rs"));
+        assert!(!encoded.contains("1d0068000b51343436363936"));
+        assert!(
+            parsed
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with("openrgb:keychron-k2-he:s") && k.ends_with("/z0"))
+        );
+    }
+
+    #[test]
+    fn scrubs_non_ascii_utf8_boundaries_url_userinfo_two_char_usernames_and_map_keys() {
+        // Non-ASCII UTF-8 char boundaries + Unicode case-insensitive path & bare-word redaction (C-03).
+        let secrets = vec![
+            r"C:\Users\Jürgen".to_string(),
+            "Jürgen".to_string(),
+            "ürgen".to_string(),
+            "東京".to_string(),
+            "li".to_string(),
+        ];
+        let input = r"Path=C:\Users\JÜRGEN\AppData; Embedded=XJürgenY; äürgenö; A東京B; Exact=jürgen; TwoChar=C:\Users\Li\Desktop; Safe=Liquid,ui_li_safe; Url=http://admin:s3cr3t@192.168.1.50:8085/data.json and HTTPS://tok@[::1]:8085/api?mail=a@b.com";
+        let out = scrub_diagnostics_with_secrets(input, &secrets);
+        assert!(out.contains(r"Path=<redacted>\AppData"), "out: {out}");
+        // Non-boundary multi-byte occurrences must NOT panic and must NOT be partially corrupted!
+        assert!(out.contains("Embedded=XJürgenY"), "out: {out}");
+        assert!(out.contains("äürgenö"), "out: {out}");
+        assert!(out.contains("A東京B"), "out: {out}");
+        assert!(out.contains("Exact=<redacted>"), "out: {out}");
+        assert!(out.contains(r"TwoChar=C:\Users\<redacted>\Desktop"), "out: {out}");
+        assert!(out.contains("Safe=Liquid,ui_li_safe"), "out: {out}");
+        assert!(
+            out.contains("Url=http://<redacted>@192.168.1.50:8085/data.json"),
+            "out: {out}"
+        );
+        assert!(
+            out.contains("HTTPS://<redacted>@[::1]:8085/api?mail=a@b.com"),
+            "out: {out}"
+        );
+        assert!(!out.contains("s3cr3t"), "out: {out}");
+
+        // Object map keys with secrets or colliding redactions scrub cleanly without dropping entries.
+        let mut obj = json!({
+            r"C:\Users\JÜRGEN\custom.json": "ok",
+            "http://user:pass@localhost:8085": 200,
+            "li": "first",
+            "Jürgen": "second"
+        });
+        scrub_diagnostics_json_with_secrets(&mut obj, &secrets);
+        let map = obj.as_object().unwrap();
+        assert_eq!(map.len(), 4);
+        assert!(map.contains_key(r"<redacted>\custom.json"));
+        assert!(map.contains_key("http://<redacted>@localhost:8085"));
+        assert!(map.contains_key("<redacted>"));
+        assert!(map.contains_key("<redacted>_2"));
+    }
+
+    #[test]
+    fn autostart_rejects_temp_and_zip_preview_paths_and_supports_hklm_fallback() {
+        let temp_root = Path::new(r"C:\Users\Alice\AppData\Local\Temp");
+        assert!(
+            set_autostart_for_exe(
+                true,
+                Path::new(r"C:\Users\Alice\AppData\Local\Temp\Temp1_Airglow.zip\Airglow.exe")
+            )
+            .is_err()
+        );
+        assert!(
+            validate_autostart_exe_path(
+                Path::new(r"D:\Downloads\Airglow-windows-x64.zip\Airglow.exe"),
+                Some(temp_root)
+            )
+            .is_err()
+        );
+        assert!(
+            validate_autostart_exe_path(
+                Path::new(r"C:\Users\Alice\AppData\Local\Temp\Airglow\Airglow.exe"),
+                Some(temp_root)
+            )
+            .is_err()
+        );
+        // Normal folders (including Downloads, Program Files, Local\Programs, Templates) are allowed.
+        for valid in [
+            r"C:\Program Files\Airglow\Airglow.exe",
+            r"C:\Users\Alice\AppData\Local\Programs\Airglow\Airglow.exe",
+            r"C:\Users\Alice\Downloads\Airglow\Airglow.exe",
+            r"C:\Users\Alice\Templates\Airglow.exe",
+        ] {
+            validate_autostart_exe_path(Path::new(valid), Some(temp_root))
+                .unwrap_or_else(|e| panic!("unexpectedly rejected {valid}: {e}"));
+        }
+
+        // HKLM fallback when HKCU Run is absent, respecting StartupApproved in both hives.
+        let hklm_cmd = r#""C:\Program Files\Airglow\Airglow.exe" --background"#;
+        assert!(resolve_autostart_enabled(None, true, Some(hklm_cmd), true, |_| true));
+        assert!(!resolve_autostart_enabled(None, true, Some(hklm_cmd), false, |_| true));
+        assert!(!resolve_autostart_enabled(None, false, Some(hklm_cmd), true, |_| true));
+        assert!(!resolve_autostart_enabled(None, true, Some(hklm_cmd), true, |_| false));
+
+        #[cfg(windows)]
+        {
+            let expanded = win_reg::expand_env_strings_win32(r"%SystemRoot%\System32\cmd.exe");
+            assert!(!expanded.contains("%SystemRoot%"), "expanded: {expanded}");
+            assert!(Path::new(&expanded).is_file(), "expected file: {expanded}");
+        }
+    }
+
+    #[test]
+    fn windows_dynamic_lighting_conflict_only_emits_when_lit_vendors_non_empty() {
+        let enabled = WindowsDynamicLightingState {
+            ambient_lighting_enabled: true,
+            controlled_by_foreground: true,
+        };
+        let fg_off = WindowsDynamicLightingState {
+            ambient_lighting_enabled: true,
+            controlled_by_foreground: false,
+        };
+        let disabled = WindowsDynamicLightingState {
+            ambient_lighting_enabled: false,
+            controlled_by_foreground: false,
+        };
+
+        // Never emitted when lit_vendors is None or empty (keeps tests deterministic on Win11).
+        assert_eq!(windows_dynamic_lighting_conflict_for_state(enabled, None), None);
+        assert_eq!(windows_dynamic_lighting_conflict_for_state(enabled, Some(&[])), None);
+        assert_eq!(
+            windows_dynamic_lighting_conflict_for_state(disabled, Some(&["asus"])),
+            None
+        );
+
+        let c1 = windows_dynamic_lighting_conflict_for_state(enabled, Some(&["asus"]))
+            .expect("conflict when enabled and hardware lit");
+        assert_eq!(c1.name, "Windows Dynamic Lighting");
+        assert!(c1.is_service);
+
+        let c2 = windows_dynamic_lighting_conflict_for_state(fg_off, Some(&["keychron"]))
+            .expect("conflict when fg control off");
+        assert!(c2.conflicts_with.contains("foreground"));
+        assert_eq!(
+            close_conflicting_process("Windows Dynamic Lighting")
+                .unwrap()
+                .services,
+            vec!["Windows Dynamic Lighting".to_string()]
+        );
+    }
+
+    #[test]
+    fn import_rig_bundle_rejects_files_exceeding_4_mib_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_bundle_size_cap_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("oversized-bundle.json");
+        fs::write(&big, vec![b' '; (MAX_RIG_BUNDLE_BYTES as usize) + 16]).unwrap();
+        let err = import_rig_bundle(&big).unwrap_err().to_string();
+        assert!(err.contains("4 MiB"), "unexpected err: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -100,7 +100,10 @@ fn parse_version_triple(raw: &str) -> (u16, u16, u16) {
 
 fn strip_extended_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
+    let norm = s.replace('/', "\\");
+    if norm.len() >= 8 && norm[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{}", &norm[8..]))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
         PathBuf::from(rest)
     } else {
         path.to_path_buf()
@@ -192,11 +195,17 @@ fn find_rc_exe() -> Option<PathBuf> {
             }
         }
     }
-    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
-        Ok("aarch64") => "arm64",
-        Ok("x86") => "x86",
+    let host_arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86" => "x86",
         _ => "x64",
     };
+    let mut candidate_archs = vec![host_arch];
+    for fallback in ["x64", "x86"] {
+        if !candidate_archs.contains(&fallback) {
+            candidate_archs.push(fallback);
+        }
+    }
     let mut roots = Vec::new();
     for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
         if let Some(pf) = env::var_os(env_key) {
@@ -213,28 +222,30 @@ fn find_rc_exe() -> Option<PathBuf> {
         if !bin_root.is_dir() {
             continue;
         }
-        let mut versions: Vec<(Vec<u32>, PathBuf)> = Vec::new();
-        if let Ok(entries) = fs::read_dir(&bin_root) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if !p.is_dir() {
-                    continue;
-                }
-                let rc = p.join(arch).join("rc.exe");
-                if rc.is_file() {
-                    let parts: Vec<u32> = entry
-                        .file_name()
-                        .to_string_lossy()
-                        .split('.')
-                        .filter_map(|s| s.parse().ok())
-                        .collect();
-                    versions.push((parts, rc));
+        for arch in &candidate_archs {
+            let mut versions: Vec<(Vec<u32>, PathBuf)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&bin_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let rc = p.join(arch).join("rc.exe");
+                    if rc.is_file() {
+                        let parts: Vec<u32> = entry
+                            .file_name()
+                            .to_string_lossy()
+                            .split('.')
+                            .filter_map(|s| s.parse().ok())
+                            .collect();
+                        versions.push((parts, rc));
+                    }
                 }
             }
-        }
-        versions.sort_by(|a, b| b.0.cmp(&a.0));
-        if let Some((_, best)) = versions.into_iter().next() {
-            return Some(best);
+            versions.sort_by(|a, b| b.0.cmp(&a.0));
+            if let Some((_, best)) = versions.into_iter().next() {
+                return Some(best);
+            }
         }
     }
     None

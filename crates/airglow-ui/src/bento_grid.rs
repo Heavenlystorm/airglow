@@ -934,8 +934,11 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             ActiveDrag::Idle => {}
         }
 
-        // 2. Intercept left-press on bottom-right resize corner before children
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+        // 2 & 3. When editing tiles, resize corners take priority over child controls.
+        // Outside edit mode, dispatch to child tile widgets first so buttons/toggles near the
+        // bottom-right corner capture clicks instead of starting an accidental resize drag.
+        if self.editing
+            && let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
             && let Some(pos) = press_cursor_position(cursor, state.last_cursor_pos)
         {
             for (idx, child_layout) in layout.children().enumerate() {
@@ -955,7 +958,6 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             }
         }
 
-        // 3. Forward normal events to children
         for ((child, child_tree), child_layout) in self
             .children
             .iter_mut()
@@ -974,6 +976,27 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             );
             if shell.is_event_captured() {
                 return;
+            }
+        }
+
+        if !self.editing
+            && let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) = event
+            && let Some(pos) = press_cursor_position(cursor, state.last_cursor_pos)
+        {
+            for (idx, child_layout) in layout.children().enumerate() {
+                if is_in_resize_corner(child_layout.bounds(), pos, handle_sz) {
+                    let spec = &self.specs[idx];
+                    state.interaction = ActiveDrag::Resizing {
+                        tile_id: spec.id.clone().into_owned(),
+                        origin_span: spec.span,
+                        origin_rows: spec.rows,
+                        last_span: spec.span,
+                        last_rows: spec.rows,
+                    };
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
             }
         }
 
@@ -1018,14 +1041,16 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
         }
 
         let handle_sz = self.resize_handle_size();
-        if let Some(pos) = cursor.position() {
-            for child_layout in layout.children() {
-                if is_in_resize_corner(child_layout.bounds(), pos, handle_sz) {
-                    return mouse::Interaction::ResizingDiagonallyDown;
-                }
-            }
+        let in_corner = cursor.position().is_some_and(|pos| {
+            layout
+                .children()
+                .any(|child_layout| is_in_resize_corner(child_layout.bounds(), pos, handle_sz))
+        });
+        if self.editing && in_corner {
+            return mouse::Interaction::ResizingDiagonallyDown;
         }
 
+        let mut child_inter = mouse::Interaction::None;
         for ((child, child_tree), child_layout) in self
             .children
             .iter()
@@ -1040,20 +1065,19 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 renderer,
             );
             if inter != mouse::Interaction::None {
-                return inter;
+                child_inter = inter;
+                break;
             }
         }
 
-        if let Some(pos) = cursor.position() {
-            for child_layout in layout.children() {
+        let in_grab_zone = cursor.position().is_some_and(|pos| {
+            layout.children().any(|child_layout| {
                 let b = child_layout.bounds();
-                if b.contains(pos) && (self.editing || is_in_header_strip(b, pos)) {
-                    return mouse::Interaction::Grab;
-                }
-            }
-        }
+                b.contains(pos) && (self.editing || is_in_header_strip(b, pos))
+            })
+        });
 
-        mouse::Interaction::None
+        resolve_idle_mouse_interaction(self.editing, in_corner, child_inter, in_grab_zone)
     }
 
     fn draw(
@@ -1348,6 +1372,27 @@ where
     }
 }
 
+fn resolve_idle_mouse_interaction(
+    editing: bool,
+    in_resize_corner: bool,
+    child_interaction: mouse::Interaction,
+    in_grab_zone: bool,
+) -> mouse::Interaction {
+    if editing && in_resize_corner {
+        return mouse::Interaction::ResizingDiagonallyDown;
+    }
+    if child_interaction != mouse::Interaction::None {
+        return child_interaction;
+    }
+    if !editing && in_resize_corner {
+        return mouse::Interaction::ResizingDiagonallyDown;
+    }
+    if in_grab_zone {
+        return mouse::Interaction::Grab;
+    }
+    mouse::Interaction::None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1561,5 +1606,24 @@ mod tests {
         assert_eq!(escape_reorder_revert(None, Some(3), true), None);
         assert_eq!(escape_resize_revert(2, 1, 2, 1), None);
         assert_eq!(escape_resize_revert(2, 1, 3, 2), Some((2, 1)));
+    }
+
+    #[test]
+    fn non_edit_mode_prioritizes_child_cursor_interaction_over_resize_corner() {
+        // Outside edit mode, hovering a button/toggle in the bottom-right corner shows Pointer.
+        assert_eq!(
+            resolve_idle_mouse_interaction(false, true, mouse::Interaction::Pointer, false),
+            mouse::Interaction::Pointer
+        );
+        // Empty bottom-right corner outside edit mode still shows diagonal resize cursor.
+        assert_eq!(
+            resolve_idle_mouse_interaction(false, true, mouse::Interaction::None, false),
+            mouse::Interaction::ResizingDiagonallyDown
+        );
+        // In edit mode, the resize grip takes priority over child controls.
+        assert_eq!(
+            resolve_idle_mouse_interaction(true, true, mouse::Interaction::Pointer, true),
+            mouse::Interaction::ResizingDiagonallyDown
+        );
     }
 }

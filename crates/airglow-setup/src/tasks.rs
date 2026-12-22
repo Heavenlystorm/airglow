@@ -8,8 +8,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::win::{
-    is_elevated, quote_arg, random_hex, run_hidden, schtasks_exe, system_directory,
-    windows_directory,
+    create_admin_only_temp_dir, is_elevated, quote_arg, random_hex, run_hidden, schtasks_exe,
+    system_directory,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,7 +101,7 @@ pub fn build_task_xml(spec: &TaskSpec) -> Result<String> {
     <RunOnlyIfIdle>false</RunOnlyIfIdle>\n\
     <WakeToRun>false</WakeToRun>\n\
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n\
-    <Priority>7</Priority>\n\
+    <Priority>5</Priority>\n\
     <RestartOnFailure>\n\
       <Interval>PT1M</Interval>\n\
       <Count>3</Count>\n\
@@ -141,19 +141,6 @@ fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     out
 }
 
-/// Chooses the directory for temporary task XML files: prefers an explicit admin-only
-/// staging dir, then `%SystemRoot%\Temp` (via `GetSystemDirectoryW`) when elevated, and
-/// only falls back to the user temp dir when non-elevated (tests / dry-run).
-fn xml_staging_dir(explicit: Option<&Path>) -> PathBuf {
-    if let Some(dir) = explicit {
-        return dir.to_path_buf();
-    }
-    if is_elevated() {
-        return windows_directory().join("Temp");
-    }
-    std::env::temp_dir()
-}
-
 /// Registers (or replaces) one task using an admin-protected staging directory for the
 /// temporary XML file so a non-admin process cannot race or tamper with the task definition.
 pub fn install_task_in_dir(spec: &TaskSpec, staging_dir: Option<&Path>) -> Result<()> {
@@ -163,18 +150,36 @@ pub fn install_task_in_dir(spec: &TaskSpec, staging_dir: Option<&Path>) -> Resul
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect::<String>();
-    let dir = xml_staging_dir(staging_dir);
+    let owned_admin_dir = if staging_dir.is_none() && is_elevated() {
+        Some(create_admin_only_temp_dir("airglow-task")?)
+    } else {
+        None
+    };
+    let dir = match (staging_dir, owned_admin_dir.as_deref()) {
+        (Some(d), _) => d.to_path_buf(),
+        (None, Some(d)) => d.to_path_buf(),
+        (None, None) => std::env::temp_dir(),
+    };
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let path = dir.join(format!(
         "airglow-task-{}-{}-{safe_name}.xml",
         std::process::id(),
         random_hex(16)
     ));
-    let mut file = OpenOptions::new()
+    let file_res = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
-        .with_context(|| format!("create task XML {}", path.display()))?;
+        .with_context(|| format!("create task XML {}", path.display()));
+    let mut file = match file_res {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(d) = &owned_admin_dir {
+                let _ = crate::zip_extract::remove_dir_all_retry(d, 2);
+            }
+            return Err(e);
+        }
+    };
     let write_res = file
         .write_all(&encode_utf16le_with_bom(&xml))
         .and_then(|()| file.flush())
@@ -182,6 +187,9 @@ pub fn install_task_in_dir(spec: &TaskSpec, staging_dir: Option<&Path>) -> Resul
     drop(file);
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&path);
+        if let Some(d) = &owned_admin_dir {
+            let _ = crate::zip_extract::remove_dir_all_retry(d, 2);
+        }
         return Err(e);
     }
 
@@ -199,6 +207,9 @@ pub fn install_task_in_dir(spec: &TaskSpec, staging_dir: Option<&Path>) -> Resul
         ],
     );
     let _ = std::fs::remove_file(&path);
+    if let Some(d) = &owned_admin_dir {
+        let _ = crate::zip_extract::remove_dir_all_retry(d, 2);
+    }
     let output = result.with_context(|| format!("run {}", schtasks.display()))?;
     if output.status.success() {
         return Ok(());
@@ -508,6 +519,8 @@ mod tests {
         assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
         assert!(xml.contains("<Delay>PT5S</Delay>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(xml.contains("<Priority>5</Priority>"));
+        assert!(!xml.contains("<Priority>7</Priority>"));
         assert!(xml.contains("<Command>C:\\Program Files\\Airglow\\Backend\\LibreHardwareMonitor\\LibreHardwareMonitor.exe</Command>"));
         assert!(!xml.contains("<Arguments>"));
     }

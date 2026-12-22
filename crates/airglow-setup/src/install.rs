@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::args::Components;
 use crate::autostart;
-use crate::config_xml::merge_lhm_config;
+use crate::config_xml::{decode_config_bytes, merge_lhm_config};
 use crate::log::Log;
 use crate::manifest::{
     BackendManifest, InstalledComponent, InstalledComponents, InstalledPawnio, InstalledTasks,
@@ -26,7 +26,7 @@ use crate::vcredist;
 use crate::win::{
     account_is_local_admin, http_ready, is_elevated, kill_processes, process_snapshot,
     processes_running, random_hex, read_hklm_dword, resolve_user_sid, run_hidden, schtasks_exe,
-    tcp_ready, wait_for_backends,
+    tcp_ready, wait_for_backends_in_dir,
 };
 use crate::zip_extract::{extract_zip, find_file, remove_dir_all_retry, rename_retry};
 use crate::{
@@ -46,6 +46,8 @@ pub struct InstallOptions {
     pub components: Components,
     pub dry_run: bool,
     pub no_stop_existing: bool,
+    pub force_vcredist: bool,
+    pub target_standard_user: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -488,10 +490,44 @@ fn swap_directory_atomic(
     Ok(moved_to_backup.then(|| backup.to_path_buf()))
 }
 
+enum OldConfigRead {
+    Absent,
+    Parsed(String),
+    Unreadable {
+        reason: String,
+        raw_bytes: Option<Vec<u8>>,
+    },
+}
+
+fn inspect_existing_lhm_config(config_path: &Path) -> OldConfigRead {
+    match std::fs::read(config_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OldConfigRead::Absent,
+        Err(e) => OldConfigRead::Unreadable {
+            reason: format!("could not read {}: {e}", config_path.display()),
+            raw_bytes: None,
+        },
+        Ok(bytes) => match decode_config_bytes(&bytes) {
+            Ok(decoded) if decoded.contains("<configuration") => OldConfigRead::Parsed(decoded),
+            Ok(_) => OldConfigRead::Unreadable {
+                reason: format!(
+                    "{} did not contain a valid <configuration> element",
+                    config_path.display()
+                ),
+                raw_bytes: Some(bytes),
+            },
+            Err(err) => OldConfigRead::Unreadable {
+                reason: format!("{} could not be decoded ({err})", config_path.display()),
+                raw_bytes: Some(bytes),
+            },
+        },
+    }
+}
+
 fn extract_lhm(
     zip: &Path,
     backend_dir: &Path,
     swapped_dirs: &mut Vec<DirSwapRecord>,
+    warnings: &mut Vec<String>,
     log: &Log,
 ) -> Result<PathBuf> {
     let tag = format!("{}-{}", std::process::id(), random_hex(8));
@@ -512,8 +548,35 @@ fn extract_lhm(
         .ok_or_else(|| anyhow::anyhow!("LibreHardwareMonitor.exe has no parent folder"))?
         .to_path_buf();
     let target = lhm_dir(backend_dir);
-    let old_config = std::fs::read_to_string(target.join(LHM_CONFIG_FILE)).ok();
+    let old_config_state = inspect_existing_lhm_config(&target.join(LHM_CONFIG_FILE));
     let backup_opt = swap_directory_atomic(&source_dir, &target, &backup)?;
+    let old_config = match old_config_state {
+        OldConfigRead::Absent => None,
+        OldConfigRead::Parsed(text) => Some(text),
+        OldConfigRead::Unreadable { reason, raw_bytes } => {
+            let bak_path = target.join(format!("{LHM_CONFIG_FILE}.bak"));
+            let backed_up = if let Some(bytes) = raw_bytes {
+                std::fs::write(&bak_path, bytes).is_ok()
+            } else if let Some(prev_dir) = backup_opt.as_deref() {
+                std::fs::copy(prev_dir.join(LHM_CONFIG_FILE), &bak_path).is_ok()
+            } else {
+                false
+            };
+            let note = if backed_up {
+                format!(
+                    "Existing {LHM_CONFIG_FILE} was unreadable ({reason}) and was backed up to {} before writing a fresh configuration.",
+                    bak_path.display()
+                )
+            } else {
+                format!(
+                    "Existing {LHM_CONFIG_FILE} was unreadable ({reason}); writing a fresh configuration."
+                )
+            };
+            log.warn(&note);
+            warnings.push(note);
+            None
+        }
+    };
     swapped_dirs.push(DirSwapRecord {
         target: target.clone(),
         backup: backup_opt,
@@ -625,11 +688,23 @@ fn openrgb_runtime_after(
     if outcome.check.ok() {
         return OpenRgbRuntime::Ready;
     }
-    if outcome.reboot_required {
+    if outcome.ran_ok && outcome.reboot_required {
         let note = "Restart Windows to finish installing the Visual C++ runtime that OpenRGB needs. OpenRGB starts at the next sign-in.".to_string();
         log.warn(&note);
         warnings.push(note);
         return OpenRgbRuntime::PendingReboot;
+    }
+    if !outcome.ran_ok && outcome.reboot_required {
+        let code_note = outcome
+            .exit_code
+            .map(|c| format!(" (exit code {c})"))
+            .unwrap_or_default();
+        let note = format!(
+            "A pending Windows restart blocked the Microsoft Visual C++ runtime installer{code_note}. Restart Windows first, then click Repair full install to enable OpenRGB."
+        );
+        log.warn(&note);
+        warnings.push(note);
+        return OpenRgbRuntime::Missing;
     }
     let reason = match outcome.exit_code {
         None => "its installer could not be started".to_string(),
@@ -673,6 +748,46 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             }
         }
     }
+    let mut warnings: Vec<String> = Vec::new();
+
+    // Resolve target user SID (prefer pre-elevation SID captured before UAC for Entra ID /
+    // Microsoft Accounts / non-ASCII usernames) and check whether the target account is a
+    // standard (non-admin) user BEFORE creating `%ProgramFiles%\Airglow\Backend` or touching
+    // running processes, PawnIO, or VC++ so bailing never leaves an empty backend folder.
+    let task_user = if opts.dry_run {
+        opts.user.clone()
+    } else if let Some(sid) = opts.user_sid.as_deref().and_then(resolve_user_sid) {
+        log.info(format!(
+            "Using verified pre-elevation SID {sid} for task account {}",
+            opts.user
+        ));
+        sid
+    } else {
+        match resolve_user_sid(&opts.user) {
+            Some(sid) => {
+                log.info(format!("Resolved task account {} to SID {sid}", opts.user));
+                sid
+            }
+            None => opts.user.clone(),
+        }
+    };
+    let target_is_standard_user = !opts.dry_run
+        && (opts.target_standard_user || account_is_local_admin(&task_user) == Some(false));
+    if target_is_standard_user {
+        if opts.components.lhm {
+            bail!(
+                "The Windows account \"{}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to install automatic sensors and fan control.",
+                opts.user
+            );
+        }
+        let note = format!(
+            "The Windows account \"{}\" is a standard (non-administrator) account; sign-in tasks run without elevation at login.",
+            opts.user
+        );
+        log.warn(&note);
+        warnings.push(note);
+    }
+
     let lhm_pin = lock_for(PayloadKind::Lhm);
     let openrgb_pin = lock_for(PayloadKind::OpenRgb);
     let pawnio_pin = lock_for(PayloadKind::PawnIo);
@@ -718,7 +833,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     }
     let vc_needed = vc_before
         .as_ref()
-        .is_some_and(|check| !check.ok() || vcredist::forced());
+        .is_some_and(|check| !check.ok() || opts.force_vcredist || vcredist::forced());
     let vcredist_setup = if vc_needed || (opts.dry_run && opts.components.openrgb) {
         Some(copy_payload_verified(
             &opts.payload_dir,
@@ -755,45 +870,6 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         None
     });
 
-    let mut warnings: Vec<String> = Vec::new();
-
-    // Resolve target user SID (prefer pre-elevation SID captured before UAC for Entra ID /
-    // Microsoft Accounts / non-ASCII usernames) and check whether the target account is a
-    // standard (non-admin) user BEFORE touching running processes, PawnIO, or VC++.
-    let task_user = if opts.dry_run {
-        opts.user.clone()
-    } else if let Some(sid) = opts.user_sid.as_deref().and_then(resolve_user_sid) {
-        log.info(format!(
-            "Using verified pre-elevation SID {sid} for task account {}",
-            opts.user
-        ));
-        sid
-    } else {
-        match resolve_user_sid(&opts.user) {
-            Some(sid) => {
-                log.info(format!("Resolved task account {} to SID {sid}", opts.user));
-                sid
-            }
-            None => opts.user.clone(),
-        }
-    };
-    let target_is_standard_user =
-        !opts.dry_run && account_is_local_admin(&task_user) == Some(false);
-    if target_is_standard_user {
-        if opts.components.lhm {
-            bail!(
-                "The Windows account \"{}\" is a standard (non-administrator) account, so sign-in tasks cannot automatically elevate LibreHardwareMonitor at login. Sign in with an administrator account (or grant administrator rights) to install automatic sensors and fan control.",
-                opts.user
-            );
-        }
-        let note = format!(
-            "The Windows account \"{}\" is a standard (non-administrator) account; sign-in tasks run without elevation at login.",
-            opts.user
-        );
-        log.warn(&note);
-        warnings.push(note);
-    }
-
     // Snapshot existing task state and create the rollback guard before stopping tasks,
     // upgrading PawnIO, or swapping component directories. Declared after `_staging_guard`
     // so rollback drops first while `staging_root` is still available for task XML restore.
@@ -826,34 +902,52 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     };
 
     // 1. Stop tasks and processes that would hold files, loopback ports, or PawnIO driver
-    //    handles BEFORE upgrading PawnIO or unpacking backends.
+    //    handles BEFORE upgrading PawnIO or unpacking backends. When `--no-stop-existing`
+    //    is set, leave external copies and tasks alone, stopping ONLY managed binaries
+    //    inside `opts.backend_dir` so `swap_directory_atomic` can replace their folders.
     let pawnio_needs_change = !opts.dry_run
         && crate::pawnio::detect().is_none_or(|existing| !existing.meets(&pawnio_pin.version));
-    if !opts.dry_run && !opts.no_stop_existing {
+    if !opts.dry_run {
         let mut names: Vec<&str> = Vec::new();
         if opts.components.lhm || pawnio_needs_change {
-            if rollback.had_lhm_task {
-                rollback.stopped_lhm = true;
+            if !opts.no_stop_existing {
+                if rollback.had_lhm_task {
+                    rollback.stopped_lhm = true;
+                }
+                stop_task(LHM_TASK_NAME);
             }
-            stop_task(LHM_TASK_NAME);
             names.push(LHM_EXE);
         }
         if opts.components.openrgb || pawnio_needs_change {
-            if rollback.had_openrgb_task {
-                rollback.stopped_openrgb = true;
+            if !opts.no_stop_existing {
+                if rollback.had_openrgb_task {
+                    rollback.stopped_openrgb = true;
+                }
+                stop_task(OPENRGB_TASK_NAME);
             }
-            stop_task(OPENRGB_TASK_NAME);
             names.push(OPENRGB_EXE);
         }
-        let killed = kill_processes(&names, None, log);
-        if !killed.is_empty() {
-            let mut unique = killed.clone();
-            unique.sort();
-            unique.dedup();
-            warnings.push(format!(
-                "Stopped running {} so the managed backend could start.",
-                unique.join(", ")
-            ));
+        if !opts.no_stop_existing {
+            let killed = kill_processes(&names, None, log);
+            if !killed.is_empty() {
+                let mut unique = killed.clone();
+                unique.sort();
+                unique.dedup();
+                warnings.push(format!(
+                    "Stopped running {} so the managed backend could start.",
+                    unique.join(", ")
+                ));
+            }
+        } else if opts.backend_dir.exists() {
+            let killed = kill_processes(&names, Some(&opts.backend_dir), log);
+            if killed.iter().any(|n| n.eq_ignore_ascii_case(LHM_EXE)) && rollback.had_lhm_task {
+                rollback.stopped_lhm = true;
+            }
+            if killed.iter().any(|n| n.eq_ignore_ascii_case(OPENRGB_EXE))
+                && rollback.had_openrgb_task
+            {
+                rollback.stopped_openrgb = true;
+            }
         }
     }
 
@@ -918,6 +1012,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             zip,
             &opts.backend_dir,
             &mut rollback.swapped_dirs,
+            &mut warnings,
             log,
         )?)
     } else {
@@ -993,11 +1088,14 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 tasks.openrgb = Some(OPENRGB_TASK_NAME.to_string());
             }
             Some(_) => {
-                stop_task(OPENRGB_TASK_NAME);
                 if rollback.had_openrgb_task {
+                    if !opts.no_stop_existing {
+                        stop_task(OPENRGB_TASK_NAME);
+                        rollback.stopped_openrgb = true;
+                    }
                     rollback.touched_openrgb_task = true;
+                    delete_task(OPENRGB_TASK_NAME)?;
                 }
-                delete_task(OPENRGB_TASK_NAME)?;
                 log.warn(format!(
                     "Did not register \"{OPENRGB_TASK_NAME}\" because the Visual C++ runtime is missing."
                 ));
@@ -1137,9 +1235,11 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
             warnings.push(note.clone());
         }
 
-        let (lr, or) = wait_for_backends(
+        let required_proc_dir = opts.no_stop_existing.then_some(opts.backend_dir.as_path());
+        let (lr, or) = wait_for_backends_in_dir(
             lhm_start.is_some(),
             openrgb_start.is_some(),
+            required_proc_dir,
             Duration::from_secs(25),
         );
         lhm_ready = lr;
@@ -1191,9 +1291,10 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 }
             }
             if lhm_fallback || openrgb_fallback {
-                let (lr, or) = wait_for_backends(
+                let (lr, or) = wait_for_backends_in_dir(
                     lhm_start.is_some() && !lhm_ready,
                     openrgb_start.is_some() && !openrgb_ready,
+                    required_proc_dir,
                     Duration::from_secs(15),
                 );
                 lhm_ready |= lr;
@@ -1345,7 +1446,13 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
     } else if reboot_required {
         message.push_str(" Restart Windows to finish activating PawnIO.");
     } else if vc_reboot {
-        message.push_str(" Restart Windows to finish installing the Visual C++ runtime.");
+        if openrgb_runtime == OpenRgbRuntime::Missing {
+            message.push_str(
+                " Restart Windows, then run Repair full install to finish setting up OpenRGB.",
+            );
+        } else {
+            message.push_str(" Restart Windows to finish installing the Visual C++ runtime.");
+        }
     }
     let any_reboot = reboot_required || vc_reboot;
     let exit_code = if any_reboot { 3010 } else { 0 };
@@ -1817,5 +1924,154 @@ mod tests {
         assert!(!dotnet_472_release_ok(Some(461_807)));
         assert!(dotnet_472_release_ok(Some(461_808)));
         assert!(dotnet_472_release_ok(Some(533_320)));
+    }
+
+    #[test]
+    fn openrgb_runtime_after_distinguishes_350_blocked_reboot_from_3010_installed_reboot() {
+        let dir = std::env::temp_dir().join(format!(
+            "airglow_vc350_test_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = Log::new(dir.join("setup.log"));
+        let missing_check = vcredist::evaluate(&[("msvcp140.dll", None)], "14.44");
+
+        // Code 350 (ERROR_FAIL_NOACTION_REBOOT): ran_ok=false, reboot_required=true => Missing!
+        let mut warnings = Vec::new();
+        let blocked = vcredist::EnsureOutcome {
+            ran_ok: false,
+            reboot_required: true,
+            exit_code: Some(350),
+            check: missing_check.clone(),
+        };
+        assert_eq!(
+            openrgb_runtime_after(&blocked, &mut warnings, &log),
+            OpenRgbRuntime::Missing
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("pending Windows restart"), "{}", warnings[0]);
+        assert!(warnings[0].contains("350"), "{}", warnings[0]);
+        assert!(warnings[0].contains("Repair full install"), "{}", warnings[0]);
+
+        // Code 3010: ran_ok=true, reboot_required=true => PendingReboot!
+        warnings.clear();
+        let installed_reboot = vcredist::EnsureOutcome {
+            ran_ok: true,
+            reboot_required: true,
+            exit_code: Some(3010),
+            check: missing_check,
+        };
+        assert_eq!(
+            openrgb_runtime_after(&installed_reboot, &mut warnings, &log),
+            OpenRgbRuntime::PendingReboot
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("OpenRGB starts at the next sign-in"));
+
+        drop(log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_lhm_merges_utf16_bom_config_and_backs_up_corrupt_config() {
+        use std::io::Write;
+        let root = std::env::temp_dir().join(format!(
+            "airglow_lhm_utf16_cfg_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let zip_path = root.join("lhm.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file(LHM_EXE, options).unwrap();
+            zip.write_all(b"MZ-stub").unwrap();
+            zip.finish().unwrap();
+        }
+
+        // 1. Existing UTF-16LE BOM config with HTTP Basic Auth is decoded and preserved.
+        let lhm_folder = lhm_dir(&root);
+        std::fs::create_dir_all(&lhm_folder).unwrap();
+        let utf16_cfg = "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n<configuration>\r\n  <appSettings>\r\n    <add key=\"authenticationEnabled\" value=\"true\" />\r\n    <add key=\"authenticationUserName\" value=\"admin\" />\r\n  </appSettings>\r\n</configuration>\r\n";
+        let mut utf16_bytes = vec![0xFF, 0xFE];
+        for u in utf16_cfg.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(lhm_folder.join(LHM_CONFIG_FILE), &utf16_bytes).unwrap();
+
+        let log = Log::new(root.join("setup.log"));
+        let mut swapped = Vec::new();
+        let mut warnings = Vec::new();
+        extract_lhm(&zip_path, &root, &mut swapped, &mut warnings, &log).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let merged = std::fs::read_to_string(lhm_folder.join(LHM_CONFIG_FILE)).unwrap();
+        assert!(merged.contains("authenticationEnabled\" value=\"true\""));
+        assert!(merged.contains("authenticationUserName\" value=\"admin\""));
+        assert!(crate::config_xml::lhm_config_is_managed(&merged, LHM_PORT));
+        for rec in swapped.drain(..) {
+            if let Some(b) = rec.backup {
+                let _ = remove_dir_all_retry(&b, 2);
+            }
+        }
+
+        // 2. Corrupt/non-XML config is backed up to `.bak` with a user-facing warning.
+        let corrupt_bytes = vec![0x80, 0xFF, 0x00, 0x42];
+        std::fs::write(lhm_folder.join(LHM_CONFIG_FILE), &corrupt_bytes).unwrap();
+        extract_lhm(&zip_path, &root, &mut swapped, &mut warnings, &log).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("backed up"), "{}", warnings[0]);
+        let bak = lhm_folder.join(format!("{LHM_CONFIG_FILE}.bak"));
+        assert_eq!(std::fs::read(&bak).unwrap(), corrupt_bytes);
+        let fresh = std::fs::read_to_string(lhm_folder.join(LHM_CONFIG_FILE)).unwrap();
+        assert!(crate::config_xml::lhm_config_is_managed(&fresh, LHM_PORT));
+
+        drop(log);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn standard_user_preflight_bails_before_creating_backend_dir() {
+        let release = read_hklm_dword(DOTNET_NDP_V4_FULL_SUBKEY, "Release", false);
+        if !dotnet_472_release_ok(release) {
+            return;
+        }
+        let non_existent_backend = crate::paths::program_files_airglow_dir().join(format!(
+            "BackendStdUserCheck_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        assert!(!non_existent_backend.exists());
+        let temp = std::env::temp_dir().join(format!(
+            "airglow_std_preflight_{}_{}",
+            std::process::id(),
+            random_hex(6)
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let log = Log::new(temp.join("setup.log"));
+        let opts = InstallOptions {
+            backend_dir: non_existent_backend.clone(),
+            payload_dir: temp.clone(),
+            app_dir: None,
+            user: r"AzureAD\StandardUser".to_string(),
+            user_sid: Some("S-1-12-1-111-222-333-444".to_string()),
+            components: Components::default(),
+            dry_run: false,
+            no_stop_existing: false,
+            force_vcredist: false,
+            target_standard_user: true,
+        };
+        let err = install_backend(&opts, &log).unwrap_err().to_string();
+        assert!(err.contains("standard (non-administrator)"), "{err}");
+        assert!(
+            !non_existent_backend.exists(),
+            "standard-user bail must happen before create_dir_all(&opts.backend_dir)"
+        );
+        drop(log);
+        let _ = std::fs::remove_dir_all(&temp);
     }
 }

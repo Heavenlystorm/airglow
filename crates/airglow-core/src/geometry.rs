@@ -16,6 +16,41 @@ pub const MAX_ZONE_MATRIX_DIM: usize = 64;
 pub const MAX_ZONE_MATRIX_LEDS: usize = MAX_ZONE_MATRIX_DIM * MAX_ZONE_MATRIX_DIM;
 pub const MAX_ZONE_MATRIX_MAP_LEN: usize = 4096;
 
+const MIN_CANVAS_X: f32 = -1.0;
+const MAX_CANVAS_X: f32 = CANVAS_W + 1.0;
+const MIN_CANVAS_Y: f32 = -1.0;
+const MAX_CANVAS_Y: f32 = CANVAS_H + 1.0;
+const DEFAULT_CANVAS_X: f32 = CANVAS_W * 0.5;
+const DEFAULT_CANVAS_Y: f32 = CANVAS_H * 0.5;
+const MIN_FAN_SIZE: f32 = 0.02;
+const MAX_FAN_SIZE: f32 = 2.0;
+const DEFAULT_FAN_SIZE: f32 = 0.21;
+const MIN_ZONE_LENGTH: f32 = 0.02;
+const MAX_ZONE_LENGTH: f32 = CANVAS_W * 2.0;
+const DEFAULT_ZONE_LENGTH: f32 = 0.5;
+
+#[inline]
+fn sanitize_coord(val: f32, default: f32, lo: f32, hi: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(lo, hi)
+    } else {
+        default
+    }
+}
+
+#[inline]
+fn sanitize_angle_deg(angle: f32) -> f32 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let wrapped = angle.rem_euclid(360.0);
+    if wrapped.is_finite() && wrapped < 360.0 {
+        wrapped
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "shape", rename_all = "lowercase")]
 pub enum ZoneLayout {
@@ -51,30 +86,68 @@ pub enum ZoneLayout {
 }
 
 impl ZoneLayout {
-    /// Clamps LED/fan/matrix counts to safe upper bounds so corrupt configs cannot OOM or hang.
+    /// Clamps LED/fan/matrix counts and spatial coordinates to safe finite bounds so corrupt
+    /// configs cannot OOM, produce NaNs, or collapse to 0 LEDs.
     pub fn normalize(&mut self) {
         match self {
             Self::Fans {
                 fans,
                 leds_per_fan,
+                x,
+                y,
+                angle,
+                size,
                 ..
             } => {
-                *fans = (*fans).min(MAX_ZONE_FANS);
-                *leds_per_fan = (*leds_per_fan).min(MAX_ZONE_LEDS_PER_FAN);
+                *fans = (*fans).clamp(1, MAX_ZONE_FANS);
+                *leds_per_fan = (*leds_per_fan).clamp(1, MAX_ZONE_LEDS_PER_FAN);
+                *x = sanitize_coord(*x, DEFAULT_CANVAS_X, MIN_CANVAS_X, MAX_CANVAS_X);
+                *y = sanitize_coord(*y, DEFAULT_CANVAS_Y, MIN_CANVAS_Y, MAX_CANVAS_Y);
+                *angle = sanitize_angle_deg(*angle);
+                *size = sanitize_coord(*size, DEFAULT_FAN_SIZE, MIN_FAN_SIZE, MAX_FAN_SIZE);
             }
-            Self::Strip { leds, .. } => {
-                *leds = (*leds).min(MAX_ZONE_STRIP_LEDS);
+            Self::Strip {
+                leds,
+                x,
+                y,
+                angle,
+                length,
+                ..
+            } => {
+                *leds = (*leds).clamp(1, MAX_ZONE_STRIP_LEDS);
+                *x = sanitize_coord(*x, DEFAULT_CANVAS_X, MIN_CANVAS_X, MAX_CANVAS_X);
+                *y = sanitize_coord(*y, DEFAULT_CANVAS_Y, MIN_CANVAS_Y, MAX_CANVAS_Y);
+                *angle = sanitize_angle_deg(*angle);
+                *length = sanitize_coord(
+                    *length,
+                    DEFAULT_ZONE_LENGTH,
+                    MIN_ZONE_LENGTH,
+                    MAX_ZONE_LENGTH,
+                );
             }
             Self::Matrix {
                 leds,
                 rows,
                 cols,
+                x,
+                y,
+                angle,
+                length,
                 map,
                 ..
             } => {
                 *rows = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
                 *cols = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
-                *leds = (*leds).min(MAX_ZONE_MATRIX_LEDS);
+                *leds = (*leds).clamp(1, MAX_ZONE_MATRIX_LEDS);
+                *x = sanitize_coord(*x, DEFAULT_CANVAS_X, MIN_CANVAS_X, MAX_CANVAS_X);
+                *y = sanitize_coord(*y, DEFAULT_CANVAS_Y, MIN_CANVAS_Y, MAX_CANVAS_Y);
+                *angle = sanitize_angle_deg(*angle);
+                *length = sanitize_coord(
+                    *length,
+                    DEFAULT_ZONE_LENGTH,
+                    MIN_ZONE_LENGTH,
+                    MAX_ZONE_LENGTH,
+                );
                 if map.len() > MAX_ZONE_MATRIX_MAP_LEN {
                     map.truncate(MAX_ZONE_MATRIX_MAP_LEN);
                 }
@@ -313,8 +386,16 @@ impl ZoneGeometry {
             .iter()
             .map(|&[cx, cy]| {
                 [
-                    (cx * INV_CANVAS_W).clamp(0.0, 1.0),
-                    (cy * INV_CANVAS_H).clamp(0.0, 1.0),
+                    if cx.is_finite() {
+                        (cx * INV_CANVAS_W).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    },
+                    if cy.is_finite() {
+                        (cy * INV_CANVAS_H).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    },
                 ]
             })
             .collect();
@@ -1301,5 +1382,108 @@ mod tests {
 
         let explicit = merge_discovered_zones(&existing, &discovered);
         assert_eq!(explicit.len(), 2);
+    }
+
+    #[test]
+    fn normalize_sanitizes_non_finite_coordinates_wraps_angles_and_enforces_minimum_one_led() {
+        // Sample case zones must be a strict fixed point under normalize().
+        let orig_samples = sample_case_zones();
+        let mut normalized_samples = orig_samples.clone();
+        for z in &mut normalized_samples {
+            z.layout.normalize();
+        }
+        assert_eq!(normalized_samples, orig_samples);
+
+        let mut bad_fans = ZoneLayout::Fans {
+            fans: 0,
+            leds_per_fan: 0,
+            x: f32::NAN,
+            y: f32::INFINITY,
+            angle: -90.0,
+            size: -5.0,
+            reverse: false,
+        };
+        bad_fans.normalize();
+        match bad_fans {
+            ZoneLayout::Fans {
+                fans,
+                leds_per_fan,
+                x,
+                y,
+                angle,
+                size,
+                ..
+            } => {
+                assert_eq!(fans, 1);
+                assert_eq!(leds_per_fan, 1);
+                assert!((x - 0.8).abs() < 1e-6);
+                assert!((y - 0.5).abs() < 1e-6);
+                assert!((angle - 270.0).abs() < 1e-6);
+                assert!((size - 0.02).abs() < 1e-6);
+            }
+            _ => panic!("expected fans"),
+        }
+
+        let mut bad_strip = ZoneLayout::Strip {
+            leds: 0,
+            x: 999.0,
+            y: -999.0,
+            angle: f32::NEG_INFINITY,
+            length: f32::NAN,
+            reverse: true,
+        };
+        bad_strip.normalize();
+        match bad_strip {
+            ZoneLayout::Strip {
+                leds,
+                x,
+                y,
+                angle,
+                length,
+                ..
+            } => {
+                assert_eq!(leds, 1);
+                assert!((x - 2.6).abs() < 1e-6);
+                assert!((y - (-1.0)).abs() < 1e-6);
+                assert_eq!(angle, 0.0);
+                assert!((length - 0.5).abs() < 1e-6);
+            }
+            _ => panic!("expected strip"),
+        }
+
+        // Tiny negative float (-1e-9) whose f32 rem_euclid(360.0) rounds to 360.0 must wrap to 0.0.
+        let mut tiny_neg_angle = ZoneLayout::Matrix {
+            leds: 0,
+            rows: 0,
+            cols: 0,
+            x: 1.55,
+            y: 0.95,
+            angle: -1e-9,
+            length: 0.0,
+            reverse: false,
+            map: Vec::new(),
+        };
+        tiny_neg_angle.normalize();
+        match tiny_neg_angle {
+            ZoneLayout::Matrix {
+                leds,
+                rows,
+                cols,
+                x,
+                y,
+                angle,
+                length,
+                ..
+            } => {
+                assert_eq!(leds, 1);
+                assert_eq!(rows, 1);
+                assert_eq!(cols, 1);
+                assert!((x - 1.55).abs() < 1e-6);
+                assert!((y - 0.95).abs() < 1e-6);
+                assert!((0.0..360.0).contains(&angle));
+                assert!((length - 0.02).abs() < 1e-6);
+            }
+            _ => panic!("expected matrix"),
+        }
     }
 }

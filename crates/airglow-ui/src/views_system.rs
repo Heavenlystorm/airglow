@@ -455,6 +455,10 @@ pub fn view_fans<'a>(
     let hyst = app.snapshot.config.settings.fan_hysteresis_c;
 
     let active_name = &app.snapshot.effective_curve;
+    let selected_default_curve = &app.snapshot.config.active_curve;
+    let fan_override_active = !app.snapshot.config.automations_paused
+        && (app.snapshot.automation_status.fan_winner.is_some()
+            || active_name != selected_default_curve);
     let points = app
         .snapshot
         .config
@@ -650,16 +654,55 @@ pub fn view_fans<'a>(
         .into()
     };
 
+    let override_banner: Option<Element<'a, Message>> = fan_override_active.then(|| {
+        let msg = if active_name != selected_default_curve {
+            format!(
+                "Automation override active — running {} curve (selected default: {}).",
+                cap_first(active_name),
+                cap_first(selected_default_curve)
+            )
+        } else {
+            format!(
+                "Automation rule active — holding {} curve.",
+                cap_first(active_name)
+            )
+        };
+        container(
+            row![
+                status_dot(p.warm, 6.5),
+                text(msg)
+                    .size(11.5)
+                    .font(font)
+                    .color(theme::rgb(p.ink_2))
+                    .width(Length::Fill),
+                button(text("Pause automations").size(11).font(font))
+                    .padding([4, 10])
+                    .class(theme::btn_secondary_cls(false))
+                    .on_press(Message::SetAutomationsPaused(true)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 11])
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.warm))
+        .into()
+    });
+
     let curve_card_h = (app.window_size.height - 280.0).clamp(310.0, 540.0);
     let curve_hero_card = container(
         column![
             hero_head,
+        ]
+        .push(override_banner)
+        .push(
             container(mapped_canvas)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true)
                 .style(theme::bento_stage_well_style(t)),
-            {
+        )
+        .push({
                 let reset_btn = button(
                     row![
                         icon_canvas(UiIcon::Reset, theme::rgb(p.ink_2), 13.0),
@@ -717,8 +760,7 @@ pub fn view_fans<'a>(
                     .into()
                 };
                 footer
-            },
-        ]
+            })
         .spacing(if t.glass { 14 } else { 11 })
         .height(Length::Fill),
     )
@@ -1502,7 +1544,7 @@ pub fn view_fans<'a>(
             app.snapshot.config.settings.openrgb_enabled,
         );
         let stacked = fans_setup_actions_stacked(app);
-        let action_label = fans_setup_label(setup_state, setup_busy, reboot_note);
+        let action_label = fans_setup_label(setup_state, setup_busy, app.setup.op, reboot_note);
         let headline = if s.lhm_connected {
             if reboot_note {
                 "Hardware sensors are connected, but Windows still needs a restart before all motherboard headers and lighting finish activating."
@@ -3389,8 +3431,7 @@ impl GlassSensorList<'_> {
         }
     }
 
-    fn hovered_pin_row(&self, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Option<usize> {
-        let pt = cursor.position()?;
+    fn pin_row_at(&self, bounds: iced::Rectangle, pt: iced::Point) -> Option<usize> {
         if !bounds.contains(pt) || self.rows.is_empty() {
             return None;
         }
@@ -3404,6 +3445,11 @@ impl GlassSensorList<'_> {
         } else {
             None
         }
+    }
+
+    fn hovered_pin_row(&self, bounds: iced::Rectangle, cursor: iced::mouse::Cursor) -> Option<usize> {
+        let pt = cursor.position()?;
+        self.pin_row_at(bounds, pt)
     }
 }
 
@@ -3464,6 +3510,26 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
                     }
                     shell.capture_event();
                 }
+            }
+            iced::Event::Touch(iced::touch::Event::FingerPressed { position, .. }) => {
+                if let Some(idx) = self.pin_row_at(bounds, *position) {
+                    state.pressed_row = Some(idx);
+                    shell.capture_event();
+                }
+            }
+            iced::Event::Touch(iced::touch::Event::FingerLifted { position, .. }) => {
+                if let Some(pressed) = state.pressed_row.take() {
+                    if self.pin_row_at(bounds, *position) == Some(pressed)
+                        && let Some(row) = self.rows.get(pressed)
+                    {
+                        shell.publish(row.on_pin.clone());
+                    }
+                    shell.capture_event();
+                }
+            }
+            iced::Event::Touch(iced::touch::Event::FingerLost { .. })
+            | iced::Event::Window(iced::window::Event::Unfocused) => {
+                state.pressed_row = None;
             }
             _ => {}
         }
@@ -5370,6 +5436,7 @@ fn view_full_install_card<'a>(
     let summary = summarize(
         state,
         setup.busy,
+        setup.op,
         lhm_connected,
         openrgb_connected,
         openrgb_enabled,
@@ -5455,7 +5522,7 @@ fn view_full_install_card<'a>(
         let mut col = column![
             setup_primary_action(
                 t,
-                primary_label(state, setup.busy),
+                primary_label(state, setup.busy, setup.op),
                 setup.busy,
                 true,
                 primary_emphasized,
@@ -5471,7 +5538,7 @@ fn view_full_install_card<'a>(
         let mut r = row![
             setup_primary_action(
                 t,
-                primary_label(state, setup.busy),
+                primary_label(state, setup.busy, setup.op),
                 setup.busy,
                 false,
                 primary_emphasized,

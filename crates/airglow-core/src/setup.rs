@@ -226,10 +226,190 @@ fn payload_complete(dir: &Path) -> bool {
         })
 }
 
+fn normalize_product_version_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('\0').trim();
+    let without_v = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .trim();
+    if without_v.is_empty() {
+        return None;
+    }
+    // Strip optional +build metadata while preserving SemVer pre-release tags like `3.2.0-beta.1`.
+    let without_build = without_v.split('+').next().unwrap_or(without_v).trim();
+    let (core, pre_opt) = match without_build.split_once('-') {
+        Some((c, p)) => (c.trim(), Some(p.trim())),
+        None => (without_build, None),
+    };
+    let nums: Option<Vec<u64>> = core.split('.').map(|seg| seg.trim().parse().ok()).collect();
+    let nums = nums?;
+    if nums.len() < 2 || nums.len() > 4 {
+        return None;
+    }
+    let major = nums[0];
+    let minor = nums[1];
+    let patch = nums.get(2).copied().unwrap_or(0);
+    if let Some(pre) = pre_opt {
+        if pre.is_empty()
+            || !pre
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+        Some(format!("{major}.{minor}.{patch}-{pre}"))
+    } else {
+        Some(format!("{major}.{minor}.{patch}"))
+    }
+}
+
+#[cfg(windows)]
+fn read_pe_product_version(path: &Path) -> Option<String> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(lptstr_filename: *const u16, lpdw_handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            lptstr_filename: *const u16,
+            dw_handle: u32,
+            dw_len: u32,
+            lp_data: *mut c_void,
+        ) -> i32;
+        fn VerQueryValueW(
+            p_block: *const c_void,
+            lp_sub_block: *const u16,
+            lplp_buffer: *mut *const c_void,
+            pu_len: *mut u32,
+        ) -> i32;
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wide_path.as_ptr(), &mut handle) };
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut block = vec![0u8; size as usize];
+    let ok = unsafe {
+        GetFileVersionInfoW(wide_path.as_ptr(), 0, size, block.as_mut_ptr().cast())
+    };
+    if ok == 0 {
+        return None;
+    }
+
+    let mut pairs: Vec<(u16, u16)> = Vec::with_capacity(6);
+    let trans_sub: Vec<u16> = "\\VarFileInfo\\Translation\0".encode_utf16().collect();
+    let mut trans_ptr: *const c_void = std::ptr::null();
+    let mut trans_bytes = 0u32;
+    let base_addr = block.as_ptr() as usize;
+    let end_addr = base_addr + block.len();
+    if unsafe {
+        VerQueryValueW(
+            block.as_ptr().cast(),
+            trans_sub.as_ptr(),
+            &mut trans_ptr,
+            &mut trans_bytes,
+        )
+    } != 0
+    {
+        let p_addr = trans_ptr as usize;
+        if p_addr >= base_addr && p_addr <= end_addr {
+            let avail = (end_addr - p_addr).min(trans_bytes as usize);
+            let count = avail / 4;
+            for idx in 0..count.min(16) {
+                let pair = unsafe {
+                    std::ptr::read_unaligned((trans_ptr as *const [u16; 2]).add(idx))
+                };
+                if !pairs.contains(&(pair[0], pair[1])) {
+                    pairs.push((pair[0], pair[1]));
+                }
+            }
+        }
+    }
+    for fallback_pair in [
+        (0x0409u16, 0x04B0u16),
+        (0x0000, 0x04B0),
+        (0x0409, 0x04E4),
+        (0x0409, 0x0000),
+    ] {
+        if !pairs.contains(&fallback_pair) {
+            pairs.push(fallback_pair);
+        }
+    }
+
+    for (lang, cp) in pairs {
+        let query = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\ProductVersion\0");
+        let query_wide: Vec<u16> = query.encode_utf16().collect();
+        let mut val_ptr: *const c_void = std::ptr::null();
+        let mut val_chars = 0u32;
+        if unsafe {
+            VerQueryValueW(
+                block.as_ptr().cast(),
+                query_wide.as_ptr(),
+                &mut val_ptr,
+                &mut val_chars,
+            )
+        } == 0
+            || val_chars == 0
+        {
+            continue;
+        }
+        let v_addr = val_ptr as usize;
+        if v_addr < base_addr || v_addr >= end_addr || (v_addr & 1) != 0 {
+            continue;
+        }
+        let max_u16 = (end_addr - v_addr) / 2;
+        let len_u16 = (val_chars as usize).min(max_u16);
+        if len_u16 == 0 {
+            continue;
+        }
+        let wide_slice = unsafe { std::slice::from_raw_parts(val_ptr.cast::<u16>(), len_u16) };
+        let nul_pos = wide_slice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(wide_slice.len());
+        let raw_str = String::from_utf16_lossy(&wide_slice[..nul_pos]);
+        if let Some(parsed) = normalize_product_version_str(&raw_str) {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn read_pe_product_version(_path: &Path) -> Option<String> {
+    None
+}
+
+fn helper_exe_version(helper_exe: &Path) -> Option<String> {
+    read_pe_product_version(helper_exe).or_else(|| {
+        airglow_setup::win::file_version(helper_exe).map(|(a, b, c, _)| format!("{a}.{b}.{c}"))
+    })
+}
+
+/// SemVer 2.0.0 aware `actual >= required` check (properly ordering pre-releases such as
+/// `3.2.0-beta.1 < 3.2.0`), falling back to `airglow_setup::win::version_at_least`.
+fn semver_version_at_least(actual: &str, required: &str) -> bool {
+    if normalize_product_version_str(actual).is_some()
+        && normalize_product_version_str(required).is_some()
+    {
+        // When both are valid SemVer strings, `actual >= required` iff `required` is NOT strictly newer than `actual`.
+        !crate::updates::is_newer_version(actual, required)
+    } else {
+        version_at_least(actual, required)
+    }
+}
+
 fn candidate(helper_exe: &Path, payload_dir: &Path, bundled: bool) -> Option<HelperLocation> {
     if helper_exe.is_file() && payload_complete(payload_dir) {
-        let version =
-            airglow_setup::win::file_version(helper_exe).map(|(a, b, c, _)| format!("{a}.{b}.{c}"));
+        let version = helper_exe_version(helper_exe);
         Some(HelperLocation {
             helper_exe: helper_exe.to_path_buf(),
             payload_dir: payload_dir.to_path_buf(),
@@ -245,7 +425,7 @@ fn is_current_helper(helper: &HelperLocation) -> bool {
     helper
         .version
         .as_deref()
-        .is_some_and(|v| version_at_least(v, env!("CARGO_PKG_VERSION")))
+        .is_some_and(|v| semver_version_at_least(v, env!("CARGO_PKG_VERSION")))
 }
 
 /// Locates an already-present helper executable and payload folder. Checked in order:
@@ -331,7 +511,7 @@ pub fn backend_state() -> BackendState {
     let helper_pack_zip_cached = helper_pack_zip.is_file();
     let needs_update = manifest.as_ref().is_some_and(|m| {
         !m.helper_version.is_empty()
-            && !version_at_least(&m.helper_version, env!("CARGO_PKG_VERSION"))
+            && !semver_version_at_least(&m.helper_version, env!("CARGO_PKG_VERSION"))
     });
     BackendState {
         installed: manifest.is_some() || lhm_installed || openrgb_installed,
@@ -369,6 +549,13 @@ fn verify_cached_helper_pack(zip_path: &Path) -> bool {
 /// Extracts a helper pack into the local cache and validates its layout (and payload
 /// hashes when the extracted helper matches this release's version).
 pub fn extract_helper_pack(zip_path: &Path) -> Result<HelperLocation, String> {
+    extract_helper_pack_with_min_version(zip_path, None)
+}
+
+fn extract_helper_pack_with_min_version(
+    zip_path: &Path,
+    min_version: Option<&str>,
+) -> Result<HelperLocation, String> {
     if !zip_path.is_file() {
         return Err(format!(
             "Helper pack not found at {}. Download it from GitHub Releases or use the installer.",
@@ -397,8 +584,17 @@ pub fn extract_helper_pack(zip_path: &Path) -> Result<HelperLocation, String> {
             zip_path.display()
         ));
     }
-    let staged_version = airglow_setup::win::file_version(&helper_in_staging)
-        .map(|(a, b, c, _)| format!("{a}.{b}.{c}"));
+    let staged_version = helper_exe_version(&helper_in_staging);
+    if let Some(req_ver) = min_version
+        && !staged_version
+            .as_deref()
+            .is_some_and(|v| semver_version_at_least(v, req_ver))
+    {
+        return Err(format!(
+            "The published helper pack ({}) is older than Airglow {req_ver}. Try again once the v{req_ver} release finishes publishing.",
+            staged_version.as_deref().unwrap_or("unknown version")
+        ));
+    }
     // When the helper pack matches this Airglow release, validate its bundled payloads
     // against our compiled payload lock right away.
     if staged_version.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
@@ -444,8 +640,7 @@ pub fn extract_helper_pack(zip_path: &Path) -> Result<HelperLocation, String> {
         return Err("Helper payloads are incomplete after extraction.".to_string());
     }
     Ok(HelperLocation {
-        version: airglow_setup::win::file_version(&helper_exe)
-            .map(|(a, b, c, _)| format!("{a}.{b}.{c}")),
+        version: helper_exe_version(&helper_exe),
         helper_exe,
         payload_dir,
         bundled: false,
@@ -619,6 +814,46 @@ where
     Ok(dest)
 }
 
+fn resolve_downloaded_helper_outcome(
+    extracted: Result<HelperLocation, String>,
+    fallback: Option<HelperLocation>,
+    require_current: bool,
+    min_version: &str,
+) -> Result<(HelperLocation, bool), String> {
+    match extracted {
+        Ok(location) => {
+            let current_enough = location
+                .version
+                .as_deref()
+                .is_some_and(|v| semver_version_at_least(v, min_version));
+            if current_enough {
+                Ok((location, false))
+            } else if !require_current
+                && let Some(old) = fallback
+            {
+                Ok((old, true))
+            } else {
+                Err(format!(
+                    "The published helper pack ({}) is older than Airglow {min_version}. Try again once the v{min_version} release finishes publishing.",
+                    location.version.as_deref().unwrap_or("unknown version")
+                ))
+            }
+        }
+        Err(e) => {
+            // Offline/fallback: an already-present local/bundled helper can still repair an
+            // existing install when `require_current` is false, whereas a fresh online download
+            // with no local helper NEVER silently downgrades below `min_version`.
+            if !require_current
+                && let Some(old) = fallback
+            {
+                Ok((old, true))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 /// Finds or obtains a usable helper and payload folder.
 ///
 /// When `require_current` is `true` (e.g. "Update backend" after a self-update), this
@@ -715,32 +950,23 @@ where
         }
     };
     progress("Verifying and unpacking the setup helper…", Some(92));
-    match extract_helper_pack(&zip) {
-        Ok(location) => {
-            if require_current && !is_current_helper(&location) {
-                return Err(format!(
-                    "The published helper pack ({}) is older than Airglow {}. Try again once the v{} release finishes publishing.",
-                    location.version.as_deref().unwrap_or("unknown version"),
-                    env!("CARGO_PKG_VERSION"),
-                    env!("CARGO_PKG_VERSION")
-                ));
-            }
-            progress("Setup helper is ready.", Some(100));
-            Ok(location)
-        }
-        Err(e) => {
-            // Offline/fallback: an older bundled helper can still repair an existing
-            // install when an update is not explicitly required.
-            if !require_current
-                && let Some(old) = fallback
-            {
-                progress("Using the existing setup helper…", Some(100));
-                Ok(old)
-            } else {
-                Err(e)
-            }
-        }
+    let extracted = extract_helper_pack_with_min_version(&zip, Some(env!("CARGO_PKG_VERSION")));
+    if extracted.is_err() {
+        let _ = std::fs::remove_file(&zip);
+        let _ = std::fs::remove_file(helper_pack_sha256_sidecar(&zip));
     }
+    let (location, used_fallback) = resolve_downloaded_helper_outcome(
+        extracted,
+        fallback,
+        require_current,
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    if used_fallback {
+        progress("Using the existing setup helper…", Some(100));
+    } else {
+        progress("Setup helper is ready.", Some(100));
+    }
+    Ok(location)
 }
 
 /// Finds or obtains a usable helper and payload folder. Installed copies return
@@ -819,8 +1045,33 @@ pub fn run_helper_install(
     }
 }
 
+fn build_helper_uninstall_args(
+    backend_dir: &Path,
+    user: &str,
+    user_sid: Option<&str>,
+    log_path: &Path,
+    result_path: &Path,
+) -> Vec<String> {
+    let mut args = vec![
+        "--uninstall".to_string(),
+        "--backend-dir".to_string(),
+        backend_dir.display().to_string(),
+        "--user".to_string(),
+        user.to_string(),
+        "--log-file".to_string(),
+        log_path.display().to_string(),
+        "--result-file".to_string(),
+        result_path.display().to_string(),
+    ];
+    if let Some(sid) = user_sid.filter(|s| !s.trim().is_empty()) {
+        args.push("--user-sid".to_string());
+        args.push(sid.to_string());
+    }
+    args
+}
+
 /// Runs the helper's elevated uninstall to remove the Airglow-managed backend
-/// (scheduled tasks, LibreHardwareMonitor/OpenRGB files, and PawnIO if Airglow installed it).
+/// (scheduled tasks and LibreHardwareMonitor/OpenRGB files; PawnIO is left installed by default).
 /// Call from a blocking worker thread.
 pub fn run_helper_uninstall(
     helper: &HelperLocation,
@@ -833,15 +1084,15 @@ pub fn run_helper_uninstall(
     }
     remove_stale_result_file(&result_path)?;
     let log_path = log_file();
-    let args: Vec<String> = vec![
-        "--uninstall".to_string(),
-        "--backend-dir".to_string(),
-        backend_dir.display().to_string(),
-        "--log-file".to_string(),
-        log_path.display().to_string(),
-        "--result-file".to_string(),
-        result_path.display().to_string(),
-    ];
+    let user = default_user();
+    let sid = airglow_setup::win::current_user_sid();
+    let args = build_helper_uninstall_args(
+        backend_dir,
+        &user,
+        sid.as_deref(),
+        &log_path,
+        &result_path,
+    );
     let mut cmd = Command::new(&helper.helper_exe);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -1093,5 +1344,97 @@ mod tests {
         assert!(load_fresh_setup_result(&res_path, 5, false, now).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn product_version_parser_preserves_prereleases_and_uninstall_forwards_user_and_sid() {
+        assert_eq!(
+            normalize_product_version_str("3.2.0-beta.1").as_deref(),
+            Some("3.2.0-beta.1")
+        );
+        assert_eq!(
+            normalize_product_version_str("v3.2.0-rc.2+git.abc").as_deref(),
+            Some("3.2.0-rc.2")
+        );
+        assert_eq!(
+            normalize_product_version_str("3.2.0.0").as_deref(),
+            Some("3.2.0")
+        );
+        assert!(semver_version_at_least("3.2.0-beta.1", "3.2.0-beta.1"));
+        assert!(semver_version_at_least("3.2.0-beta.2", "3.2.0-beta.1"));
+        assert!(semver_version_at_least("3.2.0", "3.2.0-beta.1"));
+        assert!(!semver_version_at_least("3.2.0-beta.1", "3.2.0"));
+        assert!(!semver_version_at_least("3.1.9", "3.2.0-beta.1"));
+
+        #[cfg(windows)]
+        {
+            let cmd_exe = airglow_setup::win::system_directory().join("cmd.exe");
+            if cmd_exe.is_file() {
+                let ver = helper_exe_version(&cmd_exe);
+                assert!(ver.is_some(), "expected version from cmd.exe");
+            }
+        }
+
+        let args = build_helper_uninstall_args(
+            Path::new(r"C:\ProgramData\Airglow\backend"),
+            "Alice",
+            Some("S-1-5-21-1000-2000-3000-1001"),
+            Path::new(r"C:\Temp\setup.log"),
+            Path::new(r"C:\Temp\result.json"),
+        );
+        assert!(args.windows(2).any(|w| w == ["--user", "Alice"]));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--user-sid", "S-1-5-21-1000-2000-3000-1001"])
+        );
+    }
+
+    #[test]
+    fn online_helper_download_rejects_downgrade_unless_local_fallback_allowed() {
+        let older_downloaded = HelperLocation {
+            helper_exe: PathBuf::from(r"C:\Cache\AirglowSetup.exe"),
+            payload_dir: PathBuf::from(r"C:\Cache\payload"),
+            version: Some("3.1.0".to_string()),
+            bundled: false,
+        };
+        let local_bundled = HelperLocation {
+            helper_exe: PathBuf::from(r"C:\App\AirglowSetup.exe"),
+            payload_dir: PathBuf::from(r"C:\App\payload"),
+            version: Some("3.1.5".to_string()),
+            bundled: true,
+        };
+
+        // Fresh portable copy with NO local fallback must reject a downgraded `/releases/latest` download
+        // even when `require_current == false`!
+        let err_no_fallback = resolve_downloaded_helper_outcome(
+            Ok(older_downloaded.clone()),
+            None,
+            false,
+            "3.2.0-beta.1",
+        )
+        .unwrap_err();
+        assert!(err_no_fallback.contains("older than Airglow 3.2.0-beta.1"));
+
+        // With an already-present local/bundled helper and `require_current == false`, falls back to local.
+        let (chosen, used_fb) = resolve_downloaded_helper_outcome(
+            Err("The published helper pack (3.1.0) is older than Airglow 3.2.0-beta.1.".into()),
+            Some(local_bundled.clone()),
+            false,
+            "3.2.0-beta.1",
+        )
+        .expect("falls back to already-present local helper");
+        assert!(used_fb);
+        assert_eq!(chosen, local_bundled);
+
+        // When `require_current == true`, NEVER falls back to an older local helper either.
+        assert!(
+            resolve_downloaded_helper_outcome(
+                Ok(older_downloaded),
+                Some(local_bundled),
+                true,
+                "3.2.0-beta.1",
+            )
+            .is_err()
+        );
     }
 }

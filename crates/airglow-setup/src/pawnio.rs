@@ -8,8 +8,9 @@ use crate::log::Log;
 use crate::paths::is_under_program_files;
 use crate::payload::{PayloadKind, copy_payload_verified};
 use crate::win::{
-    file_version, has_any_reparse_point, hklm_key_exists, program_files_dir, random_hex,
-    read_hklm_dword, read_hklm_string, run_hidden, version_at_least, windows_directory,
+    create_admin_only_temp_dir, file_version, format_version_tuple, has_any_reparse_point,
+    hklm_key_exists, product_or_file_version, program_files_dir, read_hklm_dword, read_hklm_string,
+    run_hidden, version_at_least,
 };
 
 const PAWNIO_UNINSTALL_SUBKEY: &str =
@@ -98,8 +99,11 @@ pub fn detect() -> Option<PawnioInstall> {
             if lib.is_file() { lib } else { uninstaller }
         };
         let version = marker_path.is_file().then(|| file_version(&marker_path)).flatten();
-        let version_string = version
-            .map(|(a, b, c, _)| format!("{a}.{b}.{c}"))
+        let version_string = marker_path
+            .is_file()
+            .then(|| product_or_file_version(&marker_path))
+            .flatten()
+            .or_else(|| version.map(format_version_tuple))
             .or(reg_version);
         return Some(PawnioInstall {
             version,
@@ -116,7 +120,8 @@ pub fn detect() -> Option<PawnioInstall> {
             continue;
         }
         let version = file_version(&path);
-        let version_string = version.map(|(a, b, c, _)| format!("{a}.{b}.{c}"));
+        let version_string = product_or_file_version(&path)
+            .or_else(|| version.map(format_version_tuple));
         return Some(PawnioInstall {
             version,
             version_string,
@@ -127,13 +132,11 @@ pub fn detect() -> Option<PawnioInstall> {
     None
 }
 
-/// Admin-only temporary staging directory under `%SystemRoot%\Temp` (derived from
-/// `GetSystemDirectoryW`, immune to env spoofing) for executing a verified
-/// `PawnIO_setup.exe` copy without TOCTOU exposure to user-writable folders.
-fn admin_temp_staging_dir() -> PathBuf {
-    windows_directory()
-        .join("Temp")
-        .join(format!("airglow-pawnio-{}-{}", std::process::id(), random_hex(12)))
+/// Creates a brand-new admin-protected temporary staging directory (with protected DACL
+/// `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` when elevated so `BUILTIN\Users:(CI)(WD,AD)` is
+/// not inherited from `C:\Windows\Temp`) for executing a verified `PawnIO_setup.exe` copy.
+fn create_admin_staging_dir() -> Result<PathBuf> {
+    create_admin_only_temp_dir("airglow-pawnio")
 }
 
 /// Finds an admin-protected installed `uninstall.exe` under `%ProgramFiles%`, verifying
@@ -199,7 +202,7 @@ pub fn ensure_from_verified(
             uninstaller.as_deref().unwrap_or(verified_setup),
             log,
         )?;
-        if uninstall_reboot {
+        if uninstall_reboot || service_pending_delete() {
             log.warn(
                 "Previous PawnIO driver removal requires a Windows restart before installing the updated driver.",
             );
@@ -243,7 +246,7 @@ pub fn ensure_from_verified(
 /// Ensures PawnIO is installed by staging & SHA-256-verifying `PawnIO_setup.exe` from
 /// `payload_dir` into an admin-only temp folder first.
 pub fn ensure(payload_dir: &Path, required_version: &str, log: &Log) -> Result<(bool, bool, bool)> {
-    let staging = admin_temp_staging_dir();
+    let staging = create_admin_staging_dir()?;
     let result = (|| {
         let verified = copy_payload_verified(payload_dir, PayloadKind::PawnIo, &staging)?;
         ensure_from_verified(&verified, required_version, log)
@@ -292,7 +295,7 @@ pub fn uninstall(payload_dir: Option<&Path>, log: &Log) -> Result<bool> {
     if let Some(dir) = payload_dir
         && dir.join(crate::PAWNIO_ASSET).is_file()
     {
-        let staging = admin_temp_staging_dir();
+        let staging = create_admin_staging_dir()?;
         let result = (|| {
             let verified = copy_payload_verified(dir, PayloadKind::PawnIo, &staging)?;
             run_pawnio_uninstall_exe(&verified, log)
@@ -359,5 +362,29 @@ mod tests {
         assert!(!service_is_active(true, Some(1)));
         assert!(!service_is_active(false, None));
         assert!(!service_is_active(false, Some(0)));
+    }
+
+    #[test]
+    fn pawnio_keeps_fourth_version_component_and_respects_prerelease() {
+        assert_eq!(format_version_tuple((2, 2, 0, 0)), "2.2.0");
+        assert_eq!(format_version_tuple((2, 2, 0, 4)), "2.2.0.4");
+
+        let rev_install = PawnioInstall {
+            version: Some((2, 2, 0, 4)),
+            version_string: Some(format_version_tuple((2, 2, 0, 4))),
+            marker_path: PathBuf::from(r"C:\Program Files\PawnIO\uninstall.exe"),
+            service_present: true,
+        };
+        assert!(rev_install.meets("2.2.0"));
+        assert!(rev_install.meets("2.2.0.4"));
+        assert!(!rev_install.meets("2.2.0.5"));
+
+        let prerelease = PawnioInstall {
+            version: Some((2, 2, 0, 0)),
+            version_string: Some("2.2.0-rc.1".to_string()),
+            marker_path: PathBuf::from(r"C:\Program Files\PawnIO\uninstall.exe"),
+            service_present: true,
+        };
+        assert!(!prerelease.meets("2.2.0"));
     }
 }
