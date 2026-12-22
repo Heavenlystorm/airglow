@@ -93,16 +93,17 @@ fn list_gap(t: DesignTokens, base: u32) -> u32 {
 }
 
 /// Open list row on glass, the recessed well elsewhere.
-fn list_row_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
-    let well = theme::well_style(t);
+/// Zero-capture ZST closure reading active frame tokens.
+fn list_row_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |th| {
+        let t = theme::active_tokens();
         if t.glass {
             container::Style {
                 text_color: Some(theme::rgb(t.p.ink)),
                 ..Default::default()
             }
         } else {
-            well(th)
+            theme::well_style(t)(th)
         }
     }
 }
@@ -120,18 +121,20 @@ fn glass_wash_style(hex: u32, alpha: f32) -> impl Fn(&Theme) -> container::Style
 }
 
 /// Quiet buttons for repeated row actions: ghost on glass, the usual secondary elsewhere.
-fn quiet_btn(
-    t: DesignTokens,
-    active: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    let ghost = theme::btn_ghost(t, active);
-    let secondary = theme::btn_secondary(t, active);
-    move |th, st| {
+/// Zero-alloc button class reading active frame tokens.
+fn quiet_btn_cls(active: bool) -> button::StyleFn<'static, Theme> {
+    fn eval(active: bool, th: &Theme, st: button::Status) -> button::Style {
+        let t = theme::active_tokens();
         if t.glass {
-            ghost(th, st)
+            theme::btn_ghost(t, active)(th, st)
         } else {
-            secondary(th, st)
+            theme::btn_secondary(t, active)(th, st)
         }
+    }
+    if active {
+        Box::new(|th, st| eval(true, th, st))
+    } else {
+        Box::new(|th, st| eval(false, th, st))
     }
 }
 
@@ -300,7 +303,7 @@ fn tag<'a>(
     } else {
         container(text(label).size(size).font(font).color(theme::rgb(color)))
             .padding(pad)
-            .style(theme::chip_style(t, accent))
+            .class(theme::chip_cls(accent))
             .into()
     }
 }
@@ -318,7 +321,7 @@ fn icon_badge<'a>(
     } else {
         container(icon_canvas(icon, theme::rgb(hex), size))
             .padding(pad)
-            .style(theme::chip_style(t, Some(hex)))
+            .class(theme::chip_cls(Some(hex)))
             .into()
     }
 }
@@ -475,7 +478,7 @@ pub fn view_fans<'a>(
                 }),
             )
             .padding([6, 15])
-            .style(theme::segmented_pill_style(t, active))
+            .class(theme::segmented_pill_cls(active))
             .on_press(Message::SelectFanCurveStatic(id)),
         );
     }
@@ -530,7 +533,7 @@ pub fn view_fans<'a>(
                 }),
             )
             .padding([5, 11])
-            .style(theme::segmented_pill_style(t, active))
+            .class(theme::segmented_pill_cls(active))
             .on_press(Message::SelectTempSource(src)),
         );
     }
@@ -624,7 +627,7 @@ pub fn view_fans<'a>(
                         .wrapping(iced::widget::text::Wrapping::None),
                 )
                 .padding([3, 10])
-                .style(theme::chip_style(t, Some(t.data_primary))),
+                .class(theme::chip_cls(Some(t.data_primary))),
                 Space::new().width(Length::Fill),
             ]
             .push(inline_tabs)
@@ -666,7 +669,7 @@ pub fn view_fans<'a>(
                     .align_y(Alignment::Center),
                 )
                 .padding([6, 13])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::ResetFanCurve(active_name.clone()));
                 let footer: Element<'a, Message> = if t.glass {
                     // The source picker wraps under its label in a narrow window, so the
@@ -722,9 +725,7 @@ pub fn view_fans<'a>(
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
     .height(Length::Fixed(curve_card_h))
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -786,7 +787,7 @@ pub fn view_fans<'a>(
             .on_press(Message::ToggleCoolingRecording),
             button(text("Export CSV").size(12).font(font))
                 .padding([7, 13])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::ExportCoolingCsv),
         ]
         .spacing(10)
@@ -841,7 +842,7 @@ pub fn view_fans<'a>(
                                 .width(Length::Fill),
                             button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))
                                 .padding([2, 4])
-                                .style(quiet_btn(t, false))
+                                .class(quiet_btn_cls(false))
                                 .on_press(Message::DeleteCoolingSession(sess.id.clone())),
                         ]
                         .spacing(4)
@@ -867,7 +868,7 @@ pub fn view_fans<'a>(
     let recorder_card = container(recorder_col)
         .padding(gpad(t, 14, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+        .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let stacked_fans = app.window_size.width < 960.0;
     let tune_card = fan_tune_card(app, t, font);
@@ -960,7 +961,7 @@ pub fn view_fans<'a>(
         )
         .padding(gpad(t, 11, 14))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, card_tint(t, accent), false))
+        .class(theme::rich_instrument_card_cls(card_tint(t, accent), false))
     };
 
     let cpu_str: Cow<'static, str> = Cow::Owned(sensors::format_temp(s.cpu_temp, unit));
@@ -1002,7 +1003,7 @@ pub fn view_fans<'a>(
         } else {
             Cow::Borrowed("CPU+GPU")
         },
-        &app.snapshot.cpu_power_history,
+        &app.snapshot.total_power_history,
         0.0,
         240.0,
         p.brass_hi,
@@ -1126,11 +1127,11 @@ pub fn view_fans<'a>(
                 row![
                     button(text("Curve").size(11).font(font))
                         .padding([4, 10])
-                        .style(theme::segmented_pill_style(t, is_curve))
+                        .class(theme::segmented_pill_cls(is_curve))
                         .on_press(Message::SetFanChannelMode(ch.id.clone(), FanChannelMode::Curve)),
                     button(text("Steady").size(11).font(font))
                         .padding([4, 10])
-                        .style(theme::segmented_pill_style(t, steady_duty.is_some()))
+                        .class(theme::segmented_pill_cls(steady_duty.is_some()))
                         .on_press(Message::SetFanChannelMode(
                             ch.id.clone(),
                             FanChannelMode::Steady {
@@ -1139,7 +1140,7 @@ pub fn view_fans<'a>(
                         )),
                     button(text("Auto").size(11).font(font))
                         .padding([4, 10])
-                        .style(theme::segmented_pill_style(t, is_auto))
+                        .class(theme::segmented_pill_cls(is_auto))
                         .on_press(Message::SetFanChannelMode(ch.id.clone(), FanChannelMode::Auto)),
                 ]
                 .spacing(2),
@@ -1209,7 +1210,7 @@ pub fn view_fans<'a>(
                 row![
                     container(icon_canvas(UiIcon::Fans, theme::rgb(badge_accent), 15.0))
                         .padding(6)
-                        .style(theme::chip_style(t, Some(badge_accent))),
+                        .class(theme::chip_cls(Some(badge_accent))),
                     column![
                         row![
                             text(ch_title)
@@ -1243,7 +1244,7 @@ pub fn view_fans<'a>(
                             .color(theme::rgb(badge_accent)),
                     )
                     .padding([2, 8])
-                    .style(theme::chip_style(t, Some(badge_accent))),
+                    .class(theme::chip_cls(Some(badge_accent))),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
@@ -1315,6 +1316,7 @@ pub fn view_fans<'a>(
             }
         }
     } else {
+        let is_demo_fans = !s.lhm_connected && app.snapshot.config.settings.demo_mode;
         for (idx, (label, rpm)) in app.snapshot.fan_rpms.iter().enumerate() {
             let is_pump =
                 ascii_contains_ignore_case(label, "pump") || ascii_contains_ignore_case(label, "aio");
@@ -1341,30 +1343,21 @@ pub fn view_fans<'a>(
             .width(Length::Fill)
             .height(Length::Fixed(18.0));
 
+            let channel_sub = if is_demo_fans {
+                format!("Demo mode · Simulated ({})", cap_first(active_name))
+            } else {
+                format!("Following {} curve", cap_first(active_name))
+            };
+            let badge_tint = if is_demo_fans { p.warm } else { p.brass };
+            let badge_ink = if is_demo_fans { p.warm } else { p.brass_hi };
             let mode_badge = container(
-                row![
-                    container(
-                        text("Curve")
-                            .size(10.5)
-                            .font(theme::ui_semibold(t.design))
-                            .color(theme::rgb(p.brass_hi)),
-                    )
-                    .padding([3, 9])
-                    .style(theme::chip_style(t, Some(p.brass))),
-                    text("Steady")
-                        .size(10.5)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                    text("Auto")
-                        .size(10.5)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
+                text(if is_demo_fans { "Simulated" } else { "Curve" })
+                    .size(10.5)
+                    .font(theme::ui_semibold(t.design))
+                    .color(theme::rgb(badge_ink)),
             )
-            .padding([3, 8])
-            .style(theme::segmented_track_style(t));
+            .padding([3, 9])
+            .class(theme::chip_cls(Some(badge_tint)));
 
             if t.glass {
                 let fan_accent = if is_pump { t.pink_rose } else { t.data_primary };
@@ -1381,10 +1374,10 @@ pub fn view_fans<'a>(
                                         .size(13.5)
                                         .font(row_name_font(t))
                                         .color(theme::rgb(p.ink)),
-                                    text(format!("Following {} curve", cap_first(active_name)))
+                                    text(channel_sub)
                                         .size(11)
                                         .font(font)
-                                        .color(theme::rgb(p.ink_3)),
+                                        .color(theme::rgb(if is_demo_fans { p.warm } else { p.ink_3 })),
                                 ]
                                 .spacing(2)
                                 .width(Length::Fill),
@@ -1428,16 +1421,16 @@ pub fn view_fans<'a>(
                                 14.5
                             ))
                             .padding(5)
-                            .style(theme::chip_style(t, Some(badge_accent))),
+                            .class(theme::chip_cls(Some(badge_accent))),
                             column![
                                 text(label.clone())
                                     .size(13)
                                     .font(theme::ui_semibold(t.design))
                                     .color(theme::rgb(p.ink)),
-                                text(format!("Following {} curve", cap_first(active_name)))
+                                text(channel_sub)
                                     .size(10.5)
                                     .font(font)
-                                    .color(theme::rgb(p.ink_3)),
+                                    .color(theme::rgb(if is_demo_fans { p.warm } else { p.ink_3 })),
                             ]
                             .spacing(1)
                             .width(Length::Fill),
@@ -1459,7 +1452,7 @@ pub fn view_fans<'a>(
                                     .color(theme::rgb(badge_accent)),
                             )
                             .padding([2, 8])
-                            .style(theme::chip_style(t, Some(badge_accent))),
+                            .class(theme::chip_cls(Some(badge_accent))),
                         ]
                         .spacing(10)
                         .align_y(Alignment::Center),
@@ -1547,7 +1540,7 @@ pub fn view_fans<'a>(
                 )
                 .padding([8, 12])
                 .width(Length::Fill)
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::JumpSettingsSection(
                     SettingsSection::SensorsDevices
                 )),
@@ -1563,7 +1556,7 @@ pub fn view_fans<'a>(
                         .font(theme::ui_semibold(t.design)),
                 )
                 .padding([6, 11])
-                .style(quiet_btn(t, false))
+                .class(quiet_btn_cls(false))
                 .on_press(Message::JumpSettingsSection(
                     SettingsSection::SensorsDevices
                 )),
@@ -1670,10 +1663,13 @@ pub fn view_fans<'a>(
         ]
         .spacing(if t.glass { 8 } else { 7 })
         .align_y(Alignment::Center);
+        let is_demo_fans = !s.lhm_connected && app.snapshot.config.settings.demo_mode;
         let status_grp = row![
             status_dot(
                 if s.lhm_connected {
                     p.ok
+                } else if is_demo_fans {
+                    p.warm
                 } else {
                     t.data_primary
                 },
@@ -1681,6 +1677,8 @@ pub fn view_fans<'a>(
             ),
             text(if s.lhm_connected {
                 format!("{} board headers", app.snapshot.lhm_channels.len())
+            } else if is_demo_fans {
+                format!("{} simulated (Demo mode)", app.snapshot.fan_rpms.len())
             } else {
                 format!("{} rig channels", app.snapshot.fan_rpms.len())
             })
@@ -1690,7 +1688,7 @@ pub fn view_fans<'a>(
             } else {
                 mono
             })
-            .color(theme::rgb(p.ink_3)),
+            .color(theme::rgb(if is_demo_fans { p.warm } else { p.ink_3 })),
         ]
         .spacing(if t.glass { 8 } else { 7 })
         .align_y(Alignment::Center);
@@ -1720,9 +1718,7 @@ pub fn view_fans<'a>(
         } else {
             Length::Fill
         })
-        .style(theme::rich_instrument_card_style(
-            t,
-            card_tint(t, t.data_secondary),
+        .class(theme::rich_instrument_card_cls(card_tint(t, t.data_secondary),
             false,
         )),
         t,
@@ -1839,7 +1835,7 @@ pub fn view_fans<'a>(
                 .color(theme::rgb(p.brass_hi)),
         )
         .padding([2, 9])
-        .style(theme::chip_style(t, Some(p.brass)))
+        .class(theme::chip_cls(Some(p.brass)))
         .into()
     };
     let hyst_min_lbl = format_temp_delta_compact(0.0, unit);
@@ -1882,7 +1878,7 @@ pub fn view_fans<'a>(
     )
     .padding(gpad(t, 14, 16))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let right_col = column![telemetry_strip, channels_card, hysteresis_card]
         .spacing(t.sp(12))
@@ -1971,7 +1967,7 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
         head = head.push(
             container(text(c).size(10.5).font(mono).color(theme::rgb(chip_col)))
                 .padding([2, 9])
-                .style(theme::chip_style(t, Some(chip_col))),
+                .class(theme::chip_cls(Some(chip_col))),
         );
     }
     head = head.push(Space::new().width(Length::Fill));
@@ -1985,7 +1981,7 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
     let secondary = |label: &'static str, msg: Message| {
         button(text(label).size(12).font(font))
             .padding([7, 13])
-            .style(theme::btn_secondary(t, false))
+            .class(theme::btn_secondary_cls(false))
             .on_press(msg)
     };
 
@@ -2183,9 +2179,7 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
     container(card)
         .padding(gpad(t, 14, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            card_tint(t, t.data_primary),
+        .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
             false,
         ))
         .into()
@@ -2240,9 +2234,7 @@ pub fn view_automations<'a>(
                 .color(theme::rgb(engine_col)),
         )
         .padding([3, 9])
-        .style(theme::chip_style(
-            t,
-            Some(if paused { p.warm } else { t.data_primary }),
+        .class(theme::chip_cls(Some(if paused { p.warm } else { t.data_primary }),
         ))
         .into()
     };
@@ -2359,7 +2351,7 @@ pub fn view_automations<'a>(
                         .align_y(Alignment::Center),
                     )
                     .padding([4, 10])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::AddStarterAutomation(idea)),
                 ]
                 .spacing(if t.glass { 8 } else { 7 })
@@ -2378,7 +2370,7 @@ pub fn view_automations<'a>(
         )
         .padding(gpad(t, 13, 16))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, card_tint(t, tint), false))
+        .class(theme::rich_instrument_card_cls(card_tint(t, tint), false))
     };
 
     let r1 = recipe_card(
@@ -2481,7 +2473,7 @@ pub fn view_automations<'a>(
                 let icon_btn = |icon: UiIcon, msg: Message| {
                     button(icon_canvas(icon, theme::rgb(p.ink_3), 12.0))
                         .padding([7, 8])
-                        .style(theme::btn_ghost(t, false))
+                        .class(theme::btn_ghost_cls(false))
                         .on_press(msg)
                 };
                 let row_el = container(
@@ -2542,9 +2534,7 @@ pub fn view_automations<'a>(
                     .color(theme::rgb(if in_control { p.brass_hi } else { p.ink_2 })),
             )
             .padding([5, 9])
-            .style(theme::chip_style(
-                t,
-                if in_control { Some(p.brass_hi) } else { None },
+            .class(theme::chip_cls(if in_control { Some(p.brass_hi) } else { None },
             ));
 
             rules_list = rules_list.push(
@@ -2565,9 +2555,7 @@ pub fn view_automations<'a>(
                                         .color(theme::rgb(pill_col)),
                                 )
                                 .padding([2, 8])
-                                .style(theme::chip_style(
-                                    t,
-                                    if in_control || is_active {
+                                .class(theme::chip_cls(if in_control || is_active {
                                         Some(pill_col)
                                     } else {
                                         None
@@ -2590,15 +2578,15 @@ pub fn view_automations<'a>(
                         pill_toggle(t, rule.enabled, Message::ToggleAutomation(rule.id.clone())),
                         button(icon_canvas(UiIcon::ArrowUp, theme::rgb(p.ink_2), 12.0))
                             .padding([6, 8])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::MoveAutomation(rule.id.clone(), true)),
                         button(icon_canvas(UiIcon::ArrowDown, theme::rgb(p.ink_2), 12.0))
                             .padding([6, 8])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::MoveAutomation(rule.id.clone(), false)),
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 12.0))
                             .padding([6, 8])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::DeleteAutomation(rule.id.clone())),
                     ]
                     .spacing(9)
@@ -2606,7 +2594,7 @@ pub fn view_automations<'a>(
                 )
                 .padding(t.pad(12))
                 .width(Length::Fill)
-                .style(theme::active_card_box(t, in_control)),
+                .class(theme::active_card_box_cls(in_control)),
             );
         }
     }
@@ -2710,9 +2698,7 @@ pub fn view_automations<'a>(
                         .color(theme::rgb(if paused { p.warm } else { p.ok })),
                 )
                 .padding([2, 8])
-                .style(theme::chip_style(
-                    t,
-                    Some(if paused { p.warm } else { p.ok })
+                .class(theme::chip_cls(Some(if paused { p.warm } else { p.ok })
                 )),
             ]
             .spacing(6)
@@ -2808,7 +2794,7 @@ pub fn view_automations<'a>(
     )
     .padding(t.pad(13))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, Some(t.pink_rose), false))
+    .class(theme::rich_instrument_card_cls(Some(t.pink_rose), false))
     .into()
     };
 
@@ -2880,9 +2866,7 @@ pub fn view_automations<'a>(
     } else {
         Length::Fill
     })
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -2891,41 +2875,31 @@ pub fn view_automations<'a>(
         button(text("Time window").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_trigger == AutoTriggerDraft::TimeWindow,
+            .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::TimeWindow,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::TimeWindow)),
         button(text("App (.exe)").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_trigger == AutoTriggerDraft::AppRunning,
+            .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::AppRunning,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::AppRunning)),
         button(text("Idle").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_trigger == AutoTriggerDraft::Idle,
+            .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::Idle,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::Idle)),
         button(text("Locked").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_trigger == AutoTriggerDraft::Locked,
+            .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::Locked,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::Locked)),
         button(text("Temp >").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_trigger == AutoTriggerDraft::TempAbove,
+            .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::TempAbove,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::TempAbove)),
     ]
@@ -2936,7 +2910,7 @@ pub fn view_automations<'a>(
             let mut day_row = row![
                 button(text("Daily").size(11).font(font))
                     .padding([4, 9])
-                    .style(theme::btn_secondary(t, app.auto_days_mask == ALL_DAYS_MASK))
+                    .class(theme::btn_secondary_cls(app.auto_days_mask == ALL_DAYS_MASK))
                     .on_press(Message::SetAutoDaysMask(ALL_DAYS_MASK)),
             ]
             .spacing(4);
@@ -2945,7 +2919,7 @@ pub fn view_automations<'a>(
                 day_row = day_row.push(
                     button(text(*lbl).size(11).font(font))
                         .padding([4, 8])
-                        .style(theme::btn_secondary(t, on))
+                        .class(theme::btn_secondary_cls(on))
                         .on_press(Message::ToggleAutoDay(idx as u8)),
                 );
             }
@@ -3030,20 +3004,13 @@ pub fn view_automations<'a>(
                 src_row = src_row.push(
                     button(text(short).size(11).font(font))
                         .padding([4, 9])
-                        .style(theme::segmented_pill_style(t, app.auto_temp_source == src))
+                        .class(theme::segmented_pill_cls(app.auto_temp_source == src))
                         .on_press(Message::SetAutoTempSource(src)),
                 );
             }
-            let parsed_c = app.auto_temp_draft.trim().parse::<u8>().unwrap_or(80);
             let hyst_note = format_temp_delta_compact(3.0, unit);
-            let equiv = if unit == TempUnit::F {
-                format!(
-                    "°C ({}, {hyst_note} cooldown)",
-                    unit.format_temp(parsed_c as f32)
-                )
-            } else {
-                format!("°C ({hyst_note} cooldown hysteresis)")
-            };
+            let temp_placeholder = if unit == TempUnit::F { "176" } else { "80" };
+            let equiv = format!("{} ({hyst_note} cooldown hysteresis)", unit.suffix());
             column![
                 container(src_row.wrap().vertical_spacing(3))
                     .padding(2)
@@ -3051,7 +3018,7 @@ pub fn view_automations<'a>(
                 row![
                     text("Exceeds").size(12).font(font),
                     watch_text_input(
-                        text_input("80", &app.auto_temp_draft)
+                        text_input(temp_placeholder, &app.auto_temp_draft)
                             .font(mono)
                             .size(input_px(t))
                             .style(theme::text_input_style(t))
@@ -3074,33 +3041,25 @@ pub fn view_automations<'a>(
         button(text("Profile").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_action == AutoActionDraft::ApplyPreset,
+            .class(theme::segmented_pill_cls(app.auto_action == AutoActionDraft::ApplyPreset,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::ApplyPreset)),
         button(text("Lights off").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_action == AutoActionDraft::LightsOff,
+            .class(theme::segmented_pill_cls(app.auto_action == AutoActionDraft::LightsOff,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::LightsOff)),
         button(text("Dim %").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_action == AutoActionDraft::Dim,
+            .class(theme::segmented_pill_cls(app.auto_action == AutoActionDraft::Dim,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::Dim)),
         button(text("Fan curve").size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(theme::segmented_pill_style(
-                t,
-                app.auto_action == AutoActionDraft::FanCurve,
+            .class(theme::segmented_pill_cls(app.auto_action == AutoActionDraft::FanCurve,
             ))
             .on_press(Message::SetAutoActionDraft(AutoActionDraft::FanCurve)),
     ]
@@ -3125,7 +3084,7 @@ pub fn view_automations<'a>(
                         )
                         .padding([6, 10])
                         .width(Length::Fill)
-                        .style(theme::btn_secondary(t, active))
+                        .class(theme::btn_secondary_cls(active))
                         .on_press(Message::SetAutoPresetDraft(preset.id.clone())),
                     );
                 }
@@ -3160,7 +3119,7 @@ pub fn view_automations<'a>(
                 r = r.push(
                     button(text(short).size(11.5).font(font))
                         .padding([6, 8])
-                        .style(theme::btn_secondary(t, active))
+                        .class(theme::btn_secondary_cls(active))
                         .on_press(Message::SetAutoCurveDraft(c.to_string())),
                 );
             }
@@ -3246,7 +3205,7 @@ pub fn view_automations<'a>(
     } else {
         Length::Fill
     })
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let main_split: Element<'a, Message> = if stacked_auto {
         column![left_rules_card, composer_card]
@@ -3934,7 +3893,7 @@ pub fn view_devices<'a>(
         .width(Length::Fill)
         // Glass: one shared height so a two-line caption never leaves the row ragged.
         .height(if t.glass { Length::Fixed(144.0) } else { Length::Shrink })
-        .style(theme::rich_instrument_card_style(t, card_tint(t, accent), false))
+        .class(theme::rich_instrument_card_cls(card_tint(t, accent), false))
     };
 
     let top_summary = row![
@@ -4132,7 +4091,7 @@ pub fn view_devices<'a>(
             .align_y(Alignment::Center),
         )
         .padding([4, 10])
-        .style(quiet_btn(t, false))
+        .class(quiet_btn_cls(false))
         .on_press(Message::RediscoverZones),
     ]
     .spacing(8)
@@ -4208,7 +4167,7 @@ pub fn view_devices<'a>(
                 .align_y(Alignment::Center),
             )
             .padding([4, 9])
-            .style(quiet_btn(t, false))
+            .class(quiet_btn_cls(false))
             .on_press(Message::CycleZoneColorOrder(z.id.clone())),
             button(
                 text(if flashing { "Blinking…" } else { "Identify" })
@@ -4216,7 +4175,7 @@ pub fn view_devices<'a>(
                     .font(font),
             )
             .padding([4, 10])
-            .style(quiet_btn(t, flashing))
+            .class(quiet_btn_cls(flashing))
             .on_press(Message::IdentifyZone(z.id.clone())),
             button(
                 text(if expanded { "Close" } else { "Setup" })
@@ -4224,11 +4183,11 @@ pub fn view_devices<'a>(
                     .font(font),
             )
             .padding([4, 10])
-            .style(quiet_btn(t, expanded))
+            .class(quiet_btn_cls(expanded))
             .on_press(Message::ToggleExpandZone(z.id.clone())),
             button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 11.0))
                 .padding([4, 7])
-                .style(quiet_btn(t, false))
+                .class(quiet_btn_cls(false))
                 .on_press(Message::RemoveZone(z.id.clone())),
         ]
         .spacing(if t.glass { 8 } else { 6 })
@@ -4303,7 +4262,7 @@ pub fn view_devices<'a>(
     .padding(gpad(t, 15, 16))
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let left_controllers_card: Element<'a, Message> = if t.glass {
         left_controllers_inner
@@ -4522,7 +4481,7 @@ pub fn view_devices<'a>(
                                 .width(Length::Fixed(84.0)),
                             button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
                                 .padding([4, 9])
-                                .style(theme::btn_secondary(t, false))
+                                .class(theme::btn_secondary_cls(false))
                                 .on_press(Message::PinLhmSensor(reading.id.clone())),
                         ]
                         .spacing(8)
@@ -4650,7 +4609,7 @@ pub fn view_devices<'a>(
                                 .width(Length::Fixed(80.0)),
                             button(text("+ Pin").size(10.5).font(theme::ui_semibold(t.design)))
                                 .padding([4, 9])
-                                .style(theme::btn_secondary(t, false))
+                                .class(theme::btn_secondary_cls(false))
                                 .on_press(Message::AddOverviewTile(kind)),
                         ]
                         .spacing(8)
@@ -4715,7 +4674,7 @@ pub fn view_devices<'a>(
                         .width(Length::Fill),
                     button(text("Setup").size(10.5).font(theme::ui_semibold(t.design)))
                         .padding([3, 9])
-                        .style(quiet_btn(t, false))
+                        .class(quiet_btn_cls(false))
                         .on_press(Message::JumpSettingsSection(
                             SettingsSection::SensorsDevices
                         )),
@@ -4748,9 +4707,7 @@ pub fn view_devices<'a>(
         .padding(gpad(t, 15, 16))
     .width(Length::Fill)
     .height(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -4790,7 +4747,7 @@ pub fn view_devices<'a>(
                     .width(Length::Fill),
                     button(text("Scan").size(11.5).font(font))
                         .padding([5, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::RescanHardware),
                 ]
                 .spacing(if t.glass { 12 } else { 9 })
@@ -4798,7 +4755,7 @@ pub fn view_devices<'a>(
             )
             .padding(gpad(t, 12, 16))
             .width(Length::Fill)
-            .style(theme::rich_instrument_card_style(t, card_tint(t, p.ok), false))
+            .class(theme::rich_instrument_card_cls(card_tint(t, p.ok), false))
             .into()
         };
 
@@ -4879,23 +4836,17 @@ fn zone_setup_editor<'a>(
             row![
                 button(text("Fans").size(11).font(font))
                     .padding([4, 10])
-                    .style(theme::segmented_pill_style(
-                        t,
-                        matches!(z.layout, ZoneLayout::Fans { .. })
+                    .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Fans { .. })
                     ))
                     .on_press(Message::UpdateZone(to_fans)),
                 button(text("Strip").size(11).font(font))
                     .padding([4, 10])
-                    .style(theme::segmented_pill_style(
-                        t,
-                        matches!(z.layout, ZoneLayout::Strip { .. })
+                    .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Strip { .. })
                     ))
                     .on_press(Message::UpdateZone(to_strip)),
                 button(text("Matrix").size(11).font(font))
                     .padding([4, 10])
-                    .style(theme::segmented_pill_style(
-                        t,
-                        matches!(z.layout, ZoneLayout::Matrix { .. })
+                    .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Matrix { .. })
                     ))
                     .on_press(Message::UpdateZone(to_matrix)),
             ]
@@ -5299,7 +5250,7 @@ fn setup_check_action<'a>(t: DesignTokens, busy: bool, full_width: bool) -> Elem
     };
     let button = button(content)
         .padding(if full_width { [9, 14] } else { [8, 14] })
-        .style(theme::btn_secondary(t, false));
+        .class(theme::btn_secondary_cls(false));
     let button = if full_width {
         button.width(Length::Fill)
     } else {
@@ -5358,7 +5309,7 @@ fn setup_row_view<'a>(
                 .color(theme::rgb(status_color)),
         )
         .padding([2, 7])
-        .style(theme::chip_style(t, Some(status_color)))
+        .class(theme::chip_cls(Some(status_color)))
         .into()
     };
     let body = column![
@@ -5476,8 +5427,32 @@ fn view_full_install_card<'a>(
         .color(theme::rgb(p.ink_2))
         .width(Length::Fill);
 
+    let can_remove = state.is_some_and(|st| st.installed);
+    let remove_btn = |full_width: bool| -> Element<'a, Message> {
+        let label = text("Remove backend")
+            .size(12.0)
+            .font(theme::ui_semibold(t.design));
+        let content: Element<'a, Message> = if full_width {
+            container(label).center_x(Length::Fill).into()
+        } else {
+            label.into()
+        };
+        let btn = button(content)
+            .padding(if full_width { [9, 14] } else { [8, 14] })
+            .style(theme::btn_danger(t));
+        let btn = if full_width {
+            btn.width(Length::Fill)
+        } else {
+            btn
+        };
+        if setup.busy {
+            btn.into()
+        } else {
+            btn.on_press(Message::UninstallBackend).into()
+        }
+    };
     let buttons: Element<'a, Message> = if stacked {
-        column![
+        let mut col = column![
             setup_primary_action(
                 t,
                 primary_label(state, setup.busy),
@@ -5487,10 +5462,13 @@ fn view_full_install_card<'a>(
             ),
             setup_check_action(t, setup.busy, true),
         ]
-        .spacing(8)
-        .into()
+        .spacing(8);
+        if can_remove {
+            col = col.push(remove_btn(true));
+        }
+        col.into()
     } else {
-        row![
+        let mut r = row![
             setup_primary_action(
                 t,
                 primary_label(state, setup.busy),
@@ -5501,8 +5479,11 @@ fn view_full_install_card<'a>(
             setup_check_action(t, setup.busy, false),
         ]
         .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
+        .align_y(Alignment::Center);
+        if can_remove {
+            r = r.push(remove_btn(false));
+        }
+        r.into()
     };
 
     let feedback: Option<Element<'a, Message>> = if setup.busy {
@@ -5715,7 +5696,7 @@ pub fn view_settings<'a>(
                     font
                 }))
                 .padding([6, 11])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SelectSettingsSection(sec)),
             );
         }
@@ -5811,7 +5792,7 @@ fn view_settings_appearance<'a>(
             .font(theme::ui_semibold(t.design)),
         )
         .padding([4, 10])
-        .style(theme::chip_style(t, Some(p.brass_hi)))
+        .class(theme::chip_cls(Some(p.brass_hi)))
         .into()
     };
     let mut banner_row = row![
@@ -5939,7 +5920,7 @@ fn view_settings_appearance<'a>(
         )
         .padding([6, 10])
         .width(Length::Fill)
-        .style(theme::card_button(t, appr.accent_override.is_none()))
+        .class(theme::card_button_cls(appr.accent_override.is_none()))
         .on_press(Message::SetAccentOverride(None)),
     ]
     .spacing(7);
@@ -5962,7 +5943,7 @@ fn view_settings_appearance<'a>(
         )
         .padding([6, 10])
         .width(Length::Fill)
-        .style(theme::card_button(t, selected))
+        .class(theme::card_button_cls(selected))
         .on_press(Message::SetAccentOverride(Some(*rgb)));
 
         if idx < 3 {
@@ -5992,7 +5973,7 @@ fn view_settings_appearance<'a>(
                 )
                 .padding([6, 10])
                 .width(Length::Fill)
-                .style(theme::card_button(t, selected))
+                .class(theme::card_button_cls(selected))
                 .on_press(Message::SetAccentOverride(Some(*rgb))),
             );
         }
@@ -6036,7 +6017,7 @@ fn view_settings_appearance<'a>(
                         .font(theme::ui_semibold(t.design)),
                 )
                 .padding([6, 13])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::ApplyAccentHex),
             ]
             .spacing(8)
@@ -6046,7 +6027,7 @@ fn view_settings_appearance<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.pink_rose), false));
 
     let mut looks_rows: Vec<Element<'a, Message>> =
         Vec::with_capacity(app.snapshot.config.saved_looks.len().div_ceil(2));
@@ -6094,7 +6075,7 @@ fn view_settings_appearance<'a>(
             )
             .padding([7, 10])
             .width(Length::Fill)
-            .style(theme::card_button(t, is_active))
+            .class(theme::card_button_cls(is_active))
             .on_press(Message::ApplyLook(look.id.clone()));
 
             if is_builtin {
@@ -6105,7 +6086,7 @@ fn view_settings_appearance<'a>(
                         card_btn,
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_2), 11.0))
                             .padding([7, 7])
-                            .style(theme::btn_secondary(t, false))
+                            .class(theme::btn_secondary_cls(false))
                             .on_press(Message::DeleteLook(look.id.clone())),
                     ]
                     .spacing(4)
@@ -6156,7 +6137,7 @@ fn view_settings_appearance<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let top_bento_row = row![accent_card, looks_card].spacing(t.sp(if t.glass { 16 } else { 14 }));
 
@@ -6174,7 +6155,7 @@ fn view_settings_appearance<'a>(
                 }),
             )
             .padding([5, 11])
-            .style(theme::segmented_pill_style(t, active))
+            .class(theme::segmented_pill_cls(active))
             .on_press(Message::SetUiScalePct(pct))
             .into(),
         );
@@ -6191,7 +6172,7 @@ fn view_settings_appearance<'a>(
         fps_btns.push(
             button(text(label).size(11.5).font(font))
                 .padding([5, 11])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SetUiFpsCap(fps))
                 .into(),
         );
@@ -6204,7 +6185,7 @@ fn view_settings_appearance<'a>(
         rig_btns.push(
             button(text(style.label()).size(11.5).font(font))
                 .padding([5, 11])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SetRigStyle(style))
                 .into(),
         );
@@ -6218,7 +6199,7 @@ fn view_settings_appearance<'a>(
         motion_btns.push(
             button(text(pref.label()).size(11.5).font(font))
                 .padding([5, 11])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SetMotion(pref))
                 .into(),
         );
@@ -6369,7 +6350,7 @@ fn view_settings_appearance<'a>(
                         .color(theme::rgb(t.data_primary)),
                 )
                 .padding([3, 9])
-                .style(theme::chip_style(t, Some(t.data_primary))),
+                .class(theme::chip_cls(Some(t.data_primary))),
             ]
             .spacing(7)
             .align_y(Alignment::Center),
@@ -6497,9 +6478,7 @@ fn view_settings_appearance<'a>(
     let perf_card = container(perf_body)
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -6547,7 +6526,7 @@ fn view_settings_appearance<'a>(
                                 .font(theme::ui_semibold(t.design)),
                         )
                         .padding([2, 8])
-                        .style(theme::chip_style(t, Some(p.brass))),
+                        .class(theme::chip_cls(Some(p.brass))),
                     );
                 }
                 title_row.into()
@@ -6573,7 +6552,7 @@ fn view_settings_appearance<'a>(
                 )
                 .padding(if t.glass { 12 } else { 10 })
                 .width(Length::Fill)
-                .style(theme::card_button(t, selected))
+                .class(theme::card_button_cls(selected))
                 .on_press(Message::SetDesign(d))
                 .into(),
             );
@@ -6624,14 +6603,14 @@ fn view_settings_updates<'a>(
         ch_seg = ch_seg.push(
             button(text(ch.label()).size(11.5).font(font))
                 .padding([5, 14])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SetUpdateChannel(ch)),
         );
     }
 
     let is_busy = matches!(
         status,
-        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+        UpdateStatus::Checking | UpdateStatus::Downloading { .. } | UpdateStatus::Restarting
     );
 
     let status_panel: Element<'a, Message> = match status {
@@ -6736,7 +6715,7 @@ fn view_settings_updates<'a>(
                 head_row = head_row.push(
                     container(text("Beta").size(9.5).font(mono).color(theme::rgb(p.warm)))
                         .padding([2, 7])
-                        .style(theme::chip_style(t, Some(p.warm))),
+                        .class(theme::chip_cls(Some(p.warm))),
                 );
             }
 
@@ -6756,7 +6735,7 @@ fn view_settings_updates<'a>(
             actions = actions.push(
                 button(text("Release notes").size(12).font(font))
                     .padding([8, 14])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::OpenUrl(html_url.clone())),
             );
 
@@ -6886,6 +6865,30 @@ fn view_settings_updates<'a>(
         .style(theme::banner_style(t, p.ok))
         .into(),
 
+        UpdateStatus::Restarting => container(
+            row![
+                status_dot(p.ok, 9.0),
+                column![
+                    text("Restarting to apply update…")
+                        .size(14.5)
+                        .font(theme::display_semibold(t.design))
+                        .color(theme::rgb(p.ok)),
+                    text("Applying the staged update and relaunching Airglow cleanly.")
+                        .size(11.5)
+                        .font(font)
+                        .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::banner_style(t, p.ok))
+        .into(),
+
         UpdateStatus::Error(err) => container(
             row![
                 status_dot(p.warm, 8.5),
@@ -6903,11 +6906,11 @@ fn view_settings_updates<'a>(
                 .width(Length::Fill),
                 button(text("Retry").size(11.5).font(theme::ui_semibold(t.design)))
                     .padding([6, 13])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::CheckForUpdates),
                 button(text("Dismiss").size(11.5).font(font))
                     .padding([6, 12])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::DismissUpdateError),
             ]
             .spacing(10)
@@ -6977,6 +6980,7 @@ fn view_settings_updates<'a>(
                         text(match status {
                             UpdateStatus::Checking => "Checking…",
                             UpdateStatus::Downloading { .. } => "Downloading…",
+                            UpdateStatus::Restarting => "Restarting…",
                             _ => "Check for updates",
                         })
                         .size(12)
@@ -7007,7 +7011,7 @@ fn view_settings_updates<'a>(
                         .width(Length::Fill),
                     button(text("Dismiss").size(11).font(font))
                         .padding([5, 11])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::DismissUpdateError),
                 ]
                 .spacing(10)
@@ -7140,7 +7144,7 @@ fn view_settings_updates<'a>(
                         .font(theme::ui_semibold(t.design)),
                 )
                 .padding([7, 14])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::OpenUrl(GITHUB_RELEASES_WEB.to_string())),
                 button(
                     text("Keyboard shortcuts")
@@ -7148,7 +7152,7 @@ fn view_settings_updates<'a>(
                         .font(theme::ui_semibold(t.design)),
                 )
                 .padding([7, 14])
-                .style(theme::btn_secondary(t, app.show_shortcuts))
+                .class(theme::btn_secondary_cls(app.show_shortcuts))
                 .on_press(Message::ToggleShortcuts),
             ]
             .spacing(8),
@@ -7157,7 +7161,7 @@ fn view_settings_updates<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.pink_rose), false));
 
     // Key and value rows. Glass: open rows with hairlines, values in Geist ink. Elsewhere:
     // recessed wells with tinted mono values.
@@ -7284,11 +7288,11 @@ fn view_settings_updates<'a>(
             row![
                 button(text("Open data folder").size(12).font(font))
                     .padding([7, 14])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::OpenConfigFolder),
                 button(text("Export diagnostics").size(12).font(font))
                     .padding([7, 14])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::ExportDiagnostics),
             ]
             .spacing(8),
@@ -7297,9 +7301,7 @@ fn view_settings_updates<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -7324,7 +7326,7 @@ fn view_settings_updates<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.ok), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.ok), false));
 
     let drivers_links_card = container(
         column![
@@ -7340,7 +7342,10 @@ fn view_settings_updates<'a>(
                     if app.snapshot.openrgb.connected {
                         format!("Connected ({} devices)", app.snapshot.openrgb.controller_count)
                     } else {
-                        "Standby (127.0.0.1:6742)".to_string()
+                        format!(
+                            "Standby ({}:{})",
+                            cfg.settings.openrgb_host, cfg.settings.openrgb_port
+                        )
                     },
                     t.data_secondary,
                 ),
@@ -7359,9 +7364,7 @@ fn view_settings_updates<'a>(
     )
     .padding(gpad(t, 16, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_secondary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_secondary),
         false,
     ));
 
@@ -7388,11 +7391,11 @@ fn view_settings_general<'a>(
         row![
             button(text("Celsius (°C)").size(12).font(font))
                 .padding([5, 13])
-                .style(theme::segmented_pill_style(t, settings.temp_unit == TempUnit::C))
+                .class(theme::segmented_pill_cls(settings.temp_unit == TempUnit::C))
                 .on_press(Message::SetTempUnit(TempUnit::C)),
             button(text("Fahrenheit (°F)").size(12).font(font))
                 .padding([5, 13])
-                .style(theme::segmented_pill_style(t, settings.temp_unit == TempUnit::F))
+                .class(theme::segmented_pill_cls(settings.temp_unit == TempUnit::F))
                 .on_press(Message::SetTempUnit(TempUnit::F)),
         ]
         .spacing(3),
@@ -7405,7 +7408,7 @@ fn view_settings_general<'a>(
         pulse_seg = pulse_seg.push(
             button(text(sp.label()).size(11.5).font(font))
                 .padding([5, 12])
-                .style(theme::segmented_pill_style(t, app.pulse_span == sp))
+                .class(theme::segmented_pill_cls(app.pulse_span == sp))
                 .on_press(Message::SetPulseSpan(sp)),
         );
     }
@@ -7530,9 +7533,7 @@ fn view_settings_general<'a>(
     let units_card = container(units_body)
         .padding(gpad(t, 18, 20))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            card_tint(t, t.data_primary),
+        .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
             false,
         ));
 
@@ -7578,7 +7579,7 @@ fn view_settings_general<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let workspaces_summary = container(
         row![
@@ -7600,7 +7601,7 @@ fn view_settings_general<'a>(
             .width(Length::Fill),
             button(text("Open Overview →").size(12).font(theme::ui_semibold(t.design)))
                 .padding([7, 14])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::SelectTab(crate::Tab::Overview)),
         ]
         .spacing(if t.glass { 14 } else { 12 })
@@ -7629,7 +7630,7 @@ fn view_settings_general<'a>(
                     .width(Length::Fill),
                 button(text("Show again").size(11.5).font(font))
                     .padding([5, 12])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::SetConflictWarningHidden(name.clone(), false)),
             ]
             .spacing(10)
@@ -7649,7 +7650,7 @@ fn view_settings_general<'a>(
         )
         .padding(gpad(t, 18, 20))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(t, card_tint(t, p.warm), false));
+        .class(theme::rich_instrument_card_cls(card_tint(t, p.warm), false));
         page = page.push(hidden_card);
     }
 
@@ -7671,7 +7672,7 @@ fn view_settings_lighting_cooling<'a>(
         sleep_btns = sleep_btns.push(
             button(text(format!("{mins} min")).size(11.5).font(font))
                 .padding([5, 11])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::StartSleepTimer(mins)),
         );
     }
@@ -7752,7 +7753,7 @@ fn view_settings_lighting_cooling<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, t.pink_rose), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.pink_rose), false));
 
     let mut curve_seg = row![].spacing(3);
     for &(name, _, full) in crate::views::curve_choices(app) {
@@ -7760,7 +7761,7 @@ fn view_settings_lighting_cooling<'a>(
         curve_seg = curve_seg.push(
             button(text(full).size(11.5).font(font))
                 .padding([5, 10])
-                .style(theme::segmented_pill_style(t, active))
+                .class(theme::segmented_pill_cls(active))
                 .on_press(Message::SelectFanCurve(name.to_string())),
         );
     }
@@ -7776,7 +7777,7 @@ fn view_settings_lighting_cooling<'a>(
         src_seg = src_seg.push(
             button(text(short).size(11.5).font(font))
                 .padding([5, 10])
-                .style(theme::segmented_pill_style(t, settings.temp_source == src))
+                .class(theme::segmented_pill_cls(settings.temp_source == src))
                 .on_press(Message::SelectTempSource(src)),
         );
     }
@@ -7802,7 +7803,7 @@ fn view_settings_lighting_cooling<'a>(
                 .color(theme::rgb(p.brass_hi)),
         )
         .padding([2, 9])
-        .style(theme::chip_style(t, Some(p.brass)))
+        .class(theme::chip_cls(Some(p.brass)))
         .into()
     };
     let hyst_block = container(
@@ -7918,9 +7919,7 @@ fn view_settings_lighting_cooling<'a>(
     let cooling_card = container(cooling_body)
         .padding(gpad(t, 18, 20))
         .width(Length::Fill)
-        .style(theme::rich_instrument_card_style(
-            t,
-            card_tint(t, t.data_primary),
+        .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
             false,
         ));
 
@@ -8063,9 +8062,7 @@ fn view_settings_sensors_devices<'a>(
     let lhm_card = container(lhm_col_body)
         .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -8109,7 +8106,7 @@ fn view_settings_sensors_devices<'a>(
                 Space::new().width(Length::Fill),
                 button(text("Rescan").size(12).font(font))
                     .padding([6, 13])
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::RescanHardware),
             ]
             .spacing(if t.glass { 10 } else { 8 })
@@ -8143,9 +8140,7 @@ fn view_settings_sensors_devices<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_secondary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_secondary),
         false,
     ));
 
@@ -8170,7 +8165,7 @@ fn view_settings_sensors_devices<'a>(
                     .width(Length::Fill),
                     button(text("Scan now").size(12).font(font))
                         .padding([7, 14])
-                        .style(theme::btn_secondary(t, false))
+                        .class(theme::btn_secondary_cls(false))
                         .on_press(Message::RescanHardware),
                 ]
                 .spacing(if t.glass { 14 } else { 10 })
@@ -8223,9 +8218,7 @@ fn view_settings_sensors_devices<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 
@@ -8285,7 +8278,7 @@ fn view_settings_backup<'a>(
                         .font(font),
                 )
                 .padding([7, 12])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::BrowseBackupFile),
                 button(
                     text("Import")
@@ -8356,7 +8349,7 @@ fn view_settings_backup<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(t, card_tint(t, p.brass), false));
+    .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let diag_row = |title: &'static str, hint: &'static str, action: Element<'a, Message>| -> Element<'a, Message> {
         if t.glass {
@@ -8396,7 +8389,7 @@ fn view_settings_backup<'a>(
             "Inspect config.json, cooling CSV logs, and optional lhm-auth.json.",
             button(text("Open folder").size(12).font(if t.glass { font } else { theme::ui_semibold(t.design) }))
                 .padding([7, 14])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::OpenConfigFolder)
                 .into(),
         ),
@@ -8410,7 +8403,7 @@ fn view_settings_backup<'a>(
             "Exports a sanitized JSON report with zero usernames or tokens.",
             button(text("Export report").size(12).font(font))
                 .padding([7, 14])
-                .style(theme::btn_secondary(t, false))
+                .class(theme::btn_secondary_cls(false))
                 .on_press(Message::ExportDiagnostics)
                 .into(),
         ),
@@ -8427,7 +8420,7 @@ fn view_settings_backup<'a>(
                 button(text("Import from Airglow 1.x").size(12).font(font))
                     .padding([7, 14])
                     .width(Length::Fill)
-                    .style(theme::btn_secondary(t, false))
+                    .class(theme::btn_secondary_cls(false))
                     .on_press(Message::ImportPythonSettings),
                 button(
                     row![
@@ -8450,9 +8443,7 @@ fn view_settings_backup<'a>(
     )
     .padding(gpad(t, 18, 20))
     .width(Length::Fill)
-    .style(theme::rich_instrument_card_style(
-        t,
-        card_tint(t, t.data_primary),
+    .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary),
         false,
     ));
 

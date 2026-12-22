@@ -348,57 +348,61 @@ fn hint<'a>(
 // Glass styles (Aurora). Each falls back to the shared theme style elsewhere.
 // ---------------------------------------------------------------------------
 
-/// Sidebar and rail destination. Glass: a lit frosted pill with a hairline edge when active,
-/// a faint haze on hover.
-fn nav_row_style(
-    t: DesignTokens,
-    active: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if !t.glass {
-            return theme::sidebar_item_style(t, active)(theme, status);
-        }
-        let p = t.p;
-        let hovered = matches!(status, button::Status::Hovered);
-        let pressed = matches!(status, button::Status::Pressed);
-        let (bg, edge, ink) = if active {
-            let a = if pressed {
-                0.09
-            } else if hovered {
-                0.15
-            } else {
-                0.12
-            };
-            (
-                theme::glass_fill(a),
-                Some(if hovered { 0.19 } else { 0.15 }),
-                p.ink,
-            )
-        } else if pressed {
-            (theme::glass_shade(0.20), None, p.ink)
+fn nav_row_eval(active: bool, th: &Theme, status: button::Status) -> button::Style {
+    let t = theme::active_tokens();
+    if !t.glass {
+        return theme::sidebar_item_style(t, active)(th, status);
+    }
+    let p = t.p;
+    let hovered = matches!(status, button::Status::Hovered);
+    let pressed = matches!(status, button::Status::Pressed);
+    let (bg, edge, ink) = if active {
+        let a = if pressed {
+            0.09
         } else if hovered {
-            (theme::glass_fill(0.06), None, p.ink)
+            0.15
         } else {
-            (Color::TRANSPARENT, None, p.ink_2)
+            0.12
         };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: theme::rgb(ink),
-            border: match edge {
-                Some(a) => theme::glass_edge(a, ROW_R),
-                None => flat(ROW_R),
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        }
+        (
+            theme::glass_fill(a),
+            Some(if hovered { 0.19 } else { 0.15 }),
+            p.ink,
+        )
+    } else if pressed {
+        (theme::glass_shade(0.20), None, p.ink)
+    } else if hovered {
+        (theme::glass_fill(0.06), None, p.ink)
+    } else {
+        (Color::TRANSPARENT, None, p.ink_2)
+    };
+    button::Style {
+        background: Some(Background::Color(bg)),
+        text_color: theme::rgb(ink),
+        border: match edge {
+            Some(a) => theme::glass_edge(a, ROW_R),
+            None => flat(ROW_R),
+        },
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
+
+/// Zero-alloc button class for sidebar/rail destination rows.
+fn nav_row_cls(active: bool) -> button::StyleFn<'static, Theme> {
+    if active {
+        Box::new(|th, status| nav_row_eval(true, th, status))
+    } else {
+        Box::new(|th, status| nav_row_eval(false, th, status))
     }
 }
 
 /// Accent bar on the active destination. Glass gives it a soft glow.
-fn nav_bar_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Style {
-    move |theme| {
+fn nav_bar_cls(on: bool) -> container::StyleFn<'static, Theme> {
+    fn eval(on: bool, th: &Theme) -> container::Style {
+        let t = theme::active_tokens();
         if !t.glass {
-            return theme::nav_indicator_style(t, on)(theme);
+            return theme::nav_indicator_style(t, on)(th);
         }
         if !on {
             return container::Style::default();
@@ -415,53 +419,52 @@ fn nav_bar_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Sty
             ..Default::default()
         }
     }
+    if on {
+        Box::new(|th| eval(true, th))
+    } else {
+        Box::new(|th| eval(false, th))
+    }
 }
 
 /// Destination row while its plate may be travelling: `plate` draws the row's own active
-/// plate; `lit` blends the ink between rest (0) and active (1). `plate == (lit == 1)` is
-/// exactly `nav_row_style`.
-fn nav_row_style_lit(
-    t: DesignTokens,
-    plate: bool,
-    lit: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if lit <= 0.001 && !plate {
-            return nav_row_style(t, false)(theme, status);
-        }
-        if lit >= 0.999 && plate {
-            return nav_row_style(t, true)(theme, status);
-        }
-        let on = nav_row_style(t, true)(theme, status);
-        let off = nav_row_style(t, false)(theme, status);
+/// plate; `lit` blends the ink between rest (0) and active (1). Settled frames return a
+/// zero-allocation ZST style closure.
+fn nav_row_cls_lit(plate: bool, lit: f32) -> button::StyleFn<'static, Theme> {
+    if lit <= 0.001 && !plate {
+        return nav_row_cls(false);
+    }
+    if lit >= 0.999 && plate {
+        return nav_row_cls(true);
+    }
+    Box::new(move |th, status| {
+        let on = nav_row_eval(true, th, status);
+        let off = nav_row_eval(false, th, status);
         let mut style = if plate { on } else { off };
         style.text_color = mix(off.text_color, on.text_color, lit);
         style
-    }
+    })
 }
 
 /// The active plate on its own, for the layer that carries it between rows.
-fn nav_plate_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
-    move |theme| button_face(nav_row_style(t, true)(theme, button::Status::Active))
+fn nav_plate_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |th| button_face(nav_row_eval(true, th, button::Status::Active))
 }
 
 /// Settings section row with its ink blended between rest (0) and active (1).
-fn sub_item_style_lit(
-    t: DesignTokens,
-    lit: f32,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
-        if lit <= 0.001 {
-            return theme::sidebar_sub_item_style(t, false)(theme, status);
-        }
-        let on = theme::sidebar_sub_item_style(t, true)(theme, status);
-        if lit >= 0.999 {
-            return on;
-        }
-        let mut style = theme::sidebar_sub_item_style(t, false)(theme, status);
+fn sub_item_cls_lit(lit: f32) -> button::StyleFn<'static, Theme> {
+    if lit <= 0.001 {
+        return theme::sidebar_sub_item_cls(false);
+    }
+    if lit >= 0.999 {
+        return theme::sidebar_sub_item_cls(true);
+    }
+    Box::new(move |th, status| {
+        let t = theme::active_tokens();
+        let on = theme::sidebar_sub_item_style(t, true)(th, status);
+        let mut style = theme::sidebar_sub_item_style(t, false)(th, status);
         style.text_color = mix(style.text_color, on.text_color, lit);
         style
-    }
+    })
 }
 
 /// The active plate and accent bar in flight between two full-sidebar rows, drawn under the
@@ -475,7 +478,7 @@ fn sidebar_indicator<'a>(t: DesignTokens, travel: Option<Travel<Tab>>) -> Elemen
     let bar = container(Space::new())
         .width(Length::Fixed(3.0))
         .height(Length::Fixed(if t.glass { 14.0 } else { 16.0 } + s * 0.8))
-        .style(nav_bar_style(t, true));
+        .class(nav_bar_cls(true));
     let plate = container(row![bar])
         .padding(Padding {
             top: 0.0,
@@ -519,7 +522,7 @@ fn rail_indicator<'a>(
 /// The lit stretch of guide in flight between two Settings sections (glass; empty when
 /// nothing travels). Drawn over the dim guide line.
 fn section_indicator<'a>(
-    t: DesignTokens,
+    _t: DesignTokens,
     travel: Option<Travel<SettingsSection>>,
 ) -> Element<'a, Message> {
     let Some(tr) = travel else {
@@ -543,15 +546,16 @@ fn section_indicator<'a>(
             container(Space::new())
                 .width(Length::Fixed(2.0))
                 .height(Length::Fixed(SEC_GUIDE_ON_H + s))
-                .style(guide_style(t, true)),
+                .class(guide_cls(true)),
         ],
     ]
     .into()
 }
 
 /// Guide line that Settings sections hang from (glass only).
-fn guide_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Style {
-    move |_| {
+fn guide_cls(on: bool) -> container::StyleFn<'static, Theme> {
+    fn eval(on: bool) -> container::Style {
+        let t = theme::active_tokens();
         let c = if on {
             theme::rgb(t.p.brass_hi)
         } else {
@@ -572,13 +576,19 @@ fn guide_style(t: DesignTokens, on: bool) -> impl Fn(&Theme) -> container::Style
             ..Default::default()
         }
     }
+    if on {
+        Box::new(|_| eval(true))
+    } else {
+        Box::new(|_| eval(false))
+    }
 }
 
 /// Profile switcher plate. Glass: a frosted card that brightens while the menu is open.
-fn switcher_style(t: DesignTokens, open: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |theme, status| {
+fn switcher_cls(open: bool) -> button::StyleFn<'static, Theme> {
+    fn eval(open: bool, th: &Theme, status: button::Status) -> button::Style {
+        let t = theme::active_tokens();
         if !t.glass {
-            return theme::btn_secondary(t, open)(theme, status);
+            return theme::btn_secondary(t, open)(th, status);
         }
         let hovered = matches!(status, button::Status::Hovered);
         let pressed = matches!(status, button::Status::Pressed);
@@ -603,19 +613,27 @@ fn switcher_style(t: DesignTokens, open: bool) -> impl Fn(&Theme, button::Status
             snap: true,
         }
     }
+    if open {
+        Box::new(|th, status| eval(true, th, status))
+    } else {
+        Box::new(|th, status| eval(false, th, status))
+    }
 }
 
 /// Frosted footer module holding the readouts and the lights switch (glass only).
-fn status_card_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Gradient(Gradient::Linear(
-            Linear::new(Radians(PI))
-                .add_stop(0.0, theme::glass_fill(0.065))
-                .add_stop(1.0, theme::glass_fill(0.035)),
-        ))),
-        border: theme::glass_edge(0.11, 14.0),
-        text_color: Some(theme::rgb(t.p.ink)),
-        ..Default::default()
+fn status_card_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let t = theme::active_tokens();
+        container::Style {
+            background: Some(Background::Gradient(Gradient::Linear(
+                Linear::new(Radians(PI))
+                    .add_stop(0.0, theme::glass_fill(0.065))
+                    .add_stop(1.0, theme::glass_fill(0.035)),
+            ))),
+            border: theme::glass_edge(0.11, 14.0),
+            text_color: Some(theme::rgb(t.p.ink)),
+            ..Default::default()
+        }
     }
 }
 
@@ -633,23 +651,27 @@ fn card_rule<'a>(t: DesignTokens) -> Element<'a, Message> {
 
 /// Solid backing behind the peeking sidebar so the page never shows through the glass. It
 /// carries the drop shadow; `peek_glow_style` paints the backdrop's glow over it.
-fn peek_backing_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(Background::Color(theme::rgb(t.p.ground))),
-        text_color: Some(theme::rgb(t.p.ink)),
-        shadow: Shadow {
-            color: Color::from_rgba(0.0, 0.0, 0.02, 0.6),
-            offset: Vector::new(10.0, 0.0),
-            blur_radius: 40.0,
-        },
-        ..Default::default()
+fn peek_backing_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let t = theme::active_tokens();
+        container::Style {
+            background: Some(Background::Color(theme::rgb(t.p.ground))),
+            text_color: Some(theme::rgb(t.p.ink)),
+            shadow: Shadow {
+                color: Color::from_rgba(0.0, 0.0, 0.02, 0.6),
+                offset: Vector::new(10.0, 0.0),
+                blur_radius: 40.0,
+            },
+            ..Default::default()
+        }
     }
 }
 
 /// The live accent glowing down through the peeking sidebar, echoing the aurora backdrop the
 /// inline sidebar sits on.
-fn peek_glow_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
+fn peek_glow_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
+        let t = theme::active_tokens();
         let accent = theme::rgb(t.p.brass);
         let cool = theme::rgb(t.data_secondary);
         container::Style {
@@ -743,19 +765,43 @@ struct Readout {
     color: u32,
 }
 
-fn readouts(app: &AirglowApp, t: DesignTokens) -> Vec<Readout> {
+struct ReadoutList {
+    items: [Option<Readout>; 5],
+    len: usize,
+}
+
+impl ReadoutList {
+    fn new() -> Self {
+        Self {
+            items: [None, None, None, None, None],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, item: Readout) {
+        if self.len < self.items.len() {
+            self.items[self.len] = Some(item);
+            self.len += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn into_iter(self) -> impl Iterator<Item = Readout> {
+        self.items.into_iter().take(self.len).flatten()
+    }
+}
+
+fn readouts(app: &AirglowApp, t: DesignTokens) -> ReadoutList {
     const DEFAULT_PINS: [&str; 2] = ["cpu_temp", "gpu_temp"];
     let p = t.p;
     let s = &app.snapshot.sensors;
     let unit = app.snapshot.config.settings.temp_unit;
     let temp_unit_str = unit.suffix();
     let cfg_pins = &app.snapshot.config.appearance.header_pins;
-    let cap = if cfg_pins.is_empty() {
-        DEFAULT_PINS.len()
-    } else {
-        cfg_pins.len()
-    };
-    let mut out = Vec::with_capacity(cap);
+    let mut out = ReadoutList::new();
     let mut push_pin = |pin: &str| match pin {
         "cpu_temp" => {
             let v = s.cpu_temp.map(|x| glided(app, "cpu_temp", x));
@@ -853,7 +899,7 @@ fn lights_switch<'a>(
     )
     .padding(padding)
     .width(Length::Fill)
-    .style(theme::btn_ghost(t, false))
+    .class(theme::btn_ghost_cls(false))
     .on_press(Message::TogglePower)
     .into()
 }
@@ -867,7 +913,7 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
         hint(
             button(icon_canvas(UiIcon::Minimize, theme::rgb(tool_ink), 14.0))
                 .padding(7)
-                .style(theme::btn_ghost(t, false))
+                .class(theme::btn_ghost_cls(false))
                 .on_press(Message::ToggleCompactMode),
             "Mini window (Ctrl+M)",
             t,
@@ -884,7 +930,7 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
                 14.0,
             ))
             .padding(7)
-            .style(theme::btn_ghost(t, app.is_fullscreen))
+            .class(theme::btn_ghost_cls(app.is_fullscreen))
             .on_press(Message::ToggleFullscreen),
             "Full screen (F11)",
             t,
@@ -913,7 +959,7 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
                 .color(theme::rgb(p.ink_3)),
             )
             .padding([6, 8])
-            .style(theme::btn_ghost(t, false))
+            .class(theme::btn_ghost_cls(false))
             .on_press(Message::CycleUiScale),
             "Interface size (Ctrl + / Ctrl -)",
             t,
@@ -1009,7 +1055,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     // Brand row + fold button
     let fold_btn = button(icon_canvas(UiIcon::PanelLeft, theme::rgb(p.ink_3), 15.0))
         .padding(6)
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::ToggleSidebar);
     let brand = row![
         brand_mark(t, 20.0),
@@ -1060,7 +1106,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         left: 8.0,
     })
     .width(Length::Fill)
-    .style(switcher_style(t, app.profile_menu_open))
+    .class(switcher_cls(app.profile_menu_open))
     .on_press(Message::ToggleProfileMenu);
 
     let search_btn = button(
@@ -1123,7 +1169,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                 container(Space::new())
                     .width(Length::Fixed(3.0))
                     .height(Length::Fixed(bar_h))
-                    .style(nav_bar_style(t, true))
+                    .class(nav_bar_cls(true))
                     .into()
             } else {
                 Space::new().width(3.0).height(bar_h).into()
@@ -1149,7 +1195,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                     })
                     .width(Length::Fill)
                     .height(Length::Fixed(NAV_ROW_H))
-                    .style(nav_row_style_lit(t, plate, lit))
+                    .class(nav_row_cls_lit(plate, lit))
                     .on_press(Message::SelectTab(tab))
                     .into(),
             );
@@ -1170,7 +1216,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     } else {
         let numeral = theme::numeral_regular(design);
         let mut readout_col = column![].spacing(5);
-        for r in readouts(app, t) {
+        for r in readouts(app, t).into_iter() {
             let val_text: std::borrow::Cow<'static, str> = if r.unit.is_empty() {
                 r.figure
             } else if r.unit == "W" {
@@ -1281,7 +1327,7 @@ fn settings_sections<'a>(
                 container(Space::new())
                     .width(Length::Fixed(guide_w))
                     .height(Length::Fixed(SEC_GUIDE_ON_H))
-                    .style(guide_style(t, true))
+                    .class(guide_cls(true))
                     .into()
             } else {
                 views::solid_bar(theme::glass_fill(0.10), 1.0, SEC_ROW_H, 1.0)
@@ -1299,7 +1345,7 @@ fn settings_sections<'a>(
                             left: 10.0,
                         })
                         .width(Length::Fill)
-                        .style(theme::sidebar_sub_item_style(t, sec_active))
+                        .class(theme::sidebar_sub_item_cls(sec_active))
                         .on_press(Message::SelectSettingsSection(sec)),
                 ]
                 .align_y(Alignment::Center)
@@ -1327,7 +1373,7 @@ fn settings_sections<'a>(
                         left: 41.0,
                     })
                     .width(Length::Fill)
-                    .style(sub_item_style_lit(t, lit))
+                    .class(sub_item_cls_lit(lit))
                     .on_press(Message::SelectSettingsSection(sec))
                     .into(),
             );
@@ -1379,7 +1425,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         .width(Length::Fixed(40.0))
         .height(Length::Fixed(38.0))
         .padding(0)
-        .style(switcher_style(t, app.profile_menu_open))
+        .class(switcher_cls(app.profile_menu_open))
         .on_press(Message::ToggleProfileMenu),
         "Switch profile",
         t,
@@ -1395,7 +1441,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         .width(Length::Fixed(40.0))
         .height(Length::Fixed(36.0))
         .padding(0)
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::ToggleCommandPalette),
         "Search (Ctrl+K)",
         t,
@@ -1448,7 +1494,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
                     .width(Length::Fixed(RAIL_BTN_W))
                     .height(Length::Fixed(RAIL_BTN_H))
                     .padding(0)
-                    .style(nav_row_style_lit(t, plate, lit))
+                    .class(nav_row_cls_lit(plate, lit))
                     .on_press(Message::SelectTab(tab)),
                 tab.label(),
                 t,
@@ -1483,7 +1529,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         .width(Length::Fixed(36.0))
         .height(Length::Fixed(36.0))
         .padding(0)
-        .style(theme::power_circle_btn(t, on))
+        .class(theme::power_circle_cls(on))
         .on_press(Message::TogglePower),
         if on {
             "Turn lights off"
@@ -1578,7 +1624,7 @@ pub fn view_profile_menu<'a>(
                     left: 6.0,
                 })
                 .width(Length::Fill)
-                .style(nav_row_style(t, active))
+                .class(nav_row_cls(active))
                 .on_press(Message::ApplyPreset(pr.id.clone())),
             Vector::new(0.0, -cascade(app, i, count, 6.0)),
             1.0,
@@ -1595,7 +1641,7 @@ pub fn view_profile_menu<'a>(
     )
     .padding([8, 10])
     .width(Length::Fill)
-    .style(theme::btn_ghost(t, false))
+    .class(theme::btn_ghost_cls(false))
     .on_press(Message::SelectTab(Tab::Lighting));
 
     let header = row![

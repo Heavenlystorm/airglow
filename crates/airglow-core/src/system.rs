@@ -1645,6 +1645,7 @@ fn replace_ascii_case_insensitive_in_place(
     hay_lower: &mut String,
     needle: &str,
     replacement: &str,
+    require_word_boundaries: bool,
 ) {
     if needle.is_empty() {
         return;
@@ -1661,14 +1662,31 @@ fn replace_ascii_case_insensitive_in_place(
     let Some(first) = hay_lower.find(&needle_lower) else {
         return;
     };
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut pos = 0;
     let mut next_match = Some(first);
+    let mut replaced_any = false;
     while let Some(abs) = next_match {
-        out.push_str(&text[pos..abs]);
-        out.push_str(replacement);
-        pos = abs + needle.len();
-        next_match = hay_lower[pos..].find(&needle_lower).map(|rel| pos + rel);
+        let end = abs + needle.len();
+        let boundary_ok = !require_word_boundaries
+            || ((abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric())
+                && (end >= bytes.len() || !bytes[end].is_ascii_alphanumeric()));
+        if boundary_ok {
+            out.push_str(&text[pos..abs]);
+            out.push_str(replacement);
+            pos = end;
+            replaced_any = true;
+            next_match = hay_lower[pos..].find(&needle_lower).map(|rel| pos + rel);
+        } else {
+            let search_from = abs + 1;
+            next_match = hay_lower[search_from..]
+                .find(&needle_lower)
+                .map(|rel| search_from + rel);
+        }
+    }
+    if !replaced_any {
+        return;
     }
     out.push_str(&text[pos..]);
     *text = out;
@@ -1734,9 +1752,38 @@ pub fn scrub_diagnostics_with_secrets(text: &str, secrets: &[String]) -> String 
     let mut cleaned = text.to_string();
     let mut hay_lower = cleaned.to_ascii_lowercase();
     for secret in ordered {
-        replace_ascii_case_insensitive_in_place(&mut cleaned, &mut hay_lower, secret, "<redacted>");
+        let is_bare_token = !secret.contains('\\') && !secret.contains('/');
+        replace_ascii_case_insensitive_in_place(
+            &mut cleaned,
+            &mut hay_lower,
+            secret,
+            "<redacted>",
+            is_bare_token,
+        );
     }
     scrub_openrgb_serials(&cleaned)
+}
+
+/// Recursively scrubs only `Value::String` leaves in a JSON document, guaranteeing that JSON
+/// structure, object keys, booleans (`true`/`false`), `null`, and numbers are never corrupted
+/// even when `%USERNAME%` or `%COMPUTERNAME%` matches a JSON keyword or field name.
+pub fn scrub_diagnostics_json_with_secrets(value: &mut Value, secrets: &[String]) {
+    match value {
+        Value::String(s) => {
+            *s = scrub_diagnostics_with_secrets(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_diagnostics_json_with_secrets(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for val in map.values_mut() {
+                scrub_diagnostics_json_with_secrets(val, secrets);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
 }
 
 #[cfg(windows)]
@@ -1795,7 +1842,7 @@ fn write_file_durable(tmp: &Path, dest: &Path, bytes: &[u8], label: &str) -> Res
 pub fn export_diagnostics_report(dir: &Path, summary_json: &Value) -> Result<PathBuf> {
     fs::create_dir_all(dir).context("create diagnostics directory")?;
     let (stamp, created_iso) = local_timestamp_compact();
-    let report = if let Some(cached_conflicts) = summary_json.get("conflicts").filter(|v| v.is_array())
+    let mut report = if let Some(cached_conflicts) = summary_json.get("conflicts").filter(|v| v.is_array())
     {
         json!({
             "format": "airglow-diagnostics",
@@ -1820,8 +1867,9 @@ pub fn export_diagnostics_report(dir: &Path, summary_json: &Value) -> Result<Pat
             "summary": summary_json,
         })
     };
-    let pretty = serde_json::to_string_pretty(&report)?;
-    let scrubbed = scrub_diagnostics_text(&pretty);
+    let secrets = collect_env_secrets();
+    scrub_diagnostics_json_with_secrets(&mut report, &secrets);
+    let scrubbed = serde_json::to_string_pretty(&report)?;
     let path = dir.join(format!("airglow-diagnostics-{stamp}.json"));
     let tmp = path.with_extension("json.tmp");
     write_file_durable(&tmp, &path, scrubbed.as_bytes(), "diagnostics report")?;
@@ -2400,6 +2448,30 @@ mod tests {
         assert!(!scrubbed.contains("1d0068000b51343436363936"));
         assert!(scrubbed.contains("openrgb:keychron-k2-he:s"));
         assert!(scrubbed.contains("/z0"));
+
+        // JSON-tree scrubbing must never corrupt keys, booleans, or unrelated words even when
+        // %USERNAME% matches a JSON literal or short word like "true", "os", or "max".
+        let mut doc = json!({
+            "os": "windows",
+            "autostart_enabled": true,
+            "maximum_rpm": 1800,
+            "path": r"C:\Users\true\AppData\Airglow-rs",
+            "owner": "true"
+        });
+        let tricky_secrets = vec![
+            r"C:\Users\true".to_string(),
+            "true".to_string(),
+            "os".to_string(),
+            "max".to_string(),
+        ];
+        scrub_diagnostics_json_with_secrets(&mut doc, &tricky_secrets);
+        let encoded = serde_json::to_string(&doc).expect("valid JSON");
+        let parsed: Value = serde_json::from_str(&encoded).expect("remains valid JSON");
+        assert_eq!(parsed["autostart_enabled"], json!(true));
+        assert_eq!(parsed["os"], json!("windows"));
+        assert_eq!(parsed["maximum_rpm"], json!(1800));
+        assert_eq!(parsed["owner"], json!("<redacted>"));
+        assert_eq!(parsed["path"], json!(r"<redacted>\AppData\Airglow-rs"));
     }
 
     #[test]

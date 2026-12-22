@@ -818,7 +818,7 @@ pub fn resolve_user_sid(account: &str) -> Option<String> {
 
     // Fallback: if `account` matches the current process's user name, return its token SID.
     let current = crate::paths::default_user();
-    if trimmed.eq_ignore_ascii_case(&current) {
+    if trimmed.to_lowercase() == current.to_lowercase() {
         return current_user_sid();
     }
     None
@@ -1469,7 +1469,8 @@ pub fn process_snapshot() -> Vec<ProcessInfo> {
 }
 
 /// Normalizes a Windows path for prefix/equality comparisons: strips `\\?\`, converts `/`
-/// to `\`, trims trailing separators, and folds ASCII case.
+/// to `\`, trims trailing separators, and folds Unicode case (matching NTFS case-insensitivity
+/// for non-ASCII usernames and directory names).
 pub fn normalize_windows_path(raw: &str) -> String {
     let stripped = raw
         .trim()
@@ -1479,7 +1480,7 @@ pub fn normalize_windows_path(raw: &str) -> String {
     stripped
         .replace('/', "\\")
         .trim_end_matches('\\')
-        .to_ascii_lowercase()
+        .to_lowercase()
 }
 
 pub fn path_matches(path: Option<&str>, prefix: Option<&Path>) -> bool {
@@ -1785,7 +1786,30 @@ pub fn tcp_ready(host: &str, port: u16, timeout: Duration) -> bool {
     true
 }
 
-/// Checks that LHM's `/data.json` answers with an HTTP 2xx status.
+/// Evaluates the leading bytes of an HTTP response from LHM's web server.
+/// Accepts HTTP 2xx as well as HTTP 401 carrying a `WWW-Authenticate:` header (for users who
+/// enabled Basic Auth in LibreHardwareMonitor).
+pub fn http_response_is_lhm_ready(head: &str) -> bool {
+    let mut parts = head.split_whitespace();
+    let Some(proto) = parts.next() else {
+        return false;
+    };
+    if !proto.to_ascii_uppercase().starts_with("HTTP/") {
+        return false;
+    }
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    if matches!(code, "200" | "201" | "202" | "204") {
+        return true;
+    }
+    if code == "401" {
+        return head.to_ascii_lowercase().contains("www-authenticate:");
+    }
+    false
+}
+
+/// Checks that LHM's `/data.json` answers with an HTTP 2xx status (or 401 Basic Auth challenge).
 pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool {
     use std::io::{Read, Write};
     let Ok(addr) = format!("{host}:{port}").parse() else {
@@ -1800,16 +1824,11 @@ pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool 
     if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     match stream.read(&mut buf) {
         Ok(n) if n > 0 => {
             let head = String::from_utf8_lossy(&buf[..n]);
-            let mut parts = head.split_whitespace();
-            let _proto = parts.next();
-            let Some(code) = parts.next() else {
-                return false;
-            };
-            matches!(code, "200" | "201" | "202" | "204")
+            http_response_is_lhm_ready(&head)
         }
         _ => false,
     }
@@ -2373,5 +2392,30 @@ mod tests {
             &wanted,
             None
         ));
+    }
+
+    #[test]
+    fn http_response_is_lhm_ready_accepts_2xx_and_401_basic_auth() {
+        assert!(http_response_is_lhm_ready(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"
+        ));
+        assert!(http_response_is_lhm_ready(
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"LHM\"\r\n\r\n"
+        ));
+        assert!(!http_response_is_lhm_ready(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
+        ));
+        assert!(!http_response_is_lhm_ready(
+            "HTTP/1.1 500 Internal Server Error\r\n\r\n"
+        ));
+        assert!(!http_response_is_lhm_ready("not an http response"));
+    }
+
+    #[test]
+    fn normalize_windows_path_folds_unicode_case() {
+        assert_eq!(
+            normalize_windows_path(r"\\?\C:\Users\MÜLLER\Airglow/Backend/"),
+            normalize_windows_path(r"c:\users\müller\airglow\backend")
+        );
     }
 }

@@ -7,7 +7,7 @@ use std::f64::consts::TAU as TAU64;
 use crate::config::TempSource;
 use crate::fans;
 use crate::geometry::ZoneGeometry;
-use crate::inputs::{AudioFrame, InputContext};
+use crate::inputs::InputContext;
 use crate::sensors::SensorSnapshot;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -682,21 +682,22 @@ pub fn speed_hz(speed: u8, lo: f32, hi: f32) -> f32 {
     lo * (hi / lo).powf(speed as f32 / 100.0)
 }
 
-#[inline]
+#[inline(always)]
 fn rgb_f(c: [u8; 3]) -> [f32; 3] {
-    [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]
+    const INV_255: f32 = 1.0 / 255.0;
+    [c[0] as f32 * INV_255, c[1] as f32 * INV_255, c[2] as f32 * INV_255]
 }
 
-#[inline]
-fn to_u8(c: [f32; 3]) -> [u8; 3] {
+#[inline(always)]
+fn to_u8_bright(c: [f32; 3], bright_255: f32) -> [u8; 3] {
     [
-        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[0].clamp(0.0, 1.0) * bright_255 + 0.5) as u8,
+        (c[1].clamp(0.0, 1.0) * bright_255 + 0.5) as u8,
+        (c[2].clamp(0.0, 1.0) * bright_255 + 0.5) as u8,
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let f = t.clamp(0.0, 1.0);
     [
@@ -706,36 +707,1240 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-#[inline]
+#[inline(always)]
 fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
-#[inline]
-fn along(pos: [f32; 2], angle_deg: u16) -> f32 {
-    let a = (angle_deg as f32).to_radians();
-    pos[0] * a.cos() + pos[1] * a.sin()
+/// Fast branchless floor to `i32` for bounded values `|x| < 2e9` (avoids `floorf` libcalls).
+#[inline(always)]
+pub(crate) fn fast_floor_i32(x: f32) -> i32 {
+    let i = x as i32;
+    i - ((x < i as f32) as i32)
 }
 
-#[inline]
-fn along_norm(pos: [f32; 2], angle_deg: u16) -> f32 {
-    let a = (angle_deg as f32).to_radians();
-    let (c, s) = (a.cos(), a.sin());
-    let corners = [0.0f32, c, s, c + s];
-    let lo = corners.into_iter().fold(f32::INFINITY, f32::min);
-    let hi = corners.into_iter().fold(f32::NEG_INFINITY, f32::max);
-    let span = (hi - lo).max(1e-5);
-    ((pos[0] * c + pos[1] * s - lo) / span).clamp(0.0, 1.0)
+/// Fast Euclidean fractional part in `[0.0, 1.0)` for bounded values `|x| < 2e9`.
+#[inline(always)]
+pub(crate) fn fract01(x: f32) -> f32 {
+    let f = x - fast_floor_i32(x) as f32;
+    if f >= 1.0 { 0.0 } else { f }
 }
 
+/// High-accuracy (~5e-8 max error) branchless inline minimax sine avoiding `sinf` libcalls.
+#[inline(always)]
+pub(crate) fn fast_sin(x: f32) -> f32 {
+    const INV_TAU: f32 = 1.0 / std::f32::consts::TAU;
+    let turns = x * INV_TAU;
+    let k = (turns + (0.5_f32).copysign(turns)) as i32 as f32;
+    let u = turns - k;
+    let au = u.abs();
+    let v = au.min(0.5 - au).copysign(u);
+    let z = v * std::f32::consts::TAU;
+    let z2 = z * z;
+    z * (1.0
+        + z2 * (-0.166_666_55
+            + z2 * (0.008_333_026 + z2 * (-0.000_198_074_18 + z2 * 0.000_002_601_887))))
+}
+
+/// High-accuracy (~5e-8 max error) inline minimax cosine avoiding `cosf` libcalls.
+#[inline(always)]
+pub(crate) fn fast_cos(x: f32) -> f32 {
+    fast_sin(x + std::f32::consts::FRAC_PI_2)
+}
+
+/// Fast branchless inline exponential (`< 5e-5` max relative error, avoids MSVC `expf` libcalls).
+#[inline(always)]
+pub(crate) fn fast_exp(x: f32) -> f32 {
+    if x <= -87.0 {
+        return 0.0;
+    }
+    let xc = x.min(88.0);
+    let t = xc * std::f32::consts::LOG2_E;
+    let ni = (t + (0.5_f32).copysign(t)) as i32;
+    let f = (t - ni as f32) * std::f32::consts::LN_2;
+    let p = 1.0 + f * (1.0 + f * (0.5 + f * (0.166_666_67 + f * 0.041_666_668)));
+    let scale = f32::from_bits(((ni + 127) as u32) << 23);
+    p * scale
+}
+
+/// Fast polynomial approximation of `x^p` on `[0, 1]` using `s = sqrt(x)` (`< 0.03 LSB` error).
+#[inline(always)]
+pub(crate) fn fast_pow_01(x: f32, c: [f32; 4]) -> f32 {
+    let xc = x.clamp(0.0, 1.0);
+    let s = xc.sqrt();
+    (xc * (c[0] + s * (c[1] + s * (c[2] + s * c[3])))).clamp(0.0, 1.0)
+}
+
+pub(crate) const POW_COEF_16: [f32; 4] = [-0.026_200_0, 0.785_981_1, 0.308_770_6, -0.068_614_0];
+pub(crate) const POW_COEF_18: [f32; 4] = [-0.025_462_3, 0.339_489_2, 0.800_204_5, -0.114_312_1];
+pub(crate) const POW_COEF_21: [f32; 4] = [0.011_228_9, -0.102_928_7, 0.970_446, 0.121_302_7];
+pub(crate) const POW_COEF_28: [f32; 4] = [-0.084_588_0, 0.585_594_3, -1.495_319_6, 1.993_709_6];
+
+pub(crate) mod simd {
+    use super::*;
+
+    #[inline(always)]
+    pub(crate) fn has_avx2_fma() -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            static DETECTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *DETECTED.get_or_init(|| {
+                std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma")
+            })
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            false
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[allow(clippy::too_many_arguments)]
+    mod avx2 {
+        use super::*;
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn load_xy8(ptr: *const [f32; 2]) -> (__m256, __m256) {
+            unsafe {
+                let fp = ptr as *const f32;
+                let a = _mm256_loadu_ps(fp); // [x0,y0,x1,y1 | x2,y2,x3,y3]
+                let b = _mm256_loadu_ps(fp.add(8)); // [x4,y4,x5,y5 | x6,y6,x7,y7]
+                let lo = _mm256_permute2f128_ps(a, b, 0x20); // [x0,y0,x1,y1 | x4,y4,x5,y5]
+                let hi = _mm256_permute2f128_ps(a, b, 0x31); // [x2,y2,x3,y3 | x6,y6,x7,y7]
+                let xs = _mm256_shuffle_ps(lo, hi, 0b10_00_10_00); // [x0,x1,x2,x3 | x4,x5,x6,x7]
+                let ys = _mm256_shuffle_ps(lo, hi, 0b11_01_11_01); // [y0,y1,y2,y3 | y4,y5,y6,y7]
+                (xs, ys)
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fast_sin_avx2(x: __m256) -> __m256 {
+            let inv_tau = _mm256_set1_ps(1.0 / std::f32::consts::TAU);
+            let tau = _mm256_set1_ps(std::f32::consts::TAU);
+            let half = _mm256_set1_ps(0.5);
+            let sign_mask = _mm256_set1_ps(-0.0);
+
+            let turns = _mm256_mul_ps(x, inv_tau);
+            let k = _mm256_round_ps(turns, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            let u = _mm256_sub_ps(turns, k);
+            let sign = _mm256_and_ps(u, sign_mask);
+            let au = _mm256_andnot_ps(sign_mask, u);
+            let v = _mm256_min_ps(au, _mm256_sub_ps(half, au));
+            let z = _mm256_mul_ps(v, tau);
+            let z2 = _mm256_mul_ps(z, z);
+
+            let mut p = _mm256_set1_ps(0.000_002_601_887);
+            p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(-0.000_198_074_18));
+            p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(0.008_333_026));
+            p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(-0.166_666_55));
+            p = _mm256_fmadd_ps(p, z2, _mm256_set1_ps(1.0));
+            _mm256_or_ps(_mm256_mul_ps(z, p), sign)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fast_cos_avx2(x: __m256) -> __m256 {
+            unsafe { fast_sin_avx2(_mm256_add_ps(x, _mm256_set1_ps(std::f32::consts::FRAC_PI_2))) }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fast_exp_avx2(x: __m256) -> __m256 {
+            let xc = _mm256_max_ps(_mm256_set1_ps(-87.0), _mm256_min_ps(_mm256_set1_ps(88.0), x));
+            let t = _mm256_mul_ps(xc, _mm256_set1_ps(std::f32::consts::LOG2_E));
+            let n = _mm256_round_ps(t, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            let f = _mm256_mul_ps(_mm256_sub_ps(t, n), _mm256_set1_ps(std::f32::consts::LN_2));
+            let mut p = _mm256_set1_ps(0.041_666_668);
+            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.166_666_67));
+            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(0.5));
+            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0));
+            p = _mm256_fmadd_ps(p, f, _mm256_set1_ps(1.0));
+            let ni = _mm256_cvtps_epi32(n);
+            let scale = _mm256_castsi256_ps(_mm256_slli_epi32(
+                _mm256_add_epi32(ni, _mm256_set1_epi32(127)),
+                23,
+            ));
+            _mm256_mul_ps(p, scale)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fast_pow_01_avx2(x: __m256, c: [f32; 4]) -> __m256 {
+            let zero = _mm256_setzero_ps();
+            let one = _mm256_set1_ps(1.0);
+            let xc = _mm256_max_ps(zero, _mm256_min_ps(one, x));
+            let s = _mm256_sqrt_ps(xc);
+            let mut p = _mm256_set1_ps(c[3]);
+            p = _mm256_fmadd_ps(p, s, _mm256_set1_ps(c[2]));
+            p = _mm256_fmadd_ps(p, s, _mm256_set1_ps(c[1]));
+            p = _mm256_fmadd_ps(p, s, _mm256_set1_ps(c[0]));
+            _mm256_max_ps(zero, _mm256_min_ps(one, _mm256_mul_ps(xc, p)))
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        unsafe fn hash2_corner(
+            ix_c1: __m256i,
+            ix_c3: __m256i,
+            iy_c2: __m256i,
+            c3: __m256i,
+            mask24: __m256i,
+            inv_24: __m256,
+        ) -> __m256 {
+            let n = _mm256_xor_si256(_mm256_add_epi32(ix_c1, iy_c2), ix_c3);
+            let m = _mm256_mullo_epi32(_mm256_xor_si256(n, _mm256_srai_epi32(n, 13)), c3);
+            let u = _mm256_and_si256(_mm256_xor_si256(m, _mm256_srai_epi32(m, 16)), mask24);
+            _mm256_mul_ps(_mm256_cvtepi32_ps(u), inv_24)
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn noise2_avx2(x: __m256, y: __m256) -> __m256 {
+            unsafe {
+                let flx = _mm256_floor_ps(x);
+                let fly = _mm256_floor_ps(y);
+                let ix = _mm256_cvtps_epi32(flx);
+                let iy = _mm256_cvtps_epi32(fly);
+                let fx = _mm256_sub_ps(x, flx);
+                let fy = _mm256_sub_ps(y, fly);
+                let three = _mm256_set1_ps(3.0);
+                let neg_two = _mm256_set1_ps(-2.0);
+                let ux = _mm256_mul_ps(_mm256_mul_ps(fx, fx), _mm256_fmadd_ps(neg_two, fx, three));
+                let uy = _mm256_mul_ps(_mm256_mul_ps(fy, fy), _mm256_fmadd_ps(neg_two, fy, three));
+
+                let c1 = _mm256_set1_epi32(374_761_393);
+                let c2 = _mm256_set1_epi32(668_265_263);
+                let c3 = _mm256_set1_epi32(1_274_126_177);
+                let mask24 = _mm256_set1_epi32(0x00FF_FFFF);
+                let inv_24 = _mm256_set1_ps(1.0 / 16_777_215.0);
+
+                let ix0_c1 = _mm256_mullo_epi32(ix, c1);
+                let ix0_c3 = _mm256_mullo_epi32(ix, c3);
+                let ix1_c1 = _mm256_add_epi32(ix0_c1, c1);
+                let ix1_c3 = _mm256_add_epi32(ix0_c3, c3);
+                let iy0_c2 = _mm256_mullo_epi32(iy, c2);
+                let iy1_c2 = _mm256_add_epi32(iy0_c2, c2);
+
+                let a = hash2_corner(ix0_c1, ix0_c3, iy0_c2, c3, mask24, inv_24);
+                let b = hash2_corner(ix1_c1, ix1_c3, iy0_c2, c3, mask24, inv_24);
+                let c = hash2_corner(ix0_c1, ix0_c3, iy1_c2, c3, mask24, inv_24);
+                let d = hash2_corner(ix1_c1, ix1_c3, iy1_c2, c3, mask24, inv_24);
+
+                let ab = _mm256_fmadd_ps(_mm256_sub_ps(b, a), ux, a);
+                let cd = _mm256_fmadd_ps(_mm256_sub_ps(d, c), ux, c);
+                _mm256_fmadd_ps(_mm256_sub_ps(cd, ab), uy, ab)
+            }
+        }
+
+        #[inline]
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fbm2_avx2(x: __m256, y: __m256) -> __m256 {
+            unsafe {
+                let n1 = noise2_avx2(x, y);
+                let s2 = _mm256_set1_ps(2.03);
+                let n2 = noise2_avx2(
+                    _mm256_fmadd_ps(x, s2, _mm256_set1_ps(17.3)),
+                    _mm256_fmadd_ps(y, s2, _mm256_set1_ps(-9.1)),
+                );
+                let s3 = _mm256_set1_ps(4.07);
+                let n3 = noise2_avx2(
+                    _mm256_fmadd_ps(x, s3, _mm256_set1_ps(-5.4)),
+                    _mm256_fmadd_ps(y, s3, _mm256_set1_ps(23.8)),
+                );
+                let acc = _mm256_fmadd_ps(
+                    n3,
+                    _mm256_set1_ps(0.14),
+                    _mm256_fmadd_ps(n2, _mm256_set1_ps(0.30), _mm256_mul_ps(n1, _mm256_set1_ps(0.56))),
+                );
+                _mm256_max_ps(_mm256_setzero_ps(), _mm256_min_ps(_mm256_set1_ps(1.0), acc))
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fbm2_batch_avx2(xs: &[f32], ys: &[f32], out: &mut [f32]) {
+            let n = xs.len().min(ys.len()).min(out.len());
+            let mut i = 0usize;
+            while i + 8 <= n {
+                unsafe {
+                    let vx = _mm256_loadu_ps(xs.as_ptr().add(i));
+                    let vy = _mm256_loadu_ps(ys.as_ptr().add(i));
+                    let vr = fbm2_avx2(vx, vy);
+                    _mm256_storeu_ps(out.as_mut_ptr().add(i), vr);
+                }
+                i += 8;
+            }
+            if i < n {
+                let mut tx = [0.0f32; 8];
+                let mut ty = [0.0f32; 8];
+                let rem = n - i;
+                tx[..rem].copy_from_slice(&xs[i..n]);
+                ty[..rem].copy_from_slice(&ys[i..n]);
+                let mut tr = [0.0f32; 8];
+                unsafe {
+                    let vr = fbm2_avx2(_mm256_loadu_ps(tx.as_ptr()), _mm256_loadu_ps(ty.as_ptr()));
+                    _mm256_storeu_ps(tr.as_mut_ptr(), vr);
+                }
+                out[i..n].copy_from_slice(&tr[..rem]);
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn fbm2_batch_affine_avx2(
+            px: &[f32],
+            py: &[f32],
+            sxx: f32,
+            sxy: f32,
+            ox: f32,
+            sy: f32,
+            oy: f32,
+            out: &mut [f32],
+        ) {
+            let n = px.len().min(py.len()).min(out.len());
+            let vsxx = _mm256_set1_ps(sxx);
+            let vsxy = _mm256_set1_ps(sxy);
+            let vox = _mm256_set1_ps(ox);
+            let vsy = _mm256_set1_ps(sy);
+            let voy = _mm256_set1_ps(oy);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                unsafe {
+                    let x0 = _mm256_loadu_ps(px.as_ptr().add(i));
+                    let y0 = _mm256_loadu_ps(py.as_ptr().add(i));
+                    let vx = _mm256_fmadd_ps(y0, vsxy, _mm256_fmadd_ps(x0, vsxx, vox));
+                    let vy = _mm256_fmadd_ps(y0, vsy, voy);
+                    let vr = fbm2_avx2(vx, vy);
+                    _mm256_storeu_ps(out.as_mut_ptr().add(i), vr);
+                }
+                i += 8;
+            }
+            if i < n {
+                let mut tx = [0.0f32; 8];
+                let mut ty = [0.0f32; 8];
+                let rem = n - i;
+                tx[..rem].copy_from_slice(&px[i..n]);
+                ty[..rem].copy_from_slice(&py[i..n]);
+                let mut tr = [0.0f32; 8];
+                unsafe {
+                    let x0 = _mm256_loadu_ps(tx.as_ptr());
+                    let y0 = _mm256_loadu_ps(ty.as_ptr());
+                    let vx = _mm256_fmadd_ps(y0, vsxy, _mm256_fmadd_ps(x0, vsxx, vox));
+                    let vy = _mm256_fmadd_ps(y0, vsy, voy);
+                    _mm256_storeu_ps(tr.as_mut_ptr(), fbm2_avx2(vx, vy));
+                }
+                out[i..n].copy_from_slice(&tr[..rem]);
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn abyssal_act1_batch_avx2(
+            px: &[f32],
+            py: &[f32],
+            ca1: f32,
+            ca2: f32,
+            ca3: f32,
+            ca4: f32,
+            ca_beam: f32,
+            w0: f32,
+            acc_r: &mut [f32],
+            acc_g: &mut [f32],
+            acc_b: &mut [f32],
+        ) {
+            let n = px.len().min(py.len()).min(acc_r.len());
+            let zero = _mm256_setzero_ps();
+            let one = _mm256_set1_ps(1.0);
+            let half = _mm256_set1_ps(0.5);
+            let vw0 = _mm256_set1_ps(w0);
+            let vca1 = _mm256_set1_ps(ca1);
+            let vca2 = _mm256_set1_ps(ca2);
+            let vca3 = _mm256_set1_ps(ca3);
+            let vca4 = _mm256_set1_ps(ca4);
+            let vcabeam = _mm256_set1_ps(ca_beam);
+            let mut i = 0usize;
+            while i < n {
+                let rem = (n - i).min(8);
+                let (vx, vy) = if rem == 8 {
+                    unsafe {
+                        (
+                            _mm256_loadu_ps(px.as_ptr().add(i)),
+                            _mm256_loadu_ps(py.as_ptr().add(i)),
+                        )
+                    }
+                } else {
+                    let mut tx = [0.0f32; 8];
+                    let mut ty = [0.0f32; 8];
+                    tx[..rem].copy_from_slice(&px[i..i + rem]);
+                    ty[..rem].copy_from_slice(&py[i..i + rem]);
+                    unsafe { (_mm256_loadu_ps(tx.as_ptr()), _mm256_loadu_ps(ty.as_ptr())) }
+                };
+                unsafe {
+                    let depth = _mm256_max_ps(zero, _mm256_min_ps(one, vy));
+                    let wr = _mm256_fmadd_ps(depth, _mm256_set1_ps(-0.04), _mm256_set1_ps(0.06));
+                    let wg = _mm256_fmadd_ps(depth, _mm256_set1_ps(-0.38), _mm256_set1_ps(0.52));
+                    let wb = _mm256_fmadd_ps(depth, _mm256_set1_ps(-0.34), _mm256_set1_ps(0.68));
+
+                    let c1 = fast_sin_avx2(_mm256_fmadd_ps(
+                        vy,
+                        _mm256_set1_ps(6.0),
+                        _mm256_fmadd_ps(vx, _mm256_set1_ps(11.0), vca1),
+                    ));
+                    let c2 = fast_cos_avx2(_mm256_sub_ps(
+                        _mm256_fmadd_ps(vx, _mm256_set1_ps(8.5), _mm256_mul_ps(vy, _mm256_set1_ps(-9.5))),
+                        vca2,
+                    ));
+                    let c3 = fast_sin_avx2(_mm256_fmadd_ps(
+                        vy,
+                        _mm256_set1_ps(12.5),
+                        _mm256_fmadd_ps(vx, _mm256_set1_ps(6.0), vca3),
+                    ));
+                    let c4 = fast_cos_avx2(_mm256_fmadd_ps(
+                        vx,
+                        _mm256_set1_ps(13.0),
+                        _mm256_fmadd_ps(vy, _mm256_set1_ps(-4.5), vca4),
+                    ));
+                    let csum = _mm256_add_ps(_mm256_add_ps(c1, c2), _mm256_add_ps(c3, c4));
+                    let caustic = fast_pow_01_avx2(
+                        _mm256_fmadd_ps(csum, _mm256_set1_ps(0.125), half),
+                        POW_COEF_28,
+                    );
+                    let surface_k = _mm256_max_ps(
+                        _mm256_set1_ps(0.18),
+                        _mm256_min_ps(one, _mm256_fmadd_ps(depth, _mm256_set1_ps(-0.72), one)),
+                    );
+                    let ck = _mm256_mul_ps(_mm256_mul_ps(caustic, surface_k), _mm256_set1_ps(0.95));
+
+                    let beam_x = _mm256_fmadd_ps(vy, _mm256_set1_ps(-0.28), vx);
+                    let bs = _mm256_fmadd_ps(
+                        fast_sin_avx2(_mm256_fmadd_ps(beam_x, _mm256_set1_ps(9.0), vcabeam)),
+                        half,
+                        half,
+                    );
+                    let bs2 = _mm256_mul_ps(bs, bs);
+                    let bk = _mm256_mul_ps(
+                        _mm256_mul_ps(bs2, bs2),
+                        _mm256_mul_ps(
+                            _mm256_fmadd_ps(depth, _mm256_set1_ps(-0.65), one),
+                            _mm256_set1_ps(0.48),
+                        ),
+                    );
+
+                    let ar = _mm256_fmadd_ps(
+                        bk,
+                        one,
+                        _mm256_fmadd_ps(ck, _mm256_set1_ps(0.36), wr),
+                    );
+                    let ag = _mm256_fmadd_ps(
+                        bk,
+                        _mm256_set1_ps(0.94),
+                        _mm256_fmadd_ps(ck, _mm256_set1_ps(0.98), wg),
+                    );
+                    let ab = _mm256_fmadd_ps(
+                        bk,
+                        _mm256_set1_ps(0.72),
+                        _mm256_fmadd_ps(ck, _mm256_set1_ps(0.94), wb),
+                    );
+
+                    if rem == 8 {
+                        let rr = _mm256_fmadd_ps(ar, vw0, _mm256_loadu_ps(acc_r.as_ptr().add(i)));
+                        let rg = _mm256_fmadd_ps(ag, vw0, _mm256_loadu_ps(acc_g.as_ptr().add(i)));
+                        let rb = _mm256_fmadd_ps(ab, vw0, _mm256_loadu_ps(acc_b.as_ptr().add(i)));
+                        _mm256_storeu_ps(acc_r.as_mut_ptr().add(i), rr);
+                        _mm256_storeu_ps(acc_g.as_mut_ptr().add(i), rg);
+                        _mm256_storeu_ps(acc_b.as_mut_ptr().add(i), rb);
+                    } else {
+                        let mut tr = [0.0f32; 8];
+                        let mut tg = [0.0f32; 8];
+                        let mut tb = [0.0f32; 8];
+                        _mm256_storeu_ps(tr.as_mut_ptr(), _mm256_mul_ps(ar, vw0));
+                        _mm256_storeu_ps(tg.as_mut_ptr(), _mm256_mul_ps(ag, vw0));
+                        _mm256_storeu_ps(tb.as_mut_ptr(), _mm256_mul_ps(ab, vw0));
+                        for k in 0..rem {
+                            acc_r[i + k] += tr[k];
+                            acc_g[i + k] += tg[k];
+                            acc_b[i + k] += tb[k];
+                        }
+                    }
+                }
+                i += rem;
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn finalize_journey_chunk_avx2(
+            r: &[f32],
+            g: &[f32],
+            b: &[f32],
+            hue_active: bool,
+            m00: f32,
+            m01: f32,
+            m02: f32,
+            bright_255: f32,
+            out: &mut Vec<[u8; 3]>,
+        ) {
+            let n = r.len().min(g.len()).min(b.len());
+            let zero = _mm256_setzero_ps();
+            let one = _mm256_set1_ps(1.0);
+            let knee = _mm256_set1_ps(0.85);
+            let head = _mm256_set1_ps(0.15);
+            let bleed_k = _mm256_set1_ps(0.24);
+            let bleed_cap = _mm256_set1_ps(0.45);
+            let neg_26 = _mm256_set1_ps(-2.6);
+            let vb = _mm256_set1_ps(bright_255);
+            let half = _mm256_set1_ps(0.5);
+            let vm00 = _mm256_set1_ps(m00);
+            let vm01 = _mm256_set1_ps(m01);
+            let vm02 = _mm256_set1_ps(m02);
+
+            let mut i = 0usize;
+            while i < n {
+                let rem = (n - i).min(8);
+                let (mut vr, mut vg, mut vb0) = if rem == 8 {
+                    unsafe {
+                        (
+                            _mm256_loadu_ps(r.as_ptr().add(i)),
+                            _mm256_loadu_ps(g.as_ptr().add(i)),
+                            _mm256_loadu_ps(b.as_ptr().add(i)),
+                        )
+                    }
+                } else {
+                    let mut tr = [0.0f32; 8];
+                    let mut tg = [0.0f32; 8];
+                    let mut tb = [0.0f32; 8];
+                    tr[..rem].copy_from_slice(&r[i..i + rem]);
+                    tg[..rem].copy_from_slice(&g[i..i + rem]);
+                    tb[..rem].copy_from_slice(&b[i..i + rem]);
+                    unsafe {
+                        (
+                            _mm256_loadu_ps(tr.as_ptr()),
+                            _mm256_loadu_ps(tg.as_ptr()),
+                            _mm256_loadu_ps(tb.as_ptr()),
+                        )
+                    }
+                };
+
+                vr = _mm256_max_ps(vr, zero);
+                vg = _mm256_max_ps(vg, zero);
+                vb0 = _mm256_max_ps(vb0, zero);
+
+                let peak = _mm256_max_ps(_mm256_max_ps(vr, vg), vb0);
+                let over_mask = _mm256_cmp_ps(peak, knee, _CMP_GT_OQ);
+                if _mm256_movemask_ps(over_mask) != 0 {
+                    let excess = _mm256_max_ps(_mm256_sub_ps(peak, knee), zero);
+                    let bleed = _mm256_min_ps(_mm256_mul_ps(excess, bleed_k), bleed_cap);
+                    let comp = |v: __m256| -> __m256 {
+                        let boosted = _mm256_add_ps(v, bleed);
+                        let over = _mm256_max_ps(_mm256_sub_ps(boosted, knee), zero);
+                        let e = unsafe { fast_exp_avx2(_mm256_mul_ps(over, neg_26)) };
+                        let rolled = _mm256_fmadd_ps(_mm256_sub_ps(one, e), head, knee);
+                        let m = _mm256_cmp_ps(boosted, knee, _CMP_GT_OQ);
+                        _mm256_min_ps(one, _mm256_blendv_ps(boosted, rolled, m))
+                    };
+                    vr = _mm256_blendv_ps(vr, comp(vr), over_mask);
+                    vg = _mm256_blendv_ps(vg, comp(vg), over_mask);
+                    vb0 = _mm256_blendv_ps(vb0, comp(vb0), over_mask);
+                }
+
+                if hue_active {
+                    let nr = _mm256_fmadd_ps(
+                        vr,
+                        vm00,
+                        _mm256_fmadd_ps(vg, vm01, _mm256_mul_ps(vb0, vm02)),
+                    );
+                    let ng = _mm256_fmadd_ps(
+                        vr,
+                        vm02,
+                        _mm256_fmadd_ps(vg, vm00, _mm256_mul_ps(vb0, vm01)),
+                    );
+                    let nb = _mm256_fmadd_ps(
+                        vr,
+                        vm01,
+                        _mm256_fmadd_ps(vg, vm02, _mm256_mul_ps(vb0, vm00)),
+                    );
+                    vr = _mm256_max_ps(zero, _mm256_min_ps(one, nr));
+                    vg = _mm256_max_ps(zero, _mm256_min_ps(one, ng));
+                    vb0 = _mm256_max_ps(zero, _mm256_min_ps(one, nb));
+                }
+
+                let ir = _mm256_cvttps_epi32(_mm256_fmadd_ps(vr, vb, half));
+                let ig = _mm256_cvttps_epi32(_mm256_fmadd_ps(vg, vb, half));
+                let ib = _mm256_cvttps_epi32(_mm256_fmadd_ps(vb0, vb, half));
+
+                let mut sr = [0i32; 8];
+                let mut sg = [0i32; 8];
+                let mut sb = [0i32; 8];
+                unsafe {
+                    _mm256_storeu_si256(sr.as_mut_ptr() as *mut __m256i, ir);
+                    _mm256_storeu_si256(sg.as_mut_ptr() as *mut __m256i, ig);
+                    _mm256_storeu_si256(sb.as_mut_ptr() as *mut __m256i, ib);
+                }
+                for k in 0..rem {
+                    out.push([sr[k] as u8, sg[k] as u8, sb[k] as u8]);
+                }
+                i += rem;
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn render_aurora_avx2(
+            positions: &[[f32; 2]],
+            proj: AngleNormProj,
+            c0: [f32; 3],
+            c1: [f32; 3],
+            sky: [f32; 3],
+            sp_11: f32,
+            sp_06: f32,
+            sp_085: f32,
+            sp_05: f32,
+            sp_04: f32,
+            t: f64,
+            bright_255: f32,
+            stars: &[f32; STAR_HASH_CACHE_LEN],
+            out: &mut Vec<[u8; 3]>,
+        ) {
+            const INV_TAU64: f64 = 1.0 / TAU64;
+            let n = positions.len();
+            let zero = _mm256_setzero_ps();
+            let one = _mm256_set1_ps(1.0);
+            let half = _mm256_set1_ps(0.5);
+            let sign_mask = _mm256_set1_ps(-0.0);
+
+            let vcx = _mm256_set1_ps(proj.cx);
+            let vcy = _mm256_set1_ps(proj.cy);
+            let vbias = _mm256_set1_ps(proj.bias);
+            let vsp11 = _mm256_set1_ps(sp_11);
+            let vsp06 = _mm256_set1_ps(sp_06);
+            let vsp085 = _mm256_set1_ps(sp_085);
+            let vsp05 = _mm256_set1_ps(sp_05);
+            let vsp04 = _mm256_set1_ps(sp_04);
+
+            let vc0r = _mm256_set1_ps(c0[0]);
+            let vc0g = _mm256_set1_ps(c0[1]);
+            let vc0b = _mm256_set1_ps(c0[2]);
+            let vc1r = _mm256_set1_ps(c1[0]);
+            let vc1g = _mm256_set1_ps(c1[1]);
+            let vc1b = _mm256_set1_ps(c1[2]);
+            let vskyr = _mm256_set1_ps(sky[0]);
+            let vskyg = _mm256_set1_ps(sky[1]);
+            let vskyb = _mm256_set1_ps(sky[2]);
+            let vbright = _mm256_set1_ps(bright_255);
+
+            let mut i = 0usize;
+            while i < n {
+                let rem = (n - i).min(8);
+                let (px, py) = if rem == 8 {
+                    unsafe { load_xy8(positions.as_ptr().add(i)) }
+                } else {
+                    let mut tmp = [[0.0f32; 2]; 8];
+                    tmp[..rem].copy_from_slice(&positions[i..i + rem]);
+                    unsafe { load_xy8(tmp.as_ptr()) }
+                };
+
+                unsafe {
+                    let u = _mm256_max_ps(
+                        zero,
+                        _mm256_min_ps(one, _mm256_fmadd_ps(py, vcy, _mm256_fmadd_ps(px, vcx, vbias))),
+                    );
+                    let inner1 = fast_sin_avx2(_mm256_sub_ps(_mm256_mul_ps(py, _mm256_set1_ps(3.1)), vsp06));
+                    let arg1 = _mm256_fmadd_ps(
+                        inner1,
+                        _mm256_set1_ps(1.4),
+                        _mm256_fmadd_ps(u, _mm256_set1_ps(4.2), vsp11),
+                    );
+                    let w1 = _mm256_fmadd_ps(fast_sin_avx2(arg1), half, half);
+
+                    let inner2 = fast_cos_avx2(_mm256_fmadd_ps(
+                        py,
+                        _mm256_set1_ps(4.0),
+                        _mm256_fmadd_ps(px, _mm256_set1_ps(2.7), vsp05),
+                    ));
+                    let arg2 = _mm256_fmadd_ps(
+                        inner2,
+                        _mm256_set1_ps(1.2),
+                        _mm256_sub_ps(_mm256_mul_ps(u, _mm256_set1_ps(6.5)), vsp085),
+                    );
+                    let w2 = _mm256_fmadd_ps(fast_sin_avx2(arg2), half, half);
+
+                    let ridge = _mm256_fmadd_ps(
+                        fast_sin_avx2(_mm256_fmadd_ps(u, _mm256_set1_ps(3.0), vsp04)),
+                        _mm256_set1_ps(0.24),
+                        _mm256_set1_ps(0.36),
+                    );
+                    let diff = _mm256_andnot_ps(sign_mask, _mm256_sub_ps(py, ridge));
+                    let c_clamped = _mm256_max_ps(
+                        zero,
+                        _mm256_min_ps(one, _mm256_fmadd_ps(diff, _mm256_set1_ps(-1.35), one)),
+                    );
+                    let curtain = _mm256_fmadd_ps(c_clamped, _mm256_set1_ps(0.68), _mm256_set1_ps(0.32));
+
+                    let a1 = _mm256_mul_ps(fast_pow_01_avx2(w1, POW_COEF_16), curtain);
+                    let a2 = _mm256_mul_ps(fast_pow_01_avx2(w2, POW_COEF_18), _mm256_set1_ps(0.82));
+
+                    let rr = _mm256_min_ps(one, _mm256_fmadd_ps(vc1r, a2, _mm256_fmadd_ps(vc0r, a1, vskyr)));
+                    let rg = _mm256_min_ps(one, _mm256_fmadd_ps(vc1g, a2, _mm256_fmadd_ps(vc0g, a1, vskyg)));
+                    let rb = _mm256_min_ps(one, _mm256_fmadd_ps(vc1b, a2, _mm256_fmadd_ps(vc0b, a1, vskyb)));
+
+                    let mut sr = [0.0f32; 8];
+                    let mut sg = [0.0f32; 8];
+                    let mut sb = [0.0f32; 8];
+                    _mm256_storeu_ps(sr.as_mut_ptr(), rr);
+                    _mm256_storeu_ps(sg.as_mut_ptr(), rg);
+                    _mm256_storeu_ps(sb.as_mut_ptr(), rb);
+
+                    let mut any_star = false;
+                    for k in 0..rem {
+                        let idx = i + k;
+                        let star_hash = if idx < STAR_HASH_CACHE_LEN {
+                            stars[idx]
+                        } else {
+                            ((idx as f32 * 12.9898 + 78.233).sin() * 43758.547)
+                                .fract()
+                                .abs()
+                        };
+                        if star_hash > 0.78 {
+                            any_star = true;
+                            let turns = (t * (1.2 + star_hash as f64 * 2.4) + idx as f64) * INV_TAU64;
+                            let tw_phase = ((turns - turns.floor()) as f32) * std::f32::consts::TAU;
+                            let s2 = 0.5 + 0.5 * fast_sin(tw_phase);
+                            let s4 = s2 * s2;
+                            let twinkle = s4 * s4 * 0.65;
+                            sr[k] = (sr[k] + twinkle).min(1.0);
+                            sg[k] = (sg[k] + twinkle * 0.96).min(1.0);
+                            sb[k] = (sb[k] + twinkle * 0.90).min(1.0);
+                        }
+                    }
+
+                    let (ir, ig, ib) = if any_star {
+                        (
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sr.as_ptr()), vbright, half)),
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sg.as_ptr()), vbright, half)),
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(_mm256_loadu_ps(sb.as_ptr()), vbright, half)),
+                        )
+                    } else {
+                        (
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rr, vbright, half)),
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rg, vbright, half)),
+                            _mm256_cvttps_epi32(_mm256_fmadd_ps(rb, vbright, half)),
+                        )
+                    };
+                    let mut ur = [0i32; 8];
+                    let mut ug = [0i32; 8];
+                    let mut ub = [0i32; 8];
+                    _mm256_storeu_si256(ur.as_mut_ptr() as *mut __m256i, ir);
+                    _mm256_storeu_si256(ug.as_mut_ptr() as *mut __m256i, ig);
+                    _mm256_storeu_si256(ub.as_mut_ptr() as *mut __m256i, ib);
+                    for k in 0..rem {
+                        out.push([ur[k] as u8, ug[k] as u8, ub[k] as u8]);
+                    }
+                }
+                i += rem;
+            }
+        }
+
+        #[target_feature(enable = "avx2,fma")]
+        pub(super) unsafe fn render_heatmap_avx2(
+            positions: &[[f32; 2]],
+            cpu_t: f32,
+            d_temp: f32,
+            lo: f32,
+            hi: f32,
+            inv_range: f32,
+            wave_sp: f32,
+            bright_255: f32,
+            hot_scale: f32,
+            can_hit_hot: bool,
+            out: &mut Vec<[u8; 3]>,
+        ) {
+            let n = positions.len();
+            let zero = _mm256_setzero_ps();
+            let one = _mm256_set1_ps(1.0);
+            let two = _mm256_set1_ps(2.0);
+            let three = _mm256_set1_ps(3.0);
+            let half = _mm256_set1_ps(0.5);
+            let vcpu = _mm256_set1_ps(cpu_t);
+            let vdtemp = _mm256_set1_ps(d_temp);
+            let vlo = _mm256_set1_ps(lo);
+            let vhi = _mm256_set1_ps(hi);
+            let vinv = _mm256_set1_ps(inv_range);
+            let vwsp = _mm256_set1_ps(wave_sp);
+            let vb255 = _mm256_set1_ps(bright_255);
+            let vhot = _mm256_set1_ps(hot_scale);
+
+            // 4 stops: [0.36,0.88,0.78], [0.38,0.70,1.00], [1.00,0.75,0.46], [1.00,0.33,0.31]
+            let s0r = _mm256_set1_ps(0.36);
+            let s0g = _mm256_set1_ps(0.88);
+            let s0b = _mm256_set1_ps(0.78);
+            let s1r = _mm256_set1_ps(0.38);
+            let s1g = _mm256_set1_ps(0.70);
+            let s1b = _mm256_set1_ps(1.00);
+            let s2r = _mm256_set1_ps(1.00);
+            let s2g = _mm256_set1_ps(0.75);
+            let s2b = _mm256_set1_ps(0.46);
+            let d01r = _mm256_set1_ps(0.38 - 0.36);
+            let d01g = _mm256_set1_ps(0.70 - 0.88);
+            let d01b = _mm256_set1_ps(1.00 - 0.78);
+            let d12r = _mm256_set1_ps(1.00 - 0.38);
+            let d12g = _mm256_set1_ps(0.75 - 0.70);
+            let d12b = _mm256_set1_ps(0.46 - 1.00);
+            let d23r = _mm256_set1_ps(0.0);
+            let d23g = _mm256_set1_ps(0.33 - 0.75);
+            let d23b = _mm256_set1_ps(0.31 - 0.46);
+
+            let mut i = 0usize;
+            while i < n {
+                let rem = (n - i).min(8);
+                let (px, py) = if rem == 8 {
+                    unsafe { load_xy8(positions.as_ptr().add(i)) }
+                } else {
+                    let mut tmp = [[0.0f32; 2]; 8];
+                    tmp[..rem].copy_from_slice(&positions[i..i + rem]);
+                    unsafe { load_xy8(tmp.as_ptr()) }
+                };
+                unsafe {
+                    let arg = _mm256_fmadd_ps(
+                        py,
+                        _mm256_set1_ps(-2.4),
+                        _mm256_fmadd_ps(px, _mm256_set1_ps(3.2), vwsp),
+                    );
+                    let w_gpu = _mm256_max_ps(
+                        zero,
+                        _mm256_min_ps(
+                            one,
+                            _mm256_fmadd_ps(
+                                fast_sin_avx2(arg),
+                                _mm256_set1_ps(0.07),
+                                _mm256_fmadd_ps(py, _mm256_set1_ps(0.55), _mm256_mul_ps(px, _mm256_set1_ps(0.45))),
+                            ),
+                        ),
+                    );
+                    let local_t = _mm256_fmadd_ps(vdtemp, w_gpu, vcpu);
+                    let frac = _mm256_max_ps(
+                        zero,
+                        _mm256_min_ps(one, _mm256_mul_ps(_mm256_sub_ps(local_t, vlo), vinv)),
+                    );
+                    let x = _mm256_mul_ps(frac, three);
+                    let m_ge1 = _mm256_cmp_ps(x, one, _CMP_GE_OQ);
+                    let m_ge2 = _mm256_cmp_ps(x, two, _CMP_GE_OQ);
+                    let f0 = x;
+                    let f1 = _mm256_sub_ps(x, one);
+                    let f2 = _mm256_sub_ps(x, two);
+
+                    let r0 = _mm256_fmadd_ps(d01r, f0, s0r);
+                    let g0 = _mm256_fmadd_ps(d01g, f0, s0g);
+                    let b0 = _mm256_fmadd_ps(d01b, f0, s0b);
+
+                    let r1 = _mm256_fmadd_ps(d12r, f1, s1r);
+                    let g1 = _mm256_fmadd_ps(d12g, f1, s1g);
+                    let b1 = _mm256_fmadd_ps(d12b, f1, s1b);
+
+                    let r2 = _mm256_fmadd_ps(d23r, f2, s2r);
+                    let g2 = _mm256_fmadd_ps(d23g, f2, s2g);
+                    let b2 = _mm256_fmadd_ps(d23b, f2, s2b);
+
+                    let rr = _mm256_blendv_ps(_mm256_blendv_ps(r0, r1, m_ge1), r2, m_ge2);
+                    let rg = _mm256_blendv_ps(_mm256_blendv_ps(g0, g1, m_ge1), g2, m_ge2);
+                    let rb = _mm256_blendv_ps(_mm256_blendv_ps(b0, b1, m_ge1), b2, m_ge2);
+
+                    let scale = if can_hit_hot {
+                        _mm256_blendv_ps(vb255, vhot, _mm256_cmp_ps(local_t, vhi, _CMP_GE_OQ))
+                    } else {
+                        vb255
+                    };
+
+                    let ir = _mm256_cvttps_epi32(_mm256_fmadd_ps(rr, scale, half));
+                    let ig = _mm256_cvttps_epi32(_mm256_fmadd_ps(rg, scale, half));
+                    let ib = _mm256_cvttps_epi32(_mm256_fmadd_ps(rb, scale, half));
+                    let mut ur = [0i32; 8];
+                    let mut ug = [0i32; 8];
+                    let mut ub = [0i32; 8];
+                    _mm256_storeu_si256(ur.as_mut_ptr() as *mut __m256i, ir);
+                    _mm256_storeu_si256(ug.as_mut_ptr() as *mut __m256i, ig);
+                    _mm256_storeu_si256(ub.as_mut_ptr() as *mut __m256i, ib);
+                    for k in 0..rem {
+                        out.push([ur[k] as u8, ug[k] as u8, ub[k] as u8]);
+                    }
+                }
+                i += rem;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn hash2_scalar(ix: i32, iy: i32) -> f32 {
+        let n = (ix.wrapping_mul(374_761_393))
+            .wrapping_add(iy.wrapping_mul(668_265_263))
+            ^ (ix.wrapping_mul(1_274_126_177));
+        let m = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
+        let u = (m ^ (m >> 16)) as u32;
+        (u & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0)
+    }
+
+    #[inline(always)]
+    fn noise2_scalar(x: f32, y: f32) -> f32 {
+        let ix = fast_floor_i32(x);
+        let iy = fast_floor_i32(y);
+        let fx = x - ix as f32;
+        let fy = y - iy as f32;
+        let ux = fx * fx * (3.0 - 2.0 * fx);
+        let uy = fy * fy * (3.0 - 2.0 * fy);
+        let a = hash2_scalar(ix, iy);
+        let b = hash2_scalar(ix + 1, iy);
+        let c = hash2_scalar(ix, iy + 1);
+        let d = hash2_scalar(ix + 1, iy + 1);
+        let ab = a + (b - a) * ux;
+        let cd = c + (d - c) * ux;
+        ab + (cd - ab) * uy
+    }
+
+    #[inline(always)]
+    fn fbm2_scalar(x: f32, y: f32) -> f32 {
+        let n1 = noise2_scalar(x, y);
+        let n2 = noise2_scalar(x * 2.03 + 17.3, y * 2.03 - 9.1);
+        let n3 = noise2_scalar(x * 4.07 - 5.4, y * 4.07 + 23.8);
+        (n1 * 0.56 + n2 * 0.30 + n3 * 0.14).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub(crate) fn fbm2_batch(xs: &[f32], ys: &[f32], out: &mut [f32]) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe { avx2::fbm2_batch_avx2(xs, ys, out) };
+            return;
+        }
+        for ((&x, &y), dst) in xs.iter().zip(ys.iter()).zip(out.iter_mut()) {
+            *dst = fbm2_scalar(x, y);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fbm2_batch_affine(
+        px: &[f32],
+        py: &[f32],
+        sxx: f32,
+        sxy: f32,
+        ox: f32,
+        sy: f32,
+        oy: f32,
+        out: &mut [f32],
+    ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe { avx2::fbm2_batch_affine_avx2(px, py, sxx, sxy, ox, sy, oy, out) };
+            return;
+        }
+        for ((&x, &y), dst) in px.iter().zip(py.iter()).zip(out.iter_mut()) {
+            *dst = fbm2_scalar(x * sxx + y * sxy + ox, y * sy + oy);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn abyssal_act1_batch(
+        px: &[f32],
+        py: &[f32],
+        ca1: f32,
+        ca2: f32,
+        ca3: f32,
+        ca4: f32,
+        ca_beam: f32,
+        w0: f32,
+        acc_r: &mut [f32],
+        acc_g: &mut [f32],
+        acc_b: &mut [f32],
+    ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe {
+                avx2::abyssal_act1_batch_avx2(
+                    px, py, ca1, ca2, ca3, ca4, ca_beam, w0, acc_r, acc_g, acc_b,
+                );
+            }
+            return;
+        }
+        for i in 0..px.len() {
+            let x = px[i];
+            let y = py[i];
+            let depth = y.clamp(0.0, 1.0);
+            let wr = 0.06 - 0.04 * depth;
+            let wg = 0.52 - 0.38 * depth;
+            let wb = 0.68 - 0.34 * depth;
+            let c1 = fast_sin(x * 11.0 + y * 6.0 + ca1);
+            let c2 = fast_cos(x * 8.5 - y * 9.5 - ca2);
+            let c3 = fast_sin(x * 6.0 + y * 12.5 + ca3);
+            let c4 = fast_cos(x * 13.0 - y * 4.5 + ca4);
+            let caustic = fast_pow_01((c1 + c2 + c3 + c4) * 0.125 + 0.5, POW_COEF_28);
+            let surface_k = (1.0 - depth * 0.72).clamp(0.18, 1.0);
+            let ck = caustic * surface_k * 0.95;
+            let beam_x = x - y * 0.28;
+            let bs = 0.5 + 0.5 * fast_sin(beam_x * 9.0 + ca_beam);
+            let bs2 = bs * bs;
+            let bk = bs2 * bs2 * (1.0 - depth * 0.65) * 0.48;
+            acc_r[i] += (wr + 0.36 * ck + bk) * w0;
+            acc_g[i] += (wg + 0.98 * ck + 0.94 * bk) * w0;
+            acc_b[i] += (wb + 0.94 * ck + 0.72 * bk) * w0;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finalize_journey_chunk(
+        r: &[f32],
+        g: &[f32],
+        b: &[f32],
+        hue_active: bool,
+        m00: f32,
+        m01: f32,
+        m02: f32,
+        bright_255: f32,
+        out: &mut Vec<[u8; 3]>,
+    ) {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe {
+                avx2::finalize_journey_chunk_avx2(
+                    r, g, b, hue_active, m00, m01, m02, bright_255, out,
+                );
+            }
+            return;
+        }
+        for i in 0..r.len() {
+            let mut cr = r[i].max(0.0);
+            let mut cg = g[i].max(0.0);
+            let mut cb = b[i].max(0.0);
+            let peak = cr.max(cg).max(cb);
+            if peak > 0.85 {
+                let bleed = ((peak - 0.85) * 0.24).min(0.45);
+                let comp = |v: f32| {
+                    let boosted = v + bleed;
+                    if boosted <= 0.85 {
+                        boosted
+                    } else {
+                        0.85 + 0.15 * (1.0 - fast_exp(-(boosted - 0.85) * 2.6))
+                    }
+                };
+                cr = comp(cr).clamp(0.0, 1.0);
+                cg = comp(cg).clamp(0.0, 1.0);
+                cb = comp(cb).clamp(0.0, 1.0);
+            }
+            if hue_active {
+                let nr = (cr * m00 + cg * m01 + cb * m02).clamp(0.0, 1.0);
+                let ng = (cr * m02 + cg * m00 + cb * m01).clamp(0.0, 1.0);
+                let nb = (cr * m01 + cg * m02 + cb * m00).clamp(0.0, 1.0);
+                cr = nr;
+                cg = ng;
+                cb = nb;
+            }
+            out.push([
+                (cr * bright_255 + 0.5) as u8,
+                (cg * bright_255 + 0.5) as u8,
+                (cb * bright_255 + 0.5) as u8,
+            ]);
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_render_aurora_avx2(
+        positions: &[[f32; 2]],
+        proj: AngleNormProj,
+        c0: [f32; 3],
+        c1: [f32; 3],
+        sky: [f32; 3],
+        sp_11: f32,
+        sp_06: f32,
+        sp_085: f32,
+        sp_05: f32,
+        sp_04: f32,
+        t: f64,
+        bright_255: f32,
+        stars: &[f32; STAR_HASH_CACHE_LEN],
+        out: &mut Vec<[u8; 3]>,
+    ) -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe {
+                avx2::render_aurora_avx2(
+                    positions, proj, c0, c1, sky, sp_11, sp_06, sp_085, sp_05, sp_04, t,
+                    bright_255, stars, out,
+                );
+            }
+            return true;
+        }
+        let _ = (
+            positions, proj, c0, c1, sky, sp_11, sp_06, sp_085, sp_05, sp_04, t, bright_255, stars,
+            out,
+        );
+        false
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_render_heatmap_avx2(
+        positions: &[[f32; 2]],
+        cpu_t: f32,
+        d_temp: f32,
+        lo: f32,
+        hi: f32,
+        inv_range: f32,
+        wave_sp: f32,
+        bright_255: f32,
+        hot_scale: f32,
+        can_hit_hot: bool,
+        out: &mut Vec<[u8; 3]>,
+    ) -> bool {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if has_avx2_fma() {
+            unsafe {
+                avx2::render_heatmap_avx2(
+                    positions,
+                    cpu_t,
+                    d_temp,
+                    lo,
+                    hi,
+                    inv_range,
+                    wave_sp,
+                    bright_255,
+                    hot_scale,
+                    can_hit_hot,
+                    out,
+                );
+            }
+            return true;
+        }
+        let _ = (
+            positions,
+            cpu_t,
+            d_temp,
+            lo,
+            hi,
+            inv_range,
+            wave_sp,
+            bright_255,
+            hot_scale,
+            can_hit_hot,
+            out,
+        );
+        false
+    }
+}
+
+fn build_pow_lut(exp: f32) -> [f32; 257] {
+    let mut lut = [0.0f32; 257];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = (i as f32 / 256.0).powf(exp);
+    }
+    lut
+}
+
+#[inline(always)]
+pub(crate) fn eval_pow_lut(x: f32, lut: &[f32; 257]) -> f32 {
+    let clamped = x.clamp(0.0, 1.0);
+    let scaled = clamped * 256.0;
+    let idx = (scaled as usize).min(255);
+    let frac = scaled - idx as f32;
+    let a = lut[idx];
+    a + (lut[idx + 1] - a) * frac
+}
+
+pub(crate) struct PowLuts {
+    pub p18: [f32; 257],
+    pub p19: [f32; 257],
+    pub p22: [f32; 257],
+    pub p24: [f32; 257],
+}
+
+pub(crate) fn pow_luts() -> &'static PowLuts {
+    static LUTS: std::sync::OnceLock<PowLuts> = std::sync::OnceLock::new();
+    LUTS.get_or_init(|| PowLuts {
+        p18: build_pow_lut(1.8),
+        p19: build_pow_lut(1.9),
+        p22: build_pow_lut(2.2),
+        p24: build_pow_lut(2.4),
+    })
+}
+
+const STAR_HASH_CACHE_LEN: usize = 1024;
+
+struct StarHashTables {
+    aurora: [f32; STAR_HASH_CACHE_LEN],
+    meteor: [f32; STAR_HASH_CACHE_LEN],
+}
+
+fn star_hash_tables() -> &'static StarHashTables {
+    static TABLES: std::sync::OnceLock<StarHashTables> = std::sync::OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut aurora = [0.0f32; STAR_HASH_CACHE_LEN];
+        let mut meteor = [0.0f32; STAR_HASH_CACHE_LEN];
+        for i in 0..STAR_HASH_CACHE_LEN {
+            aurora[i] = ((i as f32 * 12.9898 + 78.233).sin() * 43758.547)
+                .fract()
+                .abs();
+            meteor[i] = ((i as f32 * 19.31 + 31.7).sin() * 14753.17)
+                .fract()
+                .abs();
+        }
+        StarHashTables { aurora, meteor }
+    })
+}
+
+/// Precomputed 2D directional projection for `along()` (computed once per frame/layer).
+#[derive(Clone, Copy)]
+struct AngleProj {
+    c: f32,
+    s: f32,
+}
+
+impl AngleProj {
+    #[inline(always)]
+    fn new(angle_deg: u16) -> Self {
+        let (s, c) = (angle_deg as f32).to_radians().sin_cos();
+        Self { c, s }
+    }
+}
+
+/// Precomputed normalized `[0, 1]` directional projection for `along_norm()`.
+#[derive(Clone, Copy)]
+struct AngleNormProj {
+    cx: f32,
+    cy: f32,
+    bias: f32,
+}
+
+impl AngleNormProj {
+    #[inline(always)]
+    fn new(angle_deg: u16) -> Self {
+        let (s, c) = (angle_deg as f32).to_radians().sin_cos();
+        let lo = 0.0f32.min(c).min(s).min(c + s);
+        let hi = 0.0f32.max(c).max(s).max(c + s);
+        let inv_span = 1.0 / (hi - lo).max(1e-5);
+        Self {
+            cx: c * inv_span,
+            cy: s * inv_span,
+            bias: -lo * inv_span,
+        }
+    }
+
+    #[inline(always)]
+    fn project(self, pos: [f32; 2]) -> f32 {
+        (pos[0] * self.cx + pos[1] * self.cy + self.bias).clamp(0.0, 1.0)
+    }
+}
+
+#[inline(always)]
 pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
-    let h = h.rem_euclid(1.0);
-    let sector = (h * 6.0).floor() as i32;
-    let f = h * 6.0 - sector as f32;
+    let h6 = fract01(h) * 6.0;
+    let sector = h6 as u32;
+    let f = h6 - sector as f32;
     let p = v * (1.0 - s);
     let q = v * (1.0 - f * s);
     let t = v * (1.0 - (1.0 - f) * s);
-    match sector.rem_euclid(6) {
+    match sector {
         0 => [v, t, p],
         1 => [q, v, p],
         2 => [p, v, t],
@@ -745,22 +1950,76 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     }
 }
 
-fn blend_pixel(dst: [f32; 3], src: [f32; 3], mode: BlendMode, alpha: f32) -> [f32; 3] {
-    let mixed = match mode {
-        BlendMode::Normal => src,
-        BlendMode::Add => [
-            (dst[0] + src[0]).min(1.0),
-            (dst[1] + src[1]).min(1.0),
-            (dst[2] + src[2]).min(1.0),
-        ],
-        BlendMode::Screen => [
-            1.0 - (1.0 - dst[0]) * (1.0 - src[0]),
-            1.0 - (1.0 - dst[1]) * (1.0 - src[1]),
-            1.0 - (1.0 - dst[2]) * (1.0 - src[2]),
-        ],
-        BlendMode::Multiply => [dst[0] * src[0], dst[1] * src[1], dst[2] * src[2]],
-    };
-    lerp3(dst, mixed, alpha)
+/// Applies a per-LED source generator `eval_src(i)` across `buf` with `blend` hoisted outside
+/// the inner LED loop (so LLVM eliminates per-LED `match blend` branching and vectorizes cleanly).
+#[inline(always)]
+fn composite_layer_into(
+    buf: &mut [[f32; 3]],
+    blend: BlendMode,
+    alpha: f32,
+    first_layer: bool,
+    mut eval_src: impl FnMut(usize) -> [f32; 3],
+) {
+    if first_layer && matches!(blend, BlendMode::Normal | BlendMode::Add | BlendMode::Screen) {
+        if (alpha - 1.0).abs() < 1e-6 {
+            for (i, dst) in buf.iter_mut().enumerate() {
+                *dst = eval_src(i);
+            }
+        } else {
+            for (i, dst) in buf.iter_mut().enumerate() {
+                let s = eval_src(i);
+                *dst = [s[0] * alpha, s[1] * alpha, s[2] * alpha];
+            }
+        }
+        return;
+    }
+    match blend {
+        BlendMode::Normal => {
+            let inv = 1.0 - alpha;
+            for (i, dst) in buf.iter_mut().enumerate() {
+                let s = eval_src(i);
+                dst[0] = dst[0] * inv + s[0] * alpha;
+                dst[1] = dst[1] * inv + s[1] * alpha;
+                dst[2] = dst[2] * inv + s[2] * alpha;
+            }
+        }
+        BlendMode::Add => {
+            for (i, dst) in buf.iter_mut().enumerate() {
+                let s = eval_src(i);
+                let d0 = dst[0];
+                let d1 = dst[1];
+                let d2 = dst[2];
+                dst[0] = d0 + ((d0 + s[0]).min(1.0) - d0) * alpha;
+                dst[1] = d1 + ((d1 + s[1]).min(1.0) - d1) * alpha;
+                dst[2] = d2 + ((d2 + s[2]).min(1.0) - d2) * alpha;
+            }
+        }
+        BlendMode::Screen => {
+            for (i, dst) in buf.iter_mut().enumerate() {
+                let s = eval_src(i);
+                let d0 = dst[0];
+                let d1 = dst[1];
+                let d2 = dst[2];
+                let m0 = 1.0 - (1.0 - d0) * (1.0 - s[0]);
+                let m1 = 1.0 - (1.0 - d1) * (1.0 - s[1]);
+                let m2 = 1.0 - (1.0 - d2) * (1.0 - s[2]);
+                dst[0] = d0 + (m0 - d0) * alpha;
+                dst[1] = d1 + (m1 - d1) * alpha;
+                dst[2] = d2 + (m2 - d2) * alpha;
+            }
+        }
+        BlendMode::Multiply => {
+            for (i, dst) in buf.iter_mut().enumerate() {
+                let s = eval_src(i);
+                let d0 = dst[0];
+                let d1 = dst[1];
+                let d2 = dst[2];
+                dst[0] = d0 + (d0 * s[0] - d0) * alpha;
+                dst[1] = d1 + (d1 * s[1] - d1) * alpha;
+                dst[2] = d2 + (d2 * s[2] - d2) * alpha;
+            }
+        }
+    }
 }
 
 /// Reusable scratch buffers for zero-allocation per-zone effect rendering.
@@ -854,7 +2113,8 @@ pub fn render_effect_into(
         return;
     }
 
-    let bright = brightness as f32 / 100.0;
+    let bright = brightness as f32 * 0.01;
+    let bright_255 = bright * 255.0;
     out.reserve(n);
 
     match effect {
@@ -862,63 +2122,123 @@ pub fn render_effect_into(
             out.resize(n, [0, 0, 0]);
         }
         EffectId::Solid => {
-            let c = scale3(rgb_f(params.color), bright);
-            out.resize(n, to_u8(c));
+            out.resize(n, to_u8_bright(rgb_f(params.color), bright_255));
         }
         EffectId::Breathing => {
             let phase =
                 (TAU64 * speed_hz(params.speed, 0.05, 0.6) as f64 * t).rem_euclid(TAU64) as f32;
             let k = 0.5 - 0.5 * phase.cos();
-            let factor = (0.06 + 0.94 * k * k) * bright;
-            let c = scale3(rgb_f(params.color), factor);
-            out.resize(n, to_u8(c));
+            let factor = (0.06 + 0.94 * k * k) * bright_255;
+            out.resize(n, to_u8_bright(rgb_f(params.color), factor));
         }
         EffectId::Cycle => {
             let h = (speed_hz(params.speed, 0.005, 0.25) as f64 * t).rem_euclid(1.0) as f32;
-            let c = scale3(hsv_to_rgb(h, params.saturation as f32 / 100.0, 1.0), bright);
-            out.resize(n, to_u8(c));
+            let c = hsv_to_rgb(h, params.saturation as f32 * 0.01, 1.0);
+            out.resize(n, to_u8_bright(c, bright_255));
         }
         EffectId::Rainbow => {
-            let scale = 0.4 + 2.6 * (1.0 - params.size as f32 / 100.0);
-            let sat = params.saturation as f32 / 100.0;
+            let scale = 0.4 + 2.6 * (1.0 - params.size as f32 * 0.01);
+            let sat = params.saturation as f32 * 0.01;
             let shift = (speed_hz(params.speed, 0.02, 0.8) as f64 * t).rem_euclid(1.0) as f32;
+            let proj = AngleProj::new(params.angle);
+            let cx = proj.c * scale;
+            let cy = proj.s * scale;
+            let v_hi = bright_255;
+            let v_lo = v_hi * (1.0 - sat);
+            let v_sat = v_hi * sat;
             for &pos in &geom.norm_pos {
-                let h = along(pos, params.angle) * scale - shift;
-                out.push(to_u8(scale3(hsv_to_rgb(h, sat, 1.0), bright)));
+                let h6 = fract01(pos[0] * cx + pos[1] * cy - shift) * 6.0;
+                let sector = h6 as u32;
+                let f = h6 - sector as f32;
+                let rgb = match sector {
+                    0 => [v_hi, v_hi - (1.0 - f) * v_sat, v_lo],
+                    1 => [v_hi - f * v_sat, v_hi, v_lo],
+                    2 => [v_lo, v_hi, v_hi - (1.0 - f) * v_sat],
+                    3 => [v_lo, v_hi - f * v_sat, v_hi],
+                    4 => [v_hi - (1.0 - f) * v_sat, v_lo, v_hi],
+                    _ => [v_hi, v_lo, v_hi - f * v_sat],
+                };
+                out.push([
+                    (rgb[0] + 0.5) as u8,
+                    (rgb[1] + 0.5) as u8,
+                    (rgb[2] + 0.5) as u8,
+                ]);
             }
         }
         EffectId::Gradient => {
             scratch.stops.clear();
             if params.colors.len() >= 2 {
-                scratch.stops.extend(params.colors.iter().copied().map(rgb_f));
+                scratch.stops.extend(
+                    params
+                        .colors
+                        .iter()
+                        .copied()
+                        .map(|c| scale3(rgb_f(c), bright_255)),
+                );
             } else {
-                scratch.stops.push(rgb_f(params.color));
-                scratch.stops.push(rgb_f(params.secondary));
+                scratch.stops.push(scale3(rgb_f(params.color), bright_255));
+                scratch
+                    .stops
+                    .push(scale3(rgb_f(params.secondary), bright_255));
             }
             let stops = &scratch.stops;
+            let last_seg = stops.len() - 2;
+            let seg_scale = (stops.len() - 1) as f32;
             let drift = (speed_hz(params.speed, 0.005, 0.2) as f64 * t).rem_euclid(1.0) as f32;
+            let proj = AngleProj::new(params.angle);
+            let cx = proj.c * 0.8;
+            let cy = proj.s * 0.8;
             for &pos in &geom.norm_pos {
-                let mut s = (along(pos, params.angle) * 0.8 + drift).rem_euclid(1.0);
+                let mut s = fract01(pos[0] * cx + pos[1] * cy + drift);
                 s = 1.0 - (2.0 * s - 1.0).abs();
-                let x = s * (stops.len() - 1) as f32;
-                let idx = (x.floor() as usize).min(stops.len() - 2);
-                let c = lerp3(stops[idx], stops[idx + 1], x - idx as f32);
-                out.push(to_u8(scale3(c, bright)));
+                let x = s * seg_scale;
+                let idx = (x as usize).min(last_seg);
+                let frac = x - idx as f32;
+                let a = stops[idx];
+                let b = stops[idx + 1];
+                out.push([
+                    (a[0] + (b[0] - a[0]) * frac + 0.5) as u8,
+                    (a[1] + (b[1] - a[1]) * frac + 0.5) as u8,
+                    (a[2] + (b[2] - a[2]) * frac + 0.5) as u8,
+                ]);
             }
         }
         EffectId::Comet => {
             let head = (speed_hz(params.speed, 0.08, 2.0) as f64 * t).rem_euclid(1.0) as f32;
-            let tail = 0.04 + 0.9 * (params.tail as f32 / 100.0);
-            let fg = rgb_f(params.color);
-            let bg = rgb_f(params.secondary);
-            for &loc in &geom.local {
-                let d = if params.reverse {
-                    (loc - head).rem_euclid(1.0)
-                } else {
-                    (head - loc).rem_euclid(1.0)
-                };
-                let k = (1.0 - d / tail).clamp(0.0, 1.0).powi(2);
-                out.push(to_u8(scale3(lerp3(bg, fg, k), bright)));
+            let inv_tail = 1.0 / (0.04 + 0.9 * (params.tail as f32 * 0.01));
+            let fg = scale3(rgb_f(params.color), bright_255);
+            let bg = scale3(rgb_f(params.secondary), bright_255);
+            let dr = fg[0] - bg[0];
+            let dg = fg[1] - bg[1];
+            let db = fg[2] - bg[2];
+            if params.reverse {
+                for &loc in &geom.local {
+                    let mut d = loc - head;
+                    if d < 0.0 {
+                        d += 1.0;
+                    }
+                    let u = (1.0 - d * inv_tail).max(0.0);
+                    let k = u * u;
+                    out.push([
+                        (bg[0] + dr * k + 0.5) as u8,
+                        (bg[1] + dg * k + 0.5) as u8,
+                        (bg[2] + db * k + 0.5) as u8,
+                    ]);
+                }
+            } else {
+                for &loc in &geom.local {
+                    let mut d = head - loc;
+                    if d < 0.0 {
+                        d += 1.0;
+                    }
+                    let u = (1.0 - d * inv_tail).max(0.0);
+                    let k = u * u;
+                    out.push([
+                        (bg[0] + dr * k + 0.5) as u8,
+                        (bg[1] + dg * k + 0.5) as u8,
+                        (bg[2] + db * k + 0.5) as u8,
+                    ]);
+                }
             }
         }
         EffectId::Aurora => {
@@ -944,37 +2264,63 @@ pub fn render_effect_into(
             let sp_05 = (sp64 * 0.5).rem_euclid(TAU64) as f32;
             let sp_04 = (sp64 * 0.4).rem_euclid(TAU64) as f32;
             let sky = scale3(c2, 0.14);
+            let proj = AngleNormProj::new(params.angle);
+            let stars = &star_hash_tables().aurora;
+            if simd::try_render_aurora_avx2(
+                &geom.norm_pos,
+                proj,
+                c0,
+                c1,
+                sky,
+                sp_11,
+                sp_06,
+                sp_085,
+                sp_05,
+                sp_04,
+                t,
+                bright_255,
+                stars,
+                out,
+            ) {
+                return;
+            }
+            const INV_TAU64: f64 = 1.0 / TAU64;
             for (i, &pos) in geom.norm_pos.iter().enumerate() {
-                let u = along_norm(pos, params.angle);
+                let u = proj.project(pos);
                 let v = pos[1];
-                let w1 = 0.5 + 0.5 * (u * 4.2 + sp_11 + (v * 3.1 - sp_06).sin() * 1.4).sin();
+                let w1 = 0.5 + 0.5 * fast_sin(u * 4.2 + sp_11 + fast_sin(v * 3.1 - sp_06) * 1.4);
                 let w2 = 0.5
                     + 0.5
-                        * (u * 6.5 - sp_085 + (pos[0] * 2.7 + v * 4.0 + sp_05).cos() * 1.2).sin();
-                let ridge = 0.36 + 0.24 * (u * 3.0 + sp_04).sin();
+                        * fast_sin(
+                            u * 6.5 - sp_085 + fast_cos(pos[0] * 2.7 + v * 4.0 + sp_05) * 1.2,
+                        );
+                let ridge = 0.36 + 0.24 * fast_sin(u * 3.0 + sp_04);
                 let curtain = 0.32 + 0.68 * (1.0 - (v - ridge).abs() * 1.35).clamp(0.0, 1.0);
-                let mut col = sky;
-                let a1 = w1.powf(1.6) * curtain;
-                let a2 = w2.powf(1.8) * 0.82;
-                col = [
-                    (col[0] + c0[0] * a1 + c1[0] * a2).min(1.0),
-                    (col[1] + c0[1] * a1 + c1[1] * a2).min(1.0),
-                    (col[2] + c0[2] * a1 + c1[2] * a2).min(1.0),
+                let a1 = fast_pow_01(w1, POW_COEF_16) * curtain;
+                let a2 = fast_pow_01(w2, POW_COEF_18) * 0.82;
+                let mut col = [
+                    (sky[0] + c0[0] * a1 + c1[0] * a2).min(1.0),
+                    (sky[1] + c0[1] * a1 + c1[1] * a2).min(1.0),
+                    (sky[2] + c0[2] * a1 + c1[2] * a2).min(1.0),
                 ];
-                let star_hash = ((i as f32 * 12.9898 + 78.233).sin() * 43758.547)
-                    .fract()
-                    .abs();
+                let star_hash = if i < STAR_HASH_CACHE_LEN {
+                    stars[i]
+                } else {
+                    ((i as f32 * 12.9898 + 78.233).sin() * 43758.547)
+                        .fract()
+                        .abs()
+                };
                 if star_hash > 0.78 {
-                    let tw_phase =
-                        (t * (1.2 + star_hash as f64 * 2.4) + i as f64).rem_euclid(TAU64) as f32;
-                    let twinkle = (0.5 + 0.5 * tw_phase.sin()).powi(4) * 0.65;
-                    col = [
-                        (col[0] + twinkle).min(1.0),
-                        (col[1] + twinkle * 0.96).min(1.0),
-                        (col[2] + twinkle * 0.90).min(1.0),
-                    ];
+                    let turns = (t * (1.2 + star_hash as f64 * 2.4) + i as f64) * INV_TAU64;
+                    let tw_phase = ((turns - turns.floor()) as f32) * std::f32::consts::TAU;
+                    let s2 = 0.5 + 0.5 * fast_sin(tw_phase);
+                    let s4 = s2 * s2;
+                    let twinkle = s4 * s4 * 0.65;
+                    col[0] = (col[0] + twinkle).min(1.0);
+                    col[1] = (col[1] + twinkle * 0.96).min(1.0);
+                    col[2] = (col[2] + twinkle * 0.90).min(1.0);
                 }
-                out.push(to_u8(scale3(col, bright)));
+                out.push(to_u8_bright(col, bright_255));
             }
         }
         EffectId::FireflySwarm => {
@@ -998,8 +2344,10 @@ pub fn render_effect_into(
                 ]
             };
             let rate = speed_hz(params.speed, 0.12, 1.05) as f64;
-            let rad = 0.15 + 0.24 * (params.size as f32 / 100.0);
-            let mut flies = [([0.0f32; 2], 0.0f32, [0.0f32; 3]); 6];
+            let rad = 0.15 + 0.24 * (params.size as f32 * 0.01);
+            let rad_sq = rad * rad;
+            let inv_rad = 1.0 / rad;
+            let mut flies = [([0.0f32; 2], [0.0f32; 3]); 6];
             for (k, slot) in flies.iter_mut().enumerate() {
                 let kf = k as f64;
                 let px = (t * rate * (0.62 + kf * 0.13) + kf * 1.73).rem_euclid(TAU64) as f32;
@@ -1007,23 +2355,25 @@ pub fn render_effect_into(
                 let pp = (t * (0.85 + kf * 0.27) + kf * 1.15).rem_euclid(TAU64) as f32;
                 let fx = 0.5 + 0.44 * px.sin();
                 let fy = 0.5 + 0.42 * py.cos();
-                let pulse = 0.24 + 0.76 * (0.5 + 0.5 * pp.sin()).powi(2);
-                *slot = ([fx, fy], pulse, palette[k % 3]);
+                let ps = 0.5 + 0.5 * pp.sin();
+                let pulse = 0.24 + 0.76 * ps * ps;
+                *slot = ([fx, fy], scale3(palette[k % 3], pulse));
             }
             for &pos in &geom.norm_pos {
                 let mut col = base;
-                for &(fpos, pulse, fcol) in &flies {
+                for &(fpos, fcol) in &flies {
                     let dx = pos[0] - fpos[0];
                     let dy = pos[1] - fpos[1];
-                    let dist = (dx * dx + dy * dy).sqrt();
-                    if dist < rad {
-                        let glow = (1.0 - dist / rad).powf(2.1) * pulse;
+                    let dist_sq = dx * dx + dy * dy;
+                    if dist_sq < rad_sq {
+                        let dist = dist_sq.sqrt();
+                        let glow = fast_pow_01(1.0 - dist * inv_rad, POW_COEF_21);
                         col[0] = (col[0] + fcol[0] * glow).min(1.0);
                         col[1] = (col[1] + fcol[1] * glow).min(1.0);
                         col[2] = (col[2] + fcol[2] * glow).min(1.0);
                     }
                 }
-                out.push(to_u8(scale3(col, bright)));
+                out.push(to_u8_bright(col, bright_255));
             }
         }
         EffectId::CelestialOdyssey
@@ -1037,11 +2387,12 @@ pub fn render_effect_into(
         }
         EffectId::MeteorShower => {
             let eff_angle = if params.angle == 0 { 35 } else { params.angle };
-            let rad = (eff_angle as f32).to_radians();
-            let (dx, dy) = (rad.cos(), rad.sin());
+            let (dy, dx) = (eff_angle as f32).to_radians().sin_cos();
             let (px, py) = (-dy, dx);
-            let tail_len = 0.20 + 0.55 * (params.tail as f32 / 100.0);
-            let width = 0.10 + 0.14 * (params.size as f32 / 100.0);
+            let tail_len = 0.20 + 0.55 * (params.tail as f32 * 0.01);
+            let inv_tail = 1.0 / tail_len;
+            let width = 0.10 + 0.14 * (params.size as f32 * 0.01);
+            let inv_width = 1.0 / width;
             let base_raw = rgb_f(params.secondary);
             let bg = [
                 (base_raw[0] * 0.20).max(0.03),
@@ -1059,6 +2410,9 @@ pub fn render_effect_into(
                 rgb_f(params.hot_color)
             };
             let base_rate = speed_hz(params.speed, 0.24, 1.85) as f64;
+            let luts = pow_luts();
+            let stars = &star_hash_tables().meteor;
+            let rev = params.reverse;
 
             // Precompute 5 diagonal meteor streaks for this frame centered around (0.5, 0.5).
             let mut meteors = [(0.0f32, 0.0f32); 5];
@@ -1067,7 +2421,7 @@ pub fn render_effect_into(
                 let lane = (m as f32 - 2.0) * 0.22;
                 let rate = base_rate * (0.82 + 0.12 * mf);
                 let progress = (t * rate + mf * 0.41).rem_euclid(1.90) as f32;
-                let head = if params.reverse {
+                let head = if rev {
                     0.95 - progress
                 } else {
                     progress - 0.95
@@ -1075,6 +2429,7 @@ pub fn render_effect_into(
                 *slot = (head, lane);
             }
 
+            let t_glint = (t * 2.2).rem_euclid(TAU64) as f32;
             for (i, &pos) in geom.norm_pos.iter().enumerate() {
                 let mut col = bg;
                 let cx = pos[0] - 0.5;
@@ -1086,66 +2441,95 @@ pub fn render_effect_into(
                     if perp_d >= width {
                         continue;
                     }
-                    let behind = if params.reverse {
-                        proj - head
-                    } else {
-                        head - proj
-                    };
+                    let behind = if rev { proj - head } else { head - proj };
                     if behind >= -0.05 && behind <= tail_len {
                         let along_k = if behind < 0.0 {
-                            (1.0 + behind / 0.05).clamp(0.0, 1.0)
+                            (1.0 + behind * 20.0).clamp(0.0, 1.0)
                         } else {
-                            (1.0 - behind / tail_len).clamp(0.0, 1.0).powf(1.8)
+                            eval_pow_lut(1.0 - behind * inv_tail, &luts.p18)
                         };
-                        let perp_k = (1.0 - perp_d / width).powi(2);
-                        let intensity = along_k * perp_k;
-                        let core = (1.0 - (behind.abs() / 0.08).min(1.0)).powi(2);
+                        let pk = 1.0 - perp_d * inv_width;
+                        let intensity = along_k * pk * pk;
+                        let ck = 1.0 - (behind.abs() * 12.5).min(1.0);
+                        let core = ck * ck * 0.85;
                         let ember = lerp3(tail_col, head_col, along_k);
-                        let streak_col = lerp3(ember, [1.0, 0.97, 0.92], core * 0.85);
+                        let streak_col = lerp3(ember, [1.0, 0.97, 0.92], core);
                         col[0] = (col[0] + streak_col[0] * intensity).min(1.0);
                         col[1] = (col[1] + streak_col[1] * intensity).min(1.0);
                         col[2] = (col[2] + streak_col[2] * intensity).min(1.0);
                     }
                 }
-                let star_hash = ((i as f32 * 19.31 + 31.7).sin() * 14753.17).fract().abs();
+                let star_hash = if i < STAR_HASH_CACHE_LEN {
+                    stars[i]
+                } else {
+                    ((i as f32 * 19.31 + 31.7).sin() * 14753.17).fract().abs()
+                };
                 if star_hash > 0.84 {
-                    let glint_phase = (t * 2.2 + i as f64 * 0.7).rem_euclid(TAU64) as f32;
-                    let glint = (0.5 + 0.5 * glint_phase.sin()).powi(4) * 0.35;
+                    let g2 = 0.5 + 0.5 * fast_sin(t_glint + i as f32 * 0.7);
+                    let g4 = g2 * g2;
+                    let glint = g4 * g4 * 0.35;
                     col[0] = (col[0] + glint).min(1.0);
                     col[1] = (col[1] + glint * 0.95).min(1.0);
                     col[2] = (col[2] + glint).min(1.0);
                 }
-                out.push(to_u8(scale3(col, bright)));
+                out.push(to_u8_bright(col, bright_255));
             }
         }
         EffectId::Heatmap => {
             let cpu_t = sensors.cpu_temp.unwrap_or(46.0);
             let gpu_t = sensors.gpu_temp.unwrap_or(42.0);
+            let d_temp = gpu_t - cpu_t;
             let lo = params.cool_temp as f32;
             let hi = (params.hot_temp as f32).max(lo + 1.0);
+            let inv_range = 1.0 / (hi - lo);
             let wave_sp =
                 (speed_hz(params.speed, 0.08, 0.75) as f64 * t).rem_euclid(TAU64) as f32;
             let hot_phase = (TAU64 * 1.1 * t).rem_euclid(TAU64) as f32;
-            let stops: [[f32; 3]; 4] = [
+            let hot_scale = (0.78 + 0.22 * hot_phase.cos()) * bright_255;
+            const STOPS: [[f32; 3]; 4] = [
                 [0.36, 0.88, 0.78], // cool mint
                 [0.38, 0.70, 1.00], // cool sky blue
                 [1.00, 0.75, 0.46], // warm apricot
                 [1.00, 0.33, 0.31], // hot coral-crimson
             ];
+            let can_hit_hot = cpu_t >= hi || gpu_t >= hi;
+            if simd::try_render_heatmap_avx2(
+                &geom.norm_pos,
+                cpu_t,
+                d_temp,
+                lo,
+                hi,
+                inv_range,
+                wave_sp,
+                bright_255,
+                hot_scale,
+                can_hit_hot,
+                out,
+            ) {
+                return;
+            }
             for &pos in &geom.norm_pos {
                 let w_gpu = (pos[0] * 0.45
                     + pos[1] * 0.55
-                    + 0.07 * (wave_sp + pos[0] * 3.2 - pos[1] * 2.4).sin())
+                    + 0.07 * fast_sin(wave_sp + pos[0] * 3.2 - pos[1] * 2.4))
                 .clamp(0.0, 1.0);
-                let local_temp = cpu_t * (1.0 - w_gpu) + gpu_t * w_gpu;
-                let frac = ((local_temp - lo) / (hi - lo)).clamp(0.0, 1.0);
-                let x = frac * (stops.len() - 1) as f32;
-                let idx = (x.floor() as usize).min(stops.len() - 2);
-                let mut col = lerp3(stops[idx], stops[idx + 1], x - idx as f32);
-                if local_temp >= hi {
-                    col = scale3(col, 0.78 + 0.22 * hot_phase.cos());
-                }
-                out.push(to_u8(scale3(col, bright)));
+                let local_temp = cpu_t + d_temp * w_gpu;
+                let frac = ((local_temp - lo) * inv_range).clamp(0.0, 1.0);
+                let x = frac * 3.0;
+                let idx = (x as usize).min(2);
+                let f = x - idx as f32;
+                let a = STOPS[idx];
+                let b = STOPS[idx + 1];
+                let scale = if can_hit_hot && local_temp >= hi {
+                    hot_scale
+                } else {
+                    bright_255
+                };
+                out.push([
+                    ((a[0] + (b[0] - a[0]) * f) * scale + 0.5) as u8,
+                    ((a[1] + (b[1] - a[1]) * f) * scale + 0.5) as u8,
+                    ((a[2] + (b[2] - a[2]) * f) * scale + 0.5) as u8,
+                ]);
             }
         }
         EffectId::Temperature => {
@@ -1160,46 +2544,113 @@ pub fn render_effect_into(
                 let hot_phase = (TAU64 * 1.2 * t).rem_euclid(TAU64) as f32;
                 c = scale3(c, 0.75 + 0.25 * hot_phase.cos());
             }
-            out.resize(n, to_u8(scale3(c, bright)));
+            out.resize(n, to_u8_bright(c, bright_255));
         }
         EffectId::Screen => {
-            for &pos in &geom.norm_pos {
-                let rgb = inputs.sample_screen_boosted(pos, params.mirror, params.saturation);
-                out.push(to_u8(scale3(rgb, bright)));
+            if let Some(ref sf) = inputs.screen {
+                let w = sf.width();
+                let h = sf.height();
+                let pixels = sf.pixels();
+                if w == 0 || h == 0 || pixels.is_empty() {
+                    out.resize(n, [0, 0, 0]);
+                } else {
+                    const INV_3: f32 = 1.0 / 3.0;
+                    let max_x = w - 1;
+                    let max_y = h - 1;
+                    let max_xf = max_x as f32;
+                    let max_yf = max_y as f32;
+                    let boost = 1.0 + (params.saturation.min(100) as f32) * 0.02;
+                    let mirror = params.mirror;
+                    for &pos in &geom.norm_pos {
+                        let x0 = pos[0].clamp(0.0, 1.0);
+                        let x = if mirror { 1.0 - x0 } else { x0 };
+                        let y = pos[1].clamp(0.0, 1.0);
+                        let xi = ((x * max_xf + 0.5) as usize).min(max_x);
+                        let yi = ((y * max_yf + 0.5) as usize).min(max_y);
+                        let rgb = pixels[yi * w + xi];
+                        let grey = (rgb[0] + rgb[1] + rgb[2]) * INV_3;
+                        out.push([
+                            ((grey + (rgb[0] - grey) * boost).clamp(0.0, 1.0) * bright_255 + 0.5)
+                                as u8,
+                            ((grey + (rgb[1] - grey) * boost).clamp(0.0, 1.0) * bright_255 + 0.5)
+                                as u8,
+                            ((grey + (rgb[2] - grey) * boost).clamp(0.0, 1.0) * bright_255 + 0.5)
+                                as u8,
+                        ]);
+                    }
+                }
+            } else {
+                out.resize(n, [0, 0, 0]);
             }
         }
         EffectId::Spectrum => {
-            let gain = 0.4 + 1.6 * params.sensitivity as f32 / 100.0;
-            let hue_off = params.hue_shift as f32 / 360.0;
+            let gain = 0.4 + 1.6 * params.sensitivity as f32 * 0.01;
+            let hue_off = params.hue_shift as f32 * (1.0 / 360.0);
+            let proj = AngleNormProj::new(params.angle);
+            let aud = inputs.audio_frame();
+            // Precompute the 24 audio band levels^1.4 * bright_255 once per frame instead of per LED!
+            let mut band_v = [0.0f32; crate::inputs::AUDIO_BANDS];
+            for (dst, &b) in band_v.iter_mut().zip(aud.bands.iter()) {
+                let lvl = (b * gain).clamp(0.0, 1.0);
+                *dst = if lvl > 0.0 {
+                    lvl.powf(1.4) * bright_255
+                } else {
+                    0.0
+                };
+            }
             for &pos in &geom.norm_pos {
-                let x = along_norm(pos, params.angle).min(0.999_999);
-                let level = (inputs.audio_band(x) * gain).clamp(0.0, 1.0);
-                let h = (hue_off + 0.66 - x * 0.66).rem_euclid(1.0);
-                out.push(to_u8(scale3(hsv_to_rgb(h, 1.0, level.powf(1.4)), bright)));
+                let x = proj.project(pos).min(0.999_999);
+                let b_idx = ((x * crate::inputs::AUDIO_BANDS as f32) as usize)
+                    .min(crate::inputs::AUDIO_BANDS - 1);
+                let v = band_v[b_idx];
+                if v <= 0.0 {
+                    out.push([0, 0, 0]);
+                    continue;
+                }
+                let h6 = fract01(hue_off + 0.66 - x * 0.66) * 6.0;
+                let sector = h6 as u32;
+                let f = h6 - sector as f32;
+                let rgb = match sector {
+                    0 => [v, v * f, 0.0],
+                    1 => [v * (1.0 - f), v, 0.0],
+                    2 => [0.0, v, v * f],
+                    3 => [0.0, v * (1.0 - f), v],
+                    4 => [v * f, 0.0, v],
+                    _ => [v, 0.0, v * (1.0 - f)],
+                };
+                out.push([
+                    (rgb[0] + 0.5) as u8,
+                    (rgb[1] + 0.5) as u8,
+                    (rgb[2] + 0.5) as u8,
+                ]);
             }
         }
         EffectId::Pulse => {
             let bass = inputs.audio_bass();
-            let gain = 0.4 + 1.6 * params.sensitivity as f32 / 100.0;
+            let gain = 0.4 + 1.6 * params.sensitivity as f32 * 0.01;
             let k = (bass * gain).clamp(0.0, 1.0);
-            let floor = params.floor as f32 / 100.0;
-            let c = scale3(rgb_f(params.color), (floor + (1.0 - floor) * k) * bright);
-            out.resize(n, to_u8(c));
+            let floor = params.floor as f32 * 0.01;
+            let factor = (floor + (1.0 - floor) * k) * bright_255;
+            out.resize(n, to_u8_bright(rgb_f(params.color), factor));
         }
         EffectId::Studio => {
-            let master_rate = studio.master_speed as f64 / 100.0;
+            let master_rate = studio.master_speed as f64 * 0.01;
             let st = t * master_rate;
             let aud = inputs.audio_frame();
             scratch.studio_buf.clear();
             scratch.studio_buf.resize(n, [0.0f32; 3]);
             let buf = &mut scratch.studio_buf;
+            let positions = &geom.norm_pos;
+            let locals = &geom.local;
+            let mut is_first_layer = true;
+
             for layer in &studio.layers {
                 if !layer.enabled || layer.opacity == 0 {
                     continue;
                 }
-                let base_alpha = layer.opacity as f32 / 100.0;
+                let base_alpha = layer.opacity as f32 * 0.01;
                 let alpha = if layer.react > 0 {
-                    let r_mod = layer.react as f32 / 100.0;
+                    let r_mod = layer.react as f32 * 0.01;
                     let energy = if aud.beat {
                         1.0
                     } else {
@@ -1209,137 +2660,210 @@ pub fn render_effect_into(
                 } else {
                     base_alpha
                 };
-                for ((dst, &pos), (i, &loc)) in buf
-                    .iter_mut()
-                    .zip(geom.norm_pos.iter())
-                    .zip(geom.local.iter().enumerate())
-                {
-                    let src = eval_layer(layer, pos, loc, i, st, &aud);
-                    *dst = blend_pixel(*dst, src, layer.blend, alpha);
+                if alpha <= 0.0 {
+                    continue;
                 }
+                let fg = rgb_f(layer.color);
+                let bg = rgb_f(layer.secondary);
+                let blend = layer.blend;
+
+                match layer.kind {
+                    LayerKind::Solid => {
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |_| fg);
+                    }
+                    LayerKind::Breathing => {
+                        let phase = (TAU64 * speed_hz(layer.speed, 0.05, 0.7) as f64 * st)
+                            .rem_euclid(TAU64) as f32;
+                        let k = 0.5 - 0.5 * phase.cos();
+                        let c = scale3(fg, 0.1 + 0.9 * k * k);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |_| c);
+                    }
+                    LayerKind::Beat => {
+                        let gain = 0.4 + 1.6 * (layer.speed as f32 * 0.01);
+                        let hit = if aud.beat {
+                            1.0
+                        } else {
+                            (aud.bass * gain).clamp(0.0, 1.0)
+                        };
+                        let c = scale3(fg, hit);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |_| c);
+                    }
+                    LayerKind::Gradient => {
+                        let scale = 0.3 + 1.4 * (layer.scale as f32 * 0.01);
+                        let drift = (speed_hz(layer.speed, 0.005, 0.25) as f64 * st)
+                            .rem_euclid(1.0) as f32;
+                        let proj = AngleProj::new(layer.angle);
+                        let cx = proj.c * scale;
+                        let cy = proj.s * scale;
+                        let dr = bg[0] - fg[0];
+                        let dg = bg[1] - fg[1];
+                        let db = bg[2] - fg[2];
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let p = positions[i];
+                            let mut s = fract01(p[0] * cx + p[1] * cy + drift);
+                            s = 1.0 - (2.0 * s - 1.0).abs();
+                            [fg[0] + dr * s, fg[1] + dg * s, fg[2] + db * s]
+                        });
+                    }
+                    LayerKind::Rainbow => {
+                        let scale = 0.4 + 2.4 * (1.0 - layer.scale as f32 * 0.01);
+                        let shift = (speed_hz(layer.speed, 0.02, 0.8) as f64 * st).rem_euclid(1.0)
+                            as f32;
+                        let proj = AngleProj::new(layer.angle);
+                        let cx = proj.c * scale;
+                        let cy = proj.s * scale;
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let p = positions[i];
+                            hsv_to_rgb(p[0] * cx + p[1] * cy - shift, 1.0, 1.0)
+                        });
+                    }
+                    LayerKind::Plasma => {
+                        let sp64 = speed_hz(layer.speed, 0.2, 1.8) as f64 * st;
+                        let sp1 = sp64.rem_euclid(TAU64) as f32;
+                        let sp2 = (sp64 * 0.7).rem_euclid(TAU64) as f32;
+                        let sp3 = (sp64 * 1.1).rem_euclid(TAU64) as f32;
+                        let sc = 2.0 + 6.0 * (layer.scale as f32 * 0.01);
+                        let sc07 = sc * 0.7;
+                        let dr = bg[0] - fg[0];
+                        let dg = bg[1] - fg[1];
+                        let db = bg[2] - fg[2];
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let p = positions[i];
+                            let v1 = fast_sin(p[0] * sc + sp1);
+                            let v2 = fast_cos(p[1] * sc - sp2);
+                            let v3 = fast_sin((p[0] + p[1]) * sc07 + sp3);
+                            let mix = ((v1 + v2 + v3) * (1.0 / 6.0) + 0.5).clamp(0.0, 1.0);
+                            [fg[0] + dr * mix, fg[1] + dg * mix, fg[2] + db * mix]
+                        });
+                    }
+                    LayerKind::Wave => {
+                        let freq = 2.0 + 10.0 * (1.0 - layer.scale as f32 * 0.01);
+                        let shift = (speed_hz(layer.speed, 0.2, 2.5) as f64 * st).rem_euclid(1.0)
+                            as f32;
+                        let proj = AngleProj::new(layer.angle);
+                        let cx = proj.c * freq * (2.0 * PI);
+                        let cy = proj.s * freq * (2.0 * PI);
+                        let shift_rad = shift * (2.0 * PI);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let p = positions[i];
+                            let s = 0.5 + 0.5 * fast_sin(p[0] * cx + p[1] * cy - shift_rad);
+                            scale3(fg, s * s)
+                        });
+                    }
+                    LayerKind::Scanner => {
+                        let p = (speed_hz(layer.speed, 0.1, 1.0) as f64 * st).rem_euclid(1.0)
+                            as f32;
+                        let bar = 1.0 - (2.0 * p - 1.0).abs();
+                        let inv_width = 1.0 / (layer.scale as f32 * 0.01).clamp(0.05, 0.6);
+                        let proj = AngleNormProj::new(layer.angle);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let dist = (proj.project(positions[i]) - bar).abs();
+                            let u = (1.0 - dist * inv_width).max(0.0);
+                            scale3(fg, u * u)
+                        });
+                    }
+                    LayerKind::Comet => {
+                        let head = (speed_hz(layer.speed, 0.08, 2.0) as f64 * st).rem_euclid(1.0)
+                            as f32;
+                        let inv_tail = 1.0 / (0.06 + 0.8 * (layer.scale as f32 * 0.01));
+                        let dr = fg[0] - bg[0];
+                        let dg = fg[1] - bg[1];
+                        let db = fg[2] - bg[2];
+                        let rev = layer.reverse;
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let loc = locals[i];
+                            let mut d = if rev { loc - head } else { head - loc };
+                            if d < 0.0 {
+                                d += 1.0;
+                            }
+                            let u = (1.0 - d * inv_tail).max(0.0);
+                            let k = u * u;
+                            [bg[0] + dr * k, bg[1] + dg * k, bg[2] + db * k]
+                        });
+                    }
+                    LayerKind::Chase => {
+                        let head = (speed_hz(layer.speed, 0.08, 1.8) as f64 * st).rem_euclid(1.0)
+                            as f32;
+                        let rev = layer.reverse;
+                        let head_rad = head * (6.0 * PI);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let loc_rad = locals[i] * (6.0 * PI);
+                            let ang = if rev {
+                                loc_rad + head_rad
+                            } else {
+                                loc_rad - head_rad
+                            };
+                            let u = 0.5 + 0.5 * fast_cos(ang);
+                            scale3(fg, u * u)
+                        });
+                    }
+                    LayerKind::Sparkles => {
+                        let rate = speed_hz(layer.speed, 0.5, 5.0) as f64;
+                        let base_phase = st * rate;
+                        let threshold = 1.0 - (layer.scale as f32 / 120.0).clamp(0.05, 0.75);
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let phase = base_phase + (i as f64) * 0.37;
+                            let fl = phase.floor();
+                            let bucket = fl.rem_euclid(10_000.0) as f32;
+                            let frac = (phase - fl) as f32;
+                            let hash = (fast_sin(i as f32 * 12.9898 + bucket * 78.233) * 43758.547)
+                                .fract()
+                                .abs();
+                            if hash > threshold {
+                                let u = 1.0 - frac;
+                                scale3(fg, u * u)
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            }
+                        });
+                    }
+                    LayerKind::Spectrum => {
+                        let gain = 0.4 + 1.6 * (layer.speed as f32 * 0.01);
+                        let proj = AngleNormProj::new(layer.angle);
+                        let hue_base = layer.scale as f32 * 0.01 + 0.66;
+                        let mut band_v = [0.0f32; crate::inputs::AUDIO_BANDS];
+                        for (dst, &b) in band_v.iter_mut().zip(aud.bands.iter()) {
+                            let lvl = (b * gain).clamp(0.0, 1.0);
+                            *dst = if lvl > 0.0 { lvl.powf(1.4) } else { 0.0 };
+                        }
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let s = proj.project(positions[i]).min(0.999_999);
+                            let b_idx = ((s * crate::inputs::AUDIO_BANDS as f32) as usize)
+                                .min(crate::inputs::AUDIO_BANDS - 1);
+                            let v = band_v[b_idx];
+                            if v <= 0.0 {
+                                [0.0, 0.0, 0.0]
+                            } else {
+                                hsv_to_rgb(hue_base - s * 0.66, 1.0, v)
+                            }
+                        });
+                    }
+                    LayerKind::Bass => {
+                        let gain = 0.4 + 1.6 * (layer.speed as f32 * 0.01);
+                        let r = (0.05
+                            + (layer.scale as f32 * 0.01) * 0.9 * (aud.bass * gain).clamp(0.0, 1.0))
+                        .max(0.01);
+                        let r_sq = r * r;
+                        let inv_r = 1.0 / r;
+                        composite_layer_into(buf, blend, alpha, is_first_layer, |i| {
+                            let p = positions[i];
+                            let dx = (p[0] - 0.5) * 1.6;
+                            let dy = p[1] - 0.5;
+                            let dist_sq = dx * dx + dy * dy;
+                            if dist_sq < r_sq {
+                                let u = 1.0 - dist_sq.sqrt() * inv_r;
+                                scale3(fg, u * u.sqrt())
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            }
+                        });
+                    }
+                }
+                is_first_layer = false;
             }
             for &c in buf.iter() {
-                out.push(to_u8(scale3(c, bright)));
+                out.push(to_u8_bright(c, bright_255));
             }
-        }
-    }
-}
-
-fn eval_layer(
-    layer: &Layer,
-    pos: [f32; 2],
-    local: f32,
-    idx: usize,
-    t: f64,
-    audio: &AudioFrame,
-) -> [f32; 3] {
-    let fg = rgb_f(layer.color);
-    let bg = rgb_f(layer.secondary);
-    match layer.kind {
-        LayerKind::Solid => fg,
-        LayerKind::Gradient => {
-            let scale = 0.3 + 1.4 * (layer.scale as f32 / 100.0);
-            let drift = (speed_hz(layer.speed, 0.005, 0.25) as f64 * t).rem_euclid(1.0) as f32;
-            let mut s = (along(pos, layer.angle) * scale + drift).rem_euclid(1.0);
-            s = 1.0 - (2.0 * s - 1.0).abs();
-            lerp3(fg, bg, s)
-        }
-        LayerKind::Rainbow => {
-            let scale = 0.4 + 2.4 * (1.0 - layer.scale as f32 / 100.0);
-            let shift = (speed_hz(layer.speed, 0.02, 0.8) as f64 * t).rem_euclid(1.0) as f32;
-            let h = along(pos, layer.angle) * scale - shift;
-            hsv_to_rgb(h, 1.0, 1.0)
-        }
-        LayerKind::Plasma => {
-            let sp64 = speed_hz(layer.speed, 0.2, 1.8) as f64 * t;
-            let sp1 = sp64.rem_euclid(TAU64) as f32;
-            let sp2 = (sp64 * 0.7).rem_euclid(TAU64) as f32;
-            let sp3 = (sp64 * 1.1).rem_euclid(TAU64) as f32;
-            let sc = 2.0 + 6.0 * (layer.scale as f32 / 100.0);
-            let v1 = (pos[0] * sc + sp1).sin();
-            let v2 = (pos[1] * sc - sp2).cos();
-            let v3 = ((pos[0] + pos[1]) * sc * 0.7 + sp3).sin();
-            let mix = ((v1 + v2 + v3) / 3.0) * 0.5 + 0.5;
-            lerp3(fg, bg, mix)
-        }
-        LayerKind::Wave => {
-            let freq = 2.0 + 10.0 * (1.0 - layer.scale as f32 / 100.0);
-            let shift = (speed_hz(layer.speed, 0.2, 2.5) as f64 * t).rem_euclid(1.0) as f32;
-            let phase = along(pos, layer.angle) * freq - shift;
-            let wave = (0.5 + 0.5 * (phase * 2.0 * PI).sin()).powi(2);
-            scale3(fg, wave)
-        }
-        LayerKind::Scanner => {
-            let p = (speed_hz(layer.speed, 0.1, 1.0) as f64 * t).rem_euclid(1.0) as f32;
-            let bar = 1.0 - (2.0 * p - 1.0).abs();
-            let width = (layer.scale as f32 / 100.0).clamp(0.05, 0.6);
-            let dist = (along_norm(pos, layer.angle) - bar).abs();
-            let k = (1.0 - dist / width).clamp(0.0, 1.0).powi(2);
-            scale3(fg, k)
-        }
-        LayerKind::Comet => {
-            let head = (speed_hz(layer.speed, 0.08, 2.0) as f64 * t).rem_euclid(1.0) as f32;
-            let d = if layer.reverse {
-                (local - head).rem_euclid(1.0)
-            } else {
-                (head - local).rem_euclid(1.0)
-            };
-            let tail = 0.06 + 0.8 * (layer.scale as f32 / 100.0);
-            let k = (1.0 - d / tail).clamp(0.0, 1.0).powi(2);
-            lerp3(bg, fg, k)
-        }
-        LayerKind::Chase => {
-            let head = (speed_hz(layer.speed, 0.08, 1.8) as f64 * t).rem_euclid(1.0) as f32;
-            let phase = if layer.reverse { local + head } else { local - head };
-            let bands = (phase * 3.0).rem_euclid(1.0);
-            let k = (0.5 + 0.5 * (bands * 2.0 * PI).cos()).powi(2);
-            scale3(fg, k)
-        }
-        LayerKind::Sparkles => {
-            let rate = speed_hz(layer.speed, 0.5, 5.0) as f64;
-            let phase = t * rate + (idx as f64) * 0.37;
-            let bucket = phase.floor().rem_euclid(10_000.0) as f32;
-            let frac = phase.rem_euclid(1.0) as f32;
-            let hash = ((idx as f32 * 12.9898 + bucket * 78.233).sin() * 43758.547)
-                .fract()
-                .abs();
-            let threshold = 1.0 - (layer.scale as f32 / 120.0).clamp(0.05, 0.75);
-            if hash > threshold {
-                scale3(fg, (1.0 - frac).powi(2))
-            } else {
-                [0.0, 0.0, 0.0]
-            }
-        }
-        LayerKind::Breathing => {
-            let phase =
-                (TAU64 * speed_hz(layer.speed, 0.05, 0.7) as f64 * t).rem_euclid(TAU64) as f32;
-            let k = 0.5 - 0.5 * phase.cos();
-            scale3(fg, 0.1 + 0.9 * k * k)
-        }
-        LayerKind::Beat => {
-            let gain = 0.4 + 1.6 * (layer.speed as f32 / 100.0);
-            let hit = if audio.beat {
-                1.0
-            } else {
-                (audio.bass * gain).clamp(0.0, 1.0)
-            };
-            scale3(fg, hit)
-        }
-        LayerKind::Spectrum => {
-            let gain = 0.4 + 1.6 * (layer.speed as f32 / 100.0);
-            let s = along_norm(pos, layer.angle).min(0.999_999);
-            let level = (audio.band_at(s) * gain).clamp(0.0, 1.0);
-            let hue = (layer.scale as f32 / 100.0 + 0.66 - s * 0.66).rem_euclid(1.0);
-            hsv_to_rgb(hue, 1.0, level.powf(1.4))
-        }
-        LayerKind::Bass => {
-            let gain = 0.4 + 1.6 * (layer.speed as f32 / 100.0);
-            let r = 0.05 + (layer.scale as f32 / 100.0) * 0.9 * (audio.bass * gain).clamp(0.0, 1.0);
-            let dx = (pos[0] - 0.5) * 1.6;
-            let dy = pos[1] - 0.5;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let k = (1.0 - dist / r.max(0.01)).clamp(0.0, 1.0).powf(1.5);
-            scale3(fg, k)
         }
     }
 }
@@ -1347,6 +2871,7 @@ fn eval_layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::inputs::AudioFrame;
     use crate::geometry::{ZoneGeometry, sample_case_zones};
     use crate::inputs::{ScreenFrame, synthetic_test_beat};
 

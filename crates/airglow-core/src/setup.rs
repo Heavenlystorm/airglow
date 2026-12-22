@@ -205,7 +205,15 @@ pub fn helper_pack_extract_dir() -> PathBuf {
 }
 
 pub fn last_result() -> Option<SetupResult> {
-    SetupResult::load(&result_file())
+    let mut result = SetupResult::load(&result_file())?;
+    // Clear stale reboot_required once Windows has actually rebooted after the setup run finished.
+    if result.reboot_required && result.finished_at_unix > 0 {
+        let boot_unix = sysinfo::System::boot_time();
+        if boot_unix > result.finished_at_unix {
+            result.reboot_required = false;
+        }
+    }
+    Some(result)
 }
 
 fn payload_complete(dir: &Path) -> bool {
@@ -541,8 +549,12 @@ where
         });
     };
 
+    const MAX_HELPER_PACK_BYTES: u64 = 256 * 1024 * 1024;
     on_progress(0);
     let total = resp.content_length();
+    if total.is_some_and(|n| n > MAX_HELPER_PACK_BYTES) {
+        return Err("Setup helper pack exceeded the 256 MB safety limit.".to_string());
+    }
     let dest = helper_pack_zip_file();
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent)
@@ -558,12 +570,16 @@ where
     loop {
         match resp.chunk().await {
             Ok(Some(chunk)) => {
+                downloaded = downloaded.saturating_add(chunk.len() as u64);
+                if downloaded > MAX_HELPER_PACK_BYTES {
+                    drop(file);
+                    return Err("Setup helper pack exceeded the 256 MB safety limit.".to_string());
+                }
                 hasher
                     .update(&chunk)
                     .map_err(|e| format!("SHA-256 failed: {e}"))?;
                 file.write_all(&chunk)
                     .map_err(|e| format!("Could not write helper pack: {e}"))?;
-                downloaded += chunk.len() as u64;
                 if let Some(total) = total
                     && total > 0
                 {
@@ -764,6 +780,10 @@ pub fn run_helper_install(
         "--result-file".to_string(),
         result_path.display().to_string(),
     ];
+    if let Some(sid) = airglow_setup::win::current_user_sid() {
+        args.push("--user-sid".to_string());
+        args.push(sid);
+    }
     if let Some(dir) = app_dir {
         args.push("--app-dir".to_string());
         args.push(dir.display().to_string());
@@ -794,6 +814,60 @@ pub fn run_helper_install(
     } else {
         Err(format!(
             "Airglow setup exited with code {code}. See {} for details.",
+            log_path.display()
+        ))
+    }
+}
+
+/// Runs the helper's elevated uninstall to remove the Airglow-managed backend
+/// (scheduled tasks, LibreHardwareMonitor/OpenRGB files, and PawnIO if Airglow installed it).
+/// Call from a blocking worker thread.
+pub fn run_helper_uninstall(
+    helper: &HelperLocation,
+    backend_dir: &Path,
+) -> Result<SetupResult, String> {
+    let result_path = result_file();
+    if let Some(parent) = result_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not prepare {}: {e}", parent.display()))?;
+    }
+    remove_stale_result_file(&result_path)?;
+    let log_path = log_file();
+    let args: Vec<String> = vec![
+        "--uninstall".to_string(),
+        "--backend-dir".to_string(),
+        backend_dir.display().to_string(),
+        "--log-file".to_string(),
+        log_path.display().to_string(),
+        "--result-file".to_string(),
+        result_path.display().to_string(),
+    ];
+    let mut cmd = Command::new(&helper.helper_exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(airglow_setup::win::CREATE_NO_WINDOW);
+    }
+    let launched_at = std::time::SystemTime::now();
+    let status = cmd
+        .status()
+        .map_err(|e| format!("Could not start {}: {e}", helper.helper_exe.display()))?;
+    let code = status.code().unwrap_or(-1);
+    if let Some(result) = load_fresh_setup_result(&result_path, code, status.success(), launched_at)
+    {
+        return Ok(result);
+    }
+    if status.success() {
+        Ok(SetupResult::ok("Airglow backend removed.", 0))
+    } else if code == 5 {
+        Err("Administrator permission was declined. Removing the managed backend needs it once.".to_string())
+    } else {
+        Err(format!(
+            "Airglow backend removal exited with code {code}. See {} for details.",
             log_path.display()
         ))
     }

@@ -87,6 +87,19 @@ impl SetupUiState {
         }
     }
 
+    /// Hydrates initial backend state loaded asynchronously off the boot thread.
+    /// Does not clobber a setup run or result already started in this session.
+    pub fn apply_loaded_backend(&mut self, backend: BackendState) {
+        if self.busy || self.result_fresh {
+            self.backend = Some(backend);
+            return;
+        }
+        if self.result.is_none() {
+            self.result = backend.last_result.clone();
+        }
+        self.backend = Some(backend);
+    }
+
     /// Marks a full-install run as started and clears any previous task error.
     pub fn begin_run(&mut self, initial_phase: impl Into<String>) {
         self.busy = true;
@@ -206,6 +219,14 @@ impl SetupUiState {
             .filter(|message| !message.is_empty())
             .unwrap_or("Airglow full install finished.");
         let cleaned = raw
+            .replace(
+                " Restart Windows to finish removing the previous PawnIO driver, then run full install again.",
+                "",
+            )
+            .replace(
+                "Restart Windows to finish removing the previous PawnIO driver, then run full install again.",
+                "",
+            )
             .replace(" Restart Windows to finish activating PawnIO.", "")
             .replace("Restart Windows to finish activating PawnIO.", "")
             .replace(

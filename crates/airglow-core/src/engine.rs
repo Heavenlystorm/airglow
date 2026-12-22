@@ -126,6 +126,7 @@ pub struct EngineSnapshot {
     pub net_down_history: Arc<Vec<f32>>,
     pub cpu_power_history: Arc<Vec<f32>>,
     pub gpu_power_history: Arc<Vec<f32>>,
+    pub total_power_history: Arc<Vec<f32>>,
     /// CPU and GPU load (%) over the same window as the other histories.
     pub cpu_load_history: Arc<Vec<f32>>,
     pub gpu_load_history: Arc<Vec<f32>>,
@@ -654,6 +655,7 @@ struct WorkerSharedConfig {
     fan_failsafe_duty: u8,
     watched_exes_lower: Vec<String>,
     watched_exes_gen: u64,
+    lit_vendors: Vec<String>,
     ui_active: bool,
     force_conflict_scan_gen: u64,
     lhm_reset_gen: u64,
@@ -919,6 +921,7 @@ fn build_initial_snapshot_with_geoms(
         net_down_history: Arc::new(Vec::new()),
         cpu_power_history: Arc::new(Vec::new()),
         gpu_power_history: Arc::new(Vec::new()),
+        total_power_history: Arc::new(Vec::new()),
         cpu_load_history: Arc::new(Vec::new()),
         gpu_load_history: Arc::new(Vec::new()),
         gpu_hotspot_history: Arc::new(Vec::new()),
@@ -1485,6 +1488,41 @@ fn build_fan_tune_plan(
     }
     crate::autotune::can_start(fan_temp, tested.len(), untested).map_err(str::to_string)?;
     Ok((tested, untested, hub_names))
+}
+
+fn collect_active_lit_vendors(
+    hid_specs: &[HidControllerSpec],
+    openrgb_meta: &[OpenRgbControllerMeta],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_from_text = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        for token in [
+            "logitech",
+            "steelseries",
+            "nzxt",
+            "corsair",
+            "asus",
+            "gigabyte",
+            "msi",
+            "asrock",
+            "lian li",
+        ] {
+            if lower.contains(token) && !out.iter().any(|v: &String| v == token) {
+                out.push(token.to_string());
+            }
+        }
+    };
+    for spec in hid_specs {
+        push_from_text(&spec.name);
+        push_from_text(&spec.id);
+    }
+    for meta in openrgb_meta {
+        push_from_text(&meta.vendor);
+        push_from_text(&meta.name);
+    }
+    out.sort();
+    out
 }
 
 fn compute_has_real_hardware(
@@ -2102,6 +2140,7 @@ fn run_engine_inner(
             fan_failsafe_duty: config.settings.fan_failsafe_duty,
             watched_exes_lower: watched_exes_lower.clone(),
             watched_exes_gen: 0,
+            lit_vendors: Vec::new(),
             ui_active: true,
             force_conflict_scan_gen: 0,
             lhm_reset_gen: 0,
@@ -2180,13 +2219,15 @@ fn run_engine_inner(
 
                     // Apply pending LHM fan target changes immediately — BEFORE polling `/data.json`
                     // — so emergency overrides have zero 2s lag and Auto-Tune never samples stale RPMs.
+                    // Gate on `last_lhm_connected` so an offline LHM server never incurs a futile
+                    // pre-poll POST before `/data.json` fails.
                     let mut applied_before_poll = false;
                     if !no_hardware
                         && !do_release
                         && !shutdown_released
                         && (targets_changed || force_resend)
                         && !cfg_snap.lhm_url.trim().is_empty()
-                        && (last_lhm_connected || !cfg_snap.lhm_targets.is_empty())
+                        && last_lhm_connected
                     {
                         if cfg_snap.tune_running {
                             lhm_ctrl.apply_unthrottled(
@@ -2260,8 +2301,16 @@ fn run_engine_inner(
                         }
                         let watched = (!cfg_snap.watched_exes_lower.is_empty())
                             .then_some(cfg_snap.watched_exes_lower.as_slice());
-                        let (exes, conflicts) =
-                            poller.poll_processes_matching(watched, check_conflicts);
+                        let lit_vendor_refs: Vec<&str> = cfg_snap
+                            .lit_vendors
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let (exes, conflicts) = poller.poll_processes_matching_with_vendors(
+                            watched,
+                            check_conflicts,
+                            Some(&lit_vendor_refs),
+                        );
 
                         let lhm_last_error = if cfg_snap.lhm_url.trim().is_empty() {
                             None
@@ -2660,8 +2709,11 @@ fn run_engine_inner(
                             openrgb_client.disconnect();
                         }
                         if cur_orgb_en && !no_hardware {
-                            let polled =
-                                openrgb_client.poll_connect(&cur_orgb_host, cur_orgb_port);
+                            let polled = openrgb_client.poll_connect_with_hid_exclusions(
+                                &cur_orgb_host,
+                                cur_orgb_port,
+                                &cached_hid_vid_pids,
+                            );
                             let next_status =
                                 if !openrgb_client.is_connected() && polled.connected {
                                     // Stream liveness check detected a dead socket or device list
@@ -2928,6 +2980,7 @@ fn run_engine_inner(
     let mut net_down_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut cpu_power_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut gpu_power_hist = VecDeque::with_capacity(HISTORY_LEN);
+    let mut total_power_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut cpu_load_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut gpu_load_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut gpu_hotspot_hist = VecDeque::with_capacity(HISTORY_LEN);
@@ -2993,6 +3046,7 @@ fn run_engine_inner(
     let mut net_down_history_arc = Arc::new(Vec::new());
     let mut cpu_power_history_arc = Arc::new(Vec::new());
     let mut gpu_power_history_arc = Arc::new(Vec::new());
+    let mut total_power_history_arc = Arc::new(Vec::new());
     let mut cpu_load_history_arc = Arc::new(Vec::new());
     let mut gpu_load_history_arc = Arc::new(Vec::new());
     let mut gpu_hotspot_history_arc = Arc::new(Vec::new());
@@ -3084,6 +3138,7 @@ fn run_engine_inner(
     let mut last_lhm_tune_running = false;
 
     let mut cached_display_fan_rpms: Vec<(String, u16)> = Vec::new();
+    let mut cached_display_rpms_are_demo = false;
     let mut fan_rpms_computed_once = false;
     let mut last_rpm_config_gen: u64 = 0;
     let mut last_rpm_demo_stepped: u8 = 0;
@@ -3103,7 +3158,6 @@ fn run_engine_inner(
 
     let (update_tx, update_rx) = mpsc::channel::<UpdateStatus>();
     let mut last_auto_update_check: Option<Instant> = None;
-    let mut exit_after_shutdown = false;
     let mut ipc_state = IpcRuntimeState::default();
     let mut pending_ipc_replies: Vec<(mpsc::Sender<IpcCommandReply>, IpcCommandReply)> = Vec::new();
     let mut queued_cmds: VecDeque<EngineCommand> = VecDeque::new();
@@ -3683,7 +3737,12 @@ fn run_engine_inner(
                         ) {
                             Ok((tested, untested, hub_names)) => {
                                 fan_tune_hub_names = hub_names;
-                                let tune = FanTune::start(tested, untested, cmd_now);
+                                let tune = FanTune::start_with_source(
+                                    tested,
+                                    untested,
+                                    config.settings.temp_source,
+                                    cmd_now,
+                                );
                                 fan_tune_arc = Arc::new(tune.status());
                                 fan_tune = Some(tune);
                                 push_activity(&mut activity_log, "fans", "Fan auto-tune started");
@@ -4307,7 +4366,10 @@ fn run_engine_inner(
                 EngineCommand::CheckForUpdates => {
                     if !matches!(
                         update_status,
-                        UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                        UpdateStatus::Checking
+                            | UpdateStatus::Downloading { .. }
+                            | UpdateStatus::ReadyToRestart { .. }
+                            | UpdateStatus::Restarting
                     ) {
                         last_auto_update_check = Some(cmd_now);
                         update_last_error = None;
@@ -4340,14 +4402,25 @@ fn run_engine_inner(
                 EngineCommand::ApplyStagedUpdateAndRestart => {
                     update_last_error = None;
                     if let UpdateStatus::ReadyToRestart { staged_exe, .. } = update_status.clone() {
+                        // Persist any unsaved changes before spawning the swapper so the restarted
+                        // app starts with the latest config and the UI can tear down tray/hotkeys
+                        // cleanly without a hard `process::exit(0)` ghost tray icon.
+                        if dirty_save && !autosave_suppressed && trial.is_none() {
+                            let _ = save_config_sync_with_notice(
+                                &mut config_writer,
+                                &config,
+                                &mut last_notice,
+                                &mut activity_log,
+                            );
+                            dirty_save = false;
+                        } else {
+                            let _ = config_writer.flush();
+                        }
                         match updates::apply_staged_update_and_restart(&staged_exe) {
                             Ok(()) => {
                                 last_notice = Some("Restarting to apply update…".to_string());
-                                if !autosave_suppressed {
-                                    dirty_save = true;
-                                }
-                                shutdown = true;
-                                exit_after_shutdown = true;
+                                update_status = UpdateStatus::Restarting;
+                                force_ui_publish = true;
                             }
                             Err(e) => {
                                 let msg = format!("Could not launch updater: {e}");
@@ -4364,6 +4437,14 @@ fn run_engine_inner(
                     if config.update_channel != channel {
                         config.update_channel = channel;
                         dirty_save = true;
+                        if matches!(
+                            update_status,
+                            UpdateStatus::UpToDate { .. }
+                                | UpdateStatus::Available { .. }
+                                | UpdateStatus::Error(_)
+                        ) {
+                            update_status = UpdateStatus::Idle;
+                        }
                     }
                 }
                 EngineCommand::SetAutoCheckUpdates(enabled) => {
@@ -4786,9 +4867,6 @@ fn run_engine_inner(
             if let Some(worker) = sensor_worker {
                 let _ = worker.join();
             }
-            if exit_after_shutdown {
-                std::process::exit(0);
-            }
             break;
         }
 
@@ -4881,6 +4959,7 @@ fn run_engine_inner(
                 net_down_hist.clear();
                 cpu_power_hist.clear();
                 gpu_power_hist.clear();
+                total_power_hist.clear();
                 cpu_load_hist.clear();
                 gpu_load_hist.clear();
                 gpu_hotspot_hist.clear();
@@ -4934,6 +5013,7 @@ fn run_engine_inner(
                 load_dirty = true;
                 if let Some(total_w) = sensors.total_power_w {
                     power_peak_w = power_peak_w.max(total_w);
+                    push_ring(&mut total_power_hist, total_w);
                     let cost = (total_w / 1000.0) * config.settings.energy_price_eur_kwh;
                     push_ring(&mut cost_hist, cost);
                     cost_dirty = true;
@@ -4966,6 +5046,7 @@ fn run_engine_inner(
                 gpu_hotspot_history_arc = Arc::new(gpu_hotspot_hist.iter().copied().collect());
             }
             if cost_dirty {
+                total_power_history_arc = Arc::new(total_power_hist.iter().copied().collect());
                 cost_history_arc = Arc::new(cost_hist.iter().copied().collect());
             }
         }
@@ -5019,6 +5100,15 @@ fn run_engine_inner(
 
                 openrgb_status = st.openrgb.clone();
                 openrgb_meta = st.openrgb_meta.clone();
+                {
+                    let next_vendors = collect_active_lit_vendors(&hid_specs, &openrgb_meta);
+                    let (lock, _) = &*shared_cfg;
+                    if let Ok(mut wcfg) = lock.lock()
+                        && wcfg.lit_vendors != next_vendors
+                    {
+                        wcfg.lit_vendors = next_vendors;
+                    }
+                }
                 if openrgb_status.connected != prev_openrgb_connected {
                     if openrgb_status.connected {
                         push_activity(
@@ -5341,24 +5431,30 @@ fn run_engine_inner(
         // Fan auto-tune: feed it this tick's readings and let it hold the fans it is testing.
         // A finished proposal is stored after `curve_pts` (which borrows the curves) is done.
         let mut save_tuned_curve: Option<Vec<CurvePoint>> = None;
+        let mut tune_changed = false;
         if let Some(tune) = fan_tune.as_mut()
             && tune.is_running()
         {
-            let mut rpms: Vec<(String, Option<u16>)> = sensors
-                .lhm_fan_channels
-                .iter()
-                .map(|ch| (ch.id.clone(), ch.rpm))
-                .collect();
-            if !fan_tune_hub_names.is_empty() {
-                let formatted_ports = format_hub_port_rpms(&hw_fan_port_rpms);
-                let live_hub_rpms: &[(String, u16)] = if !formatted_ports.is_empty() {
-                    &formatted_ports
-                } else {
-                    &hw_fan_rpms
-                };
-                let hub = crate::autotune::hub_min_rpm(&fan_tune_hub_names, live_hub_rpms);
-                rpms.push((TUNE_HUB_ID.to_string(), hub));
-            }
+            let rpms: Vec<(String, Option<u16>)> = if got_sensor_tick {
+                let mut v: Vec<(String, Option<u16>)> = sensors
+                    .lhm_fan_channels
+                    .iter()
+                    .map(|ch| (ch.id.clone(), ch.rpm))
+                    .collect();
+                if !fan_tune_hub_names.is_empty() {
+                    let formatted_ports = format_hub_port_rpms(&hw_fan_port_rpms);
+                    let live_hub_rpms: &[(String, u16)] = if !formatted_ports.is_empty() {
+                        &formatted_ports
+                    } else {
+                        &hw_fan_rpms
+                    };
+                    let hub = crate::autotune::hub_min_rpm(&fan_tune_hub_names, live_hub_rpms);
+                    v.push((TUNE_HUB_ID.to_string(), hub));
+                }
+                v
+            } else {
+                Vec::new()
+            };
             let power_w = match (sensors.cpu_power_w, sensors.gpu_power_w) {
                 (Some(c), Some(g)) => Some(c + g),
                 (c, g) => c.or(g),
@@ -5373,6 +5469,7 @@ fn run_engine_inner(
                 rpms,
             };
             if tune.tick_with_sensors(&inputs, &sensors, now) {
+                tune_changed = true;
                 if !tune.is_running() {
                     let done = tune.stage() == FanTuneStage::Done;
                     let has_result = tune.result().is_some();
@@ -5427,8 +5524,8 @@ fn run_engine_inner(
             || config_gen != last_lhm_config_gen
             || curve_stepped != last_lhm_curve_stepped
             || thermal_override != last_lhm_thermal_override
-            || tune_running
-            || last_lhm_tune_running;
+            || tune_changed
+            || (tune_running != last_lhm_tune_running);
         if lhm_dirty {
             let mut lhm_targets: BTreeMap<String, u8> = BTreeMap::new();
             let lhm_channels: Vec<LhmChannelStatus> = sensors
@@ -5509,7 +5606,9 @@ fn run_engine_inner(
             || hw_rpms_changed
             || got_sensor_tick
             || config_gen != last_rpm_config_gen
-            || (config.settings.demo_mode && stepped != last_rpm_demo_stepped);
+            || (config.settings.demo_mode
+                && !sensors.lhm_connected
+                && stepped != last_rpm_demo_stepped);
         if rpms_dirty {
             cached_display_fan_rpms.clear();
             cached_display_fan_rpms.extend(hw_fan_rpms.iter().cloned());
@@ -5522,21 +5621,27 @@ fn run_engine_inner(
                     }
                 }
             }
-            if cached_display_fan_rpms.is_empty() && config.settings.demo_mode {
+            if cached_display_fan_rpms.is_empty()
+                && config.settings.demo_mode
+                && !sensors.lhm_connected
+            {
                 let base = 420 + (stepped as u16) * 14;
                 cached_display_fan_rpms.push(("Front Intake".to_string(), base));
                 cached_display_fan_rpms
                     .push(("Top Radiator".to_string(), base.saturating_sub(45)));
                 cached_display_fan_rpms.push(("Rear Exhaust".to_string(), base + 60));
+                cached_display_rpms_are_demo = true;
+            } else {
+                cached_display_rpms_are_demo = false;
             }
             fan_rpms_computed_once = true;
             last_rpm_config_gen = config_gen;
             last_rpm_demo_stepped = stepped;
         }
 
-        // Record cooling sample when active
+        // Record cooling sample when active (never log fabricated demo RPMs as real measurements)
         if got_sensor_tick && cooling_recorder.is_recording() {
-            let avg_rpm = if cached_display_fan_rpms.is_empty() {
+            let avg_rpm = if cached_display_fan_rpms.is_empty() || cached_display_rpms_are_demo {
                 None
             } else {
                 let sum: u32 = cached_display_fan_rpms
@@ -5937,6 +6042,7 @@ fn run_engine_inner(
                 net_down_history: Arc::clone(&net_down_history_arc),
                 cpu_power_history: Arc::clone(&cpu_power_history_arc),
                 gpu_power_history: Arc::clone(&gpu_power_history_arc),
+                total_power_history: Arc::clone(&total_power_history_arc),
                 cpu_load_history: Arc::clone(&cpu_load_history_arc),
                 gpu_load_history: Arc::clone(&gpu_load_history_arc),
                 gpu_hotspot_history: Arc::clone(&gpu_hotspot_history_arc),

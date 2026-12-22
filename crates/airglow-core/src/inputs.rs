@@ -879,20 +879,25 @@ impl SpectrumProcessor {
         }
     }
 
-    /// Smoothly decay bands and bass toward silence when no audio packets arrive.
+    /// Smoothly decay bands, bass, and auto-gain peaks toward silence when no audio packets arrive.
     pub fn decay(&mut self) -> AudioFrame {
-        if self.bass == 0.0 && self.smooth.iter().all(|&v| v == 0.0) {
+        let peaks_at_floor = self.peak.iter().all(|&p| p <= 1e-3);
+        if self.bass == 0.0 && peaks_at_floor && self.smooth.iter().all(|&v| v == 0.0) {
             return AudioFrame::default();
         }
-        for s in &mut self.smooth {
+        for (s, p) in self.smooth.iter_mut().zip(self.peak.iter_mut()) {
             *s *= self.smooth_decay;
             if *s < 1e-4 {
                 *s = 0.0;
             }
+            *p = (*p * self.peak_decay).max(1e-3);
         }
         self.bass *= self.bass_decay;
         if self.bass < 1e-4 {
             self.bass = 0.0;
+        }
+        if self.bass == 0.0 && self.smooth.iter().all(|&v| v == 0.0) {
+            self.beats.reset();
         }
         let level = self.smooth.iter().sum::<f32>() * (1.0 / AUDIO_BANDS as f32);
         AudioFrame {
@@ -1273,10 +1278,12 @@ impl InputContext {
 // Compact pure-Rust radix-2 FFT & math helpers
 // -----------------------------------------------------------------------------
 
-#[inline]
+#[inline(always)]
 fn clamp01(v: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(0.0, 1.0)
+    if (0.0..=1.0).contains(&v) {
+        v
+    } else if v > 1.0 && v.is_finite() {
+        1.0
     } else {
         0.0
     }
@@ -1334,19 +1341,29 @@ fn compute_real_fft_mags(
     // Pack Hann-windowed even/odd real samples directly in bit-reversed order for the
     // N/2 = 512-point complex FFT (eliminating a separate bit-reversal swap pass).
     let pairs = take / 2;
+    let win = &plan.window;
+    let bitrev = &plan.bitrev;
     for k in 0..pairs {
         let s0 = samples[2 * k];
         let s1 = samples[2 * k + 1];
-        let w0 = if s0.is_finite() { s0 * plan.window[2 * k] } else { 0.0 };
-        let w1 = if s1.is_finite() { s1 * plan.window[2 * k + 1] } else { 0.0 };
-        let rev = plan.bitrev[k] as usize;
+        let w0 = if s0.is_finite() { s0 * win[2 * k] } else { 0.0 };
+        let w1 = if s1.is_finite() {
+            s1 * win[2 * k + 1]
+        } else {
+            0.0
+        };
+        let rev = bitrev[k] as usize;
         re[rev] = w0;
         im[rev] = w1;
     }
     if take % 2 == 1 {
         let s0 = samples[take - 1];
-        let w0 = if s0.is_finite() { s0 * plan.window[take - 1] } else { 0.0 };
-        let rev = plan.bitrev[pairs] as usize;
+        let w0 = if s0.is_finite() {
+            s0 * win[take - 1]
+        } else {
+            0.0
+        };
+        let rev = bitrev[pairs] as usize;
         re[rev] = w0;
     }
 
@@ -1362,7 +1379,53 @@ fn compute_real_fft_mags(
     if quarter >= min_b && quarter <= max_b {
         mags[quarter] = (re[quarter] * re[quarter] + im[quarter] * im[quarter]).sqrt();
     }
-    for k in 1..quarter {
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: CPU support for AVX2 + FMA was verified immediately above.
+            unsafe {
+                unpack_real_fft_mags_avx2(
+                    &re,
+                    &im,
+                    &plan.unpack_tw_re,
+                    &plan.unpack_tw_im,
+                    min_b,
+                    max_b,
+                    mags,
+                );
+            }
+            return;
+        }
+    }
+
+    unpack_real_fft_mags_scalar(
+        &re,
+        &im,
+        &plan.unpack_tw_re,
+        &plan.unpack_tw_im,
+        1,
+        quarter,
+        min_b,
+        max_b,
+        mags,
+    );
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn unpack_real_fft_mags_scalar(
+    re: &[f32; REAL_FFT_HALF],
+    im: &[f32; REAL_FFT_HALF],
+    unpack_tw_re: &[f32; REAL_FFT_HALF / 2],
+    unpack_tw_im: &[f32; REAL_FFT_HALF / 2],
+    start_k: usize,
+    end_k: usize,
+    min_b: usize,
+    max_b: usize,
+    mags: &mut [f32; FFT_SIZE / 2 + 1],
+) {
+    for k in start_k..end_k {
         let mirror = REAL_FFT_HALF - k;
         let need_lo = k >= min_b && k <= max_b;
         let need_hi = mirror >= min_b && mirror <= max_b;
@@ -1377,8 +1440,8 @@ fn compute_real_fft_mags(
         let e_im = 0.5 * (z_im - m_im);
         let o_re = 0.5 * (z_im + m_im);
         let o_im = 0.5 * (m_re - z_re);
-        let wr = plan.unpack_tw_re[k];
-        let wi = plan.unpack_tw_im[k];
+        let wr = unpack_tw_re[k];
+        let wi = unpack_tw_im[k];
         let t_re = o_re * wr - o_im * wi;
         let t_im = o_re * wi + o_im * wr;
         if need_lo {
@@ -1394,16 +1457,174 @@ fn compute_real_fft_mags(
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn unpack_real_fft_mags_avx2(
+    re: &[f32; REAL_FFT_HALF],
+    im: &[f32; REAL_FFT_HALF],
+    unpack_tw_re: &[f32; REAL_FFT_HALF / 2],
+    unpack_tw_im: &[f32; REAL_FFT_HALF / 2],
+    min_b: usize,
+    max_b: usize,
+    mags: &mut [f32; FFT_SIZE / 2 + 1],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let quarter = REAL_FFT_HALF / 2;
+    let half_v = _mm256_set1_ps(0.5);
+    let rev_idx = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
+    let re_ptr = re.as_ptr();
+    let im_ptr = im.as_ptr();
+    let tw_re_ptr = unpack_tw_re.as_ptr();
+    let tw_im_ptr = unpack_tw_im.as_ptr();
+    let mags_ptr = mags.as_mut_ptr();
+
+    let mut k = 1usize;
+    while k + 8 <= quarter {
+        let hi_base = REAL_FFT_HALF - k - 7;
+        let need_lo = (k + 7) >= min_b && k <= max_b;
+        let need_hi = (hi_base + 7) >= min_b && hi_base <= max_b;
+        if need_lo || need_hi {
+            unsafe {
+                let z_re = _mm256_loadu_ps(re_ptr.add(k));
+                let z_im = _mm256_loadu_ps(im_ptr.add(k));
+                let m_re_raw = _mm256_loadu_ps(re_ptr.add(hi_base));
+                let m_im_raw = _mm256_loadu_ps(im_ptr.add(hi_base));
+                let m_re = _mm256_permutevar8x32_ps(m_re_raw, rev_idx);
+                let m_im = _mm256_permutevar8x32_ps(m_im_raw, rev_idx);
+
+                let e_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_re, m_re));
+                let e_im = _mm256_mul_ps(half_v, _mm256_sub_ps(z_im, m_im));
+                let o_re = _mm256_mul_ps(half_v, _mm256_add_ps(z_im, m_im));
+                let o_im = _mm256_mul_ps(half_v, _mm256_sub_ps(m_re, z_re));
+
+                let wr = _mm256_loadu_ps(tw_re_ptr.add(k));
+                let wi = _mm256_loadu_ps(tw_im_ptr.add(k));
+                let t_re = _mm256_fnmadd_ps(o_im, wi, _mm256_mul_ps(o_re, wr));
+                let t_im = _mm256_fmadd_ps(o_re, wi, _mm256_mul_ps(o_im, wr));
+
+                if need_lo {
+                    let x_re = _mm256_add_ps(e_re, t_re);
+                    let x_im = _mm256_add_ps(e_im, t_im);
+                    let mag = _mm256_sqrt_ps(_mm256_fmadd_ps(x_re, x_re, _mm256_mul_ps(x_im, x_im)));
+                    _mm256_storeu_ps(mags_ptr.add(k), mag);
+                }
+                if need_hi {
+                    let x_re = _mm256_sub_ps(e_re, t_re);
+                    let x_im = _mm256_sub_ps(t_im, e_im);
+                    let mag = _mm256_sqrt_ps(_mm256_fmadd_ps(x_re, x_re, _mm256_mul_ps(x_im, x_im)));
+                    let mag_rev = _mm256_permutevar8x32_ps(mag, rev_idx);
+                    _mm256_storeu_ps(mags_ptr.add(hi_base), mag_rev);
+                }
+            }
+        }
+        k += 8;
+    }
+
+    if k < quarter {
+        unpack_real_fft_mags_scalar(re, im, unpack_tw_re, unpack_tw_im, k, quarter, min_b, max_b, mags);
+    }
+}
+
 /// In-place iterative radix-2 Cooley-Tukey FFT on pre-bit-reversed buffers using precomputed
-/// planar stage twiddles (zero trig calls and zero loop-carried twiddle recurrence).
+/// planar stage twiddles (multiply-free stages 1–2 and AVX2+FMA vectorized stages for `half >= 8`).
 #[inline]
 fn fft_radix2_precomputed(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw_im: &[f32]) {
     let n = re.len();
     debug_assert_eq!(n, im.len());
     debug_assert!(n.is_power_of_two());
+    if n <= 1 {
+        return;
+    }
 
-    let mut offset = 0usize;
-    let mut len = 2usize;
+    // Stage 1 (len = 2, half = 1): twiddle is always (1, 0) — zero multiplications.
+    let mut i = 0usize;
+    while i < n {
+        let u_re = re[i];
+        let v_re = re[i + 1];
+        let u_im = im[i];
+        let v_im = im[i + 1];
+        re[i] = u_re + v_re;
+        re[i + 1] = u_re - v_re;
+        im[i] = u_im + v_im;
+        im[i + 1] = u_im - v_im;
+        i += 2;
+    }
+    if n < 4 {
+        return;
+    }
+
+    // Stage 2 (len = 4, half = 2): twiddles are (1, 0) and (0, -1) — zero multiplications.
+    i = 0;
+    while i < n {
+        let u0_re = re[i];
+        let v0_re = re[i + 2];
+        let u0_im = im[i];
+        let v0_im = im[i + 2];
+        re[i] = u0_re + v0_re;
+        re[i + 2] = u0_re - v0_re;
+        im[i] = u0_im + v0_im;
+        im[i + 2] = u0_im - v0_im;
+
+        let u1_re = re[i + 1];
+        let v1_re = re[i + 3];
+        let u1_im = im[i + 1];
+        let v1_im = im[i + 3];
+        re[i + 1] = u1_re + v1_im;
+        re[i + 3] = u1_re - v1_im;
+        im[i + 1] = u1_im - v1_re;
+        im[i + 3] = u1_im + v1_re;
+        i += 4;
+    }
+    if n < 8 {
+        return;
+    }
+
+    // Stage 3 (len = 8, half = 4): offset = 1 + 2 = 3.
+    {
+        let stage_re = &tw_re[3..7];
+        let stage_im = &tw_im[3..7];
+        let mut start = 0usize;
+        while start < n {
+            for k in 0..4 {
+                let w_re = stage_re[k];
+                let w_im = stage_im[k];
+                let u_idx = start + k;
+                let v_idx = u_idx + 4;
+                let rv = re[v_idx];
+                let iv = im[v_idx];
+                let t_re = rv * w_re - iv * w_im;
+                let t_im = rv * w_im + iv * w_re;
+                let u_re = re[u_idx];
+                let u_im = im[u_idx];
+                re[u_idx] = u_re + t_re;
+                im[u_idx] = u_im + t_im;
+                re[v_idx] = u_re - t_re;
+                im[v_idx] = u_im - t_im;
+            }
+            start += 8;
+        }
+    }
+    if n < 16 {
+        return;
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: CPU support for AVX2 + FMA was verified immediately above.
+            unsafe {
+                fft_stages_ge16_avx2(re, im, tw_re, tw_im);
+            }
+            return;
+        }
+    }
+
+    let mut offset = 7usize;
+    let mut len = 16usize;
     while len <= n {
         let half = len >> 1;
         let stage_re = &tw_re[offset..offset + half];
@@ -1425,6 +1646,52 @@ fn fft_radix2_precomputed(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw_im: 
                 re[v_idx] = u_re - t_re;
                 im[v_idx] = u_im - t_im;
             }
+        }
+        offset += half;
+        len <<= 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fft_stages_ge16_avx2(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw_im: &[f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = re.len();
+    let re_ptr = re.as_mut_ptr();
+    let im_ptr = im.as_mut_ptr();
+    let mut offset = 7usize;
+    let mut len = 16usize;
+    while len <= n {
+        let half = len >> 1;
+        let stage_re_ptr = unsafe { tw_re.as_ptr().add(offset) };
+        let stage_im_ptr = unsafe { tw_im.as_ptr().add(offset) };
+        let mut start = 0usize;
+        while start < n {
+            let mut k = 0usize;
+            while k < half {
+                let u_idx = start + k;
+                let v_idx = u_idx + half;
+                unsafe {
+                    let wr = _mm256_loadu_ps(stage_re_ptr.add(k));
+                    let wi = _mm256_loadu_ps(stage_im_ptr.add(k));
+                    let rv = _mm256_loadu_ps(re_ptr.add(v_idx));
+                    let iv = _mm256_loadu_ps(im_ptr.add(v_idx));
+                    let t_re = _mm256_fnmadd_ps(iv, wi, _mm256_mul_ps(rv, wr));
+                    let t_im = _mm256_fmadd_ps(rv, wi, _mm256_mul_ps(iv, wr));
+                    let u_re = _mm256_loadu_ps(re_ptr.add(u_idx));
+                    let u_im = _mm256_loadu_ps(im_ptr.add(u_idx));
+                    _mm256_storeu_ps(re_ptr.add(u_idx), _mm256_add_ps(u_re, t_re));
+                    _mm256_storeu_ps(im_ptr.add(u_idx), _mm256_add_ps(u_im, t_im));
+                    _mm256_storeu_ps(re_ptr.add(v_idx), _mm256_sub_ps(u_re, t_re));
+                    _mm256_storeu_ps(im_ptr.add(v_idx), _mm256_sub_ps(u_im, t_im));
+                }
+                k += 8;
+            }
+            start += len;
         }
         offset += half;
         len <<= 1;
@@ -2588,6 +2855,8 @@ mod win_audio {
         let mut block = [0.0f32; FFT_SIZE];
         let mut block_len = 0usize;
         let mut last_device_check = Instant::now();
+        let mut last_audio_at: Option<Instant> = None;
+        let mut in_silence = false;
 
         let result = loop {
             if stop.load(Ordering::Acquire) {
@@ -2630,6 +2899,19 @@ mod win_audio {
             }
 
             if packet_frames == 0 {
+                if last_audio_at.is_some_and(|t| t.elapsed() > super::AUDIO_SILENCE_DECAY_AFTER) {
+                    if !in_silence {
+                        in_silence = true;
+                        block_len = 0;
+                        decim.reset();
+                    }
+                    let decayed = processor.decay();
+                    if worker_gen.load(Ordering::Acquire) == my_gen
+                        && let Ok(mut state) = shared.lock()
+                    {
+                        state.frame = decayed;
+                    }
+                }
                 if let Some(ref ev) = event_guard {
                     unsafe {
                         WaitForSingleObject(ev.0, 50);
@@ -2639,6 +2921,9 @@ mod win_audio {
                 }
                 continue;
             }
+
+            in_silence = false;
+            last_audio_at = Some(Instant::now());
 
             let mut latest_frame: Option<AudioFrame> = None;
             let mut burst_beat = false;
@@ -3029,5 +3314,25 @@ mod tests {
         }
         assert!(!cache.is_failed(Some("dev-a")));
         assert!(cache.is_failed(Some(&format!("dev-{}", MAX_EVENT_MODE_FALLBACK_IDS - 1))));
+    }
+
+    #[test]
+    fn spectrum_decay_resets_auto_gain_peak_during_silence() {
+        let mut proc = SpectrumProcessor::new(48_000);
+        let loud: Vec<f32> = (0..FFT_SIZE)
+            .map(|i| (2.0 * PI * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let _ = proc.process_mono(&loud, 0.0);
+        let high_peak = proc.peak.iter().copied().fold(0.0f32, f32::max);
+        assert!(high_peak > 0.05, "expected elevated auto-gain peak, got {high_peak}");
+
+        for _ in 0..800 {
+            let _ = proc.decay();
+        }
+        let decayed_peak = proc.peak.iter().copied().fold(0.0f32, f32::max);
+        assert!(
+            decayed_peak < high_peak * 0.25,
+            "silence decay must lower stale auto-gain peak ({high_peak} -> {decayed_peak})"
+        );
     }
 }

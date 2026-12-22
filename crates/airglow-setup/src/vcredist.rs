@@ -134,7 +134,7 @@ pub enum ExitClass {
 pub fn classify_exit_code(code: i32) -> ExitClass {
     match code {
         0 | 1638 => ExitClass::Done,
-        3010 | 1641 => ExitClass::DoneRebootRequired,
+        350 | 3010 | 1641 => ExitClass::DoneRebootRequired,
         1618 => ExitClass::Busy,
         other => ExitClass::Failed(other),
     }
@@ -240,6 +240,7 @@ mod tests {
     fn classifies_exit_codes() {
         assert_eq!(classify_exit_code(0), ExitClass::Done);
         assert_eq!(classify_exit_code(1638), ExitClass::Done);
+        assert_eq!(classify_exit_code(350), ExitClass::DoneRebootRequired);
         assert_eq!(classify_exit_code(3010), ExitClass::DoneRebootRequired);
         assert_eq!(classify_exit_code(1641), ExitClass::DoneRebootRequired);
         assert_eq!(classify_exit_code(1618), ExitClass::Busy);

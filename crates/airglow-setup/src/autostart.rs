@@ -15,6 +15,7 @@ use anyhow::{Result, bail};
 
 use crate::log::Log;
 use crate::manifest::{AutostartKind, DisabledAutostart};
+use crate::tasks::decode_oem_bytes;
 use crate::win::{
     RegRoot, expand_env_vars, filetime_now, path_matches, reg_delete_value, reg_read_binary,
     reg_read_string, reg_string_values, reg_write_binary, run_hidden, schtasks_exe,
@@ -216,8 +217,10 @@ pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'sta
                 if before.is_some_and(|c| c != '\\' && c != '/') {
                     continue;
                 }
-                // Walk back over path characters to the start of the path.
-                let head: String = text[..pos]
+                // Walk back over path characters to the start of the path, then trim any
+                // non-path prefix characters (such as a UTF-16 StringData length word that
+                // happens to decode as a printable character right before `C:\...`).
+                let raw_head: String = text[..pos]
                     .chars()
                     .rev()
                     .take_while(|c| !c.is_control() && *c != '"' && *c != '\u{fffd}')
@@ -225,12 +228,37 @@ pub fn shortcut_target(bytes: &[u8], programs: &[&'static str]) -> Option<(&'sta
                     .into_iter()
                     .rev()
                     .collect();
+                let head = trim_to_windows_path_prefix(&raw_head);
                 let path = format!("{head}{}", &text[pos..pos + needle.len()]);
                 return Some((program, path));
             }
         }
     }
     None
+}
+
+/// Trims leading garbage characters before a recognizable Windows drive (`C:\`), UNC (`\\`),
+/// or relative (`.\`, `..\`) path prefix when present in a scraped `.lnk` string.
+fn trim_to_windows_path_prefix(head: &str) -> &str {
+    let bytes = head.as_bytes();
+    for (i, ch) in head.char_indices() {
+        if ch.is_ascii_alphabetic()
+            && bytes.get(i + 1) == Some(&b':')
+            && matches!(bytes.get(i + 2), Some(b'\\' | b'/'))
+        {
+            return &head[i..];
+        }
+    }
+    if let Some(i) = head.find(r"\\") {
+        return &head[i..];
+    }
+    if let Some(i) = head.find(r"..\") {
+        return &head[i..];
+    }
+    if let Some(i) = head.find(r".\") {
+        return &head[i..];
+    }
+    head
 }
 
 /// The `StartupApproved` key for an entry: `(root, subkey)`.
@@ -282,7 +310,8 @@ fn task_files(log: &Log) -> Vec<(String, PathBuf)> {
     let Ok(output) = run_hidden(schtasks_exe(), ["/Query", "/FO", "CSV", "/NH"]) else {
         return out;
     };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    let stdout = decode_oem_bytes(&output.stdout);
+    for line in stdout.lines() {
         let Some(name) = csv_first_field(line) else {
             continue;
         };
@@ -569,7 +598,7 @@ pub fn disable(entry: &DisabledAutostart) -> Result<DisabledAutostart> {
                 bail!(
                     "schtasks could not disable \"{}\": {}",
                     entry.name,
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    decode_oem_bytes(&output.stderr).trim()
                 );
             }
         }
@@ -615,7 +644,7 @@ pub fn restore(entry: &DisabledAutostart, log: &Log) -> Result<bool> {
                 bail!(
                     "schtasks could not enable \"{}\": {}",
                     entry.name,
-                    String::from_utf8_lossy(&output.stderr).trim()
+                    decode_oem_bytes(&output.stderr).trim()
                 );
             }
         }
@@ -800,6 +829,20 @@ mod tests {
 
         assert!(shortcut_target(b"no target here", BOTH).is_none());
         assert!(shortcut_target(br"C:\x\NotOpenRGB.exe", BOTH).is_none());
+
+        // UTF-16 length-prefixed .lnk string (0x0024 == '$', printable ASCII) immediately
+        // preceding the drive letter must be trimmed so `is_managed` matches cleanly.
+        let mut prefixed = vec![0x4c, 0, 0, 0];
+        let target_str = r"C:\Program Files\OpenRGB\OpenRGB.exe";
+        let len_u16 = target_str.encode_utf16().count() as u16;
+        prefixed.extend_from_slice(&len_u16.to_le_bytes());
+        for unit in target_str.encode_utf16() {
+            prefixed.extend_from_slice(&unit.to_le_bytes());
+        }
+        prefixed.extend_from_slice(&[0, 0]);
+        let (program, path) = shortcut_target(&prefixed, BOTH).unwrap();
+        assert_eq!(program, OPENRGB_EXE);
+        assert_eq!(path, target_str);
     }
 
     #[test]

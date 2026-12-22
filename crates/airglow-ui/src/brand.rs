@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 
 static APP_ICON_64: OnceLock<Vec<u8>> = OnceLock::new();
-static TRAY_MASK_32: OnceLock<Box<[u8; 32 * 32]>> = OnceLock::new();
+static TRAY_LIT_OFFSETS_32: OnceLock<Box<[u16]>> = OnceLock::new();
 static APP_WINDOW_ICON: OnceLock<Option<iced::window::Icon>> = OnceLock::new();
 
 pub fn app_icon_rgba(size: u32) -> Vec<u8> {
@@ -27,18 +27,31 @@ pub fn cached_app_window_icon() -> Option<iced::window::Icon> {
 pub fn tray_mark_rgba(size: u32, rgb: [u8; 3]) -> Vec<u8> {
     let tinted = tray_tint(rgb);
     if size == 32 {
-        let mask = TRAY_MASK_32.get_or_init(|| Box::new(build_mark_mask_32()));
+        let offsets = TRAY_LIT_OFFSETS_32.get_or_init(build_lit_offsets_32);
         let mut out = vec![0u8; 32 * 32 * 4];
-        let px = [tinted[0], tinted[1], tinted[2], 255];
-        for (i, &cls) in mask.iter().enumerate() {
-            if cls >= 2 {
-                let o = i * 4;
-                out[o..o + 4].copy_from_slice(&px);
+        let px_word = u32::from_ne_bytes([tinted[0], tinted[1], tinted[2], 255]);
+        let ptr = out.as_mut_ptr();
+        for &byte_off in offsets.iter() {
+            // SAFETY: `byte_off` is `i * 4` with `i < 1024`, so `byte_off + 4 <= 4096 == out.len()`.
+            unsafe {
+                std::ptr::write_unaligned(ptr.add(byte_off as usize) as *mut u32, px_word);
             }
         }
         return out;
     }
     render_mark(size, None, tinted, tinted)
+}
+
+/// Precomputes byte offsets of lit pixels (`cls >= 2`) for the 32×32 tray brand mark.
+fn build_lit_offsets_32() -> Box<[u16]> {
+    let mask = build_mark_mask_32();
+    let mut offsets = Vec::with_capacity(256);
+    for (i, &cls) in mask.iter().enumerate() {
+        if cls >= 2 {
+            offsets.push((i * 4) as u16);
+        }
+    }
+    offsets.into_boxed_slice()
 }
 
 /// Precomputes pixel classes for the 32×32 brand mark:

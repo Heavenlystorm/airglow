@@ -307,6 +307,38 @@ pub struct MigratedData {
     pub warnings: Vec<String>,
 }
 
+impl MigratedData {
+    /// Returns `true` if at least one legacy Python setting, preset, zone, curve, fan channel,
+    /// automation, overview item, Studio effect, or LHM auth file was actually imported.
+    pub fn has_any_imported_data(&self) -> bool {
+        self.design.is_some()
+            || self.lhm_url.is_some()
+            || self.lhm_auth_present
+            || self.openrgb_enabled.is_some()
+            || self.openrgb_host.is_some()
+            || self.openrgb_port.is_some()
+            || self.temp_source.is_some()
+            || self.temp_unit.is_some()
+            || self.energy_price.is_some()
+            || self.fan_failsafe_duty.is_some()
+            || self.fan_max_step.is_some()
+            || self.lights_off_on_sleep.is_some()
+            || self.lights_off_on_lock.is_some()
+            || !self.fan_curves.is_empty()
+            || !self.fan_channels.is_empty()
+            || !self.presets.is_empty()
+            || !self.zones.is_empty()
+            || !self.automations.is_empty()
+            || self.active_scene.is_some()
+            || self.active_curve.is_some()
+            || self.active_preset.is_some()
+            || !self.overview.tiles.is_empty()
+            || !self.overview.pins.is_empty()
+            || self.overview.active_workspace.is_some()
+            || !self.studio_effects.is_empty()
+    }
+}
+
 /// Imports Python Airglow configuration and user state from `src_dir` (e.g. `%APPDATA%\Airglow`).
 ///
 /// Missing optional files or unknown JSON fields are tolerated gracefully and recorded in

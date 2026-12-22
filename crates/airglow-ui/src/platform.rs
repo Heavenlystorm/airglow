@@ -259,9 +259,16 @@ pub fn resolve_window_rect(
             best_monitor_for_pos(lx, ly, desired_size_logical, primary_dpi, monitors)
         {
             let clamped_size = clamp_window_size_to_work_area(desired_size_logical, Some(mon));
+            let mon_scale = mon.safe_scale();
+            let outer_pw = clamped_size.0 * mon_scale;
+            let outer_ph = clamped_size.1 * mon_scale;
+            let min_lx = mon.left as f32 / primary_dpi;
+            let max_lx = ((mon.right as f32 - outer_pw).max(mon.left as f32)) / primary_dpi;
             let min_ly = mon.top as f32 / primary_dpi;
-            let safe_ly = ly.max(min_ly);
-            return (clamped_size, Some((lx, safe_ly)), mon.safe_scale());
+            let max_ly = ((mon.bottom as f32 - outer_ph).max(mon.top as f32)) / primary_dpi;
+            let safe_lx = lx.clamp(min_lx, max_lx);
+            let safe_ly = ly.clamp(min_ly, max_ly);
+            return (clamped_size, Some((safe_lx, safe_ly)), mon_scale);
         }
 
         // Saved position is off-screen (monitor disconnected/rearranged) -> recenter on primary.
@@ -1850,6 +1857,15 @@ mod imp {
         }
     }
 
+    const IID_ID3D12_DEVICE: Guid = Guid {
+        data1: 0x1898_19f1,
+        data2: 0x1db6,
+        data3: 0x4b57,
+        data4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+    };
+
+    const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+
     /// Returns `true` when DXGI adapter `0` (the adapter driving Windows' primary desktop
     /// output) is a non-software GPU with an attached display output.
     pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {
@@ -1886,6 +1902,91 @@ mod imp {
             return false;
         };
         true
+    }
+
+    /// Probes DXGI hardware adapters and D3D12 support so clean Windows machines (including
+    /// VMs, RDP sessions, Microsoft Basic Display Adapter, and older DX11-only GPUs) never
+    /// fail startup with a hard-coded `WGPU_BACKEND=dx12`.
+    pub fn probe_graphics_startup() -> super::GraphicsStartupChoice {
+        let _dxgi_lib = LoadedLibrary(unsafe { load_system_dll("dxgi.dll") });
+        if _dxgi_lib.0 == 0 {
+            return super::GraphicsStartupChoice::SoftwareTinySkia;
+        }
+        let proc =
+            unsafe { GetProcAddress(_dxgi_lib.0, c"CreateDXGIFactory1".as_ptr().cast::<u8>()) };
+        if proc.is_null() {
+            return super::GraphicsStartupChoice::SoftwareTinySkia;
+        }
+        type CreateDxgiFactory1Fn =
+            unsafe extern "system" fn(*const Guid, *mut *mut core::ffi::c_void) -> i32;
+        let create_factory =
+            unsafe { std::mem::transmute::<*const core::ffi::c_void, CreateDxgiFactory1Fn>(proc) };
+
+        let mut factory_raw = std::ptr::null_mut();
+        let hr = unsafe { create_factory(&IID_IDXGI_FACTORY1, &mut factory_raw) };
+        if hr != S_OK || factory_raw.is_null() {
+            return super::GraphicsStartupChoice::SoftwareTinySkia;
+        }
+        let factory = DxgiFactory1(ComUnknown(factory_raw));
+
+        type D3d12CreateDeviceFn = unsafe extern "system" fn(
+            *mut core::ffi::c_void,
+            u32,
+            *const Guid,
+            *mut *mut core::ffi::c_void,
+        ) -> i32;
+        let _d3d12_lib = LoadedLibrary(unsafe { load_system_dll("d3d12.dll") });
+        let d3d12_create = if _d3d12_lib.0 != 0 {
+            let p =
+                unsafe { GetProcAddress(_d3d12_lib.0, c"D3D12CreateDevice".as_ptr().cast::<u8>()) };
+            (!p.is_null())
+                .then(|| unsafe { std::mem::transmute::<*const core::ffi::c_void, D3d12CreateDeviceFn>(p) })
+        } else {
+            None
+        };
+
+        let mut any_hardware = false;
+        let mut any_dx12_hardware = false;
+        let mut primary_is_hw_with_output = false;
+
+        for idx in 0..16u32 {
+            let Some(adapter) = factory.enum_adapters1(idx) else {
+                break;
+            };
+            let Some(desc) = adapter.get_desc1() else {
+                continue;
+            };
+            if !super::is_hardware_adapter_desc(desc.vendor_id, desc.flags) {
+                continue;
+            }
+            any_hardware = true;
+            if idx == 0 && adapter.enum_outputs(0).is_some() {
+                primary_is_hw_with_output = true;
+            }
+            if !any_dx12_hardware
+                && let Some(create_dev) = d3d12_create
+            {
+                // Passing `ppDevice = null` probes D3D12 feature level 11.0 support without
+                // allocating a full GPU device (`S_FALSE` / `S_OK` => `hr >= 0`).
+                let hr = unsafe {
+                    create_dev(
+                        adapter.0.0,
+                        D3D_FEATURE_LEVEL_11_0,
+                        &IID_ID3D12_DEVICE,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if hr >= 0 {
+                    any_dx12_hardware = true;
+                }
+            }
+        }
+
+        super::classify_graphics_startup(
+            any_hardware,
+            any_dx12_hardware,
+            primary_is_hw_with_output,
+        )
     }
 }
 
@@ -1973,12 +2074,45 @@ mod imp {
     pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {
         false
     }
+
+    pub fn probe_graphics_startup() -> super::GraphicsStartupChoice {
+        super::GraphicsStartupChoice::AutoHardware
+    }
+}
+
+/// Startup graphics backend selection probed from DXGI + D3D12 before iced initializes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphicsStartupChoice {
+    /// At least one hardware GPU supports Direct3D 12 feature level 11.0+.
+    Dx12Hardware { power_pref: &'static str },
+    /// A hardware GPU exists, but D3D12 is unavailable (e.g. DX11-only GPU); let wgpu pick
+    /// Vulkan/GL or fall back cleanly instead of forcing `WGPU_BACKEND=dx12`.
+    AutoHardware,
+    /// No hardware GPU adapter was found (VM, RDP, Microsoft Basic Display Adapter / WARP);
+    /// start directly on `tiny-skia` software rendering for fast, reliable display.
+    SoftwareTinySkia,
+}
+
+pub fn classify_graphics_startup(
+    any_hardware: bool,
+    any_dx12_hardware: bool,
+    primary_is_hw_with_output: bool,
+) -> GraphicsStartupChoice {
+    if !any_hardware {
+        GraphicsStartupChoice::SoftwareTinySkia
+    } else if any_dx12_hardware {
+        GraphicsStartupChoice::Dx12Hardware {
+            power_pref: choose_wgpu_power_pref(primary_is_hw_with_output),
+        }
+    } else {
+        GraphicsStartupChoice::AutoHardware
+    }
 }
 
 pub use imp::{
     GlobalHotkeyManager, PowerSessionMonitor, SingleInstanceGuard, invalidate_cached_main_window,
-    is_shell_taskbar_ready, main_window_hwnd, pick_json_backup_file, query_main_window_dpi_scale,
-    query_main_window_state, query_monitors, show_fatal_error_dialog,
+    is_shell_taskbar_ready, main_window_hwnd, pick_json_backup_file, probe_graphics_startup,
+    query_main_window_dpi_scale, query_main_window_state, query_monitors, show_fatal_error_dialog,
 };
 
 /// Returns the primary monitor's OS DPI scale factor (`dpi / 96.0`), defaulting to `1.0`.
@@ -2024,6 +2158,54 @@ mod tests {
     fn choose_wgpu_power_pref_selects_none_for_hardware_primary_and_high_otherwise() {
         assert_eq!(super::choose_wgpu_power_pref(true), "none");
         assert_eq!(super::choose_wgpu_power_pref(false), "high");
+    }
+
+    #[test]
+    fn classify_graphics_startup_handles_dx12_dx11_and_software_adapters() {
+        use super::{GraphicsStartupChoice, classify_graphics_startup};
+        assert_eq!(
+            classify_graphics_startup(true, true, true),
+            GraphicsStartupChoice::Dx12Hardware { power_pref: "none" }
+        );
+        assert_eq!(
+            classify_graphics_startup(true, true, false),
+            GraphicsStartupChoice::Dx12Hardware { power_pref: "high" }
+        );
+        assert_eq!(
+            classify_graphics_startup(true, false, true),
+            GraphicsStartupChoice::AutoHardware
+        );
+        assert_eq!(
+            classify_graphics_startup(false, false, false),
+            GraphicsStartupChoice::SoftwareTinySkia
+        );
+    }
+
+    #[test]
+    fn resolve_window_rect_clamps_bottom_right_overflow_inside_work_area() {
+        use super::{MonitorWorkArea, resolve_window_rect};
+        let mon = MonitorWorkArea {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+            scale_factor: 1.0,
+            is_primary: true,
+        };
+        // Saved near the right/bottom edge so most of a 1440x900 window would extend off-screen
+        // even though a 220px slice of the titlebar is still inside the monitor.
+        let (sz, pos, _) = resolve_window_rect(Some((1700.0, 900.0)), (1440.0, 900.0), &[mon]);
+        let (x, y) = pos.expect("clamped position");
+        assert!(
+            x + sz.0 <= 1920.0 + 0.5 && x >= 0.0,
+            "x={x}, w={} should fit inside 0..1920",
+            sz.0
+        );
+        assert!(
+            y + sz.1 <= 1040.0 + 0.5 && y >= 0.0,
+            "y={y}, h={} should fit inside 0..1040",
+            sz.1
+        );
     }
 
     #[cfg(windows)]

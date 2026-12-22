@@ -190,12 +190,14 @@ pub fn validate_uninstall_backend_dir(path: &Path) -> Result<()> {
 
 pub fn local_app_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
 }
 
 pub fn app_data() -> PathBuf {
     std::env::var_os("APPDATA")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\Public"))
 }

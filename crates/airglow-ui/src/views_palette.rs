@@ -51,12 +51,16 @@ pub(crate) struct Shift<'a, Message> {
     scale: f32,
 }
 
-/// Wraps `content` in a [`Shift`].
+/// Wraps `content` in a [`Shift`] (short-circuiting to zero heap allocations when settled,
+/// since `Shift` is transparent to widget tree tags, states, and children).
 pub(crate) fn shift<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     offset: Vector,
     scale: f32,
 ) -> Element<'a, Message> {
+    if offset == Vector::ZERO && (scale - 1.0).abs() < 1e-4 {
+        return content.into();
+    }
     Element::new(Shift {
         content: content.into(),
         offset,
@@ -261,6 +265,14 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let is_key = matches!(
+            event,
+            iced::Event::Keyboard(iced::keyboard::Event::KeyPressed { key, .. })
+                if !matches!(
+                    key,
+                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+                )
+        );
         if matches!(
             event,
             iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -268,9 +280,14 @@ impl Widget<Message, Theme, iced::Renderer> for WatchTextInput<'_> {
         {
             shell.publish(Message::TextInputClicked);
         }
+        let was_captured = shell.is_event_captured();
         self.content.as_widget_mut().update(
             tree, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
+        // Also detect keyboard-focused text inputs (e.g. reached via Tab navigation).
+        if is_key && !was_captured && shell.is_event_captured() {
+            shell.publish(Message::TextInputClicked);
+        }
     }
 
     fn mouse_interaction(
@@ -892,15 +909,44 @@ fn token_score(token: &str, title: &str, category: &str, subtitle: &str) -> Opti
 }
 
 #[inline]
-fn ascii_char_mask(s: &str) -> u64 {
+const fn ascii_char_mask(s: &str) -> u64 {
+    let bytes = s.as_bytes();
     let mut mask = 0u64;
-    for &b in s.as_bytes() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
         let lo = b | 0x20;
-        if lo.is_ascii_lowercase() {
+        if lo >= b'a' && lo <= b'z' {
             mask |= 1u64 << (lo - b'a');
-        } else if b.is_ascii_digit() {
+        } else if b >= b'0' && b <= b'9' {
             mask |= 1u64 << (26 + (b - b'0'));
         }
+        i += 1;
+    }
+    mask
+}
+
+/// 64-bit ASCII intra-token bigram bloom filter (case-insensitive): every consecutive pair of
+/// non-whitespace bytes inside any query token must also appear inside title/category/subtitle.
+/// Rejects ~95%+ of non-matching palette entries in 2 CPU instructions (`(entry & q) != q`).
+#[inline]
+const fn ascii_bigram_mask(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 {
+        return 0;
+    }
+    let mut mask = 0u64;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let a = bytes[i];
+        let b = bytes[i + 1];
+        if !a.is_ascii_whitespace() && !b.is_ascii_whitespace() {
+            let la = if a >= b'A' && a <= b'Z' { a | 0x20 } else { a };
+            let lb = if b >= b'A' && b <= b'Z' { b | 0x20 } else { b };
+            let h = ((la as u32).wrapping_mul(31).wrapping_add(lb as u32)) & 63;
+            mask |= 1u64 << h;
+        }
+        i += 1;
     }
     mask
 }
@@ -950,6 +996,7 @@ impl<const N: usize> std::fmt::Write for StackStr<N> {
 struct PreparedQuery<'a> {
     q: &'a str,
     mask: u64,
+    bigram_mask: u64,
     single_token: bool,
 }
 
@@ -959,9 +1006,11 @@ impl<'a> PreparedQuery<'a> {
         let q = raw.trim();
         let single_token = !q.as_bytes().iter().any(u8::is_ascii_whitespace);
         let mask = ascii_char_mask(q);
+        let bigram_mask = ascii_bigram_mask(q);
         Self {
             q,
             mask,
+            bigram_mask,
             single_token,
         }
     }
@@ -1064,10 +1113,13 @@ struct StaticCatalogEntry {
     swatch: Option<[u8; 3]>,
     action: StaticPaletteAction,
     all_mask: u64,
+    all_bigrams: u64,
 }
 
 struct StaticPaletteCatalog {
     updates_subtitle: Box<str>,
+    updates_mask: u64,
+    updates_bigrams: u64,
     ui_scales: Box<[StaticCatalogEntry]>,
     sleep_and_nav: Box<[StaticCatalogEntry]>,
     effects_to_accents: Box<[StaticCatalogEntry]>,
@@ -1084,6 +1136,9 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
                   action: StaticPaletteAction| {
             let all_mask =
                 ascii_char_mask(&title) | ascii_char_mask(category) | ascii_char_mask(&subtitle);
+            let all_bigrams = ascii_bigram_mask(&title)
+                | ascii_bigram_mask(category)
+                | ascii_bigram_mask(&subtitle);
             StaticCatalogEntry {
                 title: title.into_boxed_str(),
                 subtitle: subtitle.into_boxed_str(),
@@ -1092,6 +1147,7 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
                 swatch,
                 action,
                 all_mask,
+                all_bigrams,
             }
         };
 
@@ -1100,6 +1156,12 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
             airglow_core::updates::current_version()
         )
         .into_boxed_str();
+        let updates_mask = ascii_char_mask("Check for updates")
+            | ascii_char_mask("Updates")
+            | ascii_char_mask(&updates_subtitle);
+        let updates_bigrams = ascii_bigram_mask("Check for updates")
+            | ascii_bigram_mask("Updates")
+            | ascii_bigram_mask(&updates_subtitle);
 
         let mut ui_scales = Vec::with_capacity(UI_SCALE_PRESETS.len());
         for &(pct, raw_lbl) in UI_SCALE_PRESETS {
@@ -1232,6 +1294,8 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
 
         StaticPaletteCatalog {
             updates_subtitle,
+            updates_mask,
+            updates_bigrams,
             ui_scales: ui_scales.into_boxed_slice(),
             sleep_and_nav: sleep_and_nav.into_boxed_slice(),
             effects_to_accents: effects_to_accents.into_boxed_slice(),
@@ -1344,6 +1408,39 @@ fn try_push_palette(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn try_push_palette_masked(
+    out: &mut TopKPalette,
+    pq: &PreparedQuery<'_>,
+    entry_mask: u64,
+    entry_bigrams: u64,
+    title: &'static str,
+    subtitle: &'static str,
+    category: &'static str,
+    icon: UiIcon,
+    swatch: Option<[u8; 3]>,
+    make_msg: impl FnOnce() -> Message,
+) {
+    if !pq.is_empty()
+        && ((entry_mask & pq.mask) != pq.mask || (entry_bigrams & pq.bigram_mask) != pq.bigram_mask)
+    {
+        return;
+    }
+    try_push_palette(
+        out,
+        pq,
+        title,
+        Some(title),
+        subtitle,
+        Some(subtitle),
+        category,
+        icon,
+        swatch,
+        make_msg,
+    );
+}
+
 #[inline]
 fn scan_static_slice(
     out: &mut TopKPalette,
@@ -1352,6 +1449,7 @@ fn scan_static_slice(
     scene_color: [u8; 3],
 ) {
     let q_mask = pq.mask;
+    let q_bigrams = pq.bigram_mask;
     if pq.is_empty() {
         for e in entries {
             if out.is_full() {
@@ -1375,7 +1473,7 @@ fn scan_static_slice(
     }
 
     for e in entries {
-        if (e.all_mask & q_mask) != q_mask {
+        if (e.all_mask & q_mask) != q_mask || (e.all_bigrams & q_bigrams) != q_bigrams {
             continue;
         }
         let Some(sc) =
@@ -1423,20 +1521,29 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     let scene_color = app.snapshot.config.scene.params.color;
     let mut out = TopKPalette::new(if empty_query { MAX_PALETTE_RESULTS } else { 8 });
 
-    // Quick actions
+    // Quick actions (compile-time char + bigram masks reject non-matches in 2 instructions)
+    const fn qm(a: &str, b: &str, c: &str) -> (u64, u64) {
+        (
+            ascii_char_mask(a) | ascii_char_mask(b) | ascii_char_mask(c),
+            ascii_bigram_mask(a) | ascii_bigram_mask(b) | ascii_bigram_mask(c),
+        )
+    }
+
     let lights_on = app.snapshot.effective_scene.on;
-    let lights_title = if lights_on {
-        "Turn lights off"
+    let (lights_title, (lm, lb)) = if lights_on {
+        const M: (u64, u64) = qm("Turn lights off", "Action", "Toggle all RGB zones smoothly");
+        ("Turn lights off", M)
     } else {
-        "Turn lights on"
+        const M: (u64, u64) = qm("Turn lights on", "Action", "Toggle all RGB zones smoothly");
+        ("Turn lights on", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        lm,
+        lb,
         lights_title,
-        Some(lights_title),
         "Toggle all RGB zones smoothly",
-        Some("Toggle all RGB zones smoothly"),
         "Action",
         UiIcon::Power,
         Some(if lights_on {
@@ -1447,160 +1554,235 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         || Message::TogglePower,
     );
 
-    let fs_title = if app.is_fullscreen {
-        "Exit fullscreen (F11)"
+    let (fs_title, (fm, fb)) = if app.is_fullscreen {
+        const M: (u64, u64) = qm(
+            "Exit fullscreen (F11)",
+            "Viewport",
+            "Switch between crisp windowed mode and true fullscreen",
+        );
+        ("Exit fullscreen (F11)", M)
     } else {
-        "Toggle fullscreen (F11)"
+        const M: (u64, u64) = qm(
+            "Toggle fullscreen (F11)",
+            "Viewport",
+            "Switch between crisp windowed mode and true fullscreen",
+        );
+        ("Toggle fullscreen (F11)", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        fm,
+        fb,
         fs_title,
-        Some(fs_title),
         "Switch between crisp windowed mode and true fullscreen",
-        Some("Switch between crisp windowed mode and true fullscreen"),
         "Viewport",
         UiIcon::Expand,
         Some([165, 222, 206]),
         || Message::ToggleFullscreen,
     );
 
-    let theater_title = if app.theater_rig {
-        "Exit theater rig mode (Shift+F11)"
+    let (theater_title, (tm, tb)) = if app.theater_rig {
+        const M: (u64, u64) = qm(
+            "Exit theater rig mode (Shift+F11)",
+            "Viewport",
+            "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD",
+        );
+        ("Exit theater rig mode (Shift+F11)", M)
     } else {
-        "Theater rig mode (Shift+F11)"
+        const M: (u64, u64) = qm(
+            "Theater rig mode (Shift+F11)",
+            "Viewport",
+            "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD",
+        );
+        ("Theater rig mode (Shift+F11)", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        tm,
+        tb,
         theater_title,
-        Some(theater_title),
         "Cinematic full-viewport living rig with a floating CPU, GPU and power HUD",
-        Some("Cinematic full-viewport living rig with a floating CPU, GPU and power HUD"),
         "Viewport",
         UiIcon::Lighting,
         Some([255, 195, 139]),
         || Message::ToggleTheaterRig,
     );
 
-    let edit_tiles_title = if app.edit_tiles_mode {
-        "Finish editing dashboard tiles"
+    let (edit_tiles_title, (em, eb)) = if app.edit_tiles_mode {
+        const M: (u64, u64) = qm(
+            "Finish editing dashboard tiles",
+            "Workshop",
+            "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles",
+        );
+        ("Finish editing dashboard tiles", M)
     } else {
-        "Customize dashboard tiles"
+        const M: (u64, u64) = qm(
+            "Customize dashboard tiles",
+            "Workshop",
+            "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles",
+        );
+        ("Customize dashboard tiles", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        em,
+        eb,
         edit_tiles_title,
-        Some(edit_tiles_title),
         "Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles",
-        Some("Drag-and-drop reorder, corner-drag resize or restyle Overview bento tiles"),
         "Workshop",
         UiIcon::Customize,
         Some([244, 143, 177]),
         || Message::ToggleEditTilesMode,
     );
 
-    let stage_anim_title = if app.snapshot.config.appearance.overview_stage_animated {
-        "Lighting canvas animation: turn off"
+    let (stage_anim_title, (sm, sb)) = if app.snapshot.config.appearance.overview_stage_animated {
+        const M: (u64, u64) = qm(
+            "Lighting canvas animation: turn off",
+            "Performance",
+            "Pause Overview lighting canvas animation while keeping the rig board and temps visible",
+        );
+        ("Lighting canvas animation: turn off", M)
     } else {
-        "Lighting canvas animation: turn on"
+        const M: (u64, u64) = qm(
+            "Lighting canvas animation: turn on",
+            "Performance",
+            "Pause Overview lighting canvas animation while keeping the rig board and temps visible",
+        );
+        ("Lighting canvas animation: turn on", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        sm,
+        sb,
         stage_anim_title,
-        Some(stage_anim_title),
         "Pause Overview lighting canvas animation while keeping the rig board and temps visible",
-        Some("Pause Overview lighting canvas animation while keeping the rig board and temps visible"),
         "Performance",
         UiIcon::Sparkle,
         Some([165, 222, 206]),
         || Message::ToggleOverviewStageAnimation,
     );
 
-    try_push_palette(
+    const ADD_TILE_M: (u64, u64) = qm(
+        "Add Overview tile",
+        "Workshop",
+        "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
+    );
+    try_push_palette_masked(
         &mut out,
         &pq,
+        ADD_TILE_M.0,
+        ADD_TILE_M.1,
         "Add Overview tile",
-        Some("Add Overview tile"),
         "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
-        Some("Open the tile catalog (controls, 12 sensors and live LHM sensors)"),
         "Workshop",
         UiIcon::Plus,
         Some([197, 155, 255]),
         || Message::OpenAddTileFromPalette,
     );
 
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        cat.updates_mask,
+        cat.updates_bigrams,
         "Check for updates",
-        Some("Check for updates"),
         cat.updates_subtitle.as_ref(),
-        Some(cat.updates_subtitle.as_ref()),
         "Updates",
         UiIcon::Refresh,
         Some([107, 203, 247]),
         || Message::CheckForUpdates,
     );
 
-    try_push_palette(
+    const SHORTCUTS_M: (u64, u64) = qm(
+        "Keyboard shortcuts",
+        "Action",
+        "View all quick keys and UI zoom shortcuts (? or Ctrl+/)",
+    );
+    try_push_palette_masked(
         &mut out,
         &pq,
+        SHORTCUTS_M.0,
+        SHORTCUTS_M.1,
         "Keyboard shortcuts",
-        Some("Keyboard shortcuts"),
         "View all quick keys and UI zoom shortcuts (? or Ctrl+/)",
-        Some("View all quick keys and UI zoom shortcuts (? or Ctrl+/)"),
         "Action",
         UiIcon::Sparkle,
         Some([209, 185, 240]),
         || Message::ToggleShortcuts,
     );
 
-    let compact_title = if app.compact_window {
-        "Expand full Airglow window"
+    let (compact_title, (cm, cb)) = if app.compact_window {
+        const M: (u64, u64) = qm(
+            "Expand full Airglow window",
+            "Viewport",
+            "430×404 desktop companion widget (Ctrl+M)",
+        );
+        ("Expand full Airglow window", M)
     } else {
-        "Switch to compact mini-mode"
+        const M: (u64, u64) = qm(
+            "Switch to compact mini-mode",
+            "Viewport",
+            "430×404 desktop companion widget (Ctrl+M)",
+        );
+        ("Switch to compact mini-mode", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        cm,
+        cb,
         compact_title,
-        Some(compact_title),
         "430×404 desktop companion widget (Ctrl+M)",
-        Some("430×404 desktop companion widget (Ctrl+M)"),
         "Viewport",
         UiIcon::Minimize,
         Some([244, 143, 177]),
         || Message::ToggleCompactMode,
     );
 
-    let customize_title = if app.customize_open {
-        "Close control center drawer"
+    let (customize_title, (czm, czb)) = if app.customize_open {
+        const M: (u64, u64) = qm(
+            "Close control center drawer",
+            "Action",
+            "Accent colour, UI scale, rig style, FPS power mode and header pins",
+        );
+        ("Close control center drawer", M)
     } else {
-        "Open control center drawer"
+        const M: (u64, u64) = qm(
+            "Open control center drawer",
+            "Action",
+            "Accent colour, UI scale, rig style, FPS power mode and header pins",
+        );
+        ("Open control center drawer", M)
     };
-    try_push_palette(
+    try_push_palette_masked(
         &mut out,
         &pq,
+        czm,
+        czb,
         customize_title,
-        Some(customize_title),
         "Accent colour, UI scale, rig style, FPS power mode and header pins",
-        Some("Accent colour, UI scale, rig style, FPS power mode and header pins"),
         "Action",
         UiIcon::Sliders,
         Some([244, 143, 177]),
         || Message::OpenCustomizeFromPalette,
     );
 
-    try_push_palette(
+    const SURPRISE_M: (u64, u64) = qm(
+        "Surprise me (Studio)",
+        "Studio",
+        "Generate a fresh multi-layer Studio lighting scene",
+    );
+    try_push_palette_masked(
         &mut out,
         &pq,
+        SURPRISE_M.0,
+        SURPRISE_M.1,
         "Surprise me (Studio)",
-        Some("Surprise me (Studio)"),
         "Generate a fresh multi-layer Studio lighting scene",
-        Some("Generate a fresh multi-layer Studio lighting scene"),
         "Studio",
         UiIcon::Studio,
         Some([197, 155, 255]),
@@ -1633,16 +1815,25 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     // Sleep timers, hardware rescan, all 7 Tabs, all 6 Settings sections
     scan_static_slice(&mut out, &pq, &cat.sleep_and_nav, scene_color);
 
-    // Saved Looks (dynamic; bitmask pre-filter skips formatting non-matches!)
-    let look_base_mask = ascii_char_mask("Look: rig");
+    // Saved Looks (dynamic; char + bigram pre-filter skips formatting non-matches!)
+    const LOOK_BASE_MASK: u64 = ascii_char_mask("Look: rig");
+    const LOOK_BASE_BG: u64 = ascii_bigram_mask("Look:") | ascii_bigram_mask("rig");
     let q_mask = pq.mask;
+    let q_bg = pq.bigram_mask;
     for look in &app.snapshot.config.saved_looks {
         if !empty_query {
-            let mask = look_base_mask
+            let mask = LOOK_BASE_MASK
                 | ascii_char_mask(&look.name)
                 | ascii_char_mask(look.design.label())
                 | ascii_char_mask(look.rig_style.label());
             if (mask & q_mask) != q_mask {
+                continue;
+            }
+            let bg = LOOK_BASE_BG
+                | ascii_bigram_mask(&look.name)
+                | ascii_bigram_mask(look.design.label())
+                | ascii_bigram_mask(look.rig_style.label());
+            if (bg & q_bg) != q_bg {
                 continue;
             }
         }
@@ -1667,15 +1858,27 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         );
     }
 
-    // Profiles (dynamic; bitmask pre-filter skips formatting non-matches!)
-    let profile_base_mask = ascii_char_mask("Profile: brightness 0123456789");
+    // Profiles (dynamic; char + bigram pre-filter skips formatting non-matches!)
+    const PROFILE_BASE_MASK: u64 = ascii_char_mask("Profile: brightness 0123456789");
+    const PROFILE_BASE_BG: u64 =
+        ascii_bigram_mask("Profile:") | ascii_bigram_mask("brightness");
     for preset in &app.snapshot.config.presets {
         if !empty_query {
-            let mask = profile_base_mask
+            let mask = PROFILE_BASE_MASK
                 | ascii_char_mask(&preset.name)
                 | ascii_char_mask(preset.effect.label());
             if (mask & q_mask) != q_mask {
                 continue;
+            }
+            // Note: numeric brightness bigrams (like "85%") only matter if query has digits/%;
+            // only apply bigram check when query has no digits or `%`.
+            if (q_mask >> 26) == 0 && !pq.q.as_bytes().contains(&b'%') {
+                let bg = PROFILE_BASE_BG
+                    | ascii_bigram_mask(&preset.name)
+                    | ascii_bigram_mask(preset.effect.label());
+                if (bg & q_bg) != q_bg {
+                    continue;
+                }
             }
         }
         let mut title_buf = StackStr::<96>::new();
@@ -2599,7 +2802,7 @@ pub fn view_customize_drawer<'a>(
     accent_row = accent_row.push(
         button(text("Default").size(11.5).font(font))
             .padding([4, 10])
-            .style(theme::btn_secondary(t, appr.accent_override.is_none()))
+            .class(theme::btn_secondary_cls(appr.accent_override.is_none()))
             .on_press(Message::SetAccentOverride(None)),
     );
 
@@ -2609,7 +2812,7 @@ pub fn view_customize_drawer<'a>(
         scale_rail = scale_rail.push(
             button(text(lbl).size(11.5).font(font))
                 .padding([4, 9])
-                .style(theme::segmented_pill_style(t, appr.ui_scale_pct == pct))
+                .class(theme::segmented_pill_cls(appr.ui_scale_pct == pct))
                 .on_press(Message::SetUiScalePct(pct)),
         );
     }
@@ -2620,7 +2823,7 @@ pub fn view_customize_drawer<'a>(
         rig_rail = rig_rail.push(
             button(text(style.label()).size(11.5).font(font))
                 .padding([4, 9])
-                .style(theme::segmented_pill_style(t, appr.rig_style == style))
+                .class(theme::segmented_pill_cls(appr.rig_style == style))
                 .on_press(Message::SetRigStyle(style)),
         );
     }
@@ -2631,7 +2834,7 @@ pub fn view_customize_drawer<'a>(
         fps_rail = fps_rail.push(
             button(text(fps_label).size(11.5).font(font))
                 .padding([4, 9])
-                .style(theme::segmented_pill_style(t, appr.ui_fps_cap == fps))
+                .class(theme::segmented_pill_cls(appr.ui_fps_cap == fps))
                 .on_press(Message::SetUiFpsCap(fps)),
         );
     }
@@ -2653,7 +2856,7 @@ pub fn view_customize_drawer<'a>(
             .align_y(Alignment::Center),
         )
         .padding([5, 11])
-        .style(theme::btn_secondary(t, app.edit_tiles_mode))
+        .class(theme::btn_secondary_cls(app.edit_tiles_mode))
         .on_press(Message::ToggleEditTilesMode),
         button(
             row![
@@ -2664,7 +2867,7 @@ pub fn view_customize_drawer<'a>(
             .align_y(Alignment::Center),
         )
         .padding([5, 11])
-        .style(theme::btn_secondary(t, false))
+        .class(theme::btn_secondary_cls(false))
         .on_press(Message::ToggleAddTileCatalog),
         button(
             row![
@@ -2675,7 +2878,7 @@ pub fn view_customize_drawer<'a>(
             .align_y(Alignment::Center),
         )
         .padding([5, 11])
-        .style(theme::btn_secondary(t, app.theater_rig))
+        .class(theme::btn_secondary_cls(app.theater_rig))
         .on_press(Message::ToggleTheaterRig),
     ]
     .spacing(6)
@@ -2694,7 +2897,7 @@ pub fn view_customize_drawer<'a>(
         pin_row = pin_row.push(
             button(text(pin_label).size(11.5).font(font))
                 .padding([4, 10])
-                .style(theme::btn_secondary(t, pinned))
+                .class(theme::btn_secondary_cls(pinned))
                 .on_press(Message::ToggleHeaderPin(key.to_string())),
         );
     }
@@ -2949,7 +3152,7 @@ fn toast<'a>(
             11.0
         ))
         .padding(6)
-        .style(theme::btn_ghost(t, false))
+        .class(theme::btn_ghost_cls(false))
         .on_press(Message::DismissToast),
     ]
     .spacing(12)

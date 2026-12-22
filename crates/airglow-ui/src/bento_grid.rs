@@ -2,6 +2,8 @@
 //! live 60 FPS pointer drag-and-drop tile reordering with floating shadow layer & snap-slot
 //! preview, and live bottom-right corner-drag 2D resizing.
 
+use std::borrow::Cow;
+
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad};
 use iced::advanced::widget::tree::{self, Tree};
@@ -28,14 +30,14 @@ pub const RESIZE_CORNER_HOVER_PX: f32 = 18.0;
 
 /// Specification for a single Bento tile's identity and 2D grid span (`span × rows`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BentoSpec {
-    pub id: String,
+pub struct BentoSpec<'a> {
+    pub id: Cow<'a, str>,
     pub span: u8,
     pub rows: u8,
 }
 
-impl BentoSpec {
-    pub fn new(id: impl Into<String>, span: u8, rows: u8) -> Self {
+impl<'a> BentoSpec<'a> {
+    pub fn new(id: impl Into<Cow<'a, str>>, span: u8, rows: u8) -> Self {
         Self {
             id: id.into(),
             span: span.max(1),
@@ -67,7 +69,7 @@ pub struct PackedBento {
 /// Packs variable-sized `(span × rows)` Bento tiles densely into a `cols`-wide 2D grid,
 /// scanning row-by-row and left-to-right for the first conflict-free rectangle.
 pub fn pack_bento_2d(
-    specs: &[BentoSpec],
+    specs: &[BentoSpec<'_>],
     cols: usize,
     avail_width: f32,
     row_height: f32,
@@ -225,7 +227,7 @@ pub fn pack_bento_2d(
 
 /// Reading order of packed tiles (top to bottom, then left to right): `ranks[i]` is the
 /// position of `specs[i]`. Placement depends only on spans and columns, not on pixel width.
-pub fn reading_ranks(specs: &[BentoSpec], cols: usize) -> Vec<usize> {
+pub fn reading_ranks(specs: &[BentoSpec<'_>], cols: usize) -> Vec<usize> {
     let packed = pack_bento_2d(specs, cols, 1000.0, 100.0, 0.0);
     let mut order: Vec<usize> = (0..specs.len()).collect();
     order.sort_by_key(|&i| (packed.placements[i].row, packed.placements[i].col));
@@ -269,7 +271,7 @@ pub fn is_in_header_strip(rect: Rectangle, pos: Point) -> bool {
 /// splicing the dragged tile there strictly moves its natural 2D slot closer to `cursor_local`
 /// beyond a hysteresis deadband (eliminating variable-span ping-pong oscillation).
 pub fn best_reorder_target(
-    specs: &[BentoSpec],
+    specs: &[BentoSpec<'_>],
     current_idx: usize,
     cursor_local: Point,
     cols: usize,
@@ -360,7 +362,7 @@ struct BentoPackKey {
     specs_len: usize,
 }
 
-fn specs_layout_hash(specs: &[BentoSpec]) -> u64 {
+fn specs_layout_hash(specs: &[BentoSpec<'_>]) -> u64 {
     // Fast FNV-1a hash over tile layout dimensions `(span, rows)` only.
     let mut h: u64 = 0xcbf29ce484222325;
     for s in specs {
@@ -431,7 +433,7 @@ fn press_cursor_position(cursor: mouse::Cursor, fallback: Option<Point>) -> Opti
 /// Responsive 2D Bento Grid container supporting live pointer drag-and-drop and corner resize.
 pub struct BentoGrid<'a, Message> {
     children: Vec<Element<'a, Message>>,
-    specs: Vec<BentoSpec>,
+    specs: Vec<BentoSpec<'a>>,
     cols: usize,
     row_height: f32,
     gap: f32,
@@ -455,7 +457,7 @@ impl<'a, Message> BentoGrid<'a, Message> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         children: Vec<Element<'a, Message>>,
-        specs: Vec<BentoSpec>,
+        specs: Vec<BentoSpec<'a>>,
         cols: usize,
         row_height: f32,
         gap: f32,
@@ -572,7 +574,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
     fn state(&self) -> tree::State {
         tree::State::new(BentoDragState {
             interaction: ActiveDrag::Idle,
-            child_ids: self.specs.iter().map(|s| s.id.clone()).collect(),
+            child_ids: self.specs.iter().map(|s| s.id.clone().into_owned()).collect(),
             last_cursor_pos: None,
             cached_pack_key: None,
             cached_pack: None,
@@ -592,7 +594,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 .child_ids
                 .iter()
                 .zip(self.specs.iter())
-                .all(|(id, spec)| id == &spec.id)
+                .all(|(id, spec)| id.as_str() == spec.id.as_ref())
         {
             for (child_tree, child) in tree.children.iter_mut().zip(self.children.iter()) {
                 child_tree.diff(child.as_widget());
@@ -608,7 +610,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
 
         let mut next_children = Vec::with_capacity(self.children.len());
         for (spec, child) in self.specs.iter().zip(self.children.iter()) {
-            if let Some(pos) = old_entries.iter().position(|(id, _)| id == &spec.id) {
+            if let Some(pos) = old_entries.iter().position(|(id, _)| id.as_str() == spec.id.as_ref()) {
                 let (_, mut existing_tree) = old_entries.swap_remove(pos);
                 existing_tree.diff(child.as_widget());
                 next_children.push(existing_tree);
@@ -618,7 +620,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
         }
 
         tree.children = next_children;
-        state.child_ids = self.specs.iter().map(|s| s.id.clone()).collect();
+        state.child_ids = self.specs.iter().map(|s| s.id.clone().into_owned()).collect();
     }
 
     fn size(&self) -> Size<Length> {
@@ -940,7 +942,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 if is_in_resize_corner(child_layout.bounds(), pos, handle_sz) {
                     let spec = &self.specs[idx];
                     state.interaction = ActiveDrag::Resizing {
-                        tile_id: spec.id.clone(),
+                        tile_id: spec.id.clone().into_owned(),
                         origin_span: spec.span,
                         origin_rows: spec.rows,
                         last_span: spec.span,
@@ -983,7 +985,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                 let b = child_layout.bounds();
                 if b.contains(pos) && (self.editing || is_in_header_strip(b, pos)) {
                     state.interaction = ActiveDrag::PendingMove {
-                        tile_id: self.specs[idx].id.clone(),
+                        tile_id: self.specs[idx].id.clone().into_owned(),
                         press_pos: pos,
                         grab_offset: Vector::new(pos.x - b.x, pos.y - b.y),
                     };
@@ -1093,7 +1095,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
             .enumerate()
         {
             let b = child_layout.bounds();
-            let spec_id = self.specs[idx].id.as_str();
+            let spec_id = self.specs[idx].id.as_ref();
 
             if let Some((drag_id, grab_offset, cur_pos)) = dragged_info
                 && drag_id == spec_id

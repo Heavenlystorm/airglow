@@ -257,135 +257,161 @@ fn scale3(a: [f32; 3], k: f32) -> [f32; 3] {
     [a[0] * k, a[1] * k, a[2] * k]
 }
 
-#[inline]
+#[inline(always)]
 fn to_u8(c: [f32; 3]) -> [u8; 3] {
     [
-        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+        (c[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
     ]
 }
 
-/// Filmic highlight rolloff: linear below `0.85`, gently compressing excess energy
-/// with a subtle incandescent core bleed so intense highlights never look flatly clipped.
-#[inline]
-fn filmic_tone(c: [f32; 3]) -> [f32; 3] {
-    let r = c[0].max(0.0);
-    let g = c[1].max(0.0);
-    let b = c[2].max(0.0);
-    let peak = r.max(g).max(b);
-    if peak <= 0.85 {
-        return [r, g, b];
-    }
-    let excess = (peak - 0.85).max(0.0);
-    let bleed = (excess * 0.24).min(0.45);
-    let comp = |v: f32| {
-        let boosted = v + bleed;
-        if boosted <= 0.85 {
-            boosted
-        } else {
-            let over = boosted - 0.85;
-            0.85 + 0.15 * (1.0 - (-over * 2.6).exp())
+const JOURNEY_CHUNK: usize = 64;
+
+#[inline(always)]
+fn fill_chunk_pos(pos_rot: PosRot2D, src: &[[f32; 2]], px: &mut [f32], py: &mut [f32]) {
+    if !pos_rot.active {
+        for (i, &p) in src.iter().enumerate() {
+            px[i] = p[0];
+            py[i] = p[1];
         }
-    };
-    [
-        comp(r).clamp(0.0, 1.0),
-        comp(g).clamp(0.0, 1.0),
-        comp(b).clamp(0.0, 1.0),
-    ]
+    } else {
+        for (i, &p) in src.iter().enumerate() {
+            let r = pos_rot.apply(p);
+            px[i] = r[0];
+            py[i] = r[1];
+        }
+    }
+}
+
+#[inline(always)]
+fn add_weighted(
+    acc_r: &mut [f32],
+    acc_g: &mut [f32],
+    acc_b: &mut [f32],
+    k: usize,
+    a: [f32; 3],
+    weight: f32,
+) {
+    acc_r[k] += a[0] * weight;
+    acc_g[k] += a[1] * weight;
+    acc_b[k] += a[2] * weight;
+}
+
+/// Precomputed Rodrigues 3×3 rotation matrix around `(1, 1, 1)` luminance axis.
+#[derive(Clone, Copy)]
+struct HueRotMatrix {
+    active: bool,
+    m00: f32,
+    m01: f32,
+    m02: f32,
+}
+
+impl HueRotMatrix {
+    #[inline(always)]
+    fn new(deg: u16) -> Self {
+        let d = deg % 360;
+        if d == 0 {
+            return Self {
+                active: false,
+                m00: 1.0,
+                m01: 0.0,
+                m02: 0.0,
+            };
+        }
+        let (sin_a, cos_a) = (d as f32).to_radians().sin_cos();
+        let k = (1.0 - cos_a) * (1.0 / 3.0);
+        let s = sin_a * (1.0 / 1.732_050_8);
+        Self {
+            active: true,
+            m00: cos_a + k,
+            m01: k - s,
+            m02: k + s,
+        }
+    }
+
+    #[inline(always)]
+    fn apply(self, c: [f32; 3]) -> [f32; 3] {
+        if !self.active {
+            return c;
+        }
+        [
+            (c[0] * self.m00 + c[1] * self.m01 + c[2] * self.m02).clamp(0.0, 1.0),
+            (c[0] * self.m02 + c[1] * self.m00 + c[2] * self.m01).clamp(0.0, 1.0),
+            (c[0] * self.m01 + c[1] * self.m02 + c[2] * self.m00).clamp(0.0, 1.0),
+        ]
+    }
 }
 
 /// Rodrigues rotation around the `(1, 1, 1)` luminance axis (preserves saturation & luma).
 #[inline]
 fn rotate_hue(c: [f32; 3], deg: u16) -> [f32; 3] {
-    let d = deg % 360;
-    if d == 0 {
-        return c;
-    }
-    let rad = (d as f32).to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
-    let k = (1.0 - cos_a) / 3.0;
-    let s = sin_a / 3.0_f32.sqrt();
-    let m00 = cos_a + k;
-    let m01 = k - s;
-    let m02 = k + s;
-    [
-        (c[0] * m00 + c[1] * m01 + c[2] * m02).clamp(0.0, 1.0),
-        (c[0] * m02 + c[1] * m00 + c[2] * m01).clamp(0.0, 1.0),
-        (c[0] * m01 + c[1] * m02 + c[2] * m00).clamp(0.0, 1.0),
-    ]
+    HueRotMatrix::new(deg).apply(c)
 }
 
-#[inline]
-fn rotate_pos(pos: [f32; 2], angle_deg: u16) -> [f32; 2] {
-    let d = angle_deg % 360;
-    if d == 0 {
-        return pos;
-    }
-    let rad = (d as f32).to_radians();
-    let (c, s) = (rad.cos(), rad.sin());
-    let dx = pos[0] - 0.5;
-    let dy = pos[1] - 0.5;
-    [0.5 + dx * c - dy * s, 0.5 + dx * s + dy * c]
+/// Precomputed 2D position rotation around `(0.5, 0.5)`.
+#[derive(Clone, Copy)]
+struct PosRot2D {
+    active: bool,
+    c: f32,
+    s: f32,
 }
 
-#[inline]
+impl PosRot2D {
+    #[inline(always)]
+    fn new(angle_deg: u16) -> Self {
+        let d = angle_deg % 360;
+        if d == 0 {
+            return Self {
+                active: false,
+                c: 1.0,
+                s: 0.0,
+            };
+        }
+        let (s, c) = (d as f32).to_radians().sin_cos();
+        Self { active: true, c, s }
+    }
+
+    #[inline(always)]
+    fn apply(self, pos: [f32; 2]) -> [f32; 2] {
+        if !self.active {
+            return pos;
+        }
+        let dx = pos[0] - 0.5;
+        let dy = pos[1] - 0.5;
+        [0.5 + dx * self.c - dy * self.s, 0.5 + dx * self.s + dy * self.c]
+    }
+}
+
+#[inline(always)]
 fn hash2(ix: i32, iy: i32) -> f32 {
     let n = (ix.wrapping_mul(374_761_393))
         .wrapping_add(iy.wrapping_mul(668_265_263))
         ^ (ix.wrapping_mul(1_274_126_177));
     let m = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
     let u = (m ^ (m >> 16)) as u32;
-    (u & 0x00FF_FFFF) as f32 / 16_777_215.0
+    (u & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0)
 }
 
-#[inline]
+#[inline(always)]
 fn hash1(i: usize, salt: u32) -> f32 {
     let mut x = (i as u32).wrapping_mul(0x045D_9F3B) ^ salt;
     x = ((x >> 16) ^ x).wrapping_mul(0x045D_9F3B);
     x = (x >> 16) ^ x;
-    (x & 0x00FF_FFFF) as f32 / 16_777_215.0
-}
-
-/// Smooth 2D value noise in `0.0..=1.0`.
-#[inline]
-fn noise2(x: f32, y: f32) -> f32 {
-    let ix = x.floor() as i32;
-    let iy = y.floor() as i32;
-    let fx = x - ix as f32;
-    let fy = y - iy as f32;
-    let ux = fx * fx * (3.0 - 2.0 * fx);
-    let uy = fy * fy * (3.0 - 2.0 * fy);
-    let a = hash2(ix, iy);
-    let b = hash2(ix + 1, iy);
-    let c = hash2(ix, iy + 1);
-    let d = hash2(ix + 1, iy + 1);
-    let ab = a + (b - a) * ux;
-    let cd = c + (d - c) * ux;
-    ab + (cd - ab) * uy
-}
-
-/// Lightweight 3-octave FBM in `0.0..=1.0`.
-#[inline]
-fn fbm2(x: f32, y: f32) -> f32 {
-    let n1 = noise2(x, y);
-    let n2 = noise2(x * 2.03 + 17.3, y * 2.03 - 9.1);
-    let n3 = noise2(x * 4.07 - 5.4, y * 4.07 + 23.8);
-    (n1 * 0.56 + n2 * 0.30 + n3 * 0.14).clamp(0.0, 1.0)
+    (x & 0x00FF_FFFF) as f32 * (1.0 / 16_777_215.0)
 }
 
 /// Periodic angle with exact integer `cycles` over `duration` so `phase = duration -> 0` is C∞ seamless.
-#[inline]
+#[inline(always)]
 fn loop_angle(phase: f32, duration: f32, cycles: i32) -> f32 {
     TAU * (cycles as f32) * (phase / duration)
 }
 
-/// Circularly periodic FBM offset driven along a closed circle of radius `r`.
-#[inline]
-fn periodic_fbm(x: f32, y: f32, phase: f32, duration: f32, cycles: i32, radius: f32) -> f32 {
-    let ang = loop_angle(phase, duration, cycles);
-    fbm2(x + radius * ang.cos(), y + radius * ang.sin())
+/// Precomputed circularly-periodic FBM offset `(radius * cos(ang), radius * sin(ang))`.
+#[inline(always)]
+fn periodic_fbm_offset(phase: f32, duration: f32, cycles: i32, radius: f32) -> (f32, f32) {
+    let (s, c) = loop_angle(phase, duration, cycles).sin_cos();
+    (radius * c, radius * s)
 }
 
 /// Computes smooth quintic periodic weights for the 5 acts on `[0, duration_s)`.
@@ -404,8 +430,9 @@ fn circular_act_weights(meta: &JourneyMeta, phase: f32, fade_s: f32) -> [f32; 5]
         sum += raw;
     }
     if sum > 1e-6 {
+        let inv_sum = 1.0 / sum;
         for v in &mut w {
-            *v /= sum;
+            *v *= inv_sum;
         }
     } else {
         w[0] = 1.0;
@@ -414,20 +441,21 @@ fn circular_act_weights(meta: &JourneyMeta, phase: f32, fade_s: f32) -> [f32; 5]
 }
 
 /// Normalized local progress `0.0..=1.0` across an act (clamped cleanly for non-wrapping inner acts).
-#[inline]
+#[inline(always)]
 fn act_progress(act: &JourneyAct, phase: f32) -> f32 {
     let span = (act.end_s - act.start_s).max(1e-4);
     ((phase - act.start_s) / span).clamp(0.0, 1.0)
 }
 
 /// Circular distance on `[0, 1)` around a fan ring.
-#[inline]
+#[inline(always)]
 fn ring_dist(a: f32, b: f32) -> f32 {
-    let d = (a - b).rem_euclid(1.0);
+    let d = crate::effects::fract01(a - b);
     d.min(1.0 - d)
 }
 
 /// Evaluates a multi-stop colour gradient smoothly.
+#[inline(always)]
 fn palette_sample(stops: &[[f32; 3]], u: f32) -> [f32; 3] {
     let n = stops.len();
     if n == 0 {
@@ -437,16 +465,8 @@ fn palette_sample(stops: &[[f32; 3]], u: f32) -> [f32; 3] {
         return stops[0];
     }
     let x = u.clamp(0.0, 1.0) * (n - 1) as f32;
-    let idx = (x.floor() as usize).min(n - 2);
+    let idx = (x as usize).min(n - 2);
     mix3(stops[idx], stops[idx + 1], x - idx as f32)
-}
-
-/// Final per-LED pipeline: filmic highlight rolloff, optional hue shift, brightness scale, and u8 quantization.
-#[inline]
-fn finalize_led(col: [f32; 3], hue_shift: u16, bright: f32) -> [u8; 3] {
-    let toned = filmic_tone(col);
-    let shifted = rotate_hue(toned, hue_shift);
-    to_u8(scale3(shifted, bright))
 }
 
 // ---------------------------------------------------------------------------
@@ -512,13 +532,32 @@ fn render_celestial_odyssey_into(
     bright: f32,
     out: &mut Vec<[u8; 3]>,
 ) {
+    use crate::effects::{eval_pow_lut, fast_sin, fract01, pow_luts};
+
     let meta = &CELESTIAL_ODYSSEY_META;
     let d = meta.duration_s;
+    let inv_d = 1.0 / d;
     let phase = t.rem_euclid(d as f64) as f32;
     let w = circular_act_weights(meta, phase, 12.0);
     let n = geom.len();
     out.clear();
     out.reserve(n);
+
+    let pos_rot = PosRot2D::new(params.angle);
+    let hue_rot = HueRotMatrix::new(params.hue_shift);
+    let bright_255 = bright * 255.0;
+    let luts = pow_luts();
+
+    let (a0_ox, a0_oy) = if w[0] > 0.001 {
+        periodic_fbm_offset(phase, d, 3, 1.35)
+    } else {
+        (0.0, 0.0)
+    };
+    let (a4_ox, a4_oy) = if w[4] > 0.001 {
+        periodic_fbm_offset(phase, d, 2, 1.25)
+    } else {
+        (0.0, 0.0)
+    };
 
     // Precompute Act II protostars
     let u1 = act_progress(&meta.acts[1], phase);
@@ -528,34 +567,45 @@ fn render_celestial_odyssey_into(
                 0.28 + 0.16 * (phase * 0.13 + 0.4).sin(),
                 0.34 + 0.18 * (phase * 0.11 + 1.2).cos(),
             ],
-            [1.00, 0.80, 0.56],
-            0.55 + 0.45 * (phase * 0.72 + 0.3).sin().powi(2),
+            scale3([1.00, 0.80, 0.56], (0.55 + 0.45 * (phase * 0.72 + 0.3).sin().powi(2)) * 0.92),
         ),
         (
             [
                 0.70 + 0.15 * (phase * 0.15 + 2.5).cos(),
                 0.56 + 0.19 * (phase * 0.09 + 0.8).sin(),
             ],
-            [0.98, 0.46, 0.82],
-            0.50 + 0.50 * (phase * 0.58 + 2.1).sin().powi(2),
+            scale3([0.98, 0.46, 0.82], (0.50 + 0.50 * (phase * 0.58 + 2.1).sin().powi(2)) * 0.92),
         ),
         (
             [
                 0.48 + 0.20 * (phase * 0.10 + 4.1).sin(),
                 0.68 + 0.14 * (phase * 0.14 + 3.0).cos(),
             ],
-            [0.42, 0.88, 1.00],
-            0.48 + 0.52 * (phase * 0.84 + 4.0).sin().powi(2),
+            scale3([0.42, 0.88, 1.00], (0.48 + 0.52 * (phase * 0.84 + 4.0).sin().powi(2)) * 0.92),
         ),
     ];
-    let nursery_ignite = 0.55 + 0.45 * smoothstep(0.0, 0.65, u1);
+    let nursery_ignite = (0.55 + 0.45 * smoothstep(0.0, 0.65, u1)) * 0.88;
+    const NEB_STOPS: [[f32; 3]; 5] = [
+        [0.03, 0.02, 0.10],
+        [0.08, 0.24, 0.68],
+        [0.64, 0.18, 0.78],
+        [0.98, 0.44, 0.66],
+        [1.00, 0.80, 0.52],
+    ];
+    const WAVE3_STOPS: [[f32; 3]; 4] = [
+        [0.18, 0.92, 0.76],
+        [0.26, 0.68, 1.00],
+        [0.88, 0.48, 0.86],
+        [1.00, 0.78, 0.60],
+    ];
 
     // Precompute Act III accretion parameters
     let u2 = act_progress(&meta.acts[2], phase);
-    let vortex_spin = phase * (0.65 + 0.75 * u2);
+    let vortex_spin22 = phase * (0.65 + 0.75 * u2) * 2.2;
     let ring_rate = 0.28 + 0.62 * smoothstep(0.0, 1.0, u2);
+    let core_pull_scale = (0.45 + 0.55 * u2) * 0.90;
 
-    // Precompute Act IV supernova timeline
+    // Precompute Act IV supernova timeline & envelopes once per frame
     let u3 = act_progress(&meta.acts[3], phase);
     let collapse = smoothstep(0.0, 0.18, u3) * (1.0 - smoothstep(0.18, 0.27, u3));
     let w1_u = ((u3 - 0.17) / 0.50).clamp(0.0, 1.0);
@@ -563,172 +613,288 @@ fn render_celestial_odyssey_into(
     let w3_u = ((u3 - 0.50) / 0.50).clamp(0.0, 1.0);
     let r_wave1 = w1_u * 1.05;
     let r_wave2 = w2_u * 1.08;
-    let r_wave3 = w3_u * 1.12;
+    let r_wave3_82 = w3_u * 1.12 * 0.82;
     let core_flash = (1.0 - smoothstep(0.16, 0.38, u3)) * smoothstep(0.10, 0.20, u3);
+    let inv_sing_r = 1.0 / (0.26 - 0.14 * collapse).max(0.06);
+    let sing_scale = (collapse + core_flash * 1.4) * 1.35;
+    let w1_active = w1_u > 0.001 && w1_u < 0.999;
+    let env1 = if w1_active { (1.0 - w1_u).powf(0.65) } else { 0.0 };
+    let w2_active = w2_u > 0.001 && w2_u < 0.999;
+    let env2 = if w2_active { (1.0 - w2_u).powf(0.7) } else { 0.0 };
+    let w3_active = w3_u > 0.001;
+    let env3 = if w3_active {
+        smoothstep(0.0, 0.22, w3_u) * (1.0 - 0.35 * w3_u) * 0.85
+    } else {
+        0.0
+    };
+    let tau_phase_over_d = TAU * phase * inv_d;
 
-    for i in 0..n {
-        let pos = rotate_pos(geom.norm_pos[i], params.angle);
-        let loc = geom.local[i];
-        let fidx = geom.fan_index[i];
-        let mut col = [0.0f32; 3];
+    let mut px = [0.0f32; JOURNEY_CHUNK];
+    let mut py = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_r = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_g = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_b = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_a = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_b = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_c = [0.0f32; JOURNEY_CHUNK];
+    let mut tmp_x = [0.0f32; JOURNEY_CHUNK];
+    let mut tmp_y = [0.0f32; JOURNEY_CHUNK];
+
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(JOURNEY_CHUNK);
+        let px_s = &mut px[..len];
+        let py_s = &mut py[..len];
+        let r_s = &mut acc_r[..len];
+        let g_s = &mut acc_g[..len];
+        let b_s = &mut acc_b[..len];
+        fill_chunk_pos(pos_rot, &geom.norm_pos[base..base + len], px_s, py_s);
+        r_s.fill(0.0);
+        g_s.fill(0.0);
+        b_s.fill(0.0);
 
         // Act I: Deep Space Cradle (fully C∞ periodic across wrap!)
         if w[0] > 0.001 {
-            let mut a = [0.014, 0.014, 0.052];
-            let neb = periodic_fbm(pos[0] * 2.6 + pos[1] * 0.8, pos[1] * 2.4, phase, d, 3, 1.35);
-            let wisp = smoothstep(0.42, 0.82, neb);
-            let wisp_col = mix3([0.16, 0.08, 0.42], [0.58, 0.18, 0.66], smoothstep(0.45, 0.85, pos[0] * 0.6 + pos[1] * 0.4));
-            a = add3(a, scale3(wisp_col, wisp * 0.62));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.6,
+                0.8,
+                a0_ox,
+                2.4,
+                a0_oy,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let mut a = [0.014, 0.014, 0.052];
+                let wisp = smoothstep(0.42, 0.82, fbm_a[k]);
+                let wisp_col = mix3(
+                    [0.16, 0.08, 0.42],
+                    [0.58, 0.18, 0.66],
+                    smoothstep(0.45, 0.85, px_s[k] * 0.6 + py_s[k] * 0.4),
+                );
+                a = add3(a, scale3(wisp_col, wisp * 0.62));
 
-            let sh = hash1(i, 0x1357_9BDF);
-            if sh > 0.58 {
-                let k_cyc = 18 + ((sh * 37.0) as i32);
-                let ang = loop_angle(phase, d, k_cyc) + sh * TAU;
-                let tw = (0.5 + 0.5 * ang.sin()).powi(4);
-                let star_tint = if sh > 0.86 {
-                    [1.0, 0.90, 0.72]
-                } else if sh > 0.72 {
-                    [0.72, 0.90, 1.0]
-                } else {
-                    [0.95, 0.94, 1.0]
-                };
-                a = add3(a, scale3(star_tint, tw * 0.95));
+                let sh = hash1(base + k, 0x1357_9BDF);
+                if sh > 0.58 {
+                    let k_cyc = 18 + ((sh * 37.0) as i32);
+                    let ang = tau_phase_over_d * (k_cyc as f32) + sh * TAU;
+                    let s = 0.5 + 0.5 * fast_sin(ang);
+                    let s2 = s * s;
+                    let tw = s2 * s2;
+                    let star_tint = if sh > 0.86 {
+                        [1.0, 0.90, 0.72]
+                    } else if sh > 0.72 {
+                        [0.72, 0.90, 1.0]
+                    } else {
+                        [0.95, 0.94, 1.0]
+                    };
+                    a = add3(a, scale3(star_tint, tw * 0.95));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[0]);
             }
-            col = add3(col, scale3(a, w[0]));
         }
 
         // Act II: Stellar Nursery
         if w[1] > 0.001 {
-            let wx = fbm2(pos[0] * 2.4 + phase * 0.055, pos[1] * 2.4 - phase * 0.042);
-            let wy = fbm2(pos[0] * 2.4 - phase * 0.048 + 7.1, pos[1] * 2.4 + phase * 0.052 + 3.4);
-            let cloud = fbm2(
-                pos[0] * 3.1 + (wx - 0.5) * 1.6 + phase * 0.03,
-                pos[1] * 3.1 + (wy - 0.5) * 1.6 - phase * 0.025,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.4,
+                0.0,
+                phase * 0.055,
+                2.4,
+                -phase * 0.042,
+                &mut fbm_a[..len],
             );
-            let neb_stops = [
-                [0.03, 0.02, 0.10],
-                [0.08, 0.24, 0.68],
-                [0.64, 0.18, 0.78],
-                [0.98, 0.44, 0.66],
-                [1.00, 0.80, 0.52],
-            ];
-            let mut a = scale3(palette_sample(&neb_stops, cloud), 0.88 * nursery_ignite);
-            for &(pcenter, pcol, ppulse) in &protostars {
-                let dx = pos[0] - pcenter[0];
-                let dy = pos[1] - pcenter[1];
-                let dist = (dx * dx + dy * dy).sqrt();
-                let halo = (1.0 - dist / 0.34).clamp(0.0, 1.0).powf(2.4) * ppulse;
-                a = add3(a, scale3(pcol, halo * 0.92));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.4,
+                0.0,
+                -phase * 0.048 + 7.1,
+                2.4,
+                phase * 0.052 + 3.4,
+                &mut fbm_b[..len],
+            );
+            for k in 0..len {
+                tmp_x[k] = px_s[k] * 3.1 + (fbm_a[k] - 0.5) * 1.6 + phase * 0.03;
+                tmp_y[k] = py_s[k] * 3.1 + (fbm_b[k] - 0.5) * 1.6 - phase * 0.025;
             }
-            col = add3(col, scale3(a, w[1]));
+            crate::effects::simd::fbm2_batch(&tmp_x[..len], &tmp_y[..len], &mut fbm_c[..len]);
+            const PROTO_R_SQ: f32 = 0.34 * 0.34;
+            const INV_PROTO_R: f32 = 1.0 / 0.34;
+            for k in 0..len {
+                let mut a = scale3(palette_sample(&NEB_STOPS, fbm_c[k]), nursery_ignite);
+                let x = px_s[k];
+                let y = py_s[k];
+                for &(pcenter, pcol) in &protostars {
+                    let dx = x - pcenter[0];
+                    let dy = y - pcenter[1];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < PROTO_R_SQ {
+                        let halo = eval_pow_lut(1.0 - d2.sqrt() * INV_PROTO_R, &luts.p24);
+                        a = add3(a, scale3(pcol, halo));
+                    }
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[1]);
+            }
         }
 
         // Act III: Accretion Vortex
         if w[2] > 0.001 {
-            let dx = pos[0] - 0.5;
-            let dy = pos[1] - 0.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            let theta = dy.atan2(dx);
-            let spiral = 0.5 + 0.5 * (theta * 2.0 + r * 11.5 + vortex_spin * 2.2).sin();
-            let arm = spiral.powf(2.2) * (0.28 + 0.72 * smoothstep(0.05, 0.58, r));
-            let core_pull = (1.0 - r / 0.30).clamp(0.0, 1.0).powi(2) * (0.45 + 0.55 * u2);
+            for k in 0..len {
+                let i = base + k;
+                let loc = geom.local[i];
+                let fidx = geom.fan_index[i];
+                let dx = px_s[k] - 0.5;
+                let dy = py_s[k] - 0.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                let theta = dy.atan2(dx);
+                let spiral = 0.5 + 0.5 * fast_sin(theta * 2.0 + r * 11.5 + vortex_spin22);
+                let arm =
+                    eval_pow_lut(spiral, &luts.p22) * (0.28 + 0.72 * smoothstep(0.05, 0.58, r));
+                let cp = (1.0 - r * (1.0 / 0.30)).max(0.0);
+                let core_pull = cp * cp * core_pull_scale;
 
-            let mut a = [0.02, 0.015, 0.08];
-            let arm_col = mix3([0.36, 0.14, 0.88], [0.16, 0.86, 1.0], smoothstep(0.15, 0.65, r));
-            a = add3(a, scale3(arm_col, arm * 0.82));
-            a = add3(a, scale3([1.0, 0.82, 0.50], core_pull * 0.90));
+                let mut a = [0.02, 0.015, 0.08];
+                let arm_col =
+                    mix3([0.36, 0.14, 0.88], [0.16, 0.86, 1.0], smoothstep(0.15, 0.65, r));
+                a = add3(a, scale3(arm_col, arm * 0.82));
+                a = add3(a, scale3([1.0, 0.82, 0.50], core_pull));
 
-            // Orbital plasma arcs racing around each fan ring
-            let dir = if fidx.is_multiple_of(2) { 1.0 } else { -1.0 };
-            let head = (phase * ring_rate * dir + fidx as f32 * 0.31).rem_euclid(1.0);
-            let d_ring = ring_dist(loc, head);
-            let arc = (1.0 - d_ring / 0.24).clamp(0.0, 1.0).powf(2.2);
-            let arc_col = mix3([0.28, 0.92, 1.0], [1.0, 0.88, 0.64], arc);
-            a = add3(a, scale3(arc_col, arc * 0.78));
-            col = add3(col, scale3(a, w[2]));
+                let dir = if fidx.is_multiple_of(2) { 1.0 } else { -1.0 };
+                let head = fract01(phase * ring_rate * dir + fidx as f32 * 0.31);
+                let d_ring = ring_dist(loc, head);
+                if d_ring < 0.24 {
+                    let arc = eval_pow_lut(1.0 - d_ring * (1.0 / 0.24), &luts.p22);
+                    let arc_col = mix3([0.28, 0.92, 1.0], [1.0, 0.88, 0.64], arc);
+                    a = add3(a, scale3(arc_col, arc * 0.78));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[2]);
+            }
         }
 
         // Act IV: Supernova Bloom
         if w[3] > 0.001 {
-            let dx = pos[0] - 0.5;
-            let dy = pos[1] - 0.5;
-            let r = (dx * dx + dy * dy).sqrt();
-            let theta = dy.atan2(dx);
-            let mut a = [0.018, 0.012, 0.048];
-
-            // Singularity compression before eruption
-            let sing_r = 0.26 - 0.14 * collapse;
-            let sing = (1.0 - r / sing_r.max(0.06)).clamp(0.0, 1.0).powf(2.0) * (collapse + core_flash * 1.4);
-            a = add3(a, scale3([1.0, 0.95, 0.82], sing * 1.35));
-
-            // Wave 1: blazing white-gold -> electric cyan -> coral-magenta wake
-            if w1_u > 0.001 && w1_u < 0.999 {
-                let env1 = (1.0 - w1_u).powf(0.65);
-                let behind = r_wave1 - r;
-                if behind > -0.10 && behind < 0.34 {
-                    let crest = (1.0 - (behind / 0.10).abs()).clamp(0.0, 1.0).powi(2);
-                    let wake = if behind >= 0.0 {
-                        (1.0 - behind / 0.34).clamp(0.0, 1.0).powf(1.5)
-                    } else {
-                        0.0
-                    };
-                    let wake_col = mix3([0.98, 0.28, 0.58], [0.22, 0.92, 1.0], wake);
-                    a = add3(a, scale3(wake_col, wake * 0.95 * env1));
-                    a = add3(a, scale3([1.0, 0.96, 0.84], crest * 1.25 * env1));
-                }
-            }
-
-            // Wave 2: ultraviolet & turquoise ionizing shell + fan-ring shrapnel glints
-            if w2_u > 0.001 && w2_u < 0.999 {
-                let env2 = (1.0 - w2_u).powf(0.7);
-                let band = (1.0 - ((r - r_wave2).abs() / 0.16)).clamp(0.0, 1.0).powi(2);
-                let ray = 0.65 + 0.35 * (theta * 7.0 + phase * 1.6).sin();
-                let shell_col = mix3([0.52, 0.22, 1.0], [0.18, 0.96, 0.86], ray);
-                a = add3(a, scale3(shell_col, band * 0.92 * env2));
-
-                let glint_p = (loc * 3.0 - phase * 1.4 + fidx as f32 * 0.4).rem_euclid(1.0);
-                let glint = (1.0 - (glint_p - 0.5).abs() * 2.0).powi(5) * band * env2;
-                a = add3(a, scale3([0.96, 0.92, 1.0], glint * 0.85));
-            }
-
-            // Wave 3: gossamer planetary nebula expansion
-            if w3_u > 0.001 {
-                let env3 = smoothstep(0.0, 0.22, w3_u) * (1.0 - 0.35 * w3_u);
-                let ring = (1.0 - ((r - r_wave3 * 0.82).abs() / 0.28)).clamp(0.0, 1.0);
-                let tex = fbm2(pos[0] * 3.4 + phase * 0.05, pos[1] * 3.4 - phase * 0.04);
-                let neb_col = palette_sample(
-                    &[
-                        [0.18, 0.92, 0.76],
-                        [0.26, 0.68, 1.00],
-                        [0.88, 0.48, 0.86],
-                        [1.00, 0.78, 0.60],
-                    ],
-                    tex,
+            if w3_active {
+                crate::effects::simd::fbm2_batch_affine(
+                    px_s,
+                    py_s,
+                    3.4,
+                    0.0,
+                    phase * 0.05,
+                    3.4,
+                    -phase * 0.04,
+                    &mut fbm_a[..len],
                 );
-                a = add3(a, scale3(neb_col, ring * (0.45 + 0.55 * tex) * 0.85 * env3));
             }
-            col = add3(col, scale3(a, w[3]));
+            for k in 0..len {
+                let i = base + k;
+                let loc = geom.local[i];
+                let fidx = geom.fan_index[i];
+                let dx = px_s[k] - 0.5;
+                let dy = py_s[k] - 0.5;
+                let r = (dx * dx + dy * dy).sqrt();
+                let mut a = [0.018, 0.012, 0.048];
+
+                let su = (1.0 - r * inv_sing_r).max(0.0);
+                let sing = su * su * sing_scale;
+                a = add3(a, scale3([1.0, 0.95, 0.82], sing));
+
+                if w1_active {
+                    let behind = r_wave1 - r;
+                    if behind > -0.10 && behind < 0.34 {
+                        let cu = (1.0 - (behind * 10.0).abs()).max(0.0);
+                        let crest = cu * cu;
+                        let wake = if behind >= 0.0 {
+                            let wu = (1.0 - behind * (1.0 / 0.34)).max(0.0);
+                            wu * wu.sqrt()
+                        } else {
+                            0.0
+                        };
+                        let wake_col = mix3([0.98, 0.28, 0.58], [0.22, 0.92, 1.0], wake);
+                        a = add3(a, scale3(wake_col, wake * 0.95 * env1));
+                        a = add3(a, scale3([1.0, 0.96, 0.84], crest * 1.25 * env1));
+                    }
+                }
+
+                if w2_active {
+                    let bu = (1.0 - ((r - r_wave2).abs() * (1.0 / 0.16))).max(0.0);
+                    if bu > 0.0 {
+                        let band = bu * bu;
+                        let theta = dy.atan2(dx);
+                        let ray = 0.65 + 0.35 * fast_sin(theta * 7.0 + phase * 1.6);
+                        let shell_col = mix3([0.52, 0.22, 1.0], [0.18, 0.96, 0.86], ray);
+                        a = add3(a, scale3(shell_col, band * 0.92 * env2));
+
+                        let glint_p = fract01(loc * 3.0 - phase * 1.4 + fidx as f32 * 0.4);
+                        let g1 = 1.0 - (glint_p - 0.5).abs() * 2.0;
+                        let g2 = g1 * g1;
+                        let glint = g2 * g2 * g1 * band * env2;
+                        a = add3(a, scale3([0.96, 0.92, 1.0], glint * 0.85));
+                    }
+                }
+
+                if w3_active {
+                    let ring = (1.0 - ((r - r_wave3_82).abs() * (1.0 / 0.28))).max(0.0);
+                    if ring > 0.0 {
+                        let tex = fbm_a[k];
+                        let neb_col = palette_sample(&WAVE3_STOPS, tex);
+                        a = add3(a, scale3(neb_col, ring * (0.45 + 0.55 * tex) * env3));
+                    }
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[3]);
+            }
         }
 
         // Act V: Starlight Afterglow (fully C∞ periodic across wrap!)
         if w[4] > 0.001 {
-            let mut a = [0.016, 0.020, 0.062];
-            let veil = periodic_fbm(pos[0] * 2.5 - pos[1] * 0.5, pos[1] * 2.5, phase, d, 2, 1.25);
-            let curtain = smoothstep(0.32, 0.82, veil);
-            let veil_col = mix3([0.14, 0.78, 0.76], [0.46, 0.24, 0.82], smoothstep(0.15, 0.85, pos[1]));
-            a = add3(a, scale3(veil_col, curtain * 0.68));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.5,
+                -0.5,
+                a4_ox,
+                2.5,
+                a4_oy,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let mut a = [0.016, 0.020, 0.062];
+                let curtain = smoothstep(0.32, 0.82, fbm_a[k]);
+                let veil_col = mix3(
+                    [0.14, 0.78, 0.76],
+                    [0.46, 0.24, 0.82],
+                    smoothstep(0.15, 0.85, py_s[k]),
+                );
+                a = add3(a, scale3(veil_col, curtain * 0.68));
 
-            let sh = hash1(i, 0x1357_9BDF);
-            if sh > 0.58 {
-                let k_cyc = 18 + ((sh * 37.0) as i32);
-                let ang = loop_angle(phase, d, k_cyc) + sh * TAU;
-                let tw = (0.5 + 0.5 * ang.sin()).powi(4);
-                a = add3(a, scale3([0.92, 0.97, 1.0], tw * 0.88));
+                let sh = hash1(base + k, 0x1357_9BDF);
+                if sh > 0.58 {
+                    let k_cyc = 18 + ((sh * 37.0) as i32);
+                    let ang = tau_phase_over_d * (k_cyc as f32) + sh * TAU;
+                    let s = 0.5 + 0.5 * fast_sin(ang);
+                    let s2 = s * s;
+                    let tw = s2 * s2;
+                    a = add3(a, scale3([0.92, 0.97, 1.0], tw * 0.88));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[4]);
             }
-            col = add3(col, scale3(a, w[4]));
         }
 
-        out.push(finalize_led(col, params.hue_shift, bright));
+        crate::effects::simd::finalize_journey_chunk(
+            r_s,
+            g_s,
+            b_s,
+            hue_rot.active,
+            hue_rot.m00,
+            hue_rot.m01,
+            hue_rot.m02,
+            bright_255,
+            out,
+        );
+        base += len;
     }
 }
 
@@ -743,187 +909,313 @@ fn render_abyssal_reef_into(
     bright: f32,
     out: &mut Vec<[u8; 3]>,
 ) {
+    use crate::effects::{eval_pow_lut, fast_sin, fract01, pow_luts};
+
     let meta = &ABYSSAL_REEF_META;
     let d = meta.duration_s;
+    let inv_d = 1.0 / d;
     let phase = t.rem_euclid(d as f64) as f32;
     let w = circular_act_weights(meta, phase, 12.0);
     let n = geom.len();
     out.clear();
     out.reserve(n);
 
-    let u1 = act_progress(&meta.acts[1], phase);
+    let pos_rot = PosRot2D::new(params.angle);
+    let hue_rot = HueRotMatrix::new(params.hue_shift);
+    let bright_255 = bright * 255.0;
+    let luts = pow_luts();
 
-    // Precompute Act III 4 bioluminescent jellyfish
+    let u1 = act_progress(&meta.acts[1], phase);
+    let surf_y = 0.55 - 0.52 * smoothstep(0.0, 0.85, u1);
+    let top_glow_scale = (1.0 - 0.72 * u1) * 0.62;
+
+    // Precompute Act I caustic loop angles
+    let ca1 = loop_angle(phase, d, 14);
+    let ca2 = loop_angle(phase, d, 11);
+    let ca3 = loop_angle(phase, d, 9);
+    let ca4 = loop_angle(phase, d, 17);
+    let ca_beam = loop_angle(phase, d, 5);
+
+    // Precompute Act III 4 bioluminescent jellyfish with derived radii
     let jellies = [
-        (
-            [
-                0.26 + 0.22 * (phase * 0.16 + 0.3).sin(),
-                0.38 + 0.24 * (phase * 0.11 + 1.1).cos(),
-            ],
-            0.5 + 0.5 * (phase * 1.15 + 0.2).sin(),
-            [0.14, 0.96, 0.92],
-            [0.44, 0.34, 1.00],
-        ),
-        (
-            [
-                0.68 + 0.20 * (phase * 0.14 + 2.2).cos(),
-                0.52 + 0.22 * (phase * 0.13 + 0.7).sin(),
-            ],
-            0.5 + 0.5 * (phase * 0.95 + 1.9).sin(),
-            [0.32, 0.88, 1.00],
-            [0.86, 0.34, 0.92],
-        ),
-        (
-            [
-                0.48 + 0.28 * (phase * 0.12 + 4.1).sin(),
-                0.64 + 0.20 * (phase * 0.15 + 2.8).cos(),
-            ],
-            0.5 + 0.5 * (phase * 1.32 + 3.5).sin(),
-            [0.24, 1.00, 0.76],
-            [0.18, 0.58, 1.00],
-        ),
-        (
-            [
-                0.78 + 0.16 * (phase * 0.18 + 5.0).sin(),
-                0.28 + 0.18 * (phase * 0.12 + 4.2).cos(),
-            ],
-            0.5 + 0.5 * (phase * 1.08 + 5.1).sin(),
-            [0.54, 0.76, 1.00],
-            [0.96, 0.42, 0.78],
-        ),
+        {
+            let pulse = 0.5 + 0.5 * (phase * 1.15 + 0.2).sin();
+            let bell_r = 0.16 + 0.06 * pulse;
+            (
+                [
+                    0.26 + 0.22 * (phase * 0.16 + 0.3).sin(),
+                    0.38 + 0.24 * (phase * 0.11 + 1.1).cos(),
+                ],
+                bell_r,
+                bell_r * 1.4,
+                0.45 + 0.55 * pulse,
+                [0.14, 0.96, 0.92],
+                [0.44, 0.34, 1.00],
+            )
+        },
+        {
+            let pulse = 0.5 + 0.5 * (phase * 0.95 + 1.9).sin();
+            let bell_r = 0.16 + 0.06 * pulse;
+            (
+                [
+                    0.68 + 0.20 * (phase * 0.14 + 2.2).cos(),
+                    0.52 + 0.22 * (phase * 0.13 + 0.7).sin(),
+                ],
+                bell_r,
+                bell_r * 1.4,
+                0.45 + 0.55 * pulse,
+                [0.32, 0.88, 1.00],
+                [0.86, 0.34, 0.92],
+            )
+        },
+        {
+            let pulse = 0.5 + 0.5 * (phase * 1.32 + 3.5).sin();
+            let bell_r = 0.16 + 0.06 * pulse;
+            (
+                [
+                    0.48 + 0.28 * (phase * 0.12 + 4.1).sin(),
+                    0.64 + 0.20 * (phase * 0.15 + 2.8).cos(),
+                ],
+                bell_r,
+                bell_r * 1.4,
+                0.45 + 0.55 * pulse,
+                [0.24, 1.00, 0.76],
+                [0.18, 0.58, 1.00],
+            )
+        },
+        {
+            let pulse = 0.5 + 0.5 * (phase * 1.08 + 5.1).sin();
+            let bell_r = 0.16 + 0.06 * pulse;
+            (
+                [
+                    0.78 + 0.16 * (phase * 0.18 + 5.0).sin(),
+                    0.28 + 0.18 * (phase * 0.12 + 4.2).cos(),
+                ],
+                bell_r,
+                bell_r * 1.4,
+                0.45 + 0.55 * pulse,
+                [0.54, 0.76, 1.00],
+                [0.96, 0.42, 0.78],
+            )
+        },
     ];
 
     // Precompute Act IV bio-ripple centers
     let ripples = [
-        ([0.28, 0.62], (phase * 0.22).rem_euclid(1.0)),
-        ([0.74, 0.42], (phase * 0.22 + 0.36).rem_euclid(1.0)),
-        ([0.50, 0.78], (phase * 0.22 + 0.71).rem_euclid(1.0)),
+        ([0.28, 0.62], fract01(phase * 0.22)),
+        ([0.74, 0.42], fract01(phase * 0.22 + 0.36)),
+        ([0.50, 0.78], fract01(phase * 0.22 + 0.71)),
+    ];
+    const TIDE_STOPS: [[f32; 3]; 4] = [
+        [0.01, 0.05, 0.16],
+        [0.06, 0.42, 0.88],
+        [0.10, 0.94, 0.84],
+        [0.54, 1.00, 0.86],
     ];
 
-    for i in 0..n {
-        let pos = rotate_pos(geom.norm_pos[i], params.angle);
-        let loc = geom.local[i];
-        let mut col = [0.0f32; 3];
+    // Precompute Act V periodic FBM offset & 5 bubble centers once per frame!
+    let (a4_ox, a4_oy) = if w[4] > 0.001 {
+        periodic_fbm_offset(phase, d, 3, 1.3)
+    } else {
+        (0.0, 0.0)
+    };
+    let mut bubbles = [[0.0f32; 2]; 5];
+    if w[4] > 0.001 {
+        for (b, slot) in bubbles.iter_mut().enumerate() {
+            let bf = b as f32;
+            let bx = 0.14 + bf * 0.18 + 0.04 * (loop_angle(phase, d, 6 + b as i32) + bf).sin();
+            let by = 1.0 - fract01((phase * inv_d) * (10.0 + bf * 2.0) + bf * 0.23);
+            *slot = [bx, by];
+        }
+    }
 
-        // Act I: Sunlit Shallows (fully C∞ periodic!)
+    let mut px = [0.0f32; JOURNEY_CHUNK];
+    let mut py = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_r = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_g = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_b = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_a = [0.0f32; JOURNEY_CHUNK];
+
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(JOURNEY_CHUNK);
+        let px_s = &mut px[..len];
+        let py_s = &mut py[..len];
+        let r_s = &mut acc_r[..len];
+        let g_s = &mut acc_g[..len];
+        let b_s = &mut acc_b[..len];
+        fill_chunk_pos(pos_rot, &geom.norm_pos[base..base + len], px_s, py_s);
+        r_s.fill(0.0);
+        g_s.fill(0.0);
+        b_s.fill(0.0);
+
+        // Act I: Sunlit Shallows (fully C∞ periodic, AVX2 vectorized!)
         if w[0] > 0.001 {
-            let depth = pos[1].clamp(0.0, 1.0);
-            let water = mix3([0.06, 0.52, 0.68], [0.02, 0.14, 0.34], depth);
-            let c1 = (pos[0] * 11.0 + pos[1] * 6.0 + loop_angle(phase, d, 14)).sin();
-            let c2 = (pos[0] * 8.5 - pos[1] * 9.5 - loop_angle(phase, d, 11)).cos();
-            let c3 = (pos[0] * 6.0 + pos[1] * 12.5 + loop_angle(phase, d, 9)).sin();
-            let c4 = (pos[0] * 13.0 - pos[1] * 4.5 + loop_angle(phase, d, 17)).cos();
-            let caustic = ((c1 + c2 + c3 + c4) * 0.25 * 0.5 + 0.5).powf(2.8);
-            let surface_k = (1.0 - depth * 0.72).clamp(0.18, 1.0);
-
-            // Swaying diagonal sunbeams
-            let beam_x = pos[0] - pos[1] * 0.28;
-            let beam = (0.5 + 0.5 * (beam_x * 9.0 + loop_angle(phase, d, 5)).sin()).powi(4)
-                * (1.0 - depth * 0.65);
-
-            let mut a = water;
-            a = add3(a, scale3([0.36, 0.98, 0.94], caustic * surface_k * 0.95));
-            a = add3(a, scale3([1.00, 0.94, 0.72], beam * 0.48));
-            col = add3(col, scale3(a, w[0]));
+            crate::effects::simd::abyssal_act1_batch(
+                px_s, py_s, ca1, ca2, ca3, ca4, ca_beam, w[0], r_s, g_s, b_s,
+            );
         }
 
         // Act II: Pelagic Descent
         if w[1] > 0.001 {
-            let surf_y = 0.55 - 0.52 * smoothstep(0.0, 0.85, u1);
-            let top_glow = (1.0 - ((pos[1] - surf_y).max(0.0) / 0.45)).clamp(0.0, 1.0).powi(2)
-                * (1.0 - 0.72 * u1);
-            let current = fbm2(pos[0] * 2.8 - phase * 0.12, pos[1] * 3.8 + phase * 0.03);
-            let mut a = mix3([0.015, 0.045, 0.16], [0.05, 0.34, 0.74], current * 0.78);
-            a = add3(a, scale3([0.24, 0.82, 0.96], top_glow * 0.62));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.8,
+                0.0,
+                -phase * 0.12,
+                3.8,
+                phase * 0.03,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let y = py_s[k];
+                let tgu = (1.0 - ((y - surf_y).max(0.0) * (1.0 / 0.45))).max(0.0);
+                let top_glow = tgu * tgu * top_glow_scale;
+                let mut a = mix3([0.015, 0.045, 0.16], [0.05, 0.34, 0.74], fbm_a[k] * 0.78);
+                a = add3(a, scale3([0.24, 0.82, 0.96], top_glow));
 
-            // Rising silvery-mint plankton motes
-            let ph = hash1(i, 0x2468_ACE1);
-            let rise = (pos[1] + phase * (0.14 + ph * 0.12) + ph).rem_euclid(1.0);
-            let mote = (1.0 - (rise - 0.5).abs() * 2.0).powi(8) * smoothstep(0.55, 0.95, ph);
-            a = add3(a, scale3([0.62, 0.98, 0.92], mote * 0.85));
-            col = add3(col, scale3(a, w[1]));
+                let ph = hash1(base + k, 0x2468_ACE1);
+                if ph > 0.55 {
+                    let rise = fract01(y + phase * (0.14 + ph * 0.12) + ph);
+                    let m1 = 1.0 - (rise - 0.5).abs() * 2.0;
+                    let m2 = m1 * m1;
+                    let m4 = m2 * m2;
+                    let mote = m4 * m4 * smoothstep(0.55, 0.95, ph);
+                    a = add3(a, scale3([0.62, 0.98, 0.92], mote * 0.85));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[1]);
+            }
         }
 
         // Act III: Bioluminescent Drift (midnight abyss + pulsing jellyfish)
         if w[2] > 0.001 {
-            let mut a = [0.008, 0.022, 0.070];
-            let mut near_jelly = 0.0f32;
-            for &(jpos, pulse, bell_col, tent_col) in &jellies {
-                let dx = pos[0] - jpos[0];
-                let dy = pos[1] - jpos[1];
-                let bell_r = 0.16 + 0.06 * pulse;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < bell_r * 1.4 {
-                    let umbrella = (1.0 - dist / (bell_r * 1.4)).clamp(0.0, 1.0).powf(1.9);
-                    let rim = (1.0 - ((dist - bell_r * 0.55).abs() / 0.075)).clamp(0.0, 1.0).powi(2);
-                    let glow = (umbrella * 0.70 + rim * 0.65) * (0.45 + 0.55 * pulse);
-                    a = add3(a, scale3(bell_col, glow));
-                    near_jelly = near_jelly.max(umbrella);
-                }
-                // Trailing tentacles drifting below (+y) the bell
-                if dy > 0.0 && dy < 0.34 {
-                    let sway = (dy * 16.0 - phase * 2.6 + jpos[0] * 10.0).sin() * 0.035;
-                    let tx = (dx - sway).abs();
-                    if tx < 0.09 {
-                        let tk = (1.0 - tx / 0.09).powi(2) * (1.0 - dy / 0.34) * (0.45 + 0.55 * pulse);
-                        a = add3(a, scale3(tent_col, tk * 0.78));
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let loc = geom.local[base + k];
+                let mut a = [0.008, 0.022, 0.070];
+                let mut near_jelly = 0.0f32;
+                for &(jpos, bell_r, outer_r, p_scale, bell_col, tent_col) in &jellies {
+                    let dx = x - jpos[0];
+                    let dy = y - jpos[1];
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < outer_r * outer_r {
+                        let dist = d2.sqrt();
+                        let umbrella = eval_pow_lut(1.0 - dist / outer_r, &luts.p19);
+                        let ru =
+                            (1.0 - ((dist - bell_r * 0.55).abs() * (1.0 / 0.075))).max(0.0);
+                        let rim = ru * ru;
+                        let glow = (umbrella * 0.70 + rim * 0.65) * p_scale;
+                        a = add3(a, scale3(bell_col, glow));
+                        near_jelly = near_jelly.max(umbrella);
+                    }
+                    if dy > 0.0 && dy < 0.34 && dx.abs() < 0.125 {
+                        let sway = fast_sin(dy * 16.0 - phase * 2.6 + jpos[0] * 10.0) * 0.035;
+                        let tx = (dx - sway).abs();
+                        if tx < 0.09 {
+                            let tu = 1.0 - tx * (1.0 / 0.09);
+                            let tk = tu * tu * (1.0 - dy * (1.0 / 0.34)) * p_scale;
+                            a = add3(a, scale3(tent_col, tk * 0.78));
+                        }
                     }
                 }
+                if near_jelly > 0.08 {
+                    let cs = 0.5 + 0.5 * fast_sin(loc * TAU * 4.0 - phase * 4.5);
+                    let cilia = cs * cs * cs;
+                    a = add3(a, scale3([0.55, 1.0, 0.94], cilia * near_jelly * 0.65));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[2]);
             }
-            // Comb-jelly ciliary iridescence along fan rings when a jellyfish passes nearby
-            if near_jelly > 0.08 {
-                let cilia = (0.5 + 0.5 * (loc * TAU * 4.0 - phase * 4.5).sin()).powi(3);
-                a = add3(a, scale3([0.55, 1.0, 0.94], cilia * near_jelly * 0.65));
-            }
-            col = add3(col, scale3(a, w[2]));
         }
 
         // Act IV: Abyssal Bloom (sweeping dinoflagellate tides & bio-ripples)
         if w[3] > 0.001 {
-            let tide_wave = fbm2(pos[0] * 3.0 - phase * 0.22, pos[1] * 2.6 + phase * 0.07);
-            let crest = (0.5 + 0.5 * (pos[0] * 6.5 - phase * 1.15 + tide_wave * 3.2).sin()).powf(2.0);
-            let tide_col = palette_sample(
-                &[
-                    [0.01, 0.05, 0.16],
-                    [0.06, 0.42, 0.88],
-                    [0.10, 0.94, 0.84],
-                    [0.54, 1.00, 0.86],
-                ],
-                crest * 0.75 + tide_wave * 0.25,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                3.0,
+                0.0,
+                -phase * 0.22,
+                2.6,
+                phase * 0.07,
+                &mut fbm_a[..len],
             );
-            let mut a = tide_col;
-            for &(rc, rp) in &ripples {
-                let dx = pos[0] - rc[0];
-                let dy = pos[1] - rc[1];
-                let dist = (dx * dx + dy * dy).sqrt();
-                let rad = rp * 0.88;
-                let ring = (1.0 - ((dist - rad).abs() / 0.11)).clamp(0.0, 1.0).powi(2) * (1.0 - rp);
-                let rcol = mix3([0.48, 0.24, 1.0], [0.24, 1.0, 0.90], ring);
-                a = add3(a, scale3(rcol, ring * 0.95));
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let tide_wave = fbm_a[k];
+                let cr = 0.5 + 0.5 * fast_sin(x * 6.5 - phase * 1.15 + tide_wave * 3.2);
+                let crest = cr * cr;
+                let mut a = palette_sample(&TIDE_STOPS, crest * 0.75 + tide_wave * 0.25);
+                for &(rc, rp) in &ripples {
+                    let dx = x - rc[0];
+                    let dy = y - rc[1];
+                    let rad = rp * 0.88;
+                    let max_r = rad + 0.11;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < max_r * max_r {
+                        let dist = d2.sqrt();
+                        let ru = (1.0 - ((dist - rad).abs() * (1.0 / 0.11))).max(0.0);
+                        if ru > 0.0 {
+                            let ring = ru * ru * (1.0 - rp);
+                            let rcol = mix3([0.48, 0.24, 1.0], [0.24, 1.0, 0.90], ring);
+                            a = add3(a, scale3(rcol, ring * 0.95));
+                        }
+                    }
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[3]);
             }
-            col = add3(col, scale3(a, w[3]));
         }
 
         // Act V: Rising Current (fully C∞ periodic!)
         if w[4] > 0.001 {
-            let depth = pos[1].clamp(0.0, 1.0);
-            let up_swirl = periodic_fbm(pos[0] * 2.8, pos[1] * 2.8, phase, d, 3, 1.3);
-            let mut a = mix3([0.05, 0.42, 0.64], [0.02, 0.12, 0.30], depth);
-            a = add3(a, scale3([0.16, 0.76, 0.86], up_swirl * (1.0 - depth * 0.55) * 0.58));
-
-            // Periodic rising pearl-aqua bubble streams
-            for b in 0..5 {
-                let bf = b as f32;
-                let bx = 0.14 + bf * 0.18 + 0.04 * (loop_angle(phase, d, 6 + b) + bf).sin();
-                let by = 1.0 - ((phase / d) * (10.0 + bf * 2.0) + bf * 0.23).rem_euclid(1.0);
-                let dist = ((pos[0] - bx).powi(2) + (pos[1] - by).powi(2)).sqrt();
-                let bub = (1.0 - dist / 0.15).clamp(0.0, 1.0).powf(2.4);
-                a = add3(a, scale3([0.74, 0.98, 1.0], bub * 0.75));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.8,
+                0.0,
+                a4_ox,
+                2.8,
+                a4_oy,
+                &mut fbm_a[..len],
+            );
+            const BUB_R_SQ: f32 = 0.15 * 0.15;
+            const INV_BUB_R: f32 = 1.0 / 0.15;
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let depth = y.clamp(0.0, 1.0);
+                let mut a = mix3([0.05, 0.42, 0.64], [0.02, 0.12, 0.30], depth);
+                a = add3(
+                    a,
+                    scale3([0.16, 0.76, 0.86], fbm_a[k] * (1.0 - depth * 0.55) * 0.58),
+                );
+                for &[bx, by] in &bubbles {
+                    let dx = x - bx;
+                    let dy = y - by;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < BUB_R_SQ {
+                        let bub = eval_pow_lut(1.0 - d2.sqrt() * INV_BUB_R, &luts.p24);
+                        a = add3(a, scale3([0.74, 0.98, 1.0], bub * 0.75));
+                    }
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[4]);
             }
-            col = add3(col, scale3(a, w[4]));
         }
 
-        out.push(finalize_led(col, params.hue_shift, bright));
+        crate::effects::simd::finalize_journey_chunk(
+            r_s,
+            g_s,
+            b_s,
+            hue_rot.active,
+            hue_rot.m00,
+            hue_rot.m01,
+            hue_rot.m02,
+            bright_255,
+            out,
+        );
+        base += len;
     }
 }
 
@@ -973,175 +1265,314 @@ fn render_tempest_nocturne_into(
     bright: f32,
     out: &mut Vec<[u8; 3]>,
 ) {
+    use crate::effects::{eval_pow_lut, fast_cos, fast_floor_i32, fast_sin, fract01, pow_luts};
+
     let meta = &TEMPEST_NOCTURNE_META;
     let d = meta.duration_s;
+    let inv_d = 1.0 / d;
     let phase = t.rem_euclid(d as f64) as f32;
     let w = circular_act_weights(meta, phase, 12.0);
     let n = geom.len();
     out.clear();
     out.reserve(n);
 
-    // Precompute active lightning bolts for Act III
-    let mut active_bolts: [Option<(usize, f32, f32, f32)>; 7] = [None; 7];
+    let pos_rot = PosRot2D::new(params.angle);
+    let hue_rot = HueRotMatrix::new(params.hue_shift);
+    let bright_255 = bright * 255.0;
+    let luts = pow_luts();
+
+    let (a0_ox, a0_oy) = if w[0] > 0.001 {
+        periodic_fbm_offset(phase, d, 3, 1.25)
+    } else {
+        (0.0, 0.0)
+    };
+    let (a4_ox, a4_oy) = if w[4] > 0.001 {
+        periodic_fbm_offset(phase, d, 2, 1.2)
+    } else {
+        (0.0, 0.0)
+    };
+
+    // Precompute active lightning bolts (including shock-ripple wave_r & exp decay) for Act III
+    #[derive(Clone, Copy)]
+    struct ActiveBolt {
+        bi: usize,
+        bk: f32,
+        gk: f32,
+        has_ripple: bool,
+        imp_x: f32,
+        wave_r: f32,
+        rip_decay: f32,
+    }
+    let mut active_bolts: [Option<ActiveBolt>; 7] = [None; 7];
     let mut active_bolt_count = 0usize;
     if w[2] > 0.001 {
         for (bi, spec) in TEMPEST_BOLTS.iter().enumerate() {
             let dt = phase - spec.t_start;
             if (0.0..=2.6).contains(&dt) {
                 let (bk, gk) = bolt_envelope(dt);
-                active_bolts[active_bolt_count] = Some((bi, dt, bk, gk));
+                let has_ripple = dt > 0.14;
+                let (wave_r, rip_decay) = if has_ripple {
+                    ((dt - 0.14) * 0.68, (-(dt - 0.14) * 1.35).exp() * 0.85)
+                } else {
+                    (0.0, 0.0)
+                };
+                active_bolts[active_bolt_count] = Some(ActiveBolt {
+                    bi,
+                    bk,
+                    gk,
+                    has_ripple,
+                    imp_x: spec.x_top + spec.drift * 0.55,
+                    wave_r,
+                    rip_decay,
+                });
                 active_bolt_count += 1;
             }
         }
     }
 
     let u3 = act_progress(&meta.acts[3], phase);
+    let parting = smoothstep(0.0, 0.9, u3);
+    let moon_scale = (0.35 + 0.65 * parting) * 0.68;
+    let drop_scale = (1.0 - 0.65 * parting) * 0.65;
+    let tau_phase_over_d = TAU * phase * inv_d;
 
-    for i in 0..n {
-        let pos = rotate_pos(geom.norm_pos[i], params.angle);
-        let fidx = geom.fan_index[i];
-        let mut col = [0.0f32; 3];
+    const DUSK_STOPS: [[f32; 3]; 4] = [
+        [0.10, 0.09, 0.28],
+        [0.42, 0.22, 0.52],
+        [0.92, 0.36, 0.44],
+        [1.00, 0.62, 0.24],
+    ];
+    const SQUALL_STOPS: [[f32; 3]; 4] = [
+        [0.025, 0.032, 0.085],
+        [0.08, 0.14, 0.28],
+        [0.18, 0.22, 0.42],
+        [0.24, 0.40, 0.54],
+    ];
+    const HORIZON_STOPS: [[f32; 3]; 4] = [
+        [0.035, 0.042, 0.14],
+        [0.14, 0.12, 0.34],
+        [0.58, 0.26, 0.48],
+        [0.98, 0.56, 0.32],
+    ];
+
+    let mut px = [0.0f32; JOURNEY_CHUNK];
+    let mut py = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_r = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_g = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_b = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_a = [0.0f32; JOURNEY_CHUNK];
+
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(JOURNEY_CHUNK);
+        let px_s = &mut px[..len];
+        let py_s = &mut py[..len];
+        let r_s = &mut acc_r[..len];
+        let g_s = &mut acc_g[..len];
+        let b_s = &mut acc_b[..len];
+        fill_chunk_pos(pos_rot, &geom.norm_pos[base..base + len], px_s, py_s);
+        r_s.fill(0.0);
+        g_s.fill(0.0);
+        b_s.fill(0.0);
 
         // Act I: Golden Dusk (fully C∞ periodic!)
         if w[0] > 0.001 {
-            let y = pos[1].clamp(0.0, 1.0);
-            let dusk = palette_sample(
-                &[
-                    [0.10, 0.09, 0.28], // twilight indigo top
-                    [0.42, 0.22, 0.52], // dusky lavender
-                    [0.92, 0.36, 0.44], // rose horizon
-                    [1.00, 0.62, 0.24], // molten amber-apricot bottom
-                ],
-                y,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.4,
+                0.0,
+                a0_ox,
+                2.8,
+                a0_oy,
+                &mut fbm_a[..len],
             );
-            let cloud = periodic_fbm(pos[0] * 2.4, pos[1] * 2.8, phase, d, 3, 1.25);
-            let warm_edge = smoothstep(0.46, 0.84, cloud) * (0.30 + 0.70 * y);
-            let mut a = scale3(dusk, 0.78);
-            a = add3(a, scale3([1.00, 0.76, 0.40], warm_edge * 0.48));
-            col = add3(col, scale3(a, w[0]));
+            for k in 0..len {
+                let y = py_s[k].clamp(0.0, 1.0);
+                let dusk = palette_sample(&DUSK_STOPS, y);
+                let warm_edge = smoothstep(0.46, 0.84, fbm_a[k]) * (0.30 + 0.70 * y);
+                let mut a = scale3(dusk, 0.78);
+                a = add3(a, scale3([1.00, 0.76, 0.40], warm_edge * 0.48));
+                add_weighted(r_s, g_s, b_s, k, a, w[0]);
+            }
         }
 
         // Act II: Gathering Squall
         if w[1] > 0.001 {
-            let cloud = fbm2(pos[0] * 3.1 - phase * 0.22, pos[1] * 2.4 + phase * 0.04);
-            let squall = palette_sample(
-                &[
-                    [0.025, 0.032, 0.085],
-                    [0.08, 0.14, 0.28],
-                    [0.18, 0.22, 0.42],
-                    [0.24, 0.40, 0.54],
-                ],
-                cloud,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                3.1,
+                0.0,
+                -phase * 0.22,
+                2.4,
+                phase * 0.04,
+                &mut fbm_a[..len],
             );
-            let mut a = squall;
+            for k in 0..len {
+                let fidx = geom.fan_index[base + k];
+                let cloud = fbm_a[k];
+                let mut a = palette_sample(&SQUALL_STOPS, cloud);
 
-            // Distant heat-lightning murmurs staggered across fan hubs
-            let hub_phase = (phase * 0.58 + fidx as f32 * 0.37).rem_euclid(1.0);
-            let murmur = (-((hub_phase - 0.18) / 0.065).powi(2)).exp()
-                + (-((hub_phase - 0.28) / 0.045).powi(2)).exp() * 0.65;
-            a = add3(a, scale3([0.66, 0.64, 0.98], murmur * 0.42 * cloud));
-            col = add3(col, scale3(a, w[1]));
+                let hub_phase = fract01(phase * 0.58 + fidx as f32 * 0.37);
+                if hub_phase < 0.55 {
+                    let d1 = (hub_phase - 0.18) * (1.0 / 0.065);
+                    let d2 = (hub_phase - 0.28) * (1.0 / 0.045);
+                    let murmur = crate::effects::fast_exp(-d1 * d1)
+                        + crate::effects::fast_exp(-d2 * d2) * 0.65;
+                    a = add3(a, scale3([0.66, 0.64, 0.98], murmur * 0.42 * cloud));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[1]);
+            }
         }
 
         // Act III: Electric Tempest (slanted rain + forked multi-stroke lightning + thunder ripples)
         if w[2] > 0.001 {
-            let cloud = fbm2(pos[0] * 3.2 - phase * 0.32, pos[1] * 2.6 + phase * 0.06);
-            let mut a = mix3([0.012, 0.018, 0.058], [0.06, 0.11, 0.24], cloud);
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                3.2,
+                0.0,
+                -phase * 0.32,
+                2.6,
+                phase * 0.06,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let mut a = mix3([0.012, 0.018, 0.058], [0.06, 0.11, 0.24], fbm_a[k]);
 
-            // Slanted silver-cyan rain streaks
-            let slant_x = pos[0] * 14.0 - pos[1] * 4.5;
-            let lane = slant_x.floor() as i32;
-            let lane_u = slant_x.rem_euclid(1.0);
-            let lane_h = hash2(lane, 17);
-            let drop_y = (pos[1] - phase * (0.95 + lane_h * 0.55) + lane_h * 3.0).rem_euclid(1.0);
-            let streak = (1.0 - (lane_u - 0.5).abs() * 2.0).clamp(0.0, 1.0).powi(3)
-                * smoothstep(0.65, 0.98, drop_y);
-            a = add3(a, scale3([0.46, 0.78, 0.98], streak * 0.42));
+                let slant_x = x * 14.0 - y * 4.5;
+                let lane = fast_floor_i32(slant_x);
+                let lane_u = slant_x - lane as f32;
+                let lane_h = hash2(lane, 17);
+                let drop_y = fract01(y - phase * (0.95 + lane_h * 0.55) + lane_h * 3.0);
+                let su = (1.0 - (lane_u - 0.5).abs() * 2.0).max(0.0);
+                let streak = su * su * su * smoothstep(0.65, 0.98, drop_y);
+                a = add3(a, scale3([0.46, 0.78, 0.98], streak * 0.42));
 
-            // Multi-stroke forked lightning & thunder shock-ripples
-            for slot in active_bolts.iter().take(active_bolt_count) {
-                if let Some((bi, dt, bk, gk)) = *slot {
-                    let spec = &TEMPEST_BOLTS[bi];
-                    let y = pos[1];
-                    let jag = (y * 15.0 + spec.seed).sin() * 0.045
-                        + (y * 31.0 - spec.seed * 1.7).cos() * 0.022;
-                    let main_x = spec.x_top + spec.drift * y + jag;
-                    let d_main = (pos[0] - main_x).abs();
-                    let core = (1.0 - d_main / 0.065).clamp(0.0, 1.0).powf(2.4);
-                    let halo = (1.0 - d_main / 0.26).clamp(0.0, 1.0).powi(2);
+                for slot in active_bolts.iter().take(active_bolt_count) {
+                    if let Some(ab) = *slot {
+                        let spec = &TEMPEST_BOLTS[ab.bi];
+                        let jag = fast_sin(y * 15.0 + spec.seed) * 0.045
+                            + fast_cos(y * 31.0 - spec.seed * 1.7) * 0.022;
+                        let main_x = spec.x_top + spec.drift * y + jag;
+                        let d_main = (x - main_x).abs();
+                        let core = if d_main < 0.065 {
+                            eval_pow_lut(1.0 - d_main * (1.0 / 0.065), &luts.p24)
+                        } else {
+                            0.0
+                        };
+                        let hu = (1.0 - d_main * (1.0 / 0.26)).max(0.0);
+                        let halo = hu * hu;
 
-                    // Fork branch splitting off below y = 0.38
-                    let fork_k = if y > 0.38 {
-                        let fork_x = main_x + (y - 0.38) * (if bi.is_multiple_of(2) { 0.34 } else { -0.34 });
-                        let d_fork = (pos[0] - fork_x).abs();
-                        (1.0 - d_fork / 0.055).clamp(0.0, 1.0).powi(2) * 0.78
-                    } else {
-                        0.0
-                    };
+                        let fork_k = if y > 0.38 {
+                            let fork_x = main_x
+                                + (y - 0.38)
+                                    * (if ab.bi.is_multiple_of(2) { 0.34 } else { -0.34 });
+                            let d_fork = (x - fork_x).abs();
+                            let fu = (1.0 - d_fork * (1.0 / 0.055)).max(0.0);
+                            fu * fu * 0.78
+                        } else {
+                            0.0
+                        };
 
-                    a = add3(a, scale3([0.96, 0.97, 1.00], (core + fork_k) * bk * 1.25));
-                    a = add3(a, scale3([0.52, 0.62, 1.00], halo * gk * 0.78));
-                    a = add3(a, scale3([0.22, 0.44, 0.85], gk * 0.18));
+                        a = add3(a, scale3([0.96, 0.97, 1.00], (core + fork_k) * ab.bk * 1.25));
+                        a = add3(a, scale3([0.52, 0.62, 1.00], halo * ab.gk * 0.78));
+                        a = add3(a, scale3([0.22, 0.44, 0.85], ab.gk * 0.18));
 
-                    // Expanding circular thunder shock-ripple after peak strike
-                    if dt > 0.14 {
-                        let imp_x = spec.x_top + spec.drift * 0.55;
-                        let r = ((pos[0] - imp_x).powi(2) + (pos[1] - 0.55).powi(2)).sqrt();
-                        let wave_r = (dt - 0.14) * 0.68;
-                        let rip = (1.0 - ((r - wave_r).abs() / 0.10)).clamp(0.0, 1.0).powi(2)
-                            * (-(dt - 0.14) * 1.35).exp();
-                        a = add3(a, scale3([0.24, 0.64, 1.0], rip * 0.85));
+                        if ab.has_ripple {
+                            let dx = x - ab.imp_x;
+                            let dy = y - 0.55;
+                            let r = (dx * dx + dy * dy).sqrt();
+                            let ru = (1.0 - ((r - ab.wave_r).abs() * 10.0)).max(0.0);
+                            if ru > 0.0 {
+                                a = add3(a, scale3([0.24, 0.64, 1.0], ru * ru * ab.rip_decay));
+                            }
+                        }
                     }
                 }
+                add_weighted(r_s, g_s, b_s, k, a, w[2]);
             }
-            col = add3(col, scale3(a, w[2]));
         }
 
         // Act IV: Silver Cloudbreak
         if w[3] > 0.001 {
-            let parting = smoothstep(0.0, 0.9, u3);
-            let cloud = fbm2(pos[0] * 2.4 - phase * 0.10, pos[1] * 2.4 + phase * 0.03);
-            let moon_beam = (1.0 - pos[1] * 0.75).clamp(0.0, 1.0)
-                * (0.45 + 0.55 * (pos[0] * 4.5 - phase * 0.25).sin().powi(2))
-                * (0.35 + 0.65 * parting);
-            let mut a = mix3([0.025, 0.045, 0.12], [0.12, 0.36, 0.48], cloud * 0.82);
-            a = add3(a, scale3([0.74, 0.88, 1.00], moon_beam * 0.68));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.4,
+                0.0,
+                -phase * 0.10,
+                2.4,
+                phase * 0.03,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let ms = fast_sin(x * 4.5 - phase * 0.25);
+                let moon_beam = (1.0 - y * 0.75).clamp(0.0, 1.0)
+                    * (0.45 + 0.55 * ms * ms)
+                    * moon_scale;
+                let mut a = mix3([0.025, 0.045, 0.12], [0.12, 0.36, 0.48], fbm_a[k] * 0.82);
+                a = add3(a, scale3([0.74, 0.88, 1.00], moon_beam));
 
-            // Scattered receding silver droplets
-            let dh = hash1(i, 0x7711_3399);
-            if dh > 0.74 {
-                let drop = (pos[1] - phase * 0.62 + dh * 5.0).rem_euclid(1.0);
-                let glint = smoothstep(0.84, 0.99, drop) * (1.0 - 0.65 * parting);
-                a = add3(a, scale3([0.82, 0.94, 1.0], glint * 0.65));
+                let dh = hash1(base + k, 0x7711_3399);
+                if dh > 0.74 {
+                    let drop = fract01(y - phase * 0.62 + dh * 5.0);
+                    let glint = smoothstep(0.84, 0.99, drop) * drop_scale;
+                    a = add3(a, scale3([0.82, 0.94, 1.0], glint));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[3]);
             }
-            col = add3(col, scale3(a, w[3]));
         }
 
         // Act V: Dawn Horizon (fully C∞ periodic!)
         if w[4] > 0.001 {
-            let y = pos[1].clamp(0.0, 1.0);
-            let horizon = palette_sample(
-                &[
-                    [0.035, 0.042, 0.14], // starlit indigo zenith
-                    [0.14, 0.12, 0.34],   // twilight violet
-                    [0.58, 0.26, 0.48],   // rose-violet mid
-                    [0.98, 0.56, 0.32],   // glowing peach-amber horizon
-                ],
-                y,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                2.2,
+                0.0,
+                a4_ox,
+                2.2,
+                a4_oy,
+                &mut fbm_a[..len],
             );
-            let drift = periodic_fbm(pos[0] * 2.2, pos[1] * 2.2, phase, d, 2, 1.2);
-            let mut a = scale3(horizon, 0.72 + 0.22 * drift);
+            for k in 0..len {
+                let y = py_s[k].clamp(0.0, 1.0);
+                let horizon = palette_sample(&HORIZON_STOPS, y);
+                let mut a = scale3(horizon, 0.72 + 0.22 * fbm_a[k]);
 
-            let sh = hash1(i, 0x99AA_BBCC);
-            if sh > 0.66 && y < 0.62 {
-                let k_cyc = 16 + ((sh * 30.0) as i32);
-                let tw = (0.5 + 0.5 * (loop_angle(phase, d, k_cyc) + sh * TAU).sin()).powi(4);
-                a = add3(a, scale3([0.92, 0.95, 1.0], tw * (1.0 - y / 0.62) * 0.85));
+                let sh = hash1(base + k, 0x99AA_BBCC);
+                if sh > 0.66 && y < 0.62 {
+                    let k_cyc = 16 + ((sh * 30.0) as i32);
+                    let s = 0.5 + 0.5 * fast_sin(tau_phase_over_d * (k_cyc as f32) + sh * TAU);
+                    let s2 = s * s;
+                    let tw = s2 * s2;
+                    a = add3(
+                        a,
+                        scale3([0.92, 0.95, 1.0], tw * (1.0 - y * (1.0 / 0.62)) * 0.85),
+                    );
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[4]);
             }
-            col = add3(col, scale3(a, w[4]));
         }
 
-        out.push(finalize_led(col, params.hue_shift, bright));
+        crate::effects::simd::finalize_journey_chunk(
+            r_s,
+            g_s,
+            b_s,
+            hue_rot.active,
+            hue_rot.m00,
+            hue_rot.m01,
+            hue_rot.m02,
+            bright_255,
+            out,
+        );
+        base += len;
     }
 }
 
@@ -1156,165 +1587,274 @@ fn render_solar_genesis_into(
     bright: f32,
     out: &mut Vec<[u8; 3]>,
 ) {
+    use crate::effects::{eval_pow_lut, fast_cos, fast_sin, fract01, pow_luts};
+
     let meta = &SOLAR_GENESIS_META;
     let d = meta.duration_s;
+    let inv_d = 1.0 / d;
     let phase = t.rem_euclid(d as f64) as f32;
     let w = circular_act_weights(meta, phase, 12.0);
     let n = geom.len();
     out.clear();
     out.reserve(n);
 
+    let pos_rot = PosRot2D::new(params.angle);
+    let hue_rot = HueRotMatrix::new(params.hue_shift);
+    let bright_255 = bright * 255.0;
+    let luts = pow_luts();
+
+    let (a0_ox, a0_oy) = if w[0] > 0.001 {
+        periodic_fbm_offset(phase, d, 3, 1.35)
+    } else {
+        (0.0, 0.0)
+    };
+    let (a4_ox, a4_oy) = if w[4] > 0.001 {
+        periodic_fbm_offset(phase, d, 2, 1.25)
+    } else {
+        (0.0, 0.0)
+    };
+    let breath_ang = loop_angle(phase, d, 8);
+    let phase_over_d = phase * inv_d;
+
     // Precompute Act IV Total Eclipse lunar trajectory + diamond-ring flash
     let u3 = act_progress(&meta.acts[3], phase);
-    // Smoothly linger near center (0.50, 0.48) during totality
     let eased_x = 0.08 + 0.84 * (0.55 * u3 + 0.45 * smootherstep(0.0, 1.0, u3));
-    let moon_x = eased_x + (0.50 - eased_x) * (1.0 - ((u3 - 0.50) / 0.26).abs()).clamp(0.0, 1.0).powi(2) * 0.55;
-    let moon_y = 0.48 - 0.06 * (u3 * PI).sin();
-    let moon_r = 0.24 + 0.05 * (u3 * PI).sin();
+    let moon_x = eased_x
+        + (0.50 - eased_x) * (1.0 - ((u3 - 0.50) / 0.26).abs()).clamp(0.0, 1.0).powi(2) * 0.55;
+    let sin_u3 = (u3 * PI).sin();
+    let moon_y = 0.48 - 0.06 * sin_u3;
+    let moon_r = 0.24 + 0.05 * sin_u3;
     let diamond_burst = (-((u3 - 0.62) / 0.075).powi(2)).exp();
     let diamond_pos = [moon_x + moon_r * 0.94, moon_y - moon_r * 0.22];
+    let totality = (1.0 - ((u3 - 0.50) / 0.34).abs()).clamp(0.0, 1.0);
+    let outer_sun_scale = 0.28 + 0.58 * (1.0 - totality);
+    let outer_corona_scale = 0.72 * (0.4 + 0.6 * totality);
+    let rim_arc_scale = 0.32 * totality;
 
-    for i in 0..n {
-        let pos = rotate_pos(geom.norm_pos[i], params.angle);
-        let loc = geom.local[i];
-        let fidx = geom.fan_index[i];
-        let mut col = [0.0f32; 3];
+    const FLAME_STOPS: [[f32; 3]; 4] = [
+        [0.12, 0.015, 0.008],
+        [0.68, 0.08, 0.03],
+        [0.98, 0.36, 0.04],
+        [1.00, 0.74, 0.16],
+    ];
+    const CORONA_STOPS: [[f32; 3]; 4] = [
+        [0.26, 0.02, 0.01],
+        [0.88, 0.18, 0.03],
+        [1.00, 0.58, 0.08],
+        [1.00, 0.94, 0.62],
+    ];
+    const BRONZE_STOPS: [[f32; 3]; 3] = [
+        [0.34, 0.05, 0.06],
+        [0.78, 0.24, 0.12],
+        [0.96, 0.56, 0.22],
+    ];
+
+    let mut px = [0.0f32; JOURNEY_CHUNK];
+    let mut py = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_r = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_g = [0.0f32; JOURNEY_CHUNK];
+    let mut acc_b = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_a = [0.0f32; JOURNEY_CHUNK];
+    let mut fbm_b = [0.0f32; JOURNEY_CHUNK];
+    let mut tmp_x = [0.0f32; JOURNEY_CHUNK];
+    let mut tmp_y = [0.0f32; JOURNEY_CHUNK];
+
+    let mut base = 0usize;
+    while base < n {
+        let len = (n - base).min(JOURNEY_CHUNK);
+        let px_s = &mut px[..len];
+        let py_s = &mut py[..len];
+        let r_s = &mut acc_r[..len];
+        let g_s = &mut acc_g[..len];
+        let b_s = &mut acc_b[..len];
+        fill_chunk_pos(pos_rot, &geom.norm_pos[base..base + len], px_s, py_s);
+        r_s.fill(0.0);
+        g_s.fill(0.0);
+        b_s.fill(0.0);
 
         // Act I: Obsidian Embers (fully C∞ periodic!)
         if w[0] > 0.001 {
-            let vein = periodic_fbm(pos[0] * 3.4, pos[1] * 3.4, phase, d, 3, 1.35);
-            let crack = smoothstep(0.46, 0.82, vein);
-            let breath = 0.72 + 0.28 * (loop_angle(phase, d, 8) + pos[0] * 2.0).sin();
-            let mut a = [0.042, 0.007, 0.004];
-            let magma = mix3([0.62, 0.08, 0.02], [1.00, 0.42, 0.06], crack);
-            a = add3(a, scale3(magma, crack * breath * 0.88));
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                3.4,
+                0.0,
+                a0_ox,
+                3.4,
+                a0_oy,
+                &mut fbm_a[..len],
+            );
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let crack = smoothstep(0.46, 0.82, fbm_a[k]);
+                let breath = 0.72 + 0.28 * fast_sin(breath_ang + x * 2.0);
+                let mut a = [0.042, 0.007, 0.004];
+                let magma = mix3([0.62, 0.08, 0.02], [1.00, 0.42, 0.06], crack);
+                a = add3(a, scale3(magma, crack * breath * 0.88));
 
-            // Periodic rising golden sparks
-            let sh = hash1(i, 0xFACE_B00C);
-            if sh > 0.66 {
-                let cycles = 10 + ((sh * 12.0) as i32);
-                let rise = (pos[1] + (phase / d) * cycles as f32 + sh).rem_euclid(1.0);
-                let spark = (1.0 - (rise - 0.5).abs() * 2.0).powi(6);
-                a = add3(a, scale3([1.00, 0.78, 0.28], spark * 0.92));
+                let sh = hash1(base + k, 0xFACE_B00C);
+                if sh > 0.66 {
+                    let cycles = 10 + ((sh * 12.0) as i32);
+                    let rise = fract01(y + phase_over_d * cycles as f32 + sh);
+                    let u = 1.0 - (rise - 0.5).abs() * 2.0;
+                    let u2 = u * u;
+                    let spark = u2 * u2 * u2;
+                    a = add3(a, scale3([1.00, 0.78, 0.28], spark * 0.92));
+                }
+                add_weighted(r_s, g_s, b_s, k, a, w[0]);
             }
-            col = add3(col, scale3(a, w[0]));
         }
 
         // Act II: Kiln Ignition
         if w[1] > 0.001 {
-            let conv = fbm2(pos[0] * 3.2 + (pos[1] * 4.0 - phase * 0.45).sin() * 0.35, pos[1] * 3.0 + phase * 0.36);
-            let flame = palette_sample(
-                &[
-                    [0.12, 0.015, 0.008],
-                    [0.68, 0.08, 0.03],
-                    [0.98, 0.36, 0.04],
-                    [1.00, 0.74, 0.16],
-                ],
-                (conv * 0.78 + (1.0 - pos[1]) * 0.26).clamp(0.0, 1.0),
-            );
-            let mut a = flame;
-
-            // Spiraling flame tongues along fan rings
-            let head = (phase * 0.46 + fidx as f32 * 0.27).rem_euclid(1.0);
-            let tongue = (1.0 - ring_dist(loc, head) / 0.28).clamp(0.0, 1.0).powf(2.0);
-            a = add3(a, scale3([1.00, 0.82, 0.34], tongue * 0.55));
-            col = add3(col, scale3(a, w[1]));
+            for k in 0..len {
+                tmp_x[k] = px_s[k] * 3.2 + fast_sin(py_s[k] * 4.0 - phase * 0.45) * 0.35;
+                tmp_y[k] = py_s[k] * 3.0 + phase * 0.36;
+            }
+            crate::effects::simd::fbm2_batch(&tmp_x[..len], &tmp_y[..len], &mut fbm_a[..len]);
+            for k in 0..len {
+                let i = base + k;
+                let loc = geom.local[i];
+                let fidx = geom.fan_index[i];
+                let mut a = palette_sample(
+                    &FLAME_STOPS,
+                    (fbm_a[k] * 0.78 + (1.0 - py_s[k]) * 0.26).clamp(0.0, 1.0),
+                );
+                let head = fract01(phase * 0.46 + fidx as f32 * 0.27);
+                let tu = (1.0 - ring_dist(loc, head) * (1.0 / 0.28)).max(0.0);
+                a = add3(a, scale3([1.00, 0.82, 0.34], tu * tu * 0.55));
+                add_weighted(r_s, g_s, b_s, k, a, w[1]);
+            }
         }
 
         // Act III: Coronal Prominence
         if w[2] > 0.001 {
-            let wx = fbm2(pos[0] * 4.2 + phase * 0.18, pos[1] * 4.2 - phase * 0.14);
-            let gran = fbm2(
-                pos[0] * 4.8 + (wx - 0.5) * 1.4,
-                pos[1] * 4.8 - phase * 0.22 + (wx - 0.5) * 1.4,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                4.2,
+                0.0,
+                phase * 0.18,
+                4.2,
+                -phase * 0.14,
+                &mut fbm_a[..len],
             );
-            let mut a = palette_sample(
-                &[
-                    [0.26, 0.02, 0.01],
-                    [0.88, 0.18, 0.03],
-                    [1.00, 0.58, 0.08],
-                    [1.00, 0.94, 0.62],
-                ],
-                gran,
-            );
+            for k in 0..len {
+                let shift = (fbm_a[k] - 0.5) * 1.4;
+                tmp_x[k] = px_s[k] * 4.8 + shift;
+                tmp_y[k] = py_s[k] * 4.8 - phase * 0.22 + shift;
+            }
+            crate::effects::simd::fbm2_batch(&tmp_x[..len], &tmp_y[..len], &mut fbm_b[..len]);
+            for k in 0..len {
+                let i = base + k;
+                let x = px_s[k];
+                let y = py_s[k];
+                let loc = geom.local[i];
+                let fidx = geom.fan_index[i];
+                let mut a = palette_sample(&CORONA_STOPS, fbm_b[k]);
 
-            // Sweeping curved magnetic prominence arch across the rig
-            let arch_y = 0.52 - 0.26 * ((pos[0] * PI).sin()) + 0.08 * (pos[0] * 6.0 - phase * 1.4).sin();
-            let d_arch = (pos[1] - arch_y).abs();
-            let arch_k = (1.0 - d_arch / 0.12).clamp(0.0, 1.0).powi(2);
-            let surge = 0.55 + 0.45 * (pos[0] * 5.0 - phase * 2.1).sin();
-            a = add3(a, scale3([1.00, 0.90, 0.58], arch_k * surge * 0.85));
+                let arch_y =
+                    0.52 - 0.26 * fast_sin(x * PI) + 0.08 * fast_sin(x * 6.0 - phase * 1.4);
+                let d_arch = (y - arch_y).abs();
+                if d_arch < 0.12 {
+                    let ak = 1.0 - d_arch * (1.0 / 0.12);
+                    let surge = 0.55 + 0.45 * fast_sin(x * 5.0 - phase * 2.1);
+                    a = add3(a, scale3([1.00, 0.90, 0.58], ak * ak * surge * 0.85));
+                }
 
-            // Synchronized fiery plasma vortices on fan rings
-            let v_head = (phase * 0.72 + fidx as f32 * 0.33).rem_euclid(1.0);
-            let vortex = (1.0 - ring_dist(loc, v_head) / 0.22).clamp(0.0, 1.0).powi(2);
-            a = add3(a, scale3([1.00, 0.96, 0.78], vortex * 0.62));
-            col = add3(col, scale3(a, w[2]));
+                let v_head = fract01(phase * 0.72 + fidx as f32 * 0.33);
+                let vu = (1.0 - ring_dist(loc, v_head) * (1.0 / 0.22)).max(0.0);
+                a = add3(a, scale3([1.00, 0.96, 0.78], vu * vu * 0.62));
+                add_weighted(r_s, g_s, b_s, k, a, w[2]);
+            }
         }
 
         // Act IV: Total Eclipse (dark lunar umbra + blazing corona + diamond ring!)
         if w[3] > 0.001 {
-            let dx = pos[0] - moon_x;
-            let dy = pos[1] - moon_y;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let ang = dy.atan2(dx);
+            for k in 0..len {
+                let x = px_s[k];
+                let y = py_s[k];
+                let loc = geom.local[base + k];
+                let dx = x - moon_x;
+                let dy = y - moon_y;
+                let dist = (dx * dx + dy * dy).sqrt();
 
-            // Outer solar glow dimmed heavily during totality
-            let totality = (1.0 - ((u3 - 0.50) / 0.34).abs()).clamp(0.0, 1.0);
-            let outer_sun = (1.0 - dist / 0.85).clamp(0.0, 1.0).powf(1.8) * (0.28 + 0.58 * (1.0 - totality));
-            let mut a = mix3(
-                [0.014, 0.010, 0.028],
-                [0.92, 0.44, 0.10],
-                outer_sun,
-            );
+                let outer_sun =
+                    eval_pow_lut(1.0 - dist * (1.0 / 0.85), &luts.p18) * outer_sun_scale;
+                let mut a = mix3([0.014, 0.010, 0.028], [0.92, 0.44, 0.10], outer_sun);
 
-            // Ghostly radial coronal streamers
-            let streamer = (0.5 + 0.5 * (ang * 6.0 + phase * 0.7).sin()).powi(2)
-                * (0.6 + 0.4 * (ang * 11.0 - phase * 1.1).cos());
-            let corona_band = (1.0 - ((dist - moon_r).abs() / 0.11)).clamp(0.0, 1.0).powf(1.8);
-            let outer_corona = smoothstep(moon_r * 0.92, moon_r * 1.04, dist)
-                * (1.0 - ((dist - moon_r) / 0.36).clamp(0.0, 1.0)).powi(2)
-                * streamer;
+                let corona_band =
+                    eval_pow_lut(1.0 - (dist - moon_r).abs() * (1.0 / 0.11), &luts.p18);
+                let oc_env = smoothstep(moon_r * 0.92, moon_r * 1.04, dist)
+                    * (1.0 - ((dist - moon_r) * (1.0 / 0.36)).clamp(0.0, 1.0)).powi(2);
+                let outer_corona = if oc_env > 0.0 {
+                    let ang = dy.atan2(dx);
+                    let ss = 0.5 + 0.5 * fast_sin(ang * 6.0 + phase * 0.7);
+                    let streamer = ss * ss * (0.6 + 0.4 * fast_cos(ang * 11.0 - phase * 1.1));
+                    oc_env * streamer
+                } else {
+                    0.0
+                };
 
-            // Stark near-black lunar umbra inside moon_r
-            let umbra = 1.0 - smoothstep(moon_r * 0.82, moon_r * 1.02, dist);
-            a = mix3(a, [0.006, 0.005, 0.014], umbra);
+                let umbra = 1.0 - smoothstep(moon_r * 0.82, moon_r * 1.02, dist);
+                a = mix3(a, [0.006, 0.005, 0.014], umbra);
 
-            // Razor-sharp pearl-white / champagne-gold / coronal-blue rim
-            a = add3(a, scale3([1.00, 0.92, 0.72], corona_band * 1.12));
-            a = add3(a, scale3([0.62, 0.82, 1.00], outer_corona * 0.72 * (0.4 + 0.6 * totality)));
+                a = add3(a, scale3([1.00, 0.92, 0.72], corona_band * 1.12));
+                a = add3(a, scale3([0.62, 0.82, 1.00], outer_corona * outer_corona_scale));
 
-            // Diamond ring burst on eastern limb
-            if diamond_burst > 0.01 {
-                let d_dia = ((pos[0] - diamond_pos[0]).powi(2) + (pos[1] - diamond_pos[1]).powi(2)).sqrt();
-                let flare = (1.0 - d_dia / 0.34).clamp(0.0, 1.0).powf(2.2) * diamond_burst;
-                a = add3(a, scale3([1.00, 0.97, 0.88], flare * 1.45));
+                if diamond_burst > 0.01 {
+                    let ddx = x - diamond_pos[0];
+                    let ddy = y - diamond_pos[1];
+                    let d2 = ddx * ddx + ddy * ddy;
+                    if d2 < 0.34 * 0.34 {
+                        let flare =
+                            eval_pow_lut(1.0 - d2.sqrt() * (1.0 / 0.34), &luts.p22) * diamond_burst;
+                        a = add3(a, scale3([1.00, 0.97, 0.88], flare * 1.45));
+                    }
+                }
+
+                let rs = 0.5 + 0.5 * fast_sin(loc * TAU * 2.0 + phase * 1.2);
+                let rs2 = rs * rs;
+                let rim_arc = rs2 * rs2 * (1.0 - umbra * 0.7);
+                a = add3(a, scale3([0.96, 0.86, 0.66], rim_arc * rim_arc_scale));
+                add_weighted(r_s, g_s, b_s, k, a, w[3]);
             }
-
-            // Subtle shimmering corona whisper around fan rims
-            let rim_arc = (0.5 + 0.5 * (loc * TAU * 2.0 + phase * 1.2).sin()).powi(4) * (1.0 - umbra * 0.7);
-            a = add3(a, scale3([0.96, 0.86, 0.66], rim_arc * 0.32 * totality));
-            col = add3(col, scale3(a, w[3]));
         }
 
         // Act V: Cooling Forge (fully C∞ periodic!)
         if w[4] > 0.001 {
-            let vein = periodic_fbm(pos[0] * 3.0, pos[1] * 3.0, phase, d, 2, 1.25);
-            let glow = smoothstep(0.30, 0.82, vein);
-            let mut a = [0.048, 0.010, 0.010];
-            let bronze = palette_sample(
-                &[
-                    [0.34, 0.05, 0.06], // deep claret
-                    [0.78, 0.24, 0.12], // copper-rose
-                    [0.96, 0.56, 0.22], // liquid bronze
-                ],
-                glow,
+            crate::effects::simd::fbm2_batch_affine(
+                px_s,
+                py_s,
+                3.0,
+                0.0,
+                a4_ox,
+                3.0,
+                a4_oy,
+                &mut fbm_a[..len],
             );
-            a = add3(a, scale3(bronze, 0.72));
-            col = add3(col, scale3(a, w[4]));
+            for (k, &vein) in fbm_a.iter().enumerate().take(len) {
+                let glow = smoothstep(0.30, 0.82, vein);
+                let mut a = [0.048, 0.010, 0.010];
+                let bronze = palette_sample(&BRONZE_STOPS, glow);
+                a = add3(a, scale3(bronze, 0.72));
+                add_weighted(r_s, g_s, b_s, k, a, w[4]);
+            }
         }
 
-        out.push(finalize_led(col, params.hue_shift, bright));
+        crate::effects::simd::finalize_journey_chunk(
+            r_s,
+            g_s,
+            b_s,
+            hue_rot.active,
+            hue_rot.m00,
+            hue_rot.m01,
+            hue_rot.m02,
+            bright_255,
+            out,
+        );
+        base += len;
     }
 }
 

@@ -364,7 +364,8 @@ pub fn evaluate_rules_into(
         if !rule.enabled {
             continue;
         }
-        let was_active = prev_active.contains(rule.id.as_str());
+        let was_active = matches!(rule.trigger, Trigger::TempAbove { .. })
+            && prev_active.contains(rule.id.as_str());
         if !is_rule_active(rule, ctx, was_active) {
             continue;
         }
@@ -422,7 +423,8 @@ pub fn evaluate_rules_into(
         if !rule.enabled {
             continue;
         }
-        let was_active = prev_active.contains(rule.id.as_str());
+        let was_active = matches!(rule.trigger, Trigger::TempAbove { .. })
+            && prev_active.contains(rule.id.as_str());
         if is_rule_active(rule, ctx, was_active) {
             out.active_ids.push(rule.id.clone());
         }
@@ -456,7 +458,8 @@ pub fn evaluate_rules(
         if !rule.enabled {
             continue;
         }
-        let was_active = prev_active.contains(&rule.id);
+        let was_active = matches!(rule.trigger, Trigger::TempAbove { .. })
+            && prev_active.contains(&rule.id);
         if !is_rule_active(rule, ctx, was_active) {
             continue;
         }

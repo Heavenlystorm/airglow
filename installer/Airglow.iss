@@ -6,11 +6,11 @@
 ; and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.0.3"
+  #define AppVersion "3.1.0"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.0.3.0"
+  #define NumericVersion "3.1.0.0"
 #endif
 
 #ifndef StageDir
@@ -177,7 +177,7 @@ begin
   begin
     // Keep an existing entry for this exact install (and any StartupApproved disabled
     // override the user set). Update a stale entry that points at a moved or portable copy.
-    Result := Pos(Lowercase(Expected), Lowercase(Existing)) = 0;
+    Result := Pos(AnsiLowercase(Expected), AnsiLowercase(Existing)) = 0;
   end
   else
   begin
@@ -266,7 +266,7 @@ begin
   // When autostart is being written, [Registry] replaces this value; otherwise,
   // a 1.x value would keep starting the old app next to this one.
   if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow', RunValue) and
-     (Pos(Lowercase(ExpandConstant('{localappdata}\Airglow\')), Lowercase(RunValue)) > 0) then
+     (Pos(AnsiLowercase(ExpandConstant('{localappdata}\Airglow\')), AnsiLowercase(RunValue)) > 0) then
   begin
     if RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow') then
       Log('Removed the Airglow 1.x start-with-Windows value: ' + RunValue);
@@ -277,7 +277,7 @@ begin
     Exit;
   if not RegQueryStringValue(HKCU, Key, 'DisplayVersion', DisplayVersion) then
     Exit;
-  if (Pos(Lowercase('\Airglow\Update.exe'), Lowercase(UninstallString)) = 0) or
+  if (Pos(AnsiLowercase('\Airglow\Update.exe'), AnsiLowercase(UninstallString)) = 0) or
      (Copy(DisplayVersion, 1, 2) <> '1.') then
     Exit;
   if RegDeleteKeyIncludingSubkeys(HKCU, Key) then
@@ -308,7 +308,10 @@ begin
   begin
     Exec(Helper, '--stop-app --app-dir "' + AppDir + '"',
       AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    if (CompareText(AppDir, LegacyDir) <> 0) and FileExists(LegacyDir + '\Airglow.exe') then
+    if (CompareText(AppDir, LegacyDir) <> 0) and
+       (FileExists(LegacyDir + '\Airglow.exe') or
+        FileExists(LegacyDir + '\Update.exe') or
+        FileExists(LegacyDir + '\current\Airglow.exe')) then
       Exec(Helper, '--stop-app --app-dir "' + LegacyDir + '"',
         AppDir, SW_HIDE, ewWaitUntilTerminated, ResultCode);
   end
@@ -414,6 +417,8 @@ end;
 procedure CurPageChanged(CurPageID: Integer);
 var
   Top: Integer;
+  BottomReserve: Integer;
+  AvailableMemoH: Integer;
 begin
   if CurPageID = wpFinished then
   begin
@@ -446,14 +451,24 @@ begin
         'Airglow is installed.';
 
     // Re-flow the page: the caption may now be taller, and the notes go below it.
+    // Clamp the notes memo height against FinishedPage.ClientHeight so RunList / reboot
+    // radio buttons never clip off-screen on HiDPI displays.
     WizardForm.AdjustLabelHeight(WizardForm.FinishedLabel);
     Top := WizardForm.FinishedLabel.Top + WizardForm.FinishedLabel.Height + ScaleY(12);
     if BackendNotes <> '' then
     begin
+      BottomReserve := WizardForm.YesRadio.Height + WizardForm.NoRadio.Height + ScaleY(36);
+      if WizardForm.RunList.Height + ScaleY(24) > BottomReserve then
+        BottomReserve := WizardForm.RunList.Height + ScaleY(24);
+      AvailableMemoH := WizardForm.FinishedPage.ClientHeight - Top - BottomReserve;
+      if AvailableMemoH > ScaleY(130) then
+        AvailableMemoH := ScaleY(130);
+      if AvailableMemoH < ScaleY(48) then
+        AvailableMemoH := ScaleY(48);
       NotesMemo.Left := WizardForm.FinishedLabel.Left;
       NotesMemo.Width := WizardForm.FinishedLabel.Width;
       NotesMemo.Top := Top;
-      NotesMemo.Height := ScaleY(130);
+      NotesMemo.Height := AvailableMemoH;
       NotesMemo.Text := BackendNotes;
       NotesMemo.Visible := True;
       Top := NotesMemo.Top + NotesMemo.Height + ScaleY(12);
@@ -490,6 +505,19 @@ begin
       Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM Airglow.exe /F', '',
         SW_HIDE, ewWaitUntilTerminated, ResultCode);
       Sleep(350);
+    end;
+    if FileExists(AppDir + '\Airglow.exe') and
+       (not WaitForFileUnlocked(AppDir + '\Airglow.exe', 2500)) then
+    begin
+      Log('Airglow.exe is still locked during uninstall.');
+      if not UninstallSilent then
+      begin
+        Msg :=
+          'Airglow is still running (it may be running as Administrator) and its files cannot be removed yet.' + #13#10 +
+          'Quit Airglow from the system tray (or Task Manager), then run uninstall again.';
+        SuppressibleMsgBox(Msg, mbError, MB_OK, IDOK);
+        Abort;
+      end;
     end;
 
 #ifndef NoBackend
@@ -535,6 +563,18 @@ begin
             'Click Retry to try again, or Cancel to abort uninstall without removing Airglow''s uninstaller.';
 
         if SuppressibleMsgBox(Msg, mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+          Abort;
+      end;
+    end
+    else if DirExists(ExpandConstant('{commonpf}\Airglow\Backend')) then
+    begin
+      Log('AirglowSetup.exe is missing while %ProgramFiles%\Airglow\Backend still exists.');
+      if not UninstallSilent then
+      begin
+        Msg :=
+          'AirglowSetup.exe is missing from ' + AppDir + ', so Airglow cannot automatically remove its managed sensor/OpenRGB backend in %ProgramFiles%\Airglow\Backend.' + #13#10 + #13#10 +
+          'Click OK to continue removing the Airglow app (you can delete the "Airglow Sensors" and "Airglow OpenRGB" tasks in Task Scheduler and %ProgramFiles%\Airglow\Backend manually), or Cancel to abort.';
+        if SuppressibleMsgBox(Msg, mbInformation, MB_OKCANCEL, IDCANCEL) <> IDOK then
           Abort;
       end;
     end;
