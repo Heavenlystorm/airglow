@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.1.2",
+    [string]$Version = "3.2.0",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,

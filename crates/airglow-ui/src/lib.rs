@@ -381,6 +381,12 @@ impl PulseSpan {
         }
     }
 
+    /// The sensor worker normally polls every two seconds. Use a borrowed
+    /// suffix so a shorter Overview window never copies history each frame.
+    pub(crate) fn recent(self, history: &[f32]) -> &[f32] {
+        &history[history.len().saturating_sub(self.max_samples())..]
+    }
+
     pub fn max_samples(self) -> usize {
         match self {
             Self::OneMin => 30,
@@ -2106,15 +2112,6 @@ impl AirglowApp {
         self.main_window.is_some() && self.window_focused && !self.window_minimized
     }
 
-    fn is_live_preview_active(&self) -> bool {
-        self.window_active_for_animation()
-            && (self.theater_rig
-                || self.compact_window
-                || matches!(self.tab, Tab::Lighting | Tab::Studio)
-                || (self.tab == Tab::Overview
-                    && self.snapshot.config.appearance.overview_stage_animated))
-    }
-
     fn mark_engine_dead(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
         if !self.engine_dead {
@@ -2153,12 +2150,13 @@ impl AirglowApp {
             && self.snapshot.config.appearance.accent_override.is_none()
     }
 
-    fn is_stage_visible(&self) -> bool {
+    fn is_live_preview_active(&self) -> bool {
         self.window_active_for_animation()
             && (self.theater_rig
                 || self.compact_window
                 || matches!(self.tab, Tab::Lighting | Tab::Studio)
                 || (self.tab == Tab::Overview
+                    && self.snapshot.config.appearance.overview_stage_animated
                     && self
                         .snapshot
                         .config
@@ -2223,7 +2221,7 @@ impl AirglowApp {
     }
 
     fn sync_hist_stats(&mut self) {
-        let max_samples = usize::MAX;
+        let max_samples = self.pulse_span.max_samples();
         let histories = [
             &self.snapshot.cpu_temp_history,
             &self.snapshot.gpu_temp_history,
@@ -2285,14 +2283,15 @@ impl AirglowApp {
 
         let primary_ms = if !window_active {
             None
-        } else if self.theater_rig
-            || self.compact_window
-            || matches!(self.tab, Tab::Lighting | Tab::Studio)
-            || (self.tab == Tab::Overview && appr.overview_stage_animated)
-        {
+        } else if self.is_live_preview_active() {
             Some(cap_ms)
         } else if self.tab == Tab::Overview {
-            (self.has_fans_tile() && appr.spinning_fans).then_some(200)
+            (appr.spinning_fans
+                && self.snapshot.fan_duty > 0
+                && self.has_fans_tile()
+                && views::case_fan_summary(&self.snapshot.fan_rpms, &self.snapshot.lhm_channels)
+                    .spinning())
+            .then_some(200)
         } else if self.tab == Tab::Fans {
             appr.spinning_fans.then_some(cap_ms.max(42))
         } else if self.tab == Tab::Settings && self.settings_section == SettingsSection::Appearance
@@ -2314,7 +2313,14 @@ impl AirglowApp {
                 || (!shell::rail_mode(self) && !self.compact_window);
             let has_charts = self.tab == Tab::Overview
                 && !self.compact_window
-                && appr.overview_stage_animated;
+                && appr.overview_stage_animated
+                && self
+                    .snapshot
+                    .config
+                    .active_workspace()
+                    .tiles
+                    .iter()
+                    .any(|tile| tile.kind.is_sensor());
             let aurora_sky_live = design == DesignId::Aurora && !self.compact_window;
             self.motion.recommended_tick_ms(
                 tracks_visible,
@@ -2845,7 +2851,7 @@ impl AirglowApp {
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
         let now = self.last_frame_now;
-        if self.is_stage_visible() {
+        if self.is_live_preview_active() {
             self.stage_smooth.retarget(&self.snapshot.frames, now);
         }
         let next_scale = self.effective_scale_factor();
@@ -3109,7 +3115,7 @@ impl AirglowApp {
                     self.live_accent_last_step = now;
                     self.live_accent.step(dt);
                 }
-                if self.is_stage_visible() {
+                if self.is_live_preview_active() {
                     let smooth = self.motion.level != motion::MotionLevel::Off;
                     self.stage_smooth.step(now, smooth);
                 }
@@ -6286,7 +6292,11 @@ impl AirglowApp {
             }
             content_col = content_col.push(body);
 
-            let side_pad: u16 = 28;
+            let side_pad: u16 = if self.window_size.width < 720.0 {
+                14
+            } else {
+                28
+            };
             let vert_pad: u16 = 10;
             let responsive_inner: Element<'_, Message> = if self.snapshot.config.fullscreen_fill_width {
                 container(content_col)
@@ -7500,6 +7510,22 @@ mod tests {
         assert_eq!(PulseSpan::OneMin.max_samples(), 30);
         assert_eq!(PulseSpan::FiveMin.max_samples(), 150);
         assert_eq!(PulseSpan::TenMin.max_samples(), 300);
+    }
+
+    #[test]
+    fn history_window_keeps_the_latest_readings_and_matching_extrema() {
+        let data: Vec<f32> = (0..200).map(|i| i as f32).collect();
+        for (span, first) in [
+            (PulseSpan::OneMin, 170),
+            (PulseSpan::FiveMin, 50),
+            (PulseSpan::TenMin, 0),
+        ] {
+            assert_eq!(span.recent(&data), &data[first..]);
+            assert!(span.recent(&[]).is_empty());
+            let stats = super::compute_hist_summary(&data, span.max_samples()).unwrap();
+            assert_eq!(stats.min, first as f32);
+            assert_eq!(stats.max, 199.0);
+        }
     }
 
     #[test]

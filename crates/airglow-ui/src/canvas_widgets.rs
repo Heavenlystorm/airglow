@@ -142,6 +142,7 @@ pub struct HeaderGlowState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RingStaticKey {
+    face: GaugeFace,
     w_half: i32,
     h_half: i32,
     accent: u32,
@@ -367,13 +368,13 @@ struct GlideTracker {
     peak_idx: Cell<usize>,
 }
 
-/// Fast FNV-1a 64-bit hash over quantized telemetry samples (~10× faster than SipHash).
+/// Match GlideTracker's bitwise change detection. Quantizing to tenths
+/// aliased small energy costs and saturated network speeds above 100 kB/s.
 #[inline]
 fn hash_samples_fnv(samples: &[f32]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325 ^ (samples.len() as u64);
     for &v in samples {
-        let q = (v * 10.0).round().clamp(-1e6, 1e6) as i32 as u32 as u64;
-        h ^= q;
+        h ^= u64::from(v.to_bits());
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -2305,6 +2306,7 @@ impl<'a, Message> canvas::Program<Message> for Moving<SparklineCanvas<'a>> {
 /// 28 radial precision ticks, glowing primary C-arc, tip jewel, concentric inner hairline,
 /// soft 8% radial core glow, and live readout on medium/large dials.
 pub struct RingGaugeCanvas {
+    pub face: GaugeFace,
     pub percent: f32,
     pub accent: u32,
     pub palette: DesignPalette,
@@ -2316,277 +2318,118 @@ pub struct RingGaugeCanvas {
 #[allow(dead_code)]
 pub type RadialGaugeCanvas = RingGaugeCanvas;
 
-/// Approximate advance of a run of Geist figures (canvas text cannot be measured).
-fn geist_figures_width(s: &str, size: f32, light: bool) -> f32 {
-    let per = if light { 0.555 } else { 0.585 };
-    s.chars()
-        .map(|c| match c {
-            '1' => size * (per - 0.12),
-            '.' | ',' | ':' => size * 0.26,
-            '%' => size * 0.80,
-            _ => size * per,
-        })
-        .sum()
+/// The tile already prints its reading and unit. Put a hardware symbol in
+/// the dial instead of repeating the value as a (sometimes unrelated) percent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GaugeFace {
+    Processor,
+    Graphics,
+    Meter,
 }
 
-/// Aurora ring split into 3 layers so 60 FPS count-up / overshoot tweens never re-tessellate
-/// the 10-band frosted lens, 37 unlit ticks, track, or static `"Active"` label.
-fn draw_glass_ring_static(frame: &mut Frame, bounds: Rectangle, col: Color, p: DesignPalette) {
-    let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-    let size = bounds.width.min(bounds.height).max(28.0);
-    let outer_r = size * 0.47;
-    let start = 135.0_f32.to_radians();
-    let sweep = 270.0_f32.to_radians();
-
-    let show_ticks = size >= 64.0;
-    let tick_len = if show_ticks { (size * 0.032).clamp(2.2, 5.0) } else { 0.0 };
-    if show_ticks {
-        const TICKS: usize = 37;
-        let minor_ticks = Path::new(|b| {
-            for i in 0..TICKS {
-                if i % 9 == 0 {
-                    continue;
+fn draw_gauge_face(frame: &mut Frame, center: Point, size: f32, face: GaugeFace, ink: Color) {
+    let k = size / 100.0;
+    let at = |x: f32, y: f32| Point::new(center.x + x * k, center.y + y * k);
+    let line = Stroke::default()
+        .with_width((1.5 * k).max(1.0))
+        .with_line_cap(LineCap::Round)
+        .with_color(ink);
+    let shape = Path::new(|b| match face {
+        GaugeFace::Processor => {
+            for r in [10.0, 5.0] {
+                b.rounded_rectangle(
+                    at(-r, -r),
+                    Size::new(2.0 * r * k, 2.0 * r * k),
+                    (2.0 * k).into(),
+                );
+            }
+            for side in [-1.0, 1.0] {
+                for pin in [-5.0, 0.0, 5.0] {
+                    b.move_to(at(pin, 10.0 * side));
+                    b.line_to(at(pin, 13.0 * side));
+                    b.move_to(at(10.0 * side, pin));
+                    b.line_to(at(13.0 * side, pin));
                 }
-                let tf = i as f32 / (TICKS - 1) as f32;
-                let (sa, ca) = (start + sweep * tf).sin_cos();
-                b.move_to(Point::new(
-                    center.x + ca * (outer_r - tick_len),
-                    center.y + sa * (outer_r - tick_len),
-                ));
-                b.line_to(Point::new(center.x + ca * outer_r, center.y + sa * outer_r));
             }
-        });
-        let major_ticks = Path::new(|b| {
-            let len = tick_len * 1.55;
-            for i in (0..TICKS).step_by(9) {
-                let tf = i as f32 / (TICKS - 1) as f32;
-                let (sa, ca) = (start + sweep * tf).sin_cos();
-                b.move_to(Point::new(
-                    center.x + ca * (outer_r - len),
-                    center.y + sa * (outer_r - len),
-                ));
-                b.line_to(Point::new(center.x + ca * outer_r, center.y + sa * outer_r));
-            }
-        });
-        frame.stroke(
-            &minor_ticks,
-            Stroke::default()
-                .with_color(glass_fill(0.14))
-                .with_width(1.0)
-                .with_line_cap(LineCap::Round),
-        );
-        frame.stroke(
-            &major_ticks,
-            Stroke::default()
-                .with_color(glass_fill(0.30))
-                .with_width(1.4)
-                .with_line_cap(LineCap::Round),
-        );
-    }
-
-    let stroke_w = (size * 0.064).clamp(4.5, 9.5);
-    let gap = if show_ticks { (size * 0.042).clamp(3.0, 6.5) } else { 1.5 };
-    let radius = (outer_r - tick_len * 1.55 - gap - stroke_w * 0.5).max(8.0);
-    let face_r = (radius - stroke_w * 0.5 - (size * 0.035).clamp(2.5, 5.5)).max(4.0);
-
-    // Frosted lens face: white haze with a faint accent bloom and a light rim on top.
-    if face_r >= 12.0 {
-        let face = Path::circle(center, face_r);
-        let haze = gradient::Linear::new(
-            Point::new(center.x, center.y - face_r),
-            Point::new(center.x, center.y + face_r),
-        )
-        .add_stop(0.0, glass_fill(0.075))
-        .add_stop(1.0, glass_fill(0.015));
-        frame.fill(&face, Fill::from(Gradient::Linear(haze)));
-        fill_radial_glow(frame, center, face_r * 0.95, col, 0.08, 10);
-        let rim = gradient::Linear::new(
-            Point::new(center.x, center.y - face_r),
-            Point::new(center.x, center.y + face_r),
-        )
-        .add_stop(0.0, glass_fill(0.22))
-        .add_stop(0.5, glass_fill(0.06))
-        .add_stop(1.0, glass_fill(0.03));
-        frame.stroke(
-            &face,
-            Stroke {
-                style: canvas::Style::Gradient(Gradient::Linear(rim)),
-                width: 1.0,
-                ..Stroke::default()
-            },
-        );
-    }
-
-    // Translucent light track.
-    let track = Path::new(|b| {
-        b.arc(Arc {
-            center,
-            radius,
-            start_angle: iced::Radians(start),
-            end_angle: iced::Radians(start + sweep),
-        });
-    });
-    frame.stroke(
-        &track,
-        Stroke::default()
-            .with_color(glass_fill(0.09))
-            .with_width(stroke_w)
-            .with_line_cap(LineCap::Round),
-    );
-
-    if face_r >= 30.0 {
-        frame.fill_text(canvas::Text {
-            content: "Active".to_string(),
-            position: Point::new(center.x, center.y + face_r * 0.50),
-            color: rgba(p.ink_3, 0.92),
-            size: iced::Pixels((face_r * 0.20).clamp(9.0, 11.0)),
-            font: glass_label_font(),
-            align_x: iced::alignment::Horizontal::Center.into(),
-            align_y: iced::alignment::Vertical::Center,
-            ..canvas::Text::default()
-        });
-    }
-}
-
-fn draw_glass_ring_arc(frame: &mut Frame, bounds: Rectangle, arc_percent: f32, col: Color) {
-    let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-    let size = bounds.width.min(bounds.height).max(28.0);
-    let outer_r = size * 0.47;
-    let start = 135.0_f32.to_radians();
-    let sweep = 270.0_f32.to_radians();
-    let arc_pct = arc_percent.clamp(0.0, 100.0);
-    let val_frac = arc_pct / 100.0;
-    let col_hi = mix_color(col, Color::WHITE, 0.38);
-
-    let show_ticks = size >= 64.0;
-    let tick_len = if show_ticks { (size * 0.032).clamp(2.2, 5.0) } else { 0.0 };
-    if show_ticks && arc_pct > 0.35 {
-        const TICKS: usize = 37;
-        for i in 0..TICKS {
-            let tf = i as f32 / (TICKS - 1) as f32;
-            if tf > val_frac + 0.004 {
-                break;
-            }
-            let (sa, ca) = (start + sweep * tf).sin_cos();
-            let major = i % 9 == 0;
-            let len = if major { tick_len * 1.55 } else { tick_len };
-            let p_out = Point::new(center.x + ca * outer_r, center.y + sa * outer_r);
-            let p_in = Point::new(
-                center.x + ca * (outer_r - len),
-                center.y + sa * (outer_r - len),
-            );
-            let c = Color {
-                a: if major { 0.95 } else { 0.70 },
-                ..mix_color(col, col_hi, tf)
-            };
-            frame.stroke(
-                &Path::line(p_in, p_out),
-                Stroke::default()
-                    .with_color(c)
-                    .with_width(if major { 1.4 } else { 1.0 })
-                    .with_line_cap(LineCap::Round),
-            );
         }
-    }
-
-    let stroke_w = (size * 0.064).clamp(4.5, 9.5);
-    let gap = if show_ticks { (size * 0.042).clamp(3.0, 6.5) } else { 1.5 };
-    let radius = (outer_r - tick_len * 1.55 - gap - stroke_w * 0.5).max(8.0);
-
-    let arc_frac = val_frac.clamp(0.018, 1.0);
-    let end = start + sweep * arc_frac;
-    let active = Path::new(|b| {
-        b.arc(Arc {
-            center,
-            radius,
-            start_angle: iced::Radians(start),
-            end_angle: iced::Radians(end),
-        });
+        GaugeFace::Graphics => {
+            b.rounded_rectangle(
+                at(-13.0, -8.0),
+                Size::new(26.0 * k, 15.0 * k),
+                (2.0 * k).into(),
+            );
+            b.move_to(at(-16.0, -11.0));
+            b.line_to(at(-13.0, -11.0));
+            b.line_to(at(-13.0, 10.0));
+            for x in [-6.0, 6.0] {
+                b.move_to(at(x + 4.0, -0.5));
+                b.circle(at(x, -0.5), 4.0 * k);
+            }
+            b.move_to(at(-7.0, 10.0));
+            b.line_to(at(4.0, 10.0));
+        }
+        GaugeFace::Meter => {
+            b.move_to(at(-14.0, 1.0));
+            for (x, y) in [
+                (-7.0, 1.0),
+                (-3.0, -10.0),
+                (3.0, 10.0),
+                (7.0, 1.0),
+                (14.0, 1.0),
+            ] {
+                b.line_to(at(x, y));
+            }
+        }
     });
-    for (k, a) in [(2.3_f32, 0.045_f32), (1.6, 0.075)] {
-        frame.stroke(
-            &active,
-            Stroke::default()
-                .with_color(Color { a, ..col })
-                .with_width(stroke_w * k)
-                .with_line_cap(LineCap::Round),
-        );
-    }
-    let (ss, sc) = start.sin_cos();
-    let (es, ec) = end.sin_cos();
-    let start_pt = Point::new(center.x + sc * radius, center.y + ss * radius);
-    let tip_pt = Point::new(center.x + ec * radius, center.y + es * radius);
-    let grad_end = if (tip_pt.x - start_pt.x).hypot(tip_pt.y - start_pt.y) > 4.0 {
-        tip_pt
-    } else {
-        Point::new(center.x + radius, center.y - radius)
-    };
-    let body = gradient::Linear::new(start_pt, grad_end)
-        .add_stop(0.0, Color { a: 0.45, ..col })
-        .add_stop(0.55, col)
-        .add_stop(1.0, col_hi);
-    frame.stroke(
-        &active,
-        Stroke {
-            style: canvas::Style::Gradient(Gradient::Linear(body)),
-            width: stroke_w,
-            line_cap: LineCap::Round,
-            ..Stroke::default()
-        },
-    );
-    if arc_frac > 0.05 {
-        frame.stroke(
-            &active,
-            Stroke::default()
-                .with_color(glass_fill(0.30))
-                .with_width((stroke_w * 0.16).clamp(0.8, 1.4))
-                .with_line_cap(LineCap::Round),
-        );
-    }
-    frame.fill(
-        &Path::circle(tip_pt, (stroke_w * 0.26).clamp(1.4, 2.6)),
-        glass_fill(0.95),
-    );
+    frame.stroke(&shape, line);
 }
 
-fn draw_glass_ring_text(frame: &mut Frame, bounds: Rectangle, val_int: u8, p: DesignPalette) {
+/// Build all graduations in one path. The track and the hardware mark stay
+/// cached while the short arc follows incoming samples.
+fn draw_glass_dial(frame: &mut Frame, bounds: Rectangle, face: GaugeFace, ink: Color) {
     let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
-    let size = bounds.width.min(bounds.height).max(28.0);
-    let outer_r = size * 0.47;
-    let show_ticks = size >= 64.0;
-    let tick_len = if show_ticks { (size * 0.032).clamp(2.2, 5.0) } else { 0.0 };
-    let stroke_w = (size * 0.064).clamp(4.5, 9.5);
-    let gap = if show_ticks { (size * 0.042).clamp(3.0, 6.5) } else { 1.5 };
-    let radius = (outer_r - tick_len * 1.55 - gap - stroke_w * 0.5).max(8.0);
-    let face_r = (radius - stroke_w * 0.5 - (size * 0.035).clamp(2.5, 5.5)).max(4.0);
+    let size = bounds.width.min(bounds.height);
+    let ticks = Path::new(|b| {
+        for i in 0..=40 {
+            let (s, c) = (PI * (0.75 + 1.5 * i as f32 / 40.0)).sin_cos();
+            let inner = if i % 5 == 0 { 0.415 } else { 0.445 };
+            b.move_to(Point::new(
+                center.x + c * size * inner,
+                center.y + s * size * inner,
+            ));
+            b.line_to(Point::new(
+                center.x + c * size * 0.47,
+                center.y + s * size * 0.47,
+            ));
+        }
+    });
+    frame.stroke(
+        &ticks,
+        Stroke::default()
+            .with_width(1.2)
+            .with_color(glass_fill(0.35)),
+    );
+    draw_glass_arc(frame, bounds, 100.0, glass_fill(0.105));
+    draw_gauge_face(frame, center, size, face, ink);
+}
 
-    if face_r >= 22.0 {
-        let num = format!("{val_int}");
-        let num_sz = (face_r * 0.66).clamp(16.0, 34.0);
-        let pct_sz = (num_sz * 0.42).clamp(9.0, 14.0);
-        let num_w = geist_figures_width(&num, num_sz, true);
-        let pct_w = pct_sz * 0.82;
-        let x0 = center.x - (num_w + pct_w + 1.5) * 0.5;
-        let base_y = center.y - face_r * 0.04;
-        frame.fill_text(canvas::Text {
-            content: num,
-            position: Point::new(x0, base_y),
-            color: rgb(p.ink),
-            size: iced::Pixels(num_sz),
-            font: glass_numeral_font(),
-            align_y: iced::alignment::Vertical::Center,
-            ..canvas::Text::default()
-        });
-        frame.fill_text(canvas::Text {
-            content: "%".to_string(),
-            position: Point::new(x0 + num_w + 1.5, base_y + num_sz * 0.10),
-            color: rgba(p.ink_2, 0.85),
-            size: iced::Pixels(pct_sz),
-            font: glass_label_font(),
-            align_y: iced::alignment::Vertical::Center,
-            ..canvas::Text::default()
-        });
-    }
+fn draw_glass_arc(frame: &mut Frame, bounds: Rectangle, percent: f32, color: Color) {
+    let size = bounds.width.min(bounds.height);
+    let arc = Path::new(|b| {
+        b.arc(Arc {
+            center: Point::new(bounds.width * 0.5, bounds.height * 0.5),
+            radius: size * 0.34,
+            start_angle: iced::Radians(0.75 * PI),
+            end_angle: iced::Radians(PI * (0.75 + 1.5 * percent / 100.0)),
+        })
+    });
+    frame.stroke(
+        &arc,
+        Stroke::default()
+            .with_width((size * 0.066).clamp(3.0, 10.0))
+            .with_line_cap(LineCap::Round)
+            .with_color(color),
+    );
 }
 
 impl<Message> canvas::Program<Message> for RingGaugeCanvas {
@@ -2648,6 +2491,7 @@ impl RingGaugeCanvas {
         let h_half = (bounds.height * 2.0).round() as i32;
 
         let skey = RingStaticKey {
+            face: self.face,
             w_half,
             h_half,
             accent: self.accent,
@@ -2678,7 +2522,7 @@ impl RingGaugeCanvas {
         }
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
             if glass {
-                draw_glass_ring_static(frame, bounds, col, self.palette);
+                draw_glass_dial(frame, bounds, self.face, rgb(self.palette.ink_2));
                 return;
             }
             let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
@@ -2838,8 +2682,11 @@ impl RingGaugeCanvas {
             state.arc_key.set(Some(akey));
         }
         let arc_geom = state.arc_cache.draw(renderer, bounds.size(), |frame| {
+            if arc_q <= 0.0 {
+                return;
+            }
             if glass {
-                draw_glass_ring_arc(frame, bounds, arc_q, col);
+                draw_glass_arc(frame, bounds, arc_q, col);
                 return;
             }
             let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
@@ -2929,7 +2776,7 @@ impl RingGaugeCanvas {
             };
             let stroke_w = (size * 0.058).clamp(4.4, 9.0);
             let radius = (outer_r - tick_major_len - ring_gap - stroke_w * 0.5).max(8.0);
-            let arc_frac = val_frac.clamp(0.018, 1.0);
+            let arc_frac = val_frac;
             let end = start + sweep * arc_frac;
             let active_arc = Path::new(|b| {
                 b.arc(Arc {
@@ -3016,16 +2863,16 @@ impl RingGaugeCanvas {
             }
         });
 
+        if glass {
+            return vec![static_geom, arc_geom];
+        }
+
         // Layer 3 (TEXT CACHED BY INTEGER %): overshoot frames never re-shape cosmic-text!
         if state.text_key.get() != Some(tkey) {
             state.text_cache.clear();
             state.text_key.set(Some(tkey));
         }
         let text_geom = state.text_cache.draw(renderer, bounds.size(), |frame| {
-            if glass {
-                draw_glass_ring_text(frame, bounds, val_int, self.palette);
-                return;
-            }
             let center = Point::new(bounds.width * 0.5, bounds.height * 0.5);
             let size = bounds.width.min(bounds.height).max(28.0);
             let outer_r = size * 0.46;
@@ -3195,6 +3042,34 @@ fn draw_plain_series_head(
     frame.fill(&Path::circle(head, head_r), col);
 }
 
+/// Shared by the plot and its legend, including overridden accents.
+pub(crate) fn power_graph_colors(p: DesignPalette, accent: Option<[u8; 3]>) -> (u32, u32) {
+    if is_aurora_palette(p) {
+        (crate::theme::AURORA_MINT, crate::theme::AURORA_LILAC)
+    } else if is_firefly_palette(p) {
+        let gpu = accent.map_or(0xd1b9f0, |c| {
+            crate::theme::mix_hex(crate::theme::rgb_arr_to_hex(c), 0xd7c3f5, 0.35)
+        });
+        (0xa5dece, gpu)
+    } else {
+        (
+            accent.map_or(p.brass, crate::theme::rgb_arr_to_hex),
+            p.ink_2,
+        )
+    }
+}
+
+// Histories grow independently and skip missing readings. They have no
+// timestamps, so a fixed duration would be misleading after launch or gaps.
+fn power_history_label(cpu: usize, gpu: usize) -> String {
+    match (cpu, gpu) {
+        (0, 0) => "Waiting for power data".into(),
+        (a, b) if a > 0 && b > 0 && a != b => format!("Samples · CPU {a} / GPU {b}"),
+        (a, b) if a.max(b) == 1 => "1 sample".into(),
+        (a, b) => format!("{} samples", a.max(b)),
+    }
+}
+
 pub(crate) fn power_graph_max_watts(peak: f32) -> f32 {
     if !peak.is_finite() || peak <= 250.0 {
         250.0
@@ -3225,7 +3100,6 @@ impl<'a> PowerGraphCanvas<'a> {
         motion: ChartMotion,
     ) -> Vec<Geometry> {
         let p = self.palette;
-        let firefly = is_firefly_palette(p);
         let glass = is_aurora_palette(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let w = bounds.width.max(24.0);
@@ -3241,8 +3115,9 @@ impl<'a> PowerGraphCanvas<'a> {
 
         let gutter_r = if w < 210.0 { 44.0 } else { 58.0 };
         let plot_left = 8.0;
-        let plot_top = 10.0;
-        let plot_bottom = (h - 17.0).max(plot_top + 10.0);
+        let show_count = h >= 58.0 || (self.cpu_w.is_empty() && self.gpu_w.is_empty());
+        let plot_top = 9.0;
+        let plot_bottom = (h - if show_count { 17.0 } else { 5.0 }).max(plot_top + 10.0);
         let plot_h = plot_bottom - plot_top;
         let plot_right = (w - gutter_r).max(plot_left + 16.0);
         let span_w = (plot_right - plot_left - 10.0).max(8.0);
@@ -3252,6 +3127,8 @@ impl<'a> PowerGraphCanvas<'a> {
         ((w * 2.0).round() as i32).hash(&mut hasher);
         ((h * 2.0).round() as i32).hash(&mut hasher);
         (max_w as u32).hash(&mut hasher);
+        self.cpu_w.len().hash(&mut hasher);
+        self.gpu_w.len().hash(&mut hasher);
         p.well.hash(&mut hasher);
         p.line.hash(&mut hasher);
         p.ink_3.hash(&mut hasher);
@@ -3288,6 +3165,9 @@ impl<'a> PowerGraphCanvas<'a> {
                     &Path::line(Point::new(plot_left, y), Point::new(plot_right, y)),
                     Stroke::default().with_color(guide_col).with_width(1.0),
                 );
+                if watts == mid && plot_h < 28.0 {
+                    continue;
+                }
                 frame.fill_text(canvas::Text {
                     content: format!("{watts:.0} W"),
                     position: Point::new(
@@ -3305,8 +3185,11 @@ impl<'a> PowerGraphCanvas<'a> {
                 });
             }
 
+            if !show_count {
+                return;
+            }
             frame.fill_text(canvas::Text {
-                content: "10 min".to_string(),
+                content: power_history_label(self.cpu_w.len(), self.gpu_w.len()),
                 position: Point::new(plot_left, (h - 14.0).max(2.0)),
                 color: rgba(p.ink_3, 0.85),
                 size: iced::Pixels(10.5),
@@ -3323,27 +3206,8 @@ impl<'a> PowerGraphCanvas<'a> {
             .position_in(bounds)
             .filter(|hpos| hpos.x >= plot_left && hpos.x <= plot_left + span_w);
 
-        let cpu_col = if firefly {
-            Color::from_rgb8(165, 222, 206)
-        } else {
-            accent
-        };
-        let gpu_col = if firefly {
-            if let Some([r, g, b]) = self.accent_override {
-                mix_color(
-                    Color::from_rgb8(r, g, b),
-                    Color::from_rgb8(215, 195, 245),
-                    0.35,
-                )
-            } else {
-                Color::from_rgb8(209, 185, 240)
-            }
-        } else if glass {
-            // Pale aurora lilac: matches the view's ink_2 legend swatch, a touch more lit.
-            mix_color(rgb(p.ink_2), Color::from_rgb8(201, 184, 255), 0.45)
-        } else {
-            rgb(p.ink_2)
-        };
+        let (cpu, gpu) = power_graph_colors(p, self.accent_override);
+        let (cpu_col, gpu_col) = (rgb(cpu), rgb(gpu));
         let glow = if !self.show_halo {
             0.0
         } else if p.square_corners {
@@ -3433,8 +3297,8 @@ impl<'a> PowerGraphCanvas<'a> {
                 },
             );
 
-            let cv = sample_interpolated(self.cpu_w, frac);
-            let gv = sample_interpolated(self.gpu_w, frac);
+            let cv = sample_interpolated(self.cpu_w, frac).filter(|_| has_cpu);
+            let gv = sample_interpolated(self.gpu_w, frac).filter(|_| has_gpu);
             let mut anchor_y = hpos.y;
             if has_gpu
                 && let Some(g) = gv
@@ -5129,7 +4993,8 @@ fn draw_mini_fan_curve(
         });
 
         // Layer 2a (CACHED): Static dotted live (temp, duty) crosshair + operating orb + pill badge
-        let raw_temp = current_temp.unwrap_or(42.0);
+        let current_temp = current_temp.filter(|temp| temp.is_finite());
+        let raw_temp = current_temp.unwrap_or_default();
         let live_temp = raw_temp.clamp(T_MIN, T_MAX);
         let live_duty = current_duty.clamp(0.0, 100.0);
         let rounded_temp = live_temp.round() as i32;
@@ -5163,6 +5028,10 @@ fn draw_mini_fan_curve(
         }
 
         let probe_geom = state.probe_cache.draw(renderer, bounds.size(), |frame| {
+            // Without a temperature there is no position on the fan curve.
+            let Some(temp_c) = current_temp else {
+                return;
+            };
             if probe_k <= 0.001 {
                 return;
             }
@@ -5205,11 +5074,7 @@ fn draw_mini_fan_curve(
 
             // Compact live operating pill badge when room permits (avoids top-left fan emblem)
             if w >= 148.0 && h >= 48.0 {
-                let lbl = if let Some(temp_c) = current_temp {
-                    format!("{} → {rounded_duty}%", temp_unit.format_temp(temp_c))
-                } else {
-                    format!("{rounded_duty}% duty")
-                };
+                let lbl = format!("{} → {rounded_duty}%", temp_unit.format_temp(temp_c));
                 let pw = (lbl.chars().count() as f32 * 5.4 + 12.0).min(w * 0.56);
                 let ph = 16.5_f32;
                 let min_safe_x = fan_c.x + fan_r + 6.0;
@@ -5415,6 +5280,77 @@ pub struct EffectThumbCanvas {
     pub animated: bool,
 }
 
+/// A bundle of fine light trails in the colours of the current scene. Cache
+/// the whole drawing between colour changes, including while telemetry updates.
+pub struct SceneRibbon {
+    pub accent: u32,
+    pub ambient: [u8; 3],
+}
+
+impl<Message> canvas::Program<Message> for SceneRibbon {
+    type State = CachedLayerState;
+
+    fn draw(
+        &self,
+        state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        if bounds.width < 190.0 {
+            return Vec::new();
+        }
+        let ambient = self.ambient.map(|c| c & 0xf0);
+        let accent = self.accent & 0xf0f0f0;
+        let key = (u64::from(accent) << 24) | u64::from(crate::theme::rgb_arr_to_hex(ambient));
+        if state.key.replace(key) != key {
+            state.cache.clear();
+        }
+        let ink = rgb(accent);
+        let light = Color::from_rgb8(ambient[0], ambient[1], ambient[2]);
+        vec![state.cache.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width;
+            let h = bounds.height;
+            for i in 0..28 {
+                let t = i as f32 / 27.0;
+                let path = Path::new(|b| {
+                    b.move_to(Point::new(0.0, h * 0.63));
+                    b.bezier_curve_to(
+                        Point::new(w * 0.26, h * (0.36 - t * 0.60)),
+                        Point::new(w * 0.30, h * (1.45 - t * 0.73)),
+                        Point::new(w * 0.53, h * (0.42 + t * 0.10)),
+                    );
+                    b.bezier_curve_to(
+                        Point::new(w * 0.76, h * (t * 0.8 - 0.55)),
+                        Point::new(w * 0.80, h * (1.1 - t * 0.33)),
+                        Point::new(w, h * 0.45),
+                    );
+                });
+                let a = 0.09 + 0.53 * (1.0 - t).powi(5);
+                let shade = |c: Color, strength: f32| Color {
+                    a: strength * a,
+                    ..c
+                };
+                let spectrum = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0))
+                    .add_stop(0.0, shade(ink, 0.0))
+                    .add_stop(0.24, shade(ink, 0.88))
+                    .add_stop(0.47, shade(mix_color(ink, Color::WHITE, 0.32), 1.0))
+                    .add_stop(0.70, shade(light, 1.0))
+                    .add_stop(1.0, shade(light, 0.0));
+                frame.stroke(
+                    &path,
+                    Stroke {
+                        style: canvas::Style::Gradient(Gradient::Linear(spectrum)),
+                        width: 1.2,
+                        ..Stroke::default()
+                    },
+                );
+            }
+        })]
+    }
+}
+
 impl EffectThumbCanvas {
     /// Sets bespoke primary & secondary colours for a Studio preset thumbnail so each
     /// Saved Studio Look displays its own unique glowing colour signature.
@@ -5422,6 +5358,105 @@ impl EffectThumbCanvas {
         self.color = primary;
         self.secondary = secondary;
         self
+    }
+
+    /// Keep presets identifiable at small sizes, even when they share colours.
+    fn draw_light_trails(
+        &self,
+        frame: &mut Frame,
+        bg: &Path,
+        bounds: Rectangle,
+        [start, secondary]: [Color; 2],
+        t: f32,
+    ) {
+        let w = bounds.width;
+        let h = bounds.height;
+        let end = if self.effect == EffectId::Solid {
+            start
+        } else {
+            secondary
+        };
+        let base = gradient::Linear::new(Point::ORIGIN, Point::new(w, h))
+            .add_stop(0.0, mix_color(start, Color::BLACK, 0.54))
+            .add_stop(0.55, Color::from_rgb8(9, 10, 20))
+            .add_stop(1.0, mix_color(end, Color::BLACK, 0.60));
+        frame.fill(bg, Fill::from(Gradient::Linear(base)));
+
+        // The entire bundle shares one set of colour stops.
+        let stops: [Color; 7] = std::array::from_fn(|j| {
+            let f = j as f32 / 6.0;
+            if self.effect == EffectId::Rainbow {
+                let [r, g, b] = airglow_core::effects::hsv_to_rgb(
+                    (0.66 + f * 0.82 + t * 0.24).fract(),
+                    0.95,
+                    1.0,
+                );
+                Color::from_rgb(r, g, b)
+            } else {
+                mix_color(start, end, f)
+            }
+        });
+        let drift = (t * 1.6).sin() * 0.12;
+        for i in 0..16 {
+            let k = i as f32 / 15.0;
+            let path = Path::new(|b| {
+                let pt = |x: f32, y: f32| Point::new(1.0 + (w - 2.0) * x, h * y);
+                match self.effect {
+                    EffectId::Solid => {
+                        b.move_to(pt(0.0, 0.69 + k * 0.12));
+                        b.bezier_curve_to(
+                            pt(0.30, 0.24 + k * 0.72),
+                            pt(0.70, 0.24 + k * 0.72),
+                            pt(1.0, 0.69 + k * 0.12),
+                        );
+                    }
+                    EffectId::Temperature => {
+                        b.move_to(pt(0.0, 0.76 - k * 0.28));
+                        b.bezier_curve_to(
+                            pt(0.72, 0.88 - k * 0.25),
+                            pt(0.45, 0.24 + drift + k * 0.68),
+                            pt(1.0, 0.18 + k * 0.30),
+                        );
+                    }
+                    EffectId::Rainbow => {
+                        b.move_to(pt(0.0, 0.75 - k * 0.36));
+                        b.bezier_curve_to(
+                            pt(0.36, -0.46 + k * 1.12 + drift),
+                            pt(0.62, 1.44 - k * 0.82),
+                            pt(1.0, 0.24 + k * 0.35),
+                        );
+                    }
+                    _ => {
+                        b.move_to(pt(0.0, 0.68 - k * 0.25));
+                        b.bezier_curve_to(
+                            pt(0.45, 0.52 + drift - k * 0.92),
+                            pt(0.52, 1.10 - k * 0.20),
+                            pt(1.0, 0.24 + 0.28 * k),
+                        );
+                    }
+                }
+            });
+            let mut g = gradient::Linear::new(Point::ORIGIN, Point::new(w, 0.0));
+            let brightness = if i == 0 { 0.78 } else { 0.04 };
+            for (j, hue) in stops.into_iter().enumerate() {
+                let a = (1.0 - 0.88 * k) * if j == 0 || j == 6 { 0.12 } else { 1.0 };
+                g = g.add_stop(
+                    j as f32 / 6.0,
+                    Color {
+                        a,
+                        ..mix_color(hue, Color::WHITE, brightness)
+                    },
+                );
+            }
+            frame.stroke(
+                &path,
+                Stroke {
+                    style: canvas::Style::Gradient(Gradient::Linear(g)),
+                    width: (h * 0.04).clamp(1.0, 3.5),
+                    ..Stroke::default()
+                },
+            );
+        }
     }
 
     fn render_artwork(&self, frame: &mut Frame, bounds: Rectangle, t: f32, static_glass_rim: bool) {
@@ -5443,6 +5478,11 @@ impl EffectThumbCanvas {
         let c2 = Color::from_rgb8(self.secondary[0], self.secondary[1], self.secondary[2]);
 
         match self.effect {
+            EffectId::Solid | EffectId::Gradient | EffectId::Rainbow | EffectId::Temperature
+                if is_aurora_palette(self.palette) && w >= 28.0 && h >= 16.0 =>
+            {
+                self.draw_light_trails(frame, &bg, bounds, [c1, c2], t);
+            }
             EffectId::Solid => {
                 let g = gradient::Linear::new(Point::ORIGIN, Point::new(0.0, h))
                     .add_stop(0.0, mix_color(c1, Color::WHITE, 0.16))
@@ -6631,10 +6671,8 @@ impl<Message> canvas::Program<Message> for EffectThumbCanvas {
 /// hairline light edge that is brightest along the top, no shadow.
 fn glass_preview_panel(frame: &mut Frame, origin: Point, size: Size, radius: f32, strength: f32) {
     let panel = Path::rounded_rectangle(origin, size, iced::border::Radius::from(radius));
-    let haze = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
-        .add_stop(0.0, glass_fill(0.15 * strength))
-        .add_stop(1.0, glass_fill(0.07 * strength));
-    frame.fill(&panel, Fill::from(Gradient::Linear(haze)));
+    let plate = airglow_core::config::DesignId::Aurora.palette().panel;
+    frame.fill(&panel, rgba(plate, 0.84 * strength));
     let edge = gradient::Linear::new(origin, Point::new(origin.x, origin.y + size.height))
         .add_stop(0.0, glass_fill(0.34))
         .add_stop(0.4, glass_fill(0.12))
@@ -6674,18 +6712,18 @@ fn draw_aurora_preview(
     // 1. Ground + colour fields (linear washes stay inside the rounded window; the radial
     //    blooms are sized to sit fully inside it).
     frame.fill(&outer, rgb(p.ground));
-    let field_a = gradient::Linear::new(Point::new(0.0, h), Point::new(w * 0.62, 0.0))
-        .add_stop(0.0, Color { a: 0.72, ..accent })
+    let field_a = gradient::Linear::new(Point::ORIGIN, Point::new(w * 0.62, h))
+        .add_stop(0.0, Color { a: 0.31, ..accent })
         .add_stop(0.45, Color { a: 0.24, ..accent })
         .add_stop(1.0, Color { a: 0.0, ..accent });
     frame.fill(&outer, Fill::from(Gradient::Linear(field_a)));
     let field_b = gradient::Linear::new(Point::new(w, 0.0), Point::new(w * 0.50, h))
-        .add_stop(0.0, Color { a: 0.50, ..mint })
+        .add_stop(0.0, Color { a: 0.23, ..mint })
         .add_stop(0.50, Color { a: 0.10, ..mint })
         .add_stop(1.0, Color { a: 0.0, ..mint });
     frame.fill(&outer, Fill::from(Gradient::Linear(field_b)));
     let field_c = gradient::Linear::new(Point::new(w * 0.92, h), Point::new(w * 0.55, h * 0.15))
-        .add_stop(0.0, Color { a: 0.52, ..rose })
+        .add_stop(0.0, Color { a: 0.12, ..rose })
         .add_stop(0.55, Color { a: 0.06, ..rose })
         .add_stop(1.0, Color { a: 0.0, ..rose });
     frame.fill(&outer, Fill::from(Gradient::Linear(field_c)));
@@ -7546,6 +7584,12 @@ mod tests {
     }
 
     #[test]
+    fn trace_keys_distinguish_fast_networks_and_small_energy_costs() {
+        assert_ne!(hash_samples_fnv(&[2e6, 3e6]), hash_samples_fnv(&[3e6, 2e6]));
+        assert_ne!(hash_samples_fnv(&[0.011]), hash_samples_fnv(&[0.012]));
+    }
+
+    #[test]
     fn glide_tracker_detects_interior_mutation_at_same_address() {
         let tracker = GlideTracker::default();
         let mut buf = vec![40.0_f32; 16];
@@ -7578,6 +7622,24 @@ mod tests {
         assert!((pre_cliff.0 - safety_t).abs() < 1e-4);
         assert!((pre_cliff.1 - expected_d).abs() < 1e-3);
         assert!(out[..len].iter().all(|&(t, _)| t <= 95.0));
+    }
+
+    #[test]
+    fn aurora_power_series_stay_distinct_even_with_a_purple_lighting_accent() {
+        use airglow_core::config::DesignId;
+        let palette = DesignId::Aurora.palette();
+        let colors = power_graph_colors(palette, Some([201, 184, 255]));
+        assert_eq!(colors, power_graph_colors(palette, None));
+        assert_ne!(colors.0, colors.1);
+    }
+
+    #[test]
+    fn power_history_reports_only_observed_samples() {
+        assert_eq!(power_history_label(0, 0), "Waiting for power data");
+        assert_eq!(power_history_label(0, 1), "1 sample");
+        assert_eq!(power_history_label(2, 2), "2 samples");
+        assert_eq!(power_history_label(300, 0), "300 samples");
+        assert_eq!(power_history_label(10, 7), "Samples · CPU 10 / GPU 7");
     }
 
     #[test]

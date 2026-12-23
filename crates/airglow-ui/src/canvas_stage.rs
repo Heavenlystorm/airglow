@@ -131,6 +131,7 @@ struct CachedZoneTopo {
     is_matrix: bool,
     led_r: f32,
     fan_rings: Vec<CachedFanRing>,
+    all_leds_on_rings: bool,
     strip_chains: Vec<CachedStripChain>,
 }
 
@@ -596,7 +597,24 @@ fn ensure_stage_topo<'a>(
             }
         }
 
+        // An arrangement can mix ring and standalone LEDs, or have overlapping
+        // rings. Mark coverage once per topology change, never per frame.
+        let all_leds_on_rings = if matches!(zone.layout, ZoneLayout::Fans { .. })
+            && !fan_rings.is_empty()
+            && zone.colors.len() == screen_pts.len()
+        {
+            let mut covered = vec![false; screen_pts.len()];
+            for ring in &fan_rings {
+                for segment in &ring.segs {
+                    covered[segment.led0] = true;
+                }
+            }
+            !covered.is_empty() && covered.iter().all(|&led| led)
+        } else {
+            false
+        };
         zones.push(CachedZoneTopo {
+            all_leds_on_rings,
             screen_pts,
             screen_aabb,
             world_center_x,
@@ -1292,7 +1310,7 @@ fn led_color(rgb: [u8; 3], alpha: f32) -> Color {
 /// Tube layers as (width × LED radius, alpha × brightness, hot filament): halo, body, filament.
 fn light_layers(bloom: bool) -> [(f32, f32, bool); 3] {
     if bloom {
-        [(4.8, 0.12, false), (2.3, 0.28, false), (1.0, 0.92, true)]
+        [(4.6, 0.13, false), (2.2, 0.55, false), (0.95, 1.0, true)]
     } else {
         [(4.0, 0.11, false), (2.1, 0.27, false), (0.95, 0.90, true)]
     }
@@ -1300,7 +1318,7 @@ fn light_layers(bloom: bool) -> [(f32, f32, bool); 3] {
 
 /// Hot filament: a touch of white in bright sections, like a diffused LED strip.
 fn hot_filament(c: [u8; 3], k: f32) -> [u8; 3] {
-    let w = 0.30 * k * k;
+    let w = 0.43 * k * k;
     [
         (c[0] as f32 + (255.0 - c[0] as f32) * w) as u8,
         (c[1] as f32 + (255.0 - c[1] as f32) * w) as u8,
@@ -1773,28 +1791,26 @@ fn draw_airflow_ribbon_cached(
     }
 }
 
-fn stage_fan_unit_blades() -> &'static [[(f32, f32); 5]; 7] {
-    static BLADES: std::sync::OnceLock<[[(f32, f32); 5]; 7]> = std::sync::OnceLock::new();
+// Swept impeller with a curved tip and a broad trailing edge. Only the
+// rotation changes between frames, so keep its control points in unit space.
+fn stage_fan_unit_blades() -> &'static [[(f32, f32); 7]; 7] {
+    static BLADES: std::sync::OnceLock<[[(f32, f32); 7]; 7]> = std::sync::OnceLock::new();
     BLADES.get_or_init(|| {
-        let mut out = [[(0.0_f32, 0.0_f32); 5]; 7];
-        for (b_idx, blade) in out.iter_mut().enumerate() {
-            let a0 = (b_idx as f32) * (2.0 * PI / 7.0);
-            let a_tip = a0 + 0.42;
-            let a_back = a0 + 0.12;
-            let (s0, c0) = a0.sin_cos();
-            let (st, ct) = a_tip.sin_cos();
-            let (sl, cl) = (a0 + 0.10).sin_cos();
-            let (sr, cr) = (a_tip + 0.18).sin_cos();
-            let (sb, cb) = a_back.sin_cos();
-            *blade = [
-                (c0 * 0.29, s0 * 0.29),
-                (cl * 0.62, sl * 0.62),
-                (ct * 0.87, st * 0.87),
-                (cr * 0.56, sr * 0.56),
-                (cb * 0.29, sb * 0.29),
-            ];
-        }
-        out
+        std::array::from_fn(|i| {
+            let at = |angle: f32, radius: f32| {
+                let (s, c) = (angle + i as f32 * (2.0 * PI / 7.0)).sin_cos();
+                (c * radius, s * radius)
+            };
+            [
+                at(0.0, 0.26),
+                at(-0.15, 0.64),
+                at(0.28, 0.86),
+                at(0.55, 0.91),
+                at(0.85, 0.86),
+                at(0.38, 0.58),
+                at(0.61, 0.26),
+            ]
+        })
     })
 }
 
@@ -1816,14 +1832,14 @@ fn draw_fan_blades_sc(
     } else if firefly {
         Color::from_rgba8(198, 180, 216, 0.13)
     } else {
-        Color::from_rgba8(175, 190, 205, 0.12)
+        Color::from_rgba8(156, 175, 204, 0.22)
     };
     let blade_edge = if architectural {
         Color::from_rgba8(165, 205, 240, 0.24)
     } else if firefly {
         Color::from_rgba8(226, 208, 240, 0.22)
     } else {
-        Color::from_rgba8(205, 220, 235, 0.20)
+        Color::from_rgba8(214, 230, 255, 0.42)
     };
     let edge_w = (0.85 * s_fac).clamp(0.65, 1.75);
     let unit_blades = stage_fan_unit_blades();
@@ -1838,10 +1854,30 @@ fn draw_fan_blades_sc(
             pb.move_to(rot(blade[0]));
             pb.quadratic_curve_to(rot(blade[1]), rot(blade[2]));
             pb.quadratic_curve_to(rot(blade[3]), rot(blade[4]));
+            pb.quadratic_curve_to(rot(blade[5]), rot(blade[6]));
             pb.close();
         }
     });
-    frame.fill(&blades_fill, blade_fill);
+    let sheen = gradient::Linear::new(
+        Point::new(center.x - r, center.y - r),
+        Point::new(center.x + r, center.y + r),
+    )
+    .add_stop(
+        0.0,
+        Color {
+            a: blade_fill.a * 2.0,
+            ..blade_fill
+        },
+    )
+    .add_stop(
+        0.55,
+        Color {
+            a: blade_fill.a * 0.40,
+            ..blade_fill
+        },
+    )
+    .add_stop(1.0, blade_fill);
+    frame.fill(&blades_fill, Fill::from(Gradient::Linear(sheen)));
     let blades_lead = Path::new(|pb| {
         for blade in unit_blades {
             pb.move_to(rot(blade[0]));
@@ -1908,7 +1944,7 @@ fn stage_static_hash(stage: &CaseStageCanvas<'_>, bounds: Rectangle) -> u64 {
     stage.arrange_mode.hash(&mut h);
     stage.show_labels.hash(&mut h);
     stage.animate_lighting.hash(&mut h);
-    (stage.spinning_fans && stage.animate_lighting).hash(&mut h);
+    stage.blades_in_motion().hash(&mut h);
     stage.eyebrow.is_some().hash(&mut h);
     stage.frames.len().hash(&mut h);
     for z in stage.frames {
@@ -2052,8 +2088,8 @@ fn draw_board_temp_displays(
     gpu_temp: Option<f32>,
     ambient_bloom: bool,
 ) {
-    let cpu_c = cpu_temp.unwrap_or(46.0);
-    let cpu_col = thermal_color_for_temp(cpu_c, firefly);
+    let cpu_temp = cpu_temp.filter(|value| value.is_finite());
+    let cpu_col = cpu_temp.map_or_else(|| rgb(p.ink_3), |c| thermal_color_for_temp(c, firefly));
     let lcd_r = (aio_r * 0.86).clamp(11.0, 48.0);
     let bezel_w = (1.15 * s_fac.sqrt()).clamp(0.95, 2.2);
     let glass = is_aurora_palette(p);
@@ -2109,7 +2145,6 @@ fn draw_board_temp_displays(
             .with_line_cap(LineCap::Round),
     );
     // 270° thermal progress ring around the OLED bezel
-    let temp_frac = ((cpu_c - 28.0) / 67.0).clamp(0.10, 1.0);
     let arc_start = 135.0_f32.to_radians();
     let arc_sweep = 270.0_f32.to_radians();
     let ring_w = (2.0 * s_fac.sqrt()).clamp(1.3, 3.8);
@@ -2129,23 +2164,27 @@ fn draw_board_temp_displays(
             .with_width(ring_w * 0.90)
             .with_line_cap(LineCap::Round),
     );
-    let val_arc = Path::new(|b| {
-        b.arc(Arc {
-            center: aio_c,
-            radius: ring_r,
-            start_angle: iced::Radians(arc_start),
-            end_angle: iced::Radians(arc_start + arc_sweep * temp_frac),
+    let cpu_disp = if let Some(cpu_c) = cpu_temp {
+        let temp_frac = ((cpu_c - 28.0) / 67.0).clamp(0.10, 1.0);
+        let val_arc = Path::new(|b| {
+            b.arc(Arc {
+                center: aio_c,
+                radius: ring_r,
+                start_angle: iced::Radians(arc_start),
+                end_angle: iced::Radians(arc_start + arc_sweep * temp_frac),
+            });
         });
-    });
-    frame.stroke(
-        &val_arc,
-        Stroke::default()
-            .with_color(cpu_col)
-            .with_width(ring_w)
-            .with_line_cap(LineCap::Round),
-    );
-    // Dead-centered glowing tabular CPU temperature digits scaled smoothly with OLED radius
-    let cpu_disp = format!("{:.0}°", temp_unit.convert(cpu_c));
+        frame.stroke(
+            &val_arc,
+            Stroke::default()
+                .with_color(cpu_col)
+                .with_width(ring_w)
+                .with_line_cap(LineCap::Round),
+        );
+        format!("{:.0}°", temp_unit.convert(cpu_c))
+    } else {
+        "—".to_string()
+    };
     let show_sub = lcd_r >= 19.0;
     let font_sz = (lcd_r * if show_sub { 0.54 } else { 0.64 }).clamp(8.5, 25.0)
         * if glass { 1.08 } else { 1.0 };
@@ -2181,7 +2220,7 @@ fn draw_board_temp_displays(
     }
 
     // GPU shroud live GPU temp micro-badge (scales smoothly from Mini-Mode to Fullscreen!)
-    if let Some(gpu_c) = gpu_temp
+    if let Some(gpu_c) = gpu_temp.filter(|value| value.is_finite())
         && gpu_w > 54.0
         && gpu_h > 12.0
     {
@@ -2379,6 +2418,10 @@ struct Chassis {
 }
 
 impl<'a> CaseStageCanvas<'a> {
+    fn blades_in_motion(&self) -> bool {
+        self.spinning_fans && self.animate_lighting && self.fan_duty > 0
+    }
+
     /// Where the chassis sits for the given viewport (`viewport(..)`'s output).
     fn chassis(
         &self,
@@ -2922,7 +2965,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             state.static_key.set(key);
         }
 
-        let eff_spinning_fans = self.spinning_fans && self.animate_lighting;
+        let eff_spinning_fans = self.blades_in_motion();
 
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
             let architectural = self.rig_style == RigStyle::Architectural;
@@ -2991,7 +3034,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 mix_color(accent, Color::from_rgb8(152, 172, 194), 0.55)
             };
 
-            if is_wide_stage {
+            let blueprint = !glass || architectural || self.arrange_mode;
+            if is_wide_stage && blueprint {
                 let stage_cx = ch_x + ch_w * 0.5;
                 let stage_cy = ch_y + ch_h * 0.52;
                 let desk_y = (ch_y + ch_h + 2.0 * s_fac).min(bounds.height - 4.0);
@@ -3083,7 +3127,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 );
 
                 // Flanking architectural wing columns, graduation ticks & reticle crosses
-                if !minimal && wide_margin > 42.0 {
+                if !minimal && ch_x > 42.0 && bounds.width - ch_r > 42.0 {
                     let wing_cols = [
                         (wide_margin * 0.34).clamp(18.0, ch_x - 16.0),
                         (wide_margin * 0.72).clamp(24.0, ch_x - 10.0),
@@ -3199,7 +3243,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     gy += pitch;
                     row_idx += 1;
                 }
-            } else if !minimal || self.arrange_mode {
+            } else if blueprint && (!minimal || self.arrange_mode) {
                 // Subtle architectural blueprint major lines + constellation dot matrix across full bounds
                 let major_pitch = 64.0_f32;
                 let major_col = Color {
@@ -3244,7 +3288,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
 
             // Edge-to-edge top & bottom precision telemetry ruler ticks + outer stage corner brackets
-            if !minimal && bounds.width >= 260.0 {
+            if blueprint && !minimal && bounds.width >= 260.0 {
                 let mut rx = 20.0_f32;
                 let mut idx = 0usize;
                 while rx < bounds.width - 16.0 {
@@ -3289,7 +3333,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
 
             // 3. Tempered glass top-left diagonal reflection sheen (Living mode)
-            if self.rig_style == RigStyle::Living {
+            if !glass && self.rig_style == RigStyle::Living {
                 let sheen = Path::new(|b| {
                     b.move_to(Point::ORIGIN);
                     b.line_to(Point::new(bounds.width * 0.52, 0.0));
@@ -3672,6 +3716,30 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     } else {
                         Color::from_rgba8(12, 16, 20, 0.88)
                     };
+                    if glass && !minimal && !architectural {
+                        // Static housing, recessed seat and the four mounting screws.
+                        let half = r * 1.13;
+                        let housing = Path::rounded_rectangle(
+                            Point::new(center.x - half, center.y - half),
+                            Size::new(half * 2.0, half * 2.0),
+                            (half * 0.22).into(),
+                        );
+                        frame.fill(&housing, Color::from_rgba8(12, 14, 21, 0.94));
+                        frame.stroke(&housing, Stroke::default().with_color(glass_light(0.15)));
+                        if r >= 16.0 {
+                            let screws = Path::new(|b| {
+                                for x in [-0.93, 0.93] {
+                                    for y in [-0.93, 0.93] {
+                                        b.circle(
+                                            Point::new(center.x + x * r, center.y + y * r),
+                                            r * 0.043,
+                                        );
+                                    }
+                                }
+                            });
+                            frame.fill(&screws, glass_light(0.35));
+                        }
+                    }
                     frame.fill(&Path::circle(center, r), disc_col);
                     if !minimal {
                         frame.fill(
@@ -3951,12 +4019,10 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             self.ambient_rgb[1],
             self.ambient_rgb[2],
         );
-        let amb_lum = (self.ambient_rgb[0] as f32
-            + self.ambient_rgb[1] as f32
-            + self.ambient_rgb[2] as f32)
-            / (3.0 * 255.0);
+        let amb_lum =
+            (self.ambient_rgb[0] as f32 + self.ambient_rgb[1] as f32 + self.ambient_rgb[2] as f32)
+                / (3.0 * 255.0);
         if self.lights_on && self.ambient_bloom && amb_lum > 0.03 {
-            let wash_r = stage_w.max(stage_h) * 0.58;
 
             // Sample actual left-wing & right-wing active zone colors using cached world_center_x
             let mut left_spill = amb;
@@ -3990,99 +4056,59 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 right_spill = Color::from_rgb(rr / r_cnt, rg / r_cnt, rb / r_cnt);
             }
 
-            // Wide studio radial color spill from active zones onto surrounding flanking wings!
-            if is_wide_stage {
-                let desk_y = (ch_y + ch_h + 2.0 * s_fac).min(bounds.height - 2.0);
-                let wing_spill_r = (wide_margin * 1.25 + ch_h * 0.42).max(110.0);
-
-                fill_radial_bloom(
-                    frame,
-                    Point::new((ch_x - wide_margin * 0.26).max(20.0), ch_y + ch_h * 0.50),
-                    wing_spill_r,
-                    left_spill,
-                    (0.18 * amb_lum.sqrt()).clamp(0.06, 0.21),
-                    3,
-                );
-                fill_radial_bloom(
-                    frame,
-                    Point::new(
-                        (ch_r + wide_margin * 0.26).min(bounds.width - 20.0),
-                        ch_y + ch_h * 0.54,
-                    ),
-                    wing_spill_r,
-                    right_spill,
-                    (0.18 * amb_lum.sqrt()).clamp(0.06, 0.21),
-                    3,
-                );
-                fill_radial_bloom(
-                    frame,
-                    Point::new(ch_x + ch_w * 0.5, desk_y),
-                    (ch_w * 0.76).min(bounds.width * 0.48),
-                    amb,
-                    (0.15 * amb_lum.sqrt()).clamp(0.05, 0.18),
-                    3,
-                );
-
-                let reflect_h = (bounds.height - desk_y).clamp(2.0, 24.0);
-                let floor_grad = gradient::Linear::new(
-                    Point::new(0.0, desk_y),
-                    Point::new(bounds.width, desk_y),
-                )
-                .add_stop(0.0, Color { a: 0.02, ..left_spill })
+            // A single colour wash replaces five stacks of translucent discs.
+            // The light fades at the edges even on very wide theater stages.
+            let intensity = amb_lum.sqrt();
+            let wash = gradient::Linear::new(Point::ORIGIN, Point::new(bounds.width, 0.0))
                 .add_stop(
-                    0.22,
+                    0.0,
                     Color {
-                        a: (0.16 * amb_lum.sqrt()).clamp(0.05, 0.18),
+                        a: 0.0,
+                        ..left_spill
+                    },
+                )
+                .add_stop(
+                    0.19,
+                    Color {
+                        a: 0.16 * intensity,
                         ..left_spill
                     },
                 )
                 .add_stop(
                     0.50,
                     Color {
-                        a: (0.25 * amb_lum.sqrt()).clamp(0.08, 0.28),
+                        a: 0.06 * intensity,
                         ..amb
                     },
                 )
                 .add_stop(
-                    0.78,
+                    0.81,
                     Color {
-                        a: (0.16 * amb_lum.sqrt()).clamp(0.05, 0.18),
+                        a: 0.16 * intensity,
                         ..right_spill
                     },
                 )
-                .add_stop(1.0, Color { a: 0.02, ..right_spill });
-                frame.fill(
-                    &Path::rectangle(Point::new(0.0, desk_y), Size::new(bounds.width, reflect_h)),
-                    Fill::from(Gradient::Linear(floor_grad)),
+                .add_stop(
+                    1.0,
+                    Color {
+                        a: 0.0,
+                        ..right_spill
+                    },
                 );
-            }
+            let screen = Path::rounded_rectangle(
+                Point::ORIGIN,
+                bounds.size(),
+                (if p.square_corners {
+                    0.0
+                } else if glass {
+                    14.0
+                } else {
+                    11.0
+                })
+                .into(),
+            );
+            frame.fill(&screen, Fill::from(Gradient::Linear(wash)));
 
-            fill_radial_bloom(
-                frame,
-                to_pt(0.48, 0.52),
-                wash_r,
-                amb,
-                (0.19 * amb_lum.sqrt()).clamp(0.07, 0.21),
-                3,
-            );
-            fill_radial_bloom(
-                frame,
-                to_pt(0.22, 0.48),
-                wash_r * 0.54,
-                amb,
-                (0.10 * amb_lum.sqrt()).clamp(0.04, 0.12),
-                3,
-            );
-            if firefly && !architectural {
-                fill_radial_bloom(
-                    frame,
-                    to_pt(0.76, 0.28),
-                    wash_r * 0.42,
-                    accent,
-                    0.075,
-                    3,
-                );
-            }
             // Soft colored bounce light catching the inner metallic rim of the chassis frame
             let bounce_rect = Path::rounded_rectangle(
                 Point::new(ch_x + 1.0, ch_y + 1.0),
@@ -4145,16 +4171,17 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         // 3. Animated Airflow & Thermal Ribbons (pre-built bezier paths + gradient polyline pulses)
         if self.airflow_lines
+            && self.fan_duty > 0
             && !minimal
             && let Some(curves) = &topo.airflow_curves
         {
-            let peak_temp = match (self.cpu_temp, self.gpu_temp) {
-                (Some(c), Some(g)) => c.max(g),
-                (Some(c), None) => c,
-                (None, Some(g)) => g,
-                (None, None) => 46.0,
-            };
-            let flow_tint = thermal_color_for_temp(peak_temp, firefly);
+            let flow_tint = self
+                .cpu_temp
+                .into_iter()
+                .chain(self.gpu_temp)
+                .filter(|value| value.is_finite())
+                .reduce(f32::max)
+                .map_or(accent_hi, |c| thermal_color_for_temp(c, firefly));
             let flow_speed = 0.22 + (self.fan_duty as f32 / 100.0) * 0.78;
             let secondary_ribbon_tint = if firefly && !architectural {
                 accent
@@ -4216,7 +4243,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 let center = ring.center;
                 let r = ring.r.max(5.5);
                 let hub_r = r * 0.29;
-                if self.spinning_fans && !minimal {
+                if eff_spinning_fans && !minimal {
                     draw_fan_blades_sc(
                         frame,
                         center,
@@ -4457,8 +4484,13 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                         }
                     }
                 }
-            } else {
-                // Lit strips / fan rings / sparse zones
+            } else if !(glass
+                && self.rig_style == RigStyle::Living
+                && !self.arrange_mode
+                && tz.all_leds_on_rings)
+            {
+                // A full diffuser already interpolates every LED. Keep the
+                // individual beads for arrangement and incomplete layouts.
                 for (&pt, &rgb_arr) in tz.screen_pts[..count].iter().zip(&zone.colors[..count]) {
                     let k = led_glow_level(rgb_arr);
                     if k <= 0.02 {
@@ -5205,6 +5237,60 @@ mod tests {
             eyebrow: None,
             animate_lighting: false,
         }
+    }
+
+    #[test]
+    fn only_complete_fan_rings_can_skip_individual_leds() {
+        let mut frame = ZoneFrame {
+            zone_id: "ring".into(),
+            zone_name: "Ring".into(),
+            enabled: true,
+            layout: ZoneLayout::Fans {
+                fans: 1,
+                leds_per_fan: 4,
+                x: 0.5,
+                y: 0.5,
+                angle: 0.0,
+                size: 0.2,
+                reverse: false,
+            },
+            canvas_pos: Arc::new(vec![[0.4, 0.5], [0.5, 0.4], [0.6, 0.5], [0.5, 0.6]]),
+            fan_rings: Arc::new(vec![([0.5, 0.5], 0.1)]),
+            colors: vec![[20, 180, 90]; 4],
+        };
+        let cache = RefCell::default();
+        let covered = |frame: &ZoneFrame, scale| {
+            let zones = std::slice::from_ref(frame);
+            let key = world_bounds_hash(zones, false);
+            ensure_stage_topo(&cache, key, zones, 0.0, 0.0, scale).zones[0].all_leds_on_rings
+        };
+        assert!(covered(&frame, 500.0));
+        assert!(!covered(&frame, 10.0)); // Ring too small to draw.
+        Arc::make_mut(&mut frame.canvas_pos)[3] = [0.5, 0.5];
+        assert!(!covered(&frame, 500.0));
+        // Counting endpoints would mistake duplicate rings for full coverage.
+        Arc::make_mut(&mut frame.fan_rings).push(([0.5, 0.5], 0.1));
+        assert!(!covered(&frame, 500.0));
+    }
+
+    #[test]
+    fn stopped_fans_move_into_the_static_layer_until_duty_returns() {
+        let overrides = BTreeMap::new();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 280.0));
+        let mut stage = make_stage_for_test(&[], &overrides, TempUnit::C, None, None, true);
+        stage.animate_lighting = true;
+        stage.spinning_fans = true;
+        let running = stage_static_hash(&stage, bounds);
+        stage.fan_duty = 75;
+        assert!(stage.blades_in_motion());
+        assert_eq!(stage_static_hash(&stage, bounds), running);
+        stage.fan_duty = 0;
+        assert!(!stage.blades_in_motion());
+        assert_ne!(stage_static_hash(&stage, bounds), running);
+        stage.fan_duty = 1;
+        assert_eq!(stage_static_hash(&stage, bounds), running);
+        stage.animate_lighting = false;
+        assert!(!stage.blades_in_motion());
     }
 
     #[test]

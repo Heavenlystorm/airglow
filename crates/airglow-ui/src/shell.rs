@@ -366,7 +366,7 @@ fn nav_row_eval(active: bool, th: &Theme, status: button::Status) -> button::Sty
         };
         (
             theme::glass_fill(a),
-            Some(if hovered { 0.19 } else { 0.15 }),
+            Some(if hovered { 0.12 } else { 0.035 }),
             p.ink,
         )
     } else if pressed {
@@ -397,7 +397,7 @@ fn nav_row_cls(active: bool) -> button::StyleFn<'static, Theme> {
     }
 }
 
-/// Accent bar on the active destination. Glass gives it a soft glow.
+/// Accent bar on the active destination.
 fn nav_bar_cls(on: bool) -> container::StyleFn<'static, Theme> {
     fn eval(on: bool, th: &Theme) -> container::Style {
         let t = theme::active_tokens();
@@ -407,15 +407,9 @@ fn nav_bar_cls(on: bool) -> container::StyleFn<'static, Theme> {
         if !on {
             return container::Style::default();
         }
-        let c = theme::rgb(t.p.brass_hi);
         container::Style {
-            background: Some(Background::Color(c)),
+            background: Some(Background::Color(theme::rgb(t.p.ink))),
             border: flat(2.0),
-            shadow: Shadow {
-                color: Color { a: 0.8, ..c },
-                offset: Vector::ZERO,
-                blur_radius: 9.0,
-            },
             ..Default::default()
         }
     }
@@ -602,11 +596,7 @@ fn switcher_cls(open: bool) -> button::StyleFn<'static, Theme> {
             (0.07, 0.13)
         };
         button::Style {
-            background: Some(Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, theme::glass_fill(fill + 0.025))
-                    .add_stop(1.0, theme::glass_fill(fill - 0.02)),
-            ))),
+            background: Some(Background::Color(theme::glass_fill(fill))),
             text_color: theme::rgb(t.p.ink),
             border: theme::glass_edge(edge, 12.0),
             shadow: Shadow::default(),
@@ -625,12 +615,8 @@ fn status_card_style(_t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| {
         let t = theme::active_tokens();
         container::Style {
-            background: Some(Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, theme::glass_fill(0.065))
-                    .add_stop(1.0, theme::glass_fill(0.035)),
-            ))),
-            border: theme::glass_edge(0.11, 14.0),
+            background: Some(Background::Color(theme::rgb(t.p.panel))),
+            border: theme::glass_edge(0.065, 14.0),
             text_color: Some(theme::rgb(t.p.ink)),
             ..Default::default()
         }
@@ -1058,9 +1044,9 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         .class(theme::btn_ghost_cls(false))
         .on_press(Message::ToggleSidebar);
     let brand = row![
-        brand_mark(t, 20.0),
+        brand_mark(t, if glass { 25.0 } else { 20.0 }),
         text("Airglow")
-            .size(15)
+            .size(if glass { 18 } else { 15 })
             .font(semibold)
             .color(theme::rgb(p.ink)),
         Space::new().width(Length::Fill),
@@ -1154,7 +1140,11 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             let active = app.tab == tab;
             let plate = active && travel.is_none();
             let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
-            let icon_col = mix(theme::rgb(p.ink_3), theme::rgb(accent_ink(t)), lit);
+            let icon_col = mix(
+                theme::rgb(p.ink_3),
+                theme::rgb(if glass { p.ink } else { accent_ink(t) }),
+                lit,
+            );
             // Geist Regular at 13-14 px renders thin on Windows (no hinting in the text
             // stack), so destinations rest in Medium and step up to Semibold when active.
             let label_font = if theme::is_retro(design) {
