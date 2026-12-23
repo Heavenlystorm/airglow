@@ -90,8 +90,8 @@ fn remap_temp_for_source(sorted: &[CurvePoint], temp: f32, source: TempSource) -
 }
 
 #[inline]
-fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32) -> f32 {
-    let min_duty = MIN_FAN_DUTY as f32;
+fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32, min_duty: u8) -> f32 {
+    let min_duty = min_duty.min(MIN_FAN_DUTY) as f32;
     if temp <= sorted[0].temp as f32 {
         return (sorted[0].duty as f32).clamp(min_duty, 100.0);
     }
@@ -111,17 +111,23 @@ fn curve_duty_sorted(sorted: &[CurvePoint], temp: f32) -> f32 {
         .clamp(min_duty, 100.0)
 }
 
-/// Evaluates `points` at `temp` for `source`. When `source == TempSource::Liquid` and `points`
-/// is a silicon-domain curve (`first.temp >= 35` and `last.temp > 60`), smoothly remaps coolant
-/// temperatures `[28..48 °C]` across `[first.temp..last.temp]` so built-in curves ramp radiator
-/// fans smoothly before the `55 °C` coolant emergency ceiling.
-pub fn interpolate_curve(points: &[CurvePoint], temp: f32, source: TempSource) -> f32 {
+/// Evaluates `points` at `temp` for `source`, clamping to `[min_duty..=100]` (where `min_duty`
+/// is capped at [`MIN_FAN_DUTY`], allowing `0%..=20%` floors). When `source == TempSource::Liquid`
+/// and `points` is a silicon-domain curve (`first.temp >= 35` and `last.temp > 60`), smoothly
+/// remaps coolant temperatures `[28..48 °C]` across `[first.temp..last.temp]` so built-in curves
+/// ramp radiator fans smoothly before the `55 °C` coolant emergency ceiling.
+pub fn interpolate_curve_with_floor(
+    points: &[CurvePoint],
+    temp: f32,
+    source: TempSource,
+    min_duty: u8,
+) -> f32 {
     if points.is_empty() {
         return 50.0;
     }
     if points.windows(2).all(|w| w[0].temp <= w[1].temp) {
         let eff = remap_temp_for_source(points, temp, source);
-        return curve_duty_sorted(points, eff);
+        return curve_duty_sorted(points, eff, min_duty);
     }
     if points.len() <= 16 {
         let mut stack = [CurvePoint { temp: 0, duty: 0 }; 16];
@@ -129,16 +135,24 @@ pub fn interpolate_curve(points: &[CurvePoint], temp: f32, source: TempSource) -
         slice.copy_from_slice(points);
         slice.sort_unstable_by_key(|p| p.temp);
         let eff = remap_temp_for_source(slice, temp, source);
-        return curve_duty_sorted(slice, eff);
+        return curve_duty_sorted(slice, eff, min_duty);
     }
     let mut sorted = points.to_vec();
     sorted.sort_unstable_by_key(|p| p.temp);
     let eff = remap_temp_for_source(&sorted, temp, source);
-    curve_duty_sorted(&sorted, eff)
+    curve_duty_sorted(&sorted, eff, min_duty)
+}
+
+pub fn interpolate_curve(points: &[CurvePoint], temp: f32, source: TempSource) -> f32 {
+    interpolate_curve_with_floor(points, temp, source, MIN_FAN_DUTY)
+}
+
+pub fn curve_duty_with_floor(points: &[CurvePoint], temp: f32, min_duty: u8) -> f32 {
+    interpolate_curve_with_floor(points, temp, TempSource::Max, min_duty)
 }
 
 pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
-    interpolate_curve(points, temp, TempSource::Max)
+    interpolate_curve_with_floor(points, temp, TempSource::Max, MIN_FAN_DUTY)
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {
@@ -204,6 +218,26 @@ pub fn target_duty_safe(
     target_duty_with_temp(points, temp, failsafe, safety_override, TempSource::Max)
 }
 
+/// Source-aware target fan duty calculation with configurable minimum duty floor (`0..=20%`).
+/// Sensor-loss failsafe (`temp == None`) always enforces at least [`MIN_FAN_DUTY`] (`20%`) so
+/// blind fans never stay stopped at `0%`.
+pub fn target_duty_with_temp_and_floor(
+    points: &[CurvePoint],
+    temp: Option<f32>,
+    failsafe: u8,
+    safety_override: bool,
+    source: TempSource,
+    min_duty: u8,
+) -> f32 {
+    if safety_override {
+        return 100.0;
+    }
+    match temp {
+        None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
+        Some(t) => interpolate_curve_with_floor(points, t, source, min_duty),
+    }
+}
+
 /// Source-aware target fan duty calculation (remaps silicon-domain curves onto `[28..48 °C]`
 /// when `source == TempSource::Liquid`).
 pub fn target_duty_with_temp(
@@ -213,13 +247,7 @@ pub fn target_duty_with_temp(
     safety_override: bool,
     source: TempSource,
 ) -> f32 {
-    if safety_override {
-        return 100.0;
-    }
-    match temp {
-        None => (failsafe as f32).clamp(MIN_FAN_DUTY as f32, 100.0),
-        Some(t) => interpolate_curve(points, t, source),
-    }
+    target_duty_with_temp_and_floor(points, temp, failsafe, safety_override, source, MIN_FAN_DUTY)
 }
 
 /// What the fans should aim for when the temperature reading is unknown (sensor program
@@ -232,29 +260,33 @@ pub fn hold_when_blind(target: f32, temp: Option<f32>, current: Option<u8>) -> f
     target.max(current.map_or(0.0, f32::from)).min(100.0)
 }
 
-pub fn step_toward(current: Option<u8>, target: f32, max_step: u8) -> u8 {
-    let target_rounded = target.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8;
+pub fn step_toward_with_floor(current: Option<u8>, target: f32, max_step: u8, min_duty: u8) -> u8 {
+    let floor = min_duty.min(MIN_FAN_DUTY);
+    let target_rounded = target.round().clamp(floor as f32, 100.0) as u8;
     match current {
         None => target_rounded,
         Some(_) if target >= 100.0 => 100,
         Some(cur) => {
             let delta = (target_rounded as i16 - cur as i16)
                 .clamp(-(max_step as i16), max_step as i16);
-            (cur as i16 + delta).clamp(MIN_FAN_DUTY as i16, 100) as u8
+            (cur as i16 + delta).clamp(floor as i16, 100) as u8
         }
     }
 }
 
-/// Time-aware fan ramp limiter that steps at most `max_step_per_sec * dt_secs` percentage points
-/// per call, keeping acoustic ramp rate independent of engine tick rate (e.g. 30 Hz vs 1 Hz).
-/// Emergency 100% targets always jump immediately with zero lag.
-pub fn step_toward_dt(
+pub fn step_toward(current: Option<u8>, target: f32, max_step: u8) -> u8 {
+    step_toward_with_floor(current, target, max_step, MIN_FAN_DUTY)
+}
+
+/// Time-aware fan ramp limiter with configurable minimum duty floor (`0..=20%`).
+pub fn step_toward_dt_with_floor(
     current: Option<f32>,
     target: f32,
     max_step_per_sec: f32,
     dt_secs: f32,
+    min_duty: u8,
 ) -> f32 {
-    let min_duty = MIN_FAN_DUTY as f32;
+    let min_duty = min_duty.min(MIN_FAN_DUTY) as f32;
     if !target.is_finite() {
         return current.unwrap_or(min_duty).clamp(min_duty, 100.0);
     }
@@ -280,6 +312,18 @@ pub fn step_toward_dt(
     }
 }
 
+/// Time-aware fan ramp limiter that steps at most `max_step_per_sec * dt_secs` percentage points
+/// per call, keeping acoustic ramp rate independent of engine tick rate (e.g. 30 Hz vs 1 Hz).
+/// Emergency 100% targets always jump immediately with zero lag.
+pub fn step_toward_dt(
+    current: Option<f32>,
+    target: f32,
+    max_step_per_sec: f32,
+    dt_secs: f32,
+) -> f32 {
+    step_toward_dt_with_floor(current, target, max_step_per_sec, dt_secs, MIN_FAN_DUTY)
+}
+
 /// Stateful fractional-duty ramp filter so 30 Hz ticks accumulate smooth `max_step_per_sec`
 /// movement without integer-rounding stall or frame-rate-dependent acceleration.
 #[derive(Debug, Clone, Default)]
@@ -293,13 +337,35 @@ impl FanRamp {
     }
 
     pub fn update(&mut self, target: f32, max_step_per_sec: f32, dt_secs: f32) -> u8 {
-        let next = step_toward_dt(self.current, target, max_step_per_sec, dt_secs);
+        self.update_with_floor(target, max_step_per_sec, dt_secs, MIN_FAN_DUTY)
+    }
+
+    pub fn update_with_floor(
+        &mut self,
+        target: f32,
+        max_step_per_sec: f32,
+        dt_secs: f32,
+        min_duty: u8,
+    ) -> u8 {
+        let floor = min_duty.min(MIN_FAN_DUTY) as f32;
+        let next = step_toward_dt_with_floor(
+            self.current,
+            target,
+            max_step_per_sec,
+            dt_secs,
+            min_duty,
+        );
         self.current = Some(next);
-        next.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8
+        next.round().clamp(floor, 100.0) as u8
     }
 
     pub fn set(&mut self, duty: u8) {
-        self.current = Some((duty as f32).clamp(MIN_FAN_DUTY as f32, 100.0));
+        self.set_with_floor(duty, MIN_FAN_DUTY);
+    }
+
+    pub fn set_with_floor(&mut self, duty: u8, min_duty: u8) {
+        let floor = min_duty.min(MIN_FAN_DUTY) as f32;
+        self.current = Some((duty as f32).clamp(floor, 100.0));
     }
 
     pub fn reset(&mut self) {
@@ -311,8 +377,13 @@ impl FanRamp {
     }
 
     pub fn current_u8(&self) -> Option<u8> {
+        self.current_u8_with_floor(MIN_FAN_DUTY)
+    }
+
+    pub fn current_u8_with_floor(&self, min_duty: u8) -> Option<u8> {
+        let floor = min_duty.min(MIN_FAN_DUTY) as f32;
         self.current
-            .map(|v| v.round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8)
+            .map(|v| v.round().clamp(floor, 100.0) as u8)
     }
 }
 
@@ -391,6 +462,35 @@ mod tests {
         assert_eq!(target_duty(&zero_curve, Some(SAFETY_CORE_TEMP_C), 0), 100.0);
         assert_eq!(step_toward(None, 0.0, 5), MIN_FAN_DUTY);
         assert_eq!(step_toward(Some(25), 0.0, 10), MIN_FAN_DUTY);
+    }
+
+    #[test]
+    fn configurable_zero_rpm_floor_allows_0_percent_while_preserving_blind_failsafe_and_emergency() {
+        let zero_curve = vec![
+            CurvePoint { temp: 40, duty: 0 },
+            CurvePoint { temp: 50, duty: 30 },
+            CurvePoint { temp: 80, duty: 90 },
+        ];
+        assert_eq!(curve_duty_with_floor(&zero_curve, 35.0, 0), 0.0);
+        assert!((curve_duty_with_floor(&zero_curve, 45.0, 0) - 15.0).abs() < 0.05);
+        assert_eq!(curve_duty_with_floor(&zero_curve, 35.0, 10), 10.0);
+        // Sensor loss still enforces MIN_FAN_DUTY (20%) even when min_duty == 0!
+        assert_eq!(
+            target_duty_with_temp_and_floor(&zero_curve, None, 0, false, TempSource::Max, 0),
+            MIN_FAN_DUTY as f32
+        );
+        // Thermal emergency still jumps straight to 100%.
+        assert_eq!(
+            target_duty_with_temp_and_floor(&zero_curve, Some(35.0), 30, true, TempSource::Max, 0),
+            100.0
+        );
+        let mut ramp = FanRamp::new();
+        ramp.set_with_floor(15, 0);
+        assert_eq!(ramp.update_with_floor(0.0, 10.0, 1.0, 0), 5);
+        assert_eq!(ramp.update_with_floor(0.0, 10.0, 1.0, 0), 0);
+        assert_eq!(ramp.current_u8_with_floor(0), Some(0));
+        // Emergency 100% from 0% still jumps immediately.
+        assert_eq!(ramp.update_with_floor(100.0, 5.0, 1.0 / 30.0, 0), 100);
     }
 
     #[test]

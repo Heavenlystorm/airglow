@@ -934,6 +934,10 @@ fn default_fan_hysteresis_c() -> f32 {
     2.0
 }
 
+fn default_fan_min_duty() -> u8 {
+    MIN_FAN_DUTY
+}
+
 /// Curated accent swatches that work across all 13 Airglow designs.
 pub const ACCENT_SWATCHES: &[(&str, [u8; 3])] = &[
     ("Rose pink", [0xf4, 0x8f, 0xb1]),
@@ -1191,6 +1195,8 @@ pub struct AppSettings {
     pub fan_max_step: u8,
     #[serde(default = "default_fan_hysteresis_c")]
     pub fan_hysteresis_c: f32,
+    #[serde(default = "default_fan_min_duty")]
+    pub fan_min_duty: u8,
     pub energy_price_eur_kwh: f32,
     pub demo_mode: bool,
     pub lights_off_on_sleep: bool,
@@ -1219,6 +1225,7 @@ impl Default for AppSettings {
             fan_failsafe_duty: 30,
             fan_max_step: 5,
             fan_hysteresis_c: 2.0,
+            fan_min_duty: MIN_FAN_DUTY,
             energy_price_eur_kwh: 0.3797,
             demo_mode: true,
             lights_off_on_sleep: true,
@@ -2148,6 +2155,8 @@ impl AppConfig {
     pub fn normalize(&mut self) {
         self.appearance.normalize();
         self.settings.fan_hysteresis_c = self.settings.fan_hysteresis_c.clamp(0.0, 10.0);
+        self.settings.fan_min_duty = self.settings.fan_min_duty.min(MIN_FAN_DUTY);
+        let min_duty = self.settings.fan_min_duty;
         self.settings.fan_failsafe_duty = self.settings.fan_failsafe_duty.clamp(MIN_FAN_DUTY, 100);
         // 0 would freeze the fans at their current duty; very large steps defeat smoothing.
         self.settings.fan_max_step = self.settings.fan_max_step.clamp(1, 25);
@@ -2157,7 +2166,7 @@ impl AppConfig {
                 has_empty_curve = true;
             } else {
                 for pt in points.iter_mut() {
-                    pt.duty = pt.duty.clamp(MIN_FAN_DUTY, 100);
+                    pt.duty = pt.duty.clamp(min_duty, 100);
                 }
             }
         }
@@ -2178,7 +2187,7 @@ impl AppConfig {
         }
         for mode in self.fan_channels.values_mut() {
             if let FanChannelMode::Steady { duty } = mode {
-                *duty = (*duty).clamp(MIN_FAN_DUTY, 100);
+                *duty = (*duty).clamp(min_duty, 100);
             }
         }
 
@@ -3972,12 +3981,13 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
         cfg.settings.lights_off_on_lock = lock_off;
     }
 
+    let min_duty = cfg.settings.fan_min_duty.min(MIN_FAN_DUTY);
     for (name, pts) in &data.fan_curves {
         let converted: Vec<CurvePoint> = pts
             .iter()
             .map(|&[temp, duty]| CurvePoint {
                 temp,
-                duty: duty.clamp(MIN_FAN_DUTY, 100),
+                duty: duty.clamp(min_duty, 100),
             })
             .collect();
         if converted.len() >= 2 {
@@ -3991,7 +4001,7 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
             let mode = match ch.mode.as_str() {
                 "curve" => FanChannelMode::Curve,
                 "steady" => FanChannelMode::Steady {
-                    duty: ch.duty.unwrap_or(60).clamp(MIN_FAN_DUTY, 100),
+                    duty: ch.duty.unwrap_or(60).clamp(min_duty, 100),
                 },
                 _ => FanChannelMode::Auto,
             };
@@ -5282,6 +5292,36 @@ mod tests {
             cfg.fan_channels["/lpc/nct6701d/0/control/1"],
             FanChannelMode::Steady { duty: MIN_FAN_DUTY }
         );
+
+        // Opting into 0% minimum fan speed preserves 0% curve points and steady duties
+        // while keeping sensor-loss failsafe >= MIN_FAN_DUTY (20%).
+        cfg.settings.fan_min_duty = 0;
+        cfg.settings.fan_failsafe_duty = 0;
+        cfg.fan_curves.insert(
+            "zero_rpm".to_string(),
+            vec![
+                CurvePoint { temp: 35, duty: 0 },
+                CurvePoint { temp: 65, duty: 55 },
+            ],
+        );
+        cfg.fan_channels.insert(
+            "/lpc/nct6701d/0/control/2".to_string(),
+            FanChannelMode::Steady { duty: 0 },
+        );
+        cfg.normalize();
+        assert_eq!(cfg.settings.fan_min_duty, 0);
+        assert_eq!(cfg.settings.fan_failsafe_duty, MIN_FAN_DUTY);
+        assert_eq!(cfg.fan_curves["zero_rpm"][0].duty, 0);
+        assert_eq!(
+            cfg.fan_channels["/lpc/nct6701d/0/control/2"],
+            FanChannelMode::Steady { duty: 0 }
+        );
+
+        // Out-of-range fan_min_duty (> 20) clamps back to MIN_FAN_DUTY (20%).
+        cfg.settings.fan_min_duty = 85;
+        cfg.normalize();
+        assert_eq!(cfg.settings.fan_min_duty, MIN_FAN_DUTY);
+        assert_eq!(cfg.fan_curves["zero_rpm"][0].duty, MIN_FAN_DUTY);
         assert!(matches!(
             cfg.zones[0].layout,
             ZoneLayout::Fans {

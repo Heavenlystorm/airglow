@@ -453,6 +453,7 @@ pub fn view_fans<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
     let mono = theme::mono_font();
     let hyst = app.snapshot.config.settings.fan_hysteresis_c;
+    let min_fan_duty = app.snapshot.config.settings.fan_min_duty.min(MIN_FAN_DUTY);
 
     let active_name = &app.snapshot.effective_curve;
     let selected_default_curve = &app.snapshot.config.active_curve;
@@ -491,6 +492,7 @@ pub fn view_fans<'a>(
         points,
         current_temp: app.snapshot.fan_temp,
         current_duty: app.snapshot.fan_duty,
+        min_fan_duty,
         temp_unit: unit,
         palette: p,
         accent_override: t.accent_override,
@@ -1164,7 +1166,7 @@ pub fn view_fans<'a>(
                 t.data_primary
             };
 
-            let default_steady = duty_val.round().clamp(20.0, 100.0) as u8;
+            let default_steady = duty_val.round().clamp(min_fan_duty as f32, 100.0) as u8;
             let mode_seg = container(
                 row![
                     button(text("Curve").size(11).font(font))
@@ -1238,7 +1240,11 @@ pub fn view_fans<'a>(
                 .spacing(10)
             } else {
             let meter = iced::widget::canvas(BarMeterCanvas {
-                fraction: (duty_val / 100.0).clamp(0.02, 1.0),
+                fraction: if duty_val <= 0.5 {
+                    0.0
+                } else {
+                    (duty_val / 100.0).clamp(0.02, 1.0)
+                },
                 accent: badge_accent,
                 palette: p,
                 accent_override: t.accent_override,
@@ -1310,14 +1316,18 @@ pub fn view_fans<'a>(
                                 .color(theme::rgb(p.ink_3)),
                         )
                         .push(
-                            slider(20.0..=100.0, duty as f32, move |v| {
-                                Message::SetFanChannelMode(
-                                    channel_id.clone(),
-                                    FanChannelMode::Steady {
-                                        duty: v.round().clamp(20.0, 100.0) as u8,
-                                    },
-                                )
-                            })
+                            slider(
+                                (min_fan_duty as f32)..=100.0,
+                                duty.max(min_fan_duty) as f32,
+                                move |v| {
+                                    Message::SetFanChannelMode(
+                                        channel_id.clone(),
+                                        FanChannelMode::Steady {
+                                            duty: v.round().clamp(min_fan_duty as f32, 100.0) as u8,
+                                        },
+                                    )
+                                },
+                            )
                             .style(theme::slider_style(t))
                             .width(Length::Fill),
                         )
@@ -1774,7 +1784,21 @@ pub fn view_fans<'a>(
         Length::Fill
     });
 
-    // Acoustic Hysteresis (0–8°C / 0–14.4°F) & Safety Floor Instrument Card
+    // Acoustic Hysteresis (0–8°C / 0–14.4°F) & Configurable Minimum Fan Speed Card
+    let (floor_dot_col, floor_status_txt) = if min_fan_duty == 0 {
+        (p.warm, "Zero-RPM enabled (0% floor)".to_string())
+    } else if min_fan_duty < MIN_FAN_DUTY {
+        (p.warm, format!("Custom floor ≥ {min_fan_duty}%"))
+    } else {
+        (p.ok, format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
+    };
+    let floor_caution_note: Option<&'static str> = if min_fan_duty == 0 {
+        Some("At 0% fans may stop completely when cool; keep liquid cooler pumps on Auto or a steady speed.")
+    } else if min_fan_duty < MIN_FAN_DUTY {
+        Some("Below 20% some fans may stall; run Auto-tune to verify where your fans keep spinning.")
+    } else {
+        None
+    };
     let safety_override_note = format!(
         "Also triggers 100% at GPU hotspot ≥ {} or coolant ≥ {}",
         unit.format_temp(SAFETY_HOTSPOT_TEMP_C),
@@ -1782,11 +1806,11 @@ pub fn view_fans<'a>(
     );
     let safety_rows: Element<'a, Message> = if t.glass {
         // Two quiet facts plus secondary hotspot/coolant note so narrow windows wrap cleanly.
-        column![
+        let mut col = column![
             row![
                 row![
-                    status_dot(p.ok, 6.0),
-                    text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
+                    status_dot(floor_dot_col, 6.0),
+                    text(floor_status_txt)
                         .size(12)
                         .font(font)
                         .color(theme::rgb(p.ink_2)),
@@ -1814,13 +1838,21 @@ pub fn view_fans<'a>(
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
         ]
-        .spacing(4)
-        .into()
+        .spacing(4);
+        if let Some(caution) = floor_caution_note {
+            col = col.push(
+                text(caution)
+                    .size(11)
+                    .font(font)
+                    .color(theme::rgb(p.warm)),
+            );
+        }
+        col.into()
     } else {
         let floor_pill = container(
             row![
-                status_dot(p.ok, 6.5),
-                text(format!("Anti-stall floor ≥ {MIN_FAN_DUTY}%"))
+                status_dot(floor_dot_col, 6.5),
+                text(floor_status_txt)
                     .size(11)
                     .font(mono)
                     .color(theme::rgb(p.ink_2)),
@@ -1848,7 +1880,7 @@ pub fn view_fans<'a>(
         .padding([4, 9])
         .width(Length::Fill)
         .style(theme::well_style(t));
-        column![
+        let mut col = column![
             if app.window_size.width < 560.0 {
                 Element::from(column![floor_pill, crit_pill].spacing(6))
             } else {
@@ -1859,8 +1891,16 @@ pub fn view_fans<'a>(
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
         ]
-        .spacing(5)
-        .into()
+        .spacing(5);
+        if let Some(caution) = floor_caution_note {
+            col = col.push(
+                text(caution)
+                    .size(10.5)
+                    .font(font)
+                    .color(theme::rgb(p.warm)),
+            );
+        }
+        col.into()
     };
     let deadband_txt = format!("{} deadband", format_temp_delta(hyst, unit));
     let deadband: Element<'a, Message> = if t.glass {
@@ -1878,6 +1918,43 @@ pub fn view_fans<'a>(
         )
         .padding([2, 9])
         .class(theme::chip_cls(Some(p.brass)))
+        .into()
+    };
+    let min_duty_badge_txt = if min_fan_duty == 0 {
+        "0% · Zero-RPM".to_string()
+    } else if min_fan_duty == MIN_FAN_DUTY {
+        format!("{MIN_FAN_DUTY}% · Default")
+    } else {
+        format!("{min_fan_duty}% floor")
+    };
+    let min_duty_chip_col = if min_fan_duty < MIN_FAN_DUTY {
+        p.warm
+    } else {
+        p.brass
+    };
+    let min_duty_badge: Element<'a, Message> = if t.glass {
+        text(min_duty_badge_txt)
+            .size(12)
+            .font(mono)
+            .color(theme::rgb(if min_fan_duty < MIN_FAN_DUTY {
+                p.warm
+            } else {
+                p.ink_2
+            }))
+            .into()
+    } else {
+        container(
+            text(min_duty_badge_txt)
+                .size(11)
+                .font(mono)
+                .color(theme::rgb(if min_fan_duty < MIN_FAN_DUTY {
+                    p.warm
+                } else {
+                    p.brass_hi
+                })),
+        )
+        .padding([2, 9])
+        .class(theme::chip_cls(Some(min_duty_chip_col)))
         .into()
     };
     let hyst_min_lbl = format_temp_delta_compact(0.0, unit);
@@ -1914,6 +1991,42 @@ pub fn view_fans<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            column![
+                row![
+                    text("Minimum fan speed")
+                        .size(11.5)
+                        .font(if t.glass {
+                            font
+                        } else {
+                            theme::ui_semibold(t.design)
+                        })
+                        .color(theme::rgb(p.ink_2)),
+                    Space::new().width(Length::Fill),
+                    min_duty_badge,
+                ]
+                .align_y(Alignment::Center),
+                row![
+                    text("0%")
+                        .size(10.5)
+                        .font(mono)
+                        .color(theme::rgb(p.ink_3)),
+                    slider(
+                        0.0..=(MIN_FAN_DUTY as f32),
+                        min_fan_duty as f32,
+                        |v| Message::SetFanMinDuty(v.round().clamp(0.0, MIN_FAN_DUTY as f32) as u8),
+                    )
+                    .step(1.0_f32)
+                    .style(theme::slider_style(t))
+                    .width(Length::Fill),
+                    text(format!("{MIN_FAN_DUTY}%"))
+                        .size(10.5)
+                        .font(mono)
+                        .color(theme::rgb(p.ink_3)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(if t.glass { 6 } else { 5 }),
             safety_rows,
         ]
         .spacing(if t.glass { 12 } else { 9 }),
@@ -2151,7 +2264,12 @@ fn fan_tune_card<'a>(app: &'a AirglowApp, t: DesignTokens, font: iced::Font) -> 
             (Some(s), Some(r)) => format!("stops at {s}%, starts again at {r}%"),
             (Some(s), None) => format!("stops at {s}%"),
             (None, _) if !running || st.stage != Stage::Sweep => {
-                format!("keeps spinning down to {MIN_FAN_DUTY}%")
+                let lowest = ch
+                    .rpm_by_duty
+                    .last()
+                    .map(|(d, _)| *d)
+                    .unwrap_or(app.snapshot.config.settings.fan_min_duty.clamp(5, MIN_FAN_DUTY));
+                format!("keeps spinning down to {lowest}%")
             }
             _ => String::new(),
         };
@@ -7900,6 +8018,76 @@ fn view_settings_lighting_cooling<'a>(
     .padding(if t.glass { [12, 2] } else { [9, 11] })
     .style(list_row_style(t));
 
+    let min_fan_duty = settings.fan_min_duty.min(MIN_FAN_DUTY);
+    let min_duty_txt = if min_fan_duty == 0 {
+        "0% (Zero-RPM)".to_string()
+    } else if min_fan_duty == MIN_FAN_DUTY {
+        format!("{MIN_FAN_DUTY}% (Default)")
+    } else {
+        format!("{min_fan_duty}%")
+    };
+    let min_duty_value: Element<'a, Message> = if t.glass {
+        text(min_duty_txt)
+            .size(12.5)
+            .font(mono)
+            .color(theme::rgb(if min_fan_duty < MIN_FAN_DUTY {
+                p.warm
+            } else {
+                p.ink
+            }))
+            .into()
+    } else {
+        let chip_col = if min_fan_duty < MIN_FAN_DUTY {
+            p.warm
+        } else {
+            p.brass
+        };
+        container(
+            text(min_duty_txt)
+                .size(11)
+                .font(mono)
+                .color(theme::rgb(if min_fan_duty < MIN_FAN_DUTY {
+                    p.warm
+                } else {
+                    p.brass_hi
+                })),
+        )
+        .padding([2, 9])
+        .class(theme::chip_cls(Some(chip_col)))
+        .into()
+    };
+    let min_duty_block = container(
+        column![
+            row![
+                text("Minimum fan speed")
+                    .size(if t.glass { 13.0 } else { 12.5 })
+                    .font(if t.glass {
+                        font
+                    } else {
+                        theme::ui_semibold(t.design)
+                    })
+                    .color(theme::rgb(p.ink)),
+                Space::new().width(Length::Fill),
+                min_duty_value,
+            ]
+            .align_y(Alignment::Center),
+            slider(
+                0.0..=(MIN_FAN_DUTY as f32),
+                min_fan_duty as f32,
+                |v| Message::SetFanMinDuty(v.round().clamp(0.0, MIN_FAN_DUTY as f32) as u8),
+            )
+            .step(1.0_f32)
+            .style(theme::slider_style(t)),
+            text("Lower to 0% to allow Zero-RPM fan stop when cool (20% anti-stall default).")
+                .size(11)
+                .font(font)
+                .color(theme::rgb(p.ink_3)),
+        ]
+        .spacing(if t.glass { 8 } else { 5 }),
+    )
+    .padding(if t.glass { [12, 2] } else { [9, 11] })
+    .style(list_row_style(t));
+
     let lhm_switch = switch_row(
         t,
         font,
@@ -7944,6 +8132,8 @@ fn view_settings_lighting_cooling<'a>(
                 hairline(),
                 hyst_block,
                 hairline(),
+                min_duty_block,
+                hairline(),
                 lhm_switch,
             ],
         ]
@@ -7977,6 +8167,7 @@ fn view_settings_lighting_cooling<'a>(
             ]
             .align_y(Alignment::Center),
             hyst_block,
+            min_duty_block,
             lhm_switch,
         ]
         .spacing(10)

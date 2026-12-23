@@ -230,6 +230,8 @@ pub struct FanTune {
     forced_start: bool,
     /// Since when the load condition (present in WaitLoad, gone in Thermal) has held.
     load_edge: Option<Instant>,
+    min_duty: u8,
+    sweep_steps: Vec<u8>,
     floor: u8,
     thermal_steps: Vec<u8>,
     window: Vec<(Instant, f32, Option<f32>)>,
@@ -258,6 +260,21 @@ fn median(v: &[f32]) -> Option<f32> {
 
 fn round_up_5(v: u8) -> u8 {
     (v.div_ceil(5) * 5).min(100)
+}
+
+fn sweep_steps_for_floor(min_duty: u8) -> Vec<u8> {
+    let floor = min_duty.min(MIN_FAN_DUTY);
+    let mut steps = SWEEP_STEPS.to_vec();
+    for &extra in &[15u8, 10, 5] {
+        if extra >= floor {
+            steps.push(extra);
+        }
+    }
+    let min_spinning = floor.max(5);
+    if steps.last().copied().is_none_or(|last| last > min_spinning) {
+        steps.push(min_spinning);
+    }
+    steps
 }
 
 /// Checks per-component thermal abort limits on a full sensor snapshot.
@@ -342,6 +359,20 @@ impl FanTune {
         temp_source: crate::config::TempSource,
         now: Instant,
     ) -> Self {
+        Self::start_with_source_and_floor(tested, untested, temp_source, MIN_FAN_DUTY, now)
+    }
+
+    /// Starts a run aware of both [`TempSource`] and the user's configured `min_duty` (`0..=20%`).
+    pub fn start_with_source_and_floor(
+        tested: Vec<TuneChannelSpec>,
+        untested: usize,
+        temp_source: crate::config::TempSource,
+        min_duty: u8,
+        now: Instant,
+    ) -> Self {
+        let min_duty = min_duty.min(MIN_FAN_DUTY);
+        let sweep_steps = sweep_steps_for_floor(min_duty);
+        let initial_duty = sweep_steps.first().copied().unwrap_or(100);
         let chans = tested
             .into_iter()
             .map(|c| Chan {
@@ -351,7 +382,7 @@ impl FanTune {
                     ..ChannelTuneResult::default()
                 },
                 state: ChanState::Sweeping,
-                duty: SWEEP_STEPS[0],
+                duty: initial_duty,
                 readings: Vec::new(),
                 last_rpm: None,
             })
@@ -375,7 +406,9 @@ impl FanTune {
             uses_power: true,
             forced_start: false,
             load_edge: None,
-            floor: MIN_FAN_DUTY,
+            min_duty,
+            sweep_steps,
+            floor: min_duty.max(5),
             thermal_steps: Vec::new(),
             window: Vec::new(),
             thermal: Vec::new(),
@@ -624,7 +657,7 @@ impl FanTune {
         if !settled && elapsed < SWEEP_MAX_SETTLE {
             return;
         }
-        let next_sweep = SWEEP_STEPS.get(idx + 1).copied();
+        let next_sweep = self.sweep_steps.get(idx + 1).copied();
         for c in &mut self.chans {
             let n = c.readings.len();
             let last = &c.readings[n.saturating_sub(RPM_SETTLE_READINGS)..];
@@ -683,22 +716,33 @@ impl FanTune {
             self.enter_wait_load(now);
         } else {
             self.phase = Phase::Sweep {
-                idx: next_idx.min(SWEEP_STEPS.len()),
+                idx: next_idx.min(self.sweep_steps.len()),
             };
         }
     }
 
     fn compute_floor(&self) -> u8 {
-        let mut floor = MIN_FAN_DUTY;
+        let lowest_tested = self
+            .sweep_steps
+            .last()
+            .copied()
+            .unwrap_or(MIN_FAN_DUTY)
+            .max(self.min_duty);
+        let mut stalled_floor: Option<u8> = None;
         for c in &self.chans {
             if let Some(s) = c.res.stall_duty {
-                floor = floor.max(s.saturating_add(10));
+                let f = s.saturating_add(10);
+                stalled_floor = Some(stalled_floor.map_or(f, |cur| cur.max(f)));
             }
             if let Some(r) = c.res.restart_duty {
-                floor = floor.max(r.saturating_add(5));
+                let f = r.saturating_add(5);
+                stalled_floor = Some(stalled_floor.map_or(f, |cur| cur.max(f)));
             }
         }
-        round_up_5(floor).max(MIN_FAN_DUTY)
+        match stalled_floor {
+            Some(f) => round_up_5(f).max(lowest_tested),
+            None => lowest_tested,
+        }
     }
 
     fn enter_wait_load(&mut self, now: Instant) {
@@ -961,12 +1005,13 @@ impl FanTune {
     fn build_result(&self, partial: Option<String>, stopped_hot: bool) -> FanTuneResult {
         let (knee, knee_temp) = find_knee(&self.thermal, stopped_hot);
         let knee = knee.max(self.floor);
-        let curve = build_curve(
+        let curve = build_curve_with_floor(
             self.floor,
             knee,
             knee_temp,
             self.idle_temp,
             self.temp_source,
+            self.min_duty,
         );
         FanTuneResult {
             channels: self.chans.iter().map(|c| c.res.clone()).collect(),
@@ -989,8 +1034,8 @@ impl FanTune {
                     ChanState::Restarting(d) => Some(d),
                     _ => None,
                 });
-                let sweep_duty = SWEEP_STEPS.get(idx).copied();
-                let d = sweep_duty.or(restart_duty).unwrap_or(MIN_FAN_DUTY);
+                let sweep_duty = self.sweep_steps.get(idx).copied();
+                let d = sweep_duty.or(restart_duty).unwrap_or(self.min_duty);
                 let text = match (sweep_duty, restart_duty) {
                     (None, Some(rd)) => {
                         format!("Checking restart speed ({rd} %) for stopped fan")
@@ -1002,7 +1047,11 @@ impl FanTune {
                         format!("Sweeping fan speed: {d} %, waiting for RPM to settle")
                     }
                 };
-                (idx.min(SWEEP_STEPS.len() - 1), SWEEP_STEPS.len(), text)
+                (
+                    idx.min(self.sweep_steps.len().saturating_sub(1)),
+                    self.sweep_steps.len(),
+                    text,
+                )
             }
             Phase::WaitLoad { .. } => (
                 0,
@@ -1028,7 +1077,7 @@ impl FanTune {
             Phase::Stopped => (0, 0, "Stopped".to_string()),
         };
         let duty = match self.phase {
-            Phase::Sweep { idx } => SWEEP_STEPS.get(idx).copied().or_else(|| {
+            Phase::Sweep { idx } => self.sweep_steps.get(idx).copied().or_else(|| {
                 self.chans.iter().find_map(|c| match c.state {
                     ChanState::Restarting(d) => Some(d),
                     _ => None,
@@ -1090,12 +1139,31 @@ fn find_knee(points: &[ThermalPoint], stopped_hot: bool) -> (u8, Option<f32>) {
 }
 
 /// Floor at idle, the knee at the load temperature measured there, 100 % before the override.
+#[cfg(test)]
 fn build_curve(
     floor: u8,
     knee: u8,
     knee_temp: Option<f32>,
     idle_temp: Option<f32>,
     temp_source: crate::config::TempSource,
+) -> Vec<CurvePoint> {
+    build_curve_with_floor(
+        floor,
+        knee,
+        knee_temp,
+        idle_temp,
+        temp_source,
+        MIN_FAN_DUTY,
+    )
+}
+
+fn build_curve_with_floor(
+    floor: u8,
+    knee: u8,
+    knee_temp: Option<f32>,
+    idle_temp: Option<f32>,
+    temp_source: crate::config::TempSource,
+    min_duty: u8,
 ) -> Vec<CurvePoint> {
     let (idle_t, knee_t, top_t) = if temp_source == crate::config::TempSource::Liquid {
         // Coolant safety ceiling is 55 °C (and auto-tune aborts at 50 °C), so keep the
@@ -1118,7 +1186,7 @@ fn build_curve(
         let top_t = (knee_t + 5).clamp(80, 89).max(knee_t + 1);
         (idle_t, knee_t, top_t)
     };
-    let floor = floor.max(MIN_FAN_DUTY);
+    let floor = floor.max(min_duty.min(MIN_FAN_DUTY));
     vec![
         CurvePoint {
             temp: idle_t,
@@ -1722,5 +1790,30 @@ mod tests {
             t0 + Duration::from_secs(6),
         );
         assert_eq!(tune.stage(), FanTuneStage::Stopped);
+    }
+
+    #[test]
+    fn custom_sub_20_floor_extends_sweep_steps_and_allows_low_idle_curve() {
+        assert_eq!(
+            sweep_steps_for_floor(MIN_FAN_DUTY),
+            SWEEP_STEPS.to_vec()
+        );
+        assert_eq!(
+            sweep_steps_for_floor(0),
+            vec![100, 80, 60, 50, 40, 35, 30, 25, 20, 15, 10, 5]
+        );
+        assert_eq!(
+            sweep_steps_for_floor(12),
+            vec![100, 80, 60, 50, 40, 35, 30, 25, 20, 15, 12]
+        );
+        let curve = build_curve_with_floor(
+            10,
+            50,
+            Some(68.0),
+            Some(36.0),
+            crate::config::TempSource::Max,
+            0,
+        );
+        assert_eq!(curve[0].duty, 10);
     }
 }

@@ -215,7 +215,8 @@ pub fn nzxt_stream_packets(colors: &[[u8; 3]], channel: u8, order: ColorOrder) -
     packets
 }
 
-pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
+pub fn nzxt_fan_packet_with_floor(duties: &[(u8, u8)], ports: u8, min_duty: u8) -> [u8; 64] {
+    let floor = min_duty.min(MIN_FAN_DUTY);
     let ports = ports.min(8);
     let mut pkt = [0u8; 64];
     pkt[0] = 0x62;
@@ -223,10 +224,14 @@ pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
     for &(port, duty) in duties {
         if port < ports {
             pkt[2] |= 1 << port;
-            pkt[3 + port as usize] = duty.clamp(MIN_FAN_DUTY, 100);
+            pkt[3 + port as usize] = duty.clamp(floor, 100);
         }
     }
     pkt
+}
+
+pub fn nzxt_fan_packet(duties: &[(u8, u8)], ports: u8) -> [u8; 64] {
+    nzxt_fan_packet_with_floor(duties, ports, MIN_FAN_DUTY)
 }
 
 pub fn nzxt_parse_fans_into(report: &[u8], ports: usize, out: &mut [(u16, u8); 8]) -> usize {
@@ -1204,11 +1209,18 @@ impl HidOutputManager {
         self.last_duty.or(self.last_ack_duty)
     }
 
-    /// Writes `duty` to every healthy NZXT fan hub controller, returning `true` when no write
-    /// failed (or no NZXT fan controller is present) and `false` if any controller errored so the
-    /// caller retries without prematurely locking out the handle on a single transient failure.
+    /// Writes `duty` to every healthy NZXT fan hub controller using the default anti-stall floor.
     pub fn write_fan_duty(&mut self, duty: u8) -> bool {
-        let duty = duty.clamp(MIN_FAN_DUTY, 100);
+        self.write_fan_duty_with_floor(duty, MIN_FAN_DUTY)
+    }
+
+    /// Writes `duty` to every healthy NZXT fan hub controller honoring a custom `min_duty`
+    /// (`0..=MIN_FAN_DUTY`), returning `true` when no write failed (or no NZXT fan controller
+    /// is present) and `false` if any controller errored so the caller retries without
+    /// prematurely locking out the handle on a single transient failure.
+    pub fn write_fan_duty_with_floor(&mut self, duty: u8, min_duty: u8) -> bool {
+        let floor = min_duty.min(MIN_FAN_DUTY);
+        let duty = duty.clamp(floor, 100);
         if self.last_duty == Some(duty) {
             return true;
         }
@@ -1226,7 +1238,7 @@ impl HidOutputManager {
                 for (p, slot) in duties[..count].iter_mut().enumerate() {
                     *slot = (p as u8, duty);
                 }
-                let pkt = nzxt_fan_packet(&duties[..count], fan_ports);
+                let pkt = nzxt_fan_packet_with_floor(&duties[..count], fan_ports, floor);
                 let err_msg = ctrl.dev.write(&pkt).err().map(|e| e.to_string());
                 if record_fan_write_outcome(
                     err_msg,
@@ -1523,6 +1535,13 @@ mod tests {
         assert_eq!(pkt[5], MIN_FAN_DUTY);
         assert_eq!(pkt[6], 55);
         assert_eq!(pkt[7], 100);
+
+        let zero_pkt =
+            nzxt_fan_packet_with_floor(&[(0, 0), (1, 10), (2, 55), (3, 150)], 4, 0);
+        assert_eq!(zero_pkt[3], 0);
+        assert_eq!(zero_pkt[4], 10);
+        assert_eq!(zero_pkt[5], 55);
+        assert_eq!(zero_pkt[6], 100);
     }
 
     #[test]
