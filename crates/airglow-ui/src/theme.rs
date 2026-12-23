@@ -16,6 +16,10 @@ use iced::{Background, Border, Color, Element, Font, Gradient, Radians, Shadow, 
 /// 150-degree diagonal gradient angle (top-left -> bottom-right) for dimensional card surfaces.
 const DIAG_150_RAD: f32 = 5.0 * PI / 6.0;
 
+// Stable telemetry colours keep CPU and GPU distinguishable as the scene changes.
+pub(crate) const AURORA_MINT: u32 = 0x8be8d0;
+pub(crate) const AURORA_LILAC: u32 = 0xc9b8ff;
+
 /// Extended design tokens beyond `DesignPalette` for Firefly & per-design craft.
 #[derive(Debug, Clone, Copy)]
 pub struct DesignTokens {
@@ -56,11 +60,11 @@ impl DesignTokens {
                 accent_override: None,
                 compact_density,
                 line_soft: 0x2a2738,
-                data_primary: 0x8be8d0,   // glacier mint
-                data_secondary: 0xc9b8ff, // aurora lilac
-                pink_rose: 0xff9cc8,      // aurora rose
+                data_primary: AURORA_MINT,
+                data_secondary: AURORA_LILAC,
+                pink_rose: 0xff9cc8, // aurora rose
                 appbar_left: 0x0b0a12,
-                appbar_mid: 0x0b0a12,
+                appbar_mid: 0x101116,
                 appbar_right: 0x0b0a12,
                 appbar_border: 0x1f1c2b,
                 primary_ink: 0x160f2e,
@@ -846,29 +850,17 @@ fn nl_surface(
 ) -> container::Style {
     let p = t.p;
     if t.glass {
-        let (mut top, mut bot) = (0.085, 0.045);
-        if hero {
-            top += 0.02;
-            bot += 0.012;
+        // Smoked glass over the live sky. A dark base keeps the text contrast
+        // stable even when the user sets a white or yellow lighting accent.
+        let mut plate = rgb(if hovered { p.raised } else { p.panel });
+        if let Some(tint) = tint_hex {
+            plate = mix_color(plate, rgb(tint), if hero { 0.08 } else { 0.04 });
         }
-        if hovered {
-            top += 0.035;
-            bot += 0.025;
-        }
-        let (tc, bc) = match tint_hex {
-            Some(h) => (mix_color(Color::WHITE, rgb(h), 0.30), mix_color(Color::WHITE, rgb(h), 0.22)),
-            None => (Color::WHITE, Color::WHITE),
-        };
         return container::Style {
-            background: Some(Background::Gradient(Gradient::Linear(
-                Linear::new(Radians(PI))
-                    .add_stop(0.0, Color { a: top, ..tc })
-                    .add_stop(1.0, Color { a: bot, ..bc }),
-            ))),
-            border: glass_edge(if hovered { 0.17 } else { 0.105 }, radius),
+            background: Some(Background::Color(Color { a: 0.84, ..plate })),
+            border: glass_edge(if hovered { 0.16 } else { 0.065 }, radius),
             text_color: Some(rgb(p.ink)),
-            shadow: Shadow::default(),
-            snap: true,
+            ..Default::default()
         };
     }
     let mut bg = rgb(p.panel);
@@ -1018,7 +1010,7 @@ pub fn sidebar_style(t: DesignTokens) -> impl Fn(&Theme) -> container::Style {
         let p = t.p;
         if t.glass {
             return container::Style {
-                background: Some(Background::Color(glass_shade(0.38))),
+                background: Some(Background::Color(rgba(t.appbar_mid, 0.91))),
                 text_color: Some(rgb(p.ink)),
                 ..Default::default()
             };

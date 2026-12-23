@@ -7598,9 +7598,14 @@ fn view_settings_general<'a>(
         );
     }
 
-    let total_w = app.snapshot.sensors.total_power_w.unwrap_or(0.0);
-    let est_hr = (total_w / 1000.0) * settings.energy_price_eur_kwh;
-    let est_mo = est_hr * 6.0 * 30.0;
+    let estimate = match app.snapshot.sensors.total_power_w {
+        Some(watts) => {
+            let hourly = watts * settings.energy_price_eur_kwh / 1000.0;
+            let monthly = hourly * 6.0 * 30.0;
+            format!("Now {watts:.0} W ≈ €{hourly:.3} an hour, €{monthly:.1} a month at 6 h a day")
+        }
+        None => "Connect a power sensor to see an estimate.".to_string(),
+    };
 
     let units_body: Element<'a, Message> = if t.glass {
         column![
@@ -7612,9 +7617,7 @@ fn view_settings_general<'a>(
                     t,
                     font,
                     "Electricity tariff (€/kWh)",
-                    Some(format!(
-                        "Now {total_w:.0} W ≈ €{est_hr:.3} an hour, €{est_mo:.1} a month at 6 h a day"
-                    )),
+                    Some(estimate),
                     row![
                         text("€").size(13).font(font).color(theme::rgb(p.ink_3)),
                         watch_text_input(
@@ -7634,8 +7637,8 @@ fn view_settings_general<'a>(
                 setting_line(
                     t,
                     font,
-                    "Telemetry sparkline window",
-                    Some("Default span for CPU, GPU and power history charts.".to_string()),
+                    "Overview history",
+                    Some("Time range for Overview charts and their min–max readings.".to_string()),
                     container(pulse_seg)
                         .padding(3)
                         .style(theme::segmented_track_style(t)),
@@ -7661,45 +7664,41 @@ fn view_settings_general<'a>(
                 temp_seg,
             ]
             .align_y(Alignment::Center),
-            container(
-                column![
-                    row![
-                        column![
-                            text("Electricity tariff (€/kWh)")
-                                .size(12.5)
-                                .font(theme::ui_semibold(t.design)),
-                            text(format!(
-                                "Now {total_w:.0} W ≈ €{est_hr:.3}/hr (€{est_mo:.1}/mo @ 6h/day)"
-                            ))
+            container(column![
+                row![
+                    column![
+                        text("Electricity tariff (€/kWh)")
+                            .size(12.5)
+                            .font(theme::ui_semibold(t.design)),
+                        text(estimate)
                             .size(11)
                             .font(mono)
                             .color(theme::rgb(p.ink_3)),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        text("€").size(13).font(mono).color(theme::rgb(p.ink_2)),
-                        watch_text_input(
-                            text_input("0.3797", &app.tariff_draft)
-                                .font(mono)
-                                .size(input_px(t))
-                                .style(theme::text_input_style(t))
-                                .on_input(Message::SetTariffDraft)
-                                .width(Length::Fixed(96.0)),
-                        ),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ],
-            )
+                    .spacing(2)
+                    .width(Length::Fill),
+                    text("€").size(13).font(mono).color(theme::rgb(p.ink_2)),
+                    watch_text_input(
+                        text_input("0.3797", &app.tariff_draft)
+                            .font(mono)
+                            .size(input_px(t))
+                            .style(theme::text_input_style(t))
+                            .on_input(Message::SetTariffDraft)
+                            .width(Length::Fixed(96.0)),
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ])
             .padding(11)
             .width(Length::Fill)
             .style(theme::well_style(t)),
             row![
                 column![
-                    text("Telemetry sparkline window")
+                    text("Overview history")
                         .size(12.5)
                         .font(theme::ui_semibold(t.design)),
-                    text("Default span for CPU/GPU/Power history charts.")
+                    text("Time range for Overview charts and their min–max readings.")
                         .size(11)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),

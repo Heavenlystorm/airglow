@@ -103,10 +103,11 @@ fn aurora_tables() -> &'static AuroraTables {
         let inv_w = 1.0 / (W.saturating_sub(1).max(1) as f32);
         let inv_h = 1.0 / (H.saturating_sub(1).max(1) as f32);
         let field_geom: [(f32, f32, f32, f32); 4] = [
-            (0.12, 0.06, 0.30, 0.24),
-            (0.96, 0.26, 0.32, 0.17),
-            (0.42, 1.10, 0.28, 0.09),
-            (0.78, 0.96, 0.40, 0.20),
+            // Keep the live colour around the top edge, away from instrument labels.
+            (0.50, -0.02, 0.26, 0.048),
+            (0.80, -0.08, 0.24, 0.026),
+            (0.32, 1.16, 0.26, 0.006),
+            (0.93, 1.00, 0.38, 0.012),
         ];
         let mut ex = [[0.0f32; W]; 4];
         let mut ey = [[0.0f32; H]; 4];
@@ -122,8 +123,8 @@ fn aurora_tables() -> &'static AuroraTables {
             }
         }
         AuroraTables {
-            top: hex_to_linear(0x0c0a17),
-            bot: hex_to_linear(0x05040a),
+            top: hex_to_linear(0x0c0e13),
+            bot: hex_to_linear(0x08090c),
             col2: hex_to_linear(0x1fc8b0),
             col3: hex_to_linear(0x3b2a9e),
             ex,
