@@ -507,6 +507,7 @@ mod imp {
         fn IsIconic(h_wnd: isize) -> i32;
         fn IsZoomed(h_wnd: isize) -> i32;
         fn GetWindowRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
+        fn GetClientRect(h_wnd: isize, lp_rect: *mut Rect) -> i32;
         fn GetWindowTextW(h_wnd: isize, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn RegisterHotKey(h_wnd: isize, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(h_wnd: isize, id: i32) -> i32;
@@ -1001,6 +1002,17 @@ mod imp {
         }
         let _ = query_main_window_state();
         CACHED_MAIN_HWND.load(Ordering::Relaxed)
+    }
+
+    /// Current drawable area in physical pixels, excluding the title bar and borders.
+    pub fn query_main_window_client_pixels() -> Option<(u32, u32)> {
+        let hwnd = main_window_hwnd();
+        let mut rect = Rect::default();
+        if hwnd == 0 || unsafe { GetClientRect(hwnd, &mut rect) } == 0 {
+            return None;
+        }
+        // GetClientRect sets the top-left corner to (0, 0).
+        (rect.right > 0 && rect.bottom > 0).then_some((rect.right as u32, rect.bottom as u32))
     }
 
     /// Returns the OS DPI scale factor (`dpi / 96.0`) for Airglow's visible main window.
@@ -2008,6 +2020,10 @@ mod imp {
         0
     }
 
+    pub fn query_main_window_client_pixels() -> Option<(u32, u32)> {
+        None
+    }
+
     pub fn query_main_window_dpi_scale() -> Option<f32> {
         None
     }
@@ -2112,7 +2128,8 @@ pub fn classify_graphics_startup(
 pub use imp::{
     GlobalHotkeyManager, PowerSessionMonitor, SingleInstanceGuard, invalidate_cached_main_window,
     is_shell_taskbar_ready, main_window_hwnd, pick_json_backup_file, probe_graphics_startup,
-    query_main_window_dpi_scale, query_main_window_state, query_monitors, show_fatal_error_dialog,
+    query_main_window_client_pixels, query_main_window_dpi_scale, query_main_window_state,
+    query_monitors, show_fatal_error_dialog,
 };
 
 /// Returns the primary monitor's OS DPI scale factor (`dpi / 96.0`), defaulting to `1.0`.
