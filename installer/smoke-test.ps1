@@ -25,6 +25,18 @@ function Check([bool]$Condition, [string]$What) {
 }
 function Note([string]$What) { Write-Host "  note  $What" }
 
+# Phase 2 removes unins000.exe before flushing the result to the log. When the
+# process exits too quickly to capture its handle, wait for the actual result.
+function Wait-UninstallSuccess([string]$LogPath, [datetime]$Deadline) {
+    do {
+        $log = Get-Content -Raw -LiteralPath $LogPath -ErrorAction SilentlyContinue
+        if ($log -match 'Uninstallation process succeeded') { return $true }
+        if ($log -match 'Uninstallation process failed|Log closed\.') { return $false }
+        Start-Sleep -Milliseconds 100
+    } while ((Get-Date) -lt $Deadline)
+    return $false
+}
+
 function Get-ApprovedBytes([string]$Key, [string]$Name) {
     $item = Get-ItemProperty -LiteralPath $Key -Name $Name -ErrorAction SilentlyContinue
     if ($null -eq $item) { return $null }
@@ -153,43 +165,48 @@ try {
     Write-Host "== Silent uninstall =="
     $uninstaller = Join-Path $appDir "unins000.exe"
     if (Test-Path -LiteralPath $uninstaller) {
-        # Inno Setup's unins000.exe (Phase 1) extracts a temporary `_iu*.tmp` process with
-        # `/SECONDPHASE="<appDir>\unins000.exe"` and exits 0 immediately so Phase 2 can delete
-        # `unins000.exe`. Capture an OS process handle to Phase 2 and verify its real exit code.
+        # Inno Setup starts Phase 2 with /SECONDPHASE before exiting to let it delete
+        # unins000.exe. The temporary filename varies by version (_iu*.tmp, _unins.tmp).
         $u = Start-Process -FilePath $uninstaller -ArgumentList @(
             "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/LOG=`"$uninstallLog`""
         ) -PassThru
         $phase2 = $null
         $deadline = (Get-Date).AddMinutes(3)
         while ((Get-Date) -lt $deadline) {
-            $cim = Get-CimInstance Win32_Process -Filter "Name LIKE '_iu%.tmp'" -ErrorAction SilentlyContinue |
-                Where-Object { $_.ParentProcessId -eq $u.Id -or $_.CommandLine -like "*$uninstaller*" } |
+            $cim = Get-CimInstance Win32_Process -Filter "ParentProcessId = $($u.Id)" -ErrorAction SilentlyContinue |
+                Where-Object { $_.CommandLine -like '*/SECONDPHASE=*' -and $_.CommandLine.Contains($uninstaller, [StringComparison]::OrdinalIgnoreCase) } |
                 Select-Object -First 1
             if ($null -ne $cim) {
-                $phase2 = Get-Process -Id $cim.ProcessId -ErrorAction SilentlyContinue
-                if ($null -ne $phase2) { break }
+                $candidate = Get-Process -Id $cim.ProcessId -ErrorAction SilentlyContinue
+                if ($null -ne $candidate) {
+                    try {
+                        # Retain a handle while the child is alive so we can read its exit code.
+                        $null = $candidate.Handle
+                        $phase2 = $candidate
+                        break
+                    } catch {
+                        $candidate.Dispose()
+                    }
+                }
             }
-            if ($u.HasExited -and -not (Test-Path -LiteralPath $uninstaller)) {
+            if ($u.HasExited -and ($u.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $uninstaller))) {
                 break
             }
             Start-Sleep -Milliseconds 50
         }
-        $u.WaitForExit()
+        if (-not $u.WaitForExit([Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds))) {
+            throw "Timed out waiting for uninstaller Phase 1"
+        }
+        Check ($u.ExitCode -eq 0) "uninstaller Phase 1 exit code is 0 (got $($u.ExitCode))"
         if ($null -ne $phase2) {
-            $finished = $phase2.WaitForExit(180000)
+            $finished = $phase2.WaitForExit([Math]::Max(0, [int]($deadline - (Get-Date)).TotalMilliseconds))
             Check $finished "uninstaller Phase 2 finished within timeout"
             if ($finished) {
                 Check ($phase2.ExitCode -eq 0) "uninstaller Phase 2 exit code is 0 (got $($phase2.ExitCode))"
             }
-        } else {
-            while ((Test-Path -LiteralPath $uninstaller) -and (Get-Date) -lt $deadline) {
-                $active = Get-CimInstance Win32_Process -Filter "Name LIKE '_iu%.tmp'" -ErrorAction SilentlyContinue |
-                    Where-Object { $_.CommandLine -like "*$uninstaller*" }
-                if (-not $active) { break }
-                Start-Sleep -Milliseconds 250
-            }
-            $uLogText = if (Test-Path -LiteralPath $uninstallLog) { Get-Content -Raw -LiteralPath $uninstallLog } else { "" }
-            Check ($u.ExitCode -eq 0 -and ($uLogText -match "Uninstallation process succeeded")) "uninstaller completed cleanly (phase1=$($u.ExitCode))"
+            $phase2.Dispose()
+        } elseif ($u.ExitCode -eq 0) {
+            Check (Wait-UninstallSuccess $uninstallLog $deadline) "uninstaller reported success in the log"
         }
     } else {
         Check $false "uninstaller exists"
