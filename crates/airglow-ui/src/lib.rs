@@ -1373,20 +1373,28 @@ fn plan_compact_mode_toggle(
     }
 }
 
-/// Pure geometry update for `Message::WindowResized`: computes the OS-logical window dimensions
-/// using `prev_scale` (the scale under which iced delivered `size`), resolves the next auto and
-/// effective scale factors, and returns `(os_logical_w, next_auto_scale, next_applied_scale,
-/// next_iced_size, saved_os_logical_size)`.
+/// Windows can queue several resizes under the old Iced scale while a maximized
+/// window opens. Recover the OS-logical size from the current client area so
+/// processing another queued event cannot apply the new scale a second time.
+/// Fall back to the event while the native window is unavailable.
 fn compute_resized_window_state(
     size: Size,
     prev_scale: f32,
     current_auto_scale: f32,
     os_dpi: f32,
     ui_scale_pct: u16,
+    client_pixels: Option<(u32, u32)>,
 ) -> (f32, f32, f32, Size, (f32, f32)) {
-    let prev = prev_scale.max(0.5);
-    let os_logical_w = (size.width * prev).max(platform::MIN_WINDOW_LOGICAL_W);
-    let os_logical_h = size.height * prev;
+    let (width, height) = match client_pixels {
+        Some((w, h)) if w > 0 && h > 0 && os_dpi.is_finite() && os_dpi >= 0.5 => {
+            (w as f32 / os_dpi, h as f32 / os_dpi)
+        }
+        _ => {
+            let prev = prev_scale.max(0.5);
+            (size.width * prev, size.height * prev)
+        }
+    };
+    let os_logical_w = width.max(platform::MIN_WINDOW_LOGICAL_W);
     let next_auto =
         resolve_auto_scale_with_hysteresis_for_dpi(os_logical_w, current_auto_scale, os_dpi);
     let next_applied = if ui_scale_pct > 0 {
@@ -1394,16 +1402,13 @@ fn compute_resized_window_state(
     } else {
         next_auto
     };
-    let next_size = Size::new(
-        size.width * prev / next_applied,
-        size.height * prev / next_applied,
-    );
+    let next_size = Size::new(width / next_applied, height / next_applied);
     (
         os_logical_w,
         next_auto,
         next_applied,
         next_size,
-        (os_logical_w, os_logical_h),
+        (os_logical_w, height),
     )
 }
 
@@ -3564,6 +3569,7 @@ impl AirglowApp {
                                 self.auto_scale,
                                 self.os_scale_factor,
                                 self.snapshot.config.appearance.ui_scale_pct,
+                                platform::query_main_window_client_pixels(),
                             );
                         self.approx_physical_width = os_logical_w;
                         self.auto_scale = next_auto;
@@ -7739,7 +7745,7 @@ mod tests {
         // Resizing past 2200px at 100% OS DPI transitions app scale 1.0 -> 1.25.
         // Saved OS-logical dimensions must stay (2300, 1200) rather than inflating by +25% to (2875, 1500).
         let (os_w, next_auto, next_applied, next_iced, saved) =
-            compute_resized_window_state(Size::new(2300.0, 1200.0), 1.0, 1.0, 1.0, 0);
+            compute_resized_window_state(Size::new(2300.0, 1200.0), 1.0, 1.0, 1.0, 0, None);
         assert!((os_w - 2300.0).abs() < 0.01);
         assert!((next_auto - 1.25).abs() < 0.001);
         assert!((next_applied - 1.25).abs() < 0.001);
@@ -7747,6 +7753,47 @@ mod tests {
         assert!((next_iced.height - 960.0).abs() < 0.01);
         assert!((saved.0 - 2300.0).abs() < 0.01);
         assert!((saved.1 - 1200.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn queued_maximize_events_keep_the_overview_in_the_scaled_viewport() {
+        use super::{compute_resized_window_state, views::compute_bento_row_height};
+        use iced::Size;
+
+        let event = Size::new(2560.0, 1417.0);
+        let client = Some((2560, 1417));
+        let first = compute_resized_window_state(event, 1.0, 1.0, 1.0, 0, client);
+        let repeated = compute_resized_window_state(event, first.2, first.1, 1.0, 0, client);
+        assert_eq!(first, repeated);
+        let (_, auto, applied, viewport, saved) = repeated;
+        assert_eq!((auto, applied), (1.25, 1.25));
+        assert_eq!(saved, (2560.0, 1417.0));
+        assert_eq!(viewport, Size::new(2048.0, 1133.6));
+        let grid = 4.0 * compute_bento_row_height(viewport.height) + 158.0;
+        assert!((grid - 1417.0 / applied).abs() < 0.01);
+    }
+
+    #[test]
+    fn client_pixels_respect_windows_dpi_manual_scale_and_restore() {
+        use super::compute_resized_window_state;
+        use iced::Size;
+
+        let event = Size::new(2560.0, 1440.0);
+        let (_, auto, applied, viewport, saved) =
+            compute_resized_window_state(event, 1.0, 1.0, 1.5, 125, Some((3840, 2160)));
+        assert_eq!((auto, applied), (1.0, 1.25));
+        assert_eq!(saved, (2560.0, 1440.0));
+        assert_eq!(viewport, Size::new(2048.0, 1152.0));
+
+        let (_, _, applied, restored, saved) =
+            compute_resized_window_state(event, 1.25, 1.25, 1.0, 0, Some((958, 698)));
+        assert_eq!(applied, 1.0);
+        assert_eq!(restored, Size::new(958.0, 698.0));
+        assert_eq!(saved, (958.0, 698.0));
+
+        let without_handle = compute_resized_window_state(event, 1.0, 1.0, 1.0, 0, None);
+        let minimized = compute_resized_window_state(event, 1.0, 1.0, 1.0, 0, Some((0, 0)));
+        assert_eq!(minimized, without_handle);
     }
 
     #[test]
@@ -8013,12 +8060,12 @@ mod tests {
         use iced::{Point, Size, touch, window};
 
         let (os_w, _, _, _, saved) =
-            compute_resized_window_state(Size::new(300.0, 600.0), 1.0, 1.0, 1.0, 0);
+            compute_resized_window_state(Size::new(300.0, 600.0), 1.0, 1.0, 1.0, 0, None);
         assert!((os_w - platform::MIN_WINDOW_LOGICAL_W).abs() < 0.01);
         assert!((saved.0 - platform::MIN_WINDOW_LOGICAL_W).abs() < 0.01);
 
         let (exact_min_w, _, _, _, _) =
-            compute_resized_window_state(Size::new(395.0, 600.0), 1.0, 1.0, 1.0, 0);
+            compute_resized_window_state(Size::new(395.0, 600.0), 1.0, 1.0, 1.0, 0, None);
         assert!((exact_min_w - 395.0).abs() < 0.01);
 
         let touch_msg = handle_iced_event(
