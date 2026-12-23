@@ -4187,7 +4187,11 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         }
 
         // 4. Spinning 7-blade fans (1 shared sin_cos + 2 batched paths/fan) + selected/override accents
-        let blade_theta = self.anim_t * (1.2 + (self.fan_duty as f32 / 100.0) * 9.5);
+        let blade_theta = if self.fan_duty == 0 {
+            0.0
+        } else {
+            self.anim_t * (1.2 + (self.fan_duty as f32 / 100.0) * 9.5)
+        };
         let (blade_sin, blade_cos) = blade_theta.sin_cos();
         for (z_idx, (zone, tz)) in self.frames.iter().zip(topo.zones.iter()).enumerate() {
             if !zone.enabled && !self.arrange_mode {

@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "airglow-core"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "airglow-setup",
  "anyhow",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-setup"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -37,7 +37,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-ui"
-version = "3.1.1"
+version = "3.1.2"
 dependencies = [
  "airglow-core",
  "anyhow",

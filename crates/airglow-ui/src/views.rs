@@ -2755,7 +2755,8 @@ fn render_fans_tile<'a>(
     } else {
         None
     };
-    let live_curve_spin = has_fans && app.snapshot.config.appearance.spinning_fans;
+    let live_curve_spin =
+        has_fans && app.snapshot.config.appearance.spinning_fans && app.snapshot.fan_duty > 0;
     let inline_curve = match app.snapshot.config.fan_curves.get(&app.snapshot.effective_curve) {
         Some(pts) => MiniFanCurveCanvas::from_curve_points(
             pts.as_slice(),

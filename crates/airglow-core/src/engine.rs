@@ -228,6 +228,7 @@ pub enum EngineCommand {
         mode: FanChannelMode,
     },
     SetFanHysteresis(f32),
+    SetFanMinDuty(u8),
     StartSleepTimer(u16),
     CancelSleepTimer,
     StartCoolingRecording,
@@ -783,6 +784,7 @@ struct WorkerSharedConfig {
     lhm_force_resend_gen: u64,
     lhm_release_gen: u64,
     tune_running: bool,
+    fan_min_duty: u8,
     fan_failsafe_duty: u8,
     watched_exes_lower: Vec<String>,
     watched_exes_gen: u64,
@@ -801,6 +803,7 @@ struct HwDesiredState {
     zone_meta_gen: u64,
     frame_gen: u64,
     fan_duty: Option<u8>,
+    fan_min_duty: u8,
     openrgb_enabled: bool,
     openrgb_host: String,
     openrgb_port: u16,
@@ -2505,6 +2508,7 @@ fn run_engine_inner(
             lhm_force_resend_gen: 0,
             lhm_release_gen: 0,
             tune_running: false,
+            fan_min_duty: config.settings.fan_min_duty,
             fan_failsafe_duty: config.settings.fan_failsafe_duty,
             watched_exes_lower: watched_exes_lower.clone(),
             watched_exes_gen: 0,
@@ -2530,6 +2534,7 @@ fn run_engine_inner(
             zone_meta_gen,
             frame_gen: 0,
             fan_duty: None,
+            fan_min_duty: config.settings.fan_min_duty,
             openrgb_enabled: config.settings.openrgb_enabled,
             openrgb_host: config.settings.openrgb_host.clone(),
             openrgb_port: config.settings.openrgb_port,
@@ -2636,6 +2641,7 @@ fn run_engine_inner(
                         last_lhm_targets_gen = cfg_snap.lhm_targets_gen;
                     }
 
+                    lhm_ctrl.set_min_duty(cfg_snap.fan_min_duty);
                     lhm_ctrl.set_failsafe_duty(cfg_snap.fan_failsafe_duty);
 
                     // Apply pending LHM fan target changes immediately — BEFORE polling `/data.json`
@@ -2965,6 +2971,7 @@ fn run_engine_inner(
                         has_frame,
                         frame_gen,
                         fan_duty,
+                        fan_min_duty,
                         rescan_gen,
                         openrgb_cfg_changed,
                         blackout_gen,
@@ -3031,6 +3038,7 @@ fn run_engine_inner(
                             has_frame,
                             guard.frame_gen,
                             guard.fan_duty,
+                            guard.fan_min_duty,
                             guard.rescan_gen,
                             openrgb_cfg_changed,
                             guard.blackout_gen,
@@ -3271,7 +3279,7 @@ fn run_engine_inner(
                         && (last_requested_duty != Some(duty) || do_hid_scan || did_resume)
                         && fan_write_retry_at.is_none_or(|t| now >= t)
                     {
-                        if hid_mgr.write_fan_duty(duty) {
+                        if hid_mgr.write_fan_duty_with_floor(duty, fan_min_duty) {
                             last_requested_duty = Some(duty);
                             fan_write_retry_at = None;
                         } else {
@@ -4175,8 +4183,9 @@ fn run_engine_inner(
                     }
                 }
                 EngineCommand::UpdateFanCurve { name, mut points } => {
+                    let min_duty = config.settings.fan_min_duty.min(crate::config::MIN_FAN_DUTY);
                     for pt in &mut points {
-                        pt.duty = pt.duty.clamp(crate::config::MIN_FAN_DUTY, 100);
+                        pt.duty = pt.duty.clamp(min_duty, 100);
                     }
                     points.sort_by_key(|p| p.temp);
                     config.fan_curves.insert(name, points);
@@ -4190,6 +4199,13 @@ fn run_engine_inner(
                     }
                 }
                 EngineCommand::SetFanChannelMode { channel_id, mode } => {
+                    let min_duty = config.settings.fan_min_duty.min(crate::config::MIN_FAN_DUTY);
+                    let mode = match mode {
+                        FanChannelMode::Steady { duty } => FanChannelMode::Steady {
+                            duty: duty.clamp(min_duty, 100),
+                        },
+                        other => other,
+                    };
                     if mode == FanChannelMode::Auto {
                         config.fan_channels.remove(&channel_id);
                     } else {
@@ -4203,6 +4219,35 @@ fn run_engine_inner(
                     } else {
                         0.0
                     };
+                    dirty_save = true;
+                }
+                EngineCommand::SetFanMinDuty(min_duty) => {
+                    let clamped = min_duty.min(crate::config::MIN_FAN_DUTY);
+                    config.settings.fan_min_duty = clamped;
+                    for points in config.fan_curves.values_mut() {
+                        for pt in points.iter_mut() {
+                            pt.duty = pt.duty.clamp(clamped, 100);
+                        }
+                    }
+                    for mode in config.fan_channels.values_mut() {
+                        if let FanChannelMode::Steady { duty } = mode {
+                            *duty = (*duty).clamp(clamped, 100);
+                        }
+                    }
+                    {
+                        let (lock, cvar) = &*shared_cfg;
+                        let mut wcfg = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        if wcfg.fan_min_duty != clamped {
+                            wcfg.fan_min_duty = clamped;
+                            wcfg.lhm_targets_gen = wcfg.lhm_targets_gen.wrapping_add(1);
+                            cvar.notify_one();
+                        }
+                    }
+                    {
+                        let (lock, _) = &*hw_desired;
+                        let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        hw.fan_min_duty = clamped;
+                    }
                     dirty_save = true;
                 }
                 EngineCommand::StartSleepTimer(minutes) => {
@@ -4334,10 +4379,11 @@ fn run_engine_inner(
                         ) {
                             Ok((tested, untested, hub_names)) => {
                                 fan_tune_hub_names = hub_names;
-                                let tune = FanTune::start_with_source(
+                                let tune = crate::autotune::FanTune::start_with_source_and_floor(
                                     tested,
                                     untested,
                                     config.settings.temp_source,
+                                    config.settings.fan_min_duty,
                                     cmd_now,
                                 );
                                 fan_tune_arc = Arc::new(tune.status());
@@ -4399,6 +4445,9 @@ fn run_engine_inner(
                     if settings.temp_source != config.settings.temp_source {
                         fan_hysteresis.reset();
                     }
+                    settings.fan_min_duty = settings
+                        .fan_min_duty
+                        .min(crate::config::MIN_FAN_DUTY);
                     settings.fan_failsafe_duty = settings
                         .fan_failsafe_duty
                         .clamp(crate::config::MIN_FAN_DUTY, 100);
@@ -4407,6 +4456,16 @@ fn run_engine_inner(
                     } else {
                         0.0
                     };
+                    for points in config.fan_curves.values_mut() {
+                        for pt in points.iter_mut() {
+                            pt.duty = pt.duty.clamp(settings.fan_min_duty, 100);
+                        }
+                    }
+                    for mode in config.fan_channels.values_mut() {
+                        if let FanChannelMode::Steady { duty } = mode {
+                            *duty = (*duty).clamp(settings.fan_min_duty, 100);
+                        }
+                    }
                     if settings.start_with_windows != config.settings.start_with_windows
                         && let Err(e) = system::set_autostart(settings.start_with_windows)
                     {
@@ -4419,11 +4478,21 @@ fn run_engine_inner(
                         let mut cfg = lock.lock().unwrap_or_else(|p| p.into_inner());
                         cfg.lhm_url = settings.lhm_url.clone();
                         cfg.demo_mode = settings.demo_mode;
+                        let min_changed = cfg.fan_min_duty != settings.fan_min_duty;
+                        cfg.fan_min_duty = settings.fan_min_duty;
                         cfg.fan_failsafe_duty = settings.fan_failsafe_duty;
                         if lhm_changed {
                             cfg.lhm_reset_gen = cfg.lhm_reset_gen.wrapping_add(1);
                             cvar.notify_one();
+                        } else if min_changed {
+                            cfg.lhm_targets_gen = cfg.lhm_targets_gen.wrapping_add(1);
+                            cvar.notify_one();
                         }
+                    }
+                    {
+                        let (lock, _) = &*hw_desired;
+                        let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        hw.fan_min_duty = settings.fan_min_duty;
                     }
                     config.settings = settings;
                     config.settings.start_with_windows = system::is_autostart_enabled();
@@ -4793,9 +4862,15 @@ fn run_engine_inner(
                                     wcfg.lhm_url = config.settings.lhm_url.clone();
                                     wcfg.demo_mode = config.settings.demo_mode;
                                     wcfg.lhm_auth = lhm_auth.clone();
+                                    wcfg.fan_min_duty = config.settings.fan_min_duty;
                                     wcfg.fan_failsafe_duty = config.settings.fan_failsafe_duty;
                                     wcfg.lhm_reset_gen = wcfg.lhm_reset_gen.wrapping_add(1);
                                     cvar.notify_one();
+                                }
+                                {
+                                    let (lock, _) = &*hw_desired;
+                                    let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                    hw.fan_min_duty = config.settings.fan_min_duty;
                                 }
                                 let openrgb_changed = config.settings.openrgb_enabled
                                     != prev_openrgb.0
@@ -4941,11 +5016,17 @@ fn run_engine_inner(
                                     let mut wcfg = lock.lock().unwrap_or_else(|p| p.into_inner());
                                     wcfg.lhm_url = config.settings.lhm_url.clone();
                                     wcfg.demo_mode = config.settings.demo_mode;
+                                    wcfg.fan_min_duty = config.settings.fan_min_duty;
                                     wcfg.fan_failsafe_duty = config.settings.fan_failsafe_duty;
                                     if demo_changed {
                                         wcfg.lhm_reset_gen = wcfg.lhm_reset_gen.wrapping_add(1);
                                         cvar.notify_one();
                                     }
+                                }
+                                {
+                                    let (lock, _) = &*hw_desired;
+                                    let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                                    hw.fan_min_duty = config.settings.fan_min_duty;
                                 }
                                 if ipc_changed {
                                     if config.settings.ipc_enabled {
@@ -6258,21 +6339,28 @@ fn run_engine_inner(
                 fallback_curve.as_slice()
             }
         };
+        let min_fan_duty = config.settings.fan_min_duty.min(crate::config::MIN_FAN_DUTY);
         let fan_target = fans::hold_when_blind(
-            fans::target_duty_with_temp(
+            fans::target_duty_with_temp_and_floor(
                 curve_pts,
                 effective_fan_temp,
                 config.settings.fan_failsafe_duty,
                 thermal_override,
                 config.settings.temp_source,
+                min_fan_duty,
             ),
             effective_fan_temp,
-            fan_ramp.current_u8(),
+            fan_ramp.current_u8_with_floor(min_fan_duty),
         );
         // Use actual elapsed tick dt (unclamped across 33ms active vs 250ms idle ticks, capped at
         // 2s for sleep/resume) so `fan_max_step` is an accurate %/sec acoustic ramp rate.
         let fan_dt = (raw_dt as f32).clamp(0.0, 2.0);
-        let curve_stepped = fan_ramp.update(fan_target, config.settings.fan_max_step as f32, fan_dt);
+        let curve_stepped = fan_ramp.update_with_floor(
+            fan_target,
+            config.settings.fan_max_step as f32,
+            fan_dt,
+            min_fan_duty,
+        );
         #[cfg(debug_assertions)]
         if dev_tune_start && sensors.lhm_connected {
             dev_tune_start = false;
@@ -6357,7 +6445,7 @@ fn run_engine_inner(
                 .or_else(|| tune.duties().all_curve)
                 .or_else(|| tune.duties().per_channel.iter().map(|&(_, d)| d).max())
                 .unwrap_or(curve_stepped);
-            fan_ramp.set(d);
+            fan_ramp.set_with_floor(d, min_fan_duty);
             d
         } else {
             curve_stepped
@@ -6417,7 +6505,7 @@ fn run_engine_inner(
                                 let d = if thermal_override {
                                     100
                                 } else {
-                                    duty.clamp(crate::config::MIN_FAN_DUTY, 100)
+                                    duty.clamp(min_fan_duty, 100)
                                 };
                                 lhm_targets.insert(ch.id.clone(), d);
                                 Some(d)
@@ -6468,7 +6556,7 @@ fn run_engine_inner(
                                 let d = if thermal_override {
                                     100
                                 } else {
-                                    duty.clamp(crate::config::MIN_FAN_DUTY, 100)
+                                    duty.clamp(min_fan_duty, 100)
                                 };
                                 updated.insert(id.clone(), d);
                             }
@@ -6521,11 +6609,17 @@ fn run_engine_inner(
                 && config.settings.demo_mode
                 && !sensors.lhm_connected
             {
-                let base = 420 + (stepped as u16) * 14;
-                cached_display_fan_rpms.push(("Front Intake".to_string(), base));
-                cached_display_fan_rpms
-                    .push(("Top Radiator".to_string(), base.saturating_sub(45)));
-                cached_display_fan_rpms.push(("Rear Exhaust".to_string(), base + 60));
+                if stepped == 0 {
+                    cached_display_fan_rpms.push(("Front Intake".to_string(), 0));
+                    cached_display_fan_rpms.push(("Top Radiator".to_string(), 0));
+                    cached_display_fan_rpms.push(("Rear Exhaust".to_string(), 0));
+                } else {
+                    let base = 420 + (stepped as u16) * 14;
+                    cached_display_fan_rpms.push(("Front Intake".to_string(), base));
+                    cached_display_fan_rpms
+                        .push(("Top Radiator".to_string(), base.saturating_sub(45)));
+                    cached_display_fan_rpms.push(("Rear Exhaust".to_string(), base + 60));
+                }
                 cached_display_rpms_are_demo = true;
             } else {
                 cached_display_rpms_are_demo = false;
@@ -6857,6 +6951,7 @@ fn run_engine_inner(
             if !system_shutting_down && !system_suspended {
                 let (lock, cvar) = &*hw_desired;
                 let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                hw.fan_min_duty = min_fan_duty;
                 if hw.fan_duty != Some(stepped) {
                     hw.fan_duty = Some(stepped);
                     cvar.notify_one();
@@ -6880,6 +6975,7 @@ fn run_engine_inner(
                         hw.dismissed_zone_ids.clone_from(&config.dismissed_zone_ids);
                         hw.zone_meta_gen = zone_meta_gen;
                     }
+                    hw.fan_min_duty = min_fan_duty;
                     if !system_shutting_down && !system_suspended {
                         hw.fan_duty = Some(stepped);
                     }
@@ -6894,6 +6990,7 @@ fn run_engine_inner(
             } else if !system_shutting_down && !system_suspended {
                 let (lock, cvar) = &*hw_desired;
                 let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                hw.fan_min_duty = min_fan_duty;
                 if hw.fan_duty != Some(stepped) {
                     hw.fan_duty = Some(stepped);
                     cvar.notify_one();
@@ -10072,6 +10169,7 @@ mod tests {
                 lhm_force_resend_gen: 0,
                 lhm_release_gen: 0,
                 tune_running: true,
+                fan_min_duty: crate::config::MIN_FAN_DUTY,
                 fan_failsafe_duty: 70,
                 watched_exes_lower: Vec::new(),
                 watched_exes_gen: 0,
@@ -10092,6 +10190,7 @@ mod tests {
                 zone_meta_gen: 0,
                 frame_gen: 0,
                 fan_duty: Some(55),
+                fan_min_duty: crate::config::MIN_FAN_DUTY,
                 openrgb_enabled: false,
                 openrgb_host: String::new(),
                 openrgb_port: 6742,

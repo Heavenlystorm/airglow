@@ -217,6 +217,20 @@ pub fn parse_lhm_fan_channels(
     channels
 }
 
+/// Sends a duty percentage (`min_duty..=100`, where `min_duty <= 20`) to a single
+/// LibreHardwareMonitor control sensor.
+pub fn set_channel_duty_with_floor(
+    lhm_url: &str,
+    auth_header: Option<&str>,
+    sensor_id: &str,
+    duty: u8,
+    min_duty: u8,
+) -> Result<()> {
+    validate_sensor_id(sensor_id)?;
+    let clamped = duty.clamp(min_duty.min(MIN_FAN_DUTY), 100);
+    post_lhm_sensor_set(lhm_url, auth_header, sensor_id, &clamped.to_string())
+}
+
 /// Sends a duty percentage (`20..=100`) to a single LibreHardwareMonitor control sensor.
 pub fn set_channel_duty(
     lhm_url: &str,
@@ -224,9 +238,7 @@ pub fn set_channel_duty(
     sensor_id: &str,
     duty: u8,
 ) -> Result<()> {
-    validate_sensor_id(sensor_id)?;
-    let clamped = duty.clamp(MIN_FAN_DUTY, 100);
-    post_lhm_sensor_set(lhm_url, auth_header, sensor_id, &clamped.to_string())
+    set_channel_duty_with_floor(lhm_url, auth_header, sensor_id, duty, MIN_FAN_DUTY)
 }
 
 /// Hands a LibreHardwareMonitor control sensor back to its own BIOS/firmware control (`value=null`).
@@ -866,6 +878,7 @@ pub struct LhmFanController {
     release_retry_at: HashMap<String, Instant>,
     last_lhm_url: Option<String>,
     last_auth_header: Option<String>,
+    min_duty: u8,
     failsafe_duty: u8,
     http: LhmPostClient,
     #[cfg(test)]
@@ -902,6 +915,7 @@ impl LhmFanController {
             release_retry_at: HashMap::new(),
             last_lhm_url: None,
             last_auth_header: None,
+            min_duty: MIN_FAN_DUTY,
             failsafe_duty: DEFAULT_DROP_FAILSAFE_DUTY,
             http: LhmPostClient::new(),
             #[cfg(test)]
@@ -912,6 +926,12 @@ impl LhmFanController {
     #[cfg(test)]
     fn set_test_attempt_counter(&mut self, counter: std::sync::Arc<std::sync::atomic::AtomicUsize>) {
         self.attempt_counter = Some(counter);
+    }
+
+    /// Configures the minimum normal fan duty (`0..=MIN_FAN_DUTY`, default `20%`) allowed during
+    /// active control. Emergency `failsafe()` and `Drop` still enforce `>= 20%` / `>= 60%`.
+    pub fn set_min_duty(&mut self, min_duty: u8) {
+        self.min_duty = min_duty.min(MIN_FAN_DUTY);
     }
 
     /// Configures the minimum emergency duty pushed on abnormal drop if driven channels remain
@@ -979,6 +999,7 @@ impl LhmFanController {
                 self.last_auth_header = auth_header.map(str::to_string);
             }
         }
+        let min_duty = self.min_duty;
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
         let mut host_down_err: Option<String> = None;
         #[cfg(test)]
@@ -994,7 +1015,7 @@ impl LhmFanController {
             let val_buf;
             let val_str = match val {
                 Some(duty) => {
-                    val_buf = duty.clamp(MIN_FAN_DUTY, 100).to_string();
+                    val_buf = duty.clamp(min_duty, 100).to_string();
                     val_buf.as_str()
                 }
                 None => "null",
@@ -1147,6 +1168,8 @@ impl LhmFanController {
         F: FnMut(&str, Option<u8>) -> Result<()>,
     {
         let safe_duty = duty.clamp(MIN_FAN_DUTY, 100);
+        let prev_min = self.min_duty;
+        self.min_duty = MIN_FAN_DUTY;
         let targets: BTreeMap<String, u8> = self
             .sent
             .iter()
@@ -1160,6 +1183,7 @@ impl LhmFanController {
             .collect();
         self.resend_all();
         self.apply_with(&targets, true, &mut send);
+        self.min_duty = prev_min;
         targets
             .iter()
             .filter(|(sid, target)| {
@@ -1221,7 +1245,7 @@ impl LhmFanController {
         }
         if !needs_work {
             for (sid, &raw_duty) in targets {
-                let duty = raw_duty.clamp(MIN_FAN_DUTY, 100);
+                let duty = raw_duty.clamp(self.min_duty, 100);
                 let urgent = force || duty >= 100;
                 if let Some((Some(last_duty), Some(last_ts))) = self.sent.get(sid)
                     && *last_duty == duty
@@ -1257,7 +1281,7 @@ impl LhmFanController {
             }
         }
         for (sid, &raw_duty) in targets {
-            let duty = raw_duty.clamp(MIN_FAN_DUTY, 100);
+            let duty = raw_duty.clamp(self.min_duty, 100);
             let urgent = force || duty >= 100;
             let last_ts = match self.sent.get(sid) {
                 Some((Some(last_duty), Some(ts)))
@@ -1528,6 +1552,22 @@ mod tests {
             Ok(())
         });
         assert_eq!(sent, vec![("/lpc/nct6701d/0/control/0".to_string(), Some(MIN_FAN_DUTY))]);
+
+        sent.clear();
+        ctrl.failsafe_with(0, |sid, val| {
+            sent.push((sid.to_string(), val));
+            Ok(())
+        });
+        assert_eq!(sent, vec![("/lpc/nct6701d/0/control/0".to_string(), Some(MIN_FAN_DUTY))]);
+
+        // Lowering min_duty to 0 allows 0% normal target writes while failsafe still enforces 20%.
+        ctrl.set_min_duty(0);
+        sent.clear();
+        ctrl.apply_with(&targets, false, |sid, val| {
+            sent.push((sid.to_string(), val));
+            Ok(())
+        });
+        assert_eq!(sent, vec![("/lpc/nct6701d/0/control/0".to_string(), Some(0))]);
 
         sent.clear();
         ctrl.failsafe_with(0, |sid, val| {

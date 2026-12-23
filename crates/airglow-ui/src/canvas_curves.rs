@@ -53,6 +53,7 @@ pub struct FanCurveCanvas<'a> {
     pub points: &'a [CurvePoint],
     pub current_temp: Option<f32>,
     pub current_duty: u8,
+    pub min_fan_duty: u8,
     pub temp_unit: TempUnit,
     pub palette: DesignPalette,
     pub accent_override: Option<[u8; 3]>,
@@ -73,6 +74,7 @@ struct CurveStaticKey {
     hot: u32,
     radius_bits: u32,
     temp_unit_f: bool,
+    min_fan_duty: u8,
     accent_override: Option<[u8; 3]>,
 }
 
@@ -185,33 +187,36 @@ fn to_screen(plot: Rectangle, temp: f32, duty: f32) -> Point {
     Point::new(x, y)
 }
 
-fn from_screen(plot: Rectangle, pt: Point) -> (u8, u8) {
+fn from_screen(plot: Rectangle, pt: Point, min_fan_duty: u8) -> (u8, u8) {
+    let floor = min_fan_duty.min(MIN_FAN_DUTY);
     let tx = ((pt.x - plot.x) / plot.width).clamp(0.0, 1.0);
     let ty = (1.0 - (pt.y - plot.y) / plot.height).clamp(0.0, 1.0);
     let temp = (TEMP_MIN + tx * (TEMP_MAX - TEMP_MIN)).round() as u8;
-    let duty = (ty * 100.0).round().clamp(MIN_FAN_DUTY as f32, 100.0) as u8;
+    let duty = (ty * 100.0).round().clamp(floor as f32, 100.0) as u8;
     (temp.clamp(20, 100), duty)
 }
 
-fn eval_curve(points: &[CurvePoint], temp: f32) -> f32 {
+fn eval_curve(points: &[CurvePoint], temp: f32, min_fan_duty: u8) -> f32 {
+    let floor = min_fan_duty.min(MIN_FAN_DUTY) as f32;
     if points.is_empty() {
-        return 40.0;
+        return 40.0_f32.max(floor);
     }
     if temp >= SAFETY_TEMP {
         return 100.0;
     }
     if temp <= points[0].temp as f32 {
-        return points[0].duty as f32;
+        return (points[0].duty as f32).clamp(floor, 100.0);
     }
     for w in points.windows(2) {
         let t0 = w[0].temp as f32;
         let t1 = w[1].temp as f32;
         if temp <= t1 {
             let f = if t1 > t0 { (temp - t0) / (t1 - t0) } else { 0.0 };
-            return w[0].duty as f32 + (w[1].duty as f32 - w[0].duty as f32) * f;
+            let raw = w[0].duty as f32 + (w[1].duty as f32 - w[0].duty as f32) * f;
+            return raw.clamp(floor, 100.0);
         }
     }
-    points[points.len() - 1].duty as f32
+    (points[points.len() - 1].duty as f32).clamp(floor, 100.0)
 }
 
 fn static_cache_key(
@@ -219,6 +224,7 @@ fn static_cache_key(
     p: DesignPalette,
     temp_unit: TempUnit,
     accent_override: Option<[u8; 3]>,
+    min_fan_duty: u8,
 ) -> CurveStaticKey {
     CurveStaticKey {
         w_half: (bounds.width * 2.0).round() as i32,
@@ -230,6 +236,7 @@ fn static_cache_key(
         hot: p.hot,
         radius_bits: p.radius_panel.to_bits(),
         temp_unit_f: matches!(temp_unit, TempUnit::F),
+        min_fan_duty: min_fan_duty.min(MIN_FAN_DUTY),
         accent_override,
     }
 }
@@ -249,20 +256,26 @@ fn dist_sq(a: Point, b: Point) -> f32 {
     dx * dx + dy * dy
 }
 
-fn push_clipped_curve_xy(points: &[CurvePoint], mut push: impl FnMut(f32, f32)) {
+fn push_clipped_curve_xy(
+    points: &[CurvePoint],
+    min_fan_duty: u8,
+    mut push: impl FnMut(f32, f32),
+) {
     if points.is_empty() {
         return;
     }
+    let floor = min_fan_duty.min(MIN_FAN_DUTY);
     let first = points[0];
+    let first_d = first.duty.max(floor) as f32;
     if (first.temp as f32) > TEMP_MIN {
-        push(TEMP_MIN, first.duty as f32);
+        push(TEMP_MIN, first_d);
     }
     let mut prev: Option<(f32, f32)> = None;
-    let mut last_clipped_duty = first.duty as f32;
+    let mut last_clipped_duty = first_d;
     let mut hit_safety = false;
     for pt in points {
         let t = pt.temp as f32;
-        let d = pt.duty as f32;
+        let d = pt.duty.max(floor) as f32;
         if t < SAFETY_TEMP {
             push(t, d);
             prev = Some((t, d));
@@ -297,16 +310,27 @@ fn push_clipped_curve_xy(points: &[CurvePoint], mut push: impl FnMut(f32, f32)) 
     }
 }
 
-fn fill_curve_pts(points: &[CurvePoint], plot: Rectangle, out: &mut Vec<Point>) {
+fn fill_curve_pts(
+    points: &[CurvePoint],
+    plot: Rectangle,
+    min_fan_duty: u8,
+    out: &mut Vec<Point>,
+) {
     out.clear();
-    push_clipped_curve_xy(points, |t, d| {
+    push_clipped_curve_xy(points, min_fan_duty, |t, d| {
         out.push(to_screen(plot, t, d));
     });
 }
 
-fn fill_hyst_pts(points: &[CurvePoint], plot: Rectangle, hyst: f32, out: &mut Vec<Point>) {
+fn fill_hyst_pts(
+    points: &[CurvePoint],
+    plot: Rectangle,
+    hyst: f32,
+    min_fan_duty: u8,
+    out: &mut Vec<Point>,
+) {
     out.clear();
-    push_clipped_curve_xy(points, |t, d| {
+    push_clipped_curve_xy(points, min_fan_duty, |t, d| {
         let ht = if t >= TEMP_MAX {
             TEMP_MAX
         } else {
@@ -356,9 +380,10 @@ impl<'a> FanCurveCanvas<'a> {
         pos: Point,
         hit_r2: f32,
     ) -> (Option<CurveMessage>, bool, bool) {
+        let eff_floor = self.min_fan_duty.min(MIN_FAN_DUTY);
         let mut best: Option<(usize, f32)> = None;
         for (i, pt) in self.points.iter().enumerate() {
-            let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
+            let sp = to_screen(plot, pt.temp as f32, pt.duty.max(eff_floor) as f32);
             let d2 = dist_sq(sp, pos);
             if d2 <= hit_r2 && best.is_none_or(|(_, bd)| d2 < bd) {
                 best = Some((i, d2));
@@ -379,7 +404,7 @@ impl<'a> FanCurveCanvas<'a> {
         });
         state.last_click = Some((now, pos));
         if is_double && in_plot(plot, pos) && self.points.len() < 8 {
-            let (new_t, new_d) = from_screen(plot, pos);
+            let (new_t, new_d) = from_screen(plot, pos, eff_floor);
             if !self.points.iter().any(|p| p.temp.abs_diff(new_t) < 2) {
                 let mut updated = self.points.to_vec();
                 updated.push(CurvePoint {
@@ -442,7 +467,7 @@ impl<'a> FanCurveCanvas<'a> {
                         pos.x.clamp(plot.x, plot.x + plot.width),
                         pos.y.clamp(plot.y, plot.y + plot.height),
                     ));
-                    let (mut new_temp, new_duty) = from_screen(plot, pos);
+                    let (mut new_temp, new_duty) = from_screen(plot, pos, self.min_fan_duty);
                     new_temp = clamp_dragged_temp(self.points, idx, new_temp);
                     let mut updated = self.points.to_vec();
                     updated[idx] = CurvePoint {
@@ -468,7 +493,7 @@ impl<'a> FanCurveCanvas<'a> {
                         pos.x.clamp(plot.x, plot.x + plot.width),
                         pos.y.clamp(plot.y, plot.y + plot.height),
                     ));
-                    let (mut new_temp, new_duty) = from_screen(plot, pos);
+                    let (mut new_temp, new_duty) = from_screen(plot, pos, self.min_fan_duty);
                     new_temp = clamp_dragged_temp(self.points, idx, new_temp);
                     let mut updated = self.points.to_vec();
                     updated[idx] = CurvePoint {
@@ -544,14 +569,21 @@ impl<'a> FanCurveCanvas<'a> {
                         _ => None,
                     };
                     if let Some((dt, dd)) = delta {
+                        let eff_floor = self.min_fan_duty.min(MIN_FAN_DUTY);
                         let hovered_idx = pos_in_bounds.and_then(|hp| {
                             const HIT_R2: f32 = 14.0 * 14.0;
                             self.points
                                 .iter()
                                 .enumerate()
                                 .find(|(_, pt)| {
-                                    dist_sq(to_screen(plot, pt.temp as f32, pt.duty as f32), hp)
-                                        <= HIT_R2
+                                    dist_sq(
+                                        to_screen(
+                                            plot,
+                                            pt.temp as f32,
+                                            pt.duty.max(eff_floor) as f32,
+                                        ),
+                                        hp,
+                                    ) <= HIT_R2
                                 })
                                 .map(|(i, _)| i)
                         });
@@ -564,8 +596,9 @@ impl<'a> FanCurveCanvas<'a> {
                             let cur = self.points[idx];
                             let raw_t = (cur.temp as i16 + dt).clamp(20, 100) as u8;
                             let new_temp = clamp_dragged_temp(self.points, idx, raw_t);
-                            let new_duty =
-                                (cur.duty as i16 + dd).clamp(MIN_FAN_DUTY as i16, 100) as u8;
+                            let new_duty = (cur.duty.max(eff_floor) as i16 + dd)
+                                .clamp(eff_floor as i16, 100)
+                                as u8;
                             let mut updated = self.points.to_vec();
                             updated[idx] = CurvePoint {
                                 temp: new_temp,
@@ -599,8 +632,9 @@ impl<'a> FanCurveCanvas<'a> {
                 // Right-click a control point to remove it (min 2 points)
                 if self.points.len() > 2 {
                     const HIT_R2: f32 = 14.0 * 14.0;
+                    let eff_floor = self.min_fan_duty.min(MIN_FAN_DUTY);
                     for (i, pt) in self.points.iter().enumerate() {
-                        let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
+                        let sp = to_screen(plot, pt.temp as f32, pt.duty.max(eff_floor) as f32);
                         if dist_sq(sp, pos) <= HIT_R2 {
                             let mut updated = self.points.to_vec();
                             updated.remove(i);
@@ -679,8 +713,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             }
         };
 
-        // Layer 1 (CACHED): Scope backdrop, red hatched safety band, 20% stall floor, grid & labels
-        let skey = static_cache_key(bounds, p, self.temp_unit, self.accent_override);
+        let eff_floor = self.min_fan_duty.min(MIN_FAN_DUTY);
+        // Layer 1 (CACHED): Scope backdrop, red hatched safety band, configurable stall floor, grid & labels
+        let skey = static_cache_key(bounds, p, self.temp_unit, self.accent_override, eff_floor);
         if state.static_key.get() != Some(skey) {
             state.static_cache.clear();
             state.static_key.set(Some(skey));
@@ -967,41 +1002,46 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 });
             }
 
-            // 3. 20% minimum fan stall band
-            let floor_y = to_screen(plot, TEMP_MIN, MIN_FAN_DUTY as f32).y;
-            frame.fill_rectangle(
-                Point::new(plot.x, floor_y),
-                Size::new(plot.width, (plot_b - floor_y).max(0.0)),
-                if glass {
-                    glass_shade(0.16)
-                } else {
-                    rgba(p.line, 0.16)
-                },
-            );
-            frame.stroke(
-                &Path::line(Point::new(plot.x, floor_y), Point::new(plot_r, floor_y)),
-                Stroke {
-                    style: canvas::Style::Solid(grid_line(0.48)),
-                    width: 1.0,
-                    line_dash: LineDash {
-                        segments: &[3.0, 4.0],
-                        offset: 0,
+            // 3. Configurable minimum fan stall band (hidden at 0% so Zero-RPM spans full 0%–100%)
+            if eff_floor > 0 {
+                let floor_y = to_screen(plot, TEMP_MIN, eff_floor as f32).y;
+                let band_h = (plot_b - floor_y).max(0.0);
+                frame.fill_rectangle(
+                    Point::new(plot.x, floor_y),
+                    Size::new(plot.width, band_h),
+                    if glass {
+                        glass_shade(0.16)
+                    } else {
+                        rgba(p.line, 0.16)
                     },
-                    ..Stroke::default()
-                },
-            );
-            frame.fill_text(canvas::Text {
-                content: "20% stall protection floor".to_string(),
-                position: Point::new(plot.x + 8.0, (plot_b - 15.0).max(plot.y)),
-                color: rgba(p.ink_3, 0.78),
-                size: iced::Pixels(if glass { 10.5 } else { 9.8 }),
-                font: if glass {
-                    crate::theme::ui_font(DesignId::Aurora)
-                } else {
-                    Font::default()
-                },
-                ..canvas::Text::default()
-            });
+                );
+                frame.stroke(
+                    &Path::line(Point::new(plot.x, floor_y), Point::new(plot_r, floor_y)),
+                    Stroke {
+                        style: canvas::Style::Solid(grid_line(0.48)),
+                        width: 1.0,
+                        line_dash: LineDash {
+                            segments: &[3.0, 4.0],
+                            offset: 0,
+                        },
+                        ..Stroke::default()
+                    },
+                );
+                if band_h >= 15.0 {
+                    frame.fill_text(canvas::Text {
+                        content: format!("{eff_floor}% stall protection floor"),
+                        position: Point::new(plot.x + 8.0, (plot_b - 15.0).max(floor_y + 1.0)),
+                        color: rgba(p.ink_3, 0.78),
+                        size: iced::Pixels(if glass { 10.5 } else { 9.8 }),
+                        font: if glass {
+                            crate::theme::ui_font(DesignId::Aurora)
+                        } else {
+                            Font::default()
+                        },
+                        ..canvas::Text::default()
+                    });
+                }
+            }
 
             // 4. Gridlines, minor 10% subdivisions & axis labels (°C / °F aware)
             for t in [20, 30, 40, 50, 60, 70, 80, 90, 100] {
@@ -1078,7 +1118,12 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             self.points
                 .iter()
                 .enumerate()
-                .find(|(_, pt)| dist_sq(to_screen(plot, pt.temp as f32, pt.duty as f32), hp) <= HIT_R2)
+                .find(|(_, pt)| {
+                    dist_sq(
+                        to_screen(plot, pt.temp as f32, pt.duty.max(eff_floor) as f32),
+                        hp,
+                    ) <= HIT_R2
+                })
                 .map(|(i, _)| i)
         });
 
@@ -1090,6 +1135,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             let mut h = DefaultHasher::new();
             skey.w_half.hash(&mut h);
             skey.h_half.hash(&mut h);
+            eff_floor.hash(&mut h);
             p.ground.hash(&mut h);
             p.raised.hash(&mut h);
             p.ok.hash(&mut h);
@@ -1138,7 +1184,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         rgba(p.ok, 0.85)
                     };
                     let mut pts = Vec::with_capacity(ghost.len() + 3);
-                    fill_curve_pts(ghost, plot, &mut pts);
+                    fill_curve_pts(ghost, plot, eff_floor, &mut pts);
                     let path = Path::new(|b| {
                         b.move_to(pts[0]);
                         for &pt in &pts[1..] {
@@ -1174,13 +1220,13 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 // 5. Richer glowing fan curve area wash + acoustic hysteresis band + multi-pass neon stroke
                 if !self.points.is_empty() {
                     let mut curve_pts = Vec::with_capacity(self.points.len() + 4);
-                    fill_curve_pts(self.points, plot, &mut curve_pts);
+                    fill_curve_pts(self.points, plot, eff_floor, &mut curve_pts);
 
                     // Acoustic cooling hysteresis deadband ribbon (shifted left by hysteresis_c)
                     let hyst = self.hysteresis_c.clamp(0.0, 10.0);
                     if hyst >= 0.4 {
                         let mut hyst_pts: Vec<Point> = Vec::with_capacity(self.points.len() + 4);
-                        fill_hyst_pts(self.points, plot, hyst, &mut hyst_pts);
+                        fill_hyst_pts(self.points, plot, hyst, eff_floor, &mut hyst_pts);
 
                         let ribbon = Path::new(|b| {
                             b.move_to(curve_pts[0]);
@@ -1325,7 +1371,8 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
 
                 // 8. Luminous tactile milled-hardware control handles + live drag readout pill
                 for (i, pt) in self.points.iter().enumerate() {
-                    let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
+                    let eff_pt_duty = pt.duty.max(eff_floor);
+                    let sp = to_screen(plot, pt.temp as f32, eff_pt_duty as f32);
                     let selected = selected_idx == Some(i);
                     let active = state.dragging_idx == Some(i) || selected;
                     let hovered = hovered_handle_idx == Some(i);
@@ -1422,7 +1469,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         let drag_lbl = format!(
                             "{} → {}%",
                             self.temp_unit.format_temp(pt.temp as f32),
-                            pt.duty
+                            eff_pt_duty
                         );
                         let dw = (drag_lbl.chars().count() as f32 * 6.5 + 16.0).max(80.0);
                         let dx = (sp.x - dw * 0.5)
@@ -1614,7 +1661,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             }
             let hover_geom = state.hover_probe_cache.draw(renderer, bounds.size(), |frame| {
                 let h_temp = TEMP_MIN + ((hpos.x - plot.x) / plot.width) * (TEMP_MAX - TEMP_MIN);
-                let h_duty = eval_curve(self.points, h_temp);
+                let h_duty = eval_curve(self.points, h_temp, eff_floor);
                 let on_curve = to_screen(plot, h_temp, h_duty);
 
                 let probe_grad = gradient::Linear::new(
@@ -1698,7 +1745,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             let mut dyn_frame = Frame::new(renderer, bounds.size());
             if draw_shimmer {
                 let mut curve_pts = Vec::with_capacity(self.points.len() + 3);
-                fill_curve_pts(self.points, plot, &mut curve_pts);
+                fill_curve_pts(self.points, plot, eff_floor, &mut curve_pts);
                 let curve_path = Path::new(|b| {
                     b.move_to(curve_pts[0]);
                     for &pt in &curve_pts[1..] {
@@ -1766,9 +1813,10 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         }
         if let Some(pos) = cursor.position_in(bounds) {
             let plot = plot_rect(bounds);
+            let eff_floor = self.min_fan_duty.min(MIN_FAN_DUTY);
             const HIT_R2: f32 = 14.0 * 14.0;
             for pt in self.points {
-                let sp = to_screen(plot, pt.temp as f32, pt.duty as f32);
+                let sp = to_screen(plot, pt.temp as f32, pt.duty.max(eff_floor) as f32);
                 if dist_sq(sp, pos) <= HIT_R2 {
                     return mouse::Interaction::Grab;
                 }
@@ -1807,7 +1855,7 @@ mod tests {
             CurvePoint { temp: 75, duty: 70 },
         ];
         let mut out = Vec::new();
-        fill_curve_pts(&pts, plot, &mut out);
+        fill_curve_pts(&pts, plot, MIN_FAN_DUTY, &mut out);
 
         // Expect: (20,25), (35,25), (75,70), (SAFETY_TEMP,70), (SAFETY_TEMP,100), (100,100)
         assert_eq!(out.len(), 6);
@@ -1827,7 +1875,7 @@ mod tests {
         let expected_d = 70.0 + (40.0 - 70.0) * ((SAFETY_TEMP - 75.0) / (99.0 - 75.0));
 
         let mut curve = Vec::new();
-        fill_curve_pts(&pts, plot, &mut curve);
+        fill_curve_pts(&pts, plot, MIN_FAN_DUTY, &mut curve);
         assert_eq!(curve.len(), 6);
         assert!((curve[3].x - to_screen(plot, SAFETY_TEMP, expected_d).x).abs() < 1e-3);
         assert!((curve[3].y - to_screen(plot, SAFETY_TEMP, expected_d).y).abs() < 1e-3);
@@ -1836,7 +1884,7 @@ mod tests {
 
         let hyst = 3.0;
         let mut hpts = Vec::new();
-        fill_hyst_pts(&pts, plot, hyst, &mut hpts);
+        fill_hyst_pts(&pts, plot, hyst, MIN_FAN_DUTY, &mut hpts);
         assert_eq!(hpts.len(), 6);
         assert!((hpts[3].x - to_screen(plot, SAFETY_TEMP - hyst, expected_d).x).abs() < 1e-3);
         assert!((hpts[3].y - to_screen(plot, SAFETY_TEMP - hyst, expected_d).y).abs() < 1e-3);
@@ -1845,7 +1893,12 @@ mod tests {
 
         // First point already above SAFETY_TEMP still steps vertically at SAFETY_TEMP.
         let mut high = Vec::new();
-        fill_curve_pts(&[CurvePoint { temp: 99, duty: 40 }], plot, &mut high);
+        fill_curve_pts(
+            &[CurvePoint { temp: 99, duty: 40 }],
+            plot,
+            MIN_FAN_DUTY,
+            &mut high,
+        );
         assert_eq!(high.len(), 4);
         assert_eq!(high[0], to_screen(plot, TEMP_MIN, 40.0));
         assert_eq!(high[1], to_screen(plot, SAFETY_TEMP, 40.0));
@@ -1916,6 +1969,7 @@ mod tests {
             points: &initial,
             current_temp: Some(50.0),
             current_duty: 45,
+            min_fan_duty: MIN_FAN_DUTY,
             temp_unit: TempUnit::C,
             palette: DesignId::Aurora.palette(),
             accent_override: None,
@@ -2005,5 +2059,55 @@ mod tests {
             panic!("expected PointsChanged on Shift+ArrowUp");
         };
         assert_eq!(nudged[2].duty, 95);
+    }
+
+    #[test]
+    fn curve_canvas_respects_configurable_zero_rpm_min_fan_duty() {
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(600.0, 260.0));
+        let plot = plot_rect(bounds);
+        let bottom_pt = Point::new(plot.x + 40.0, plot.y + plot.height + 20.0);
+
+        // Default 20% floor clamps screen y below plot bottom to 20%.
+        assert_eq!(from_screen(plot, bottom_pt, MIN_FAN_DUTY).1, MIN_FAN_DUTY);
+        // Zero-RPM 0% floor lets points drag all the way down to 0%.
+        assert_eq!(from_screen(plot, bottom_pt, 0).1, 0);
+        // Custom 10% floor clamps at 10%.
+        assert_eq!(from_screen(plot, bottom_pt, 10).1, 10);
+
+        let pts = vec![
+            CurvePoint { temp: 35, duty: 2 },
+            CurvePoint { temp: 65, duty: 50 },
+        ];
+        let zero_canvas = FanCurveCanvas {
+            points: &pts,
+            current_temp: Some(30.0),
+            current_duty: 0,
+            min_fan_duty: 0,
+            temp_unit: TempUnit::C,
+            palette: DesignId::Aurora.palette(),
+            accent_override: None,
+            hysteresis_c: 2.0,
+            anim_t: 0.0,
+            ghost_points: None,
+        };
+        let mut state = CurveDragState {
+            selected_idx: Some(0),
+            ..CurveDragState::default()
+        };
+        let shift_down = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            modified_key: keyboard::Key::Named(keyboard::key::Named::ArrowDown),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::ArrowDown),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::SHIFT,
+            text: None,
+            repeat: false,
+        });
+        let (msg, _, _) =
+            zero_canvas.handle_event(&mut state, &shift_down, bounds, mouse::Cursor::Unavailable);
+        let Some(CurveMessage::PointsChanged(updated)) = msg else {
+            panic!("expected PointsChanged on Shift+ArrowDown to 0%");
+        };
+        assert_eq!(updated[0].duty, 0);
     }
 }

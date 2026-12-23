@@ -1,6 +1,6 @@
 # Third-party notices
 
-This file lists the third-party software that Airglow 3.1.1 bundles, redistributes or
+This file lists the third-party software that Airglow 3.1.2 bundles, redistributes or
 runs alongside, with versions, licenses, upstream sources and SHA-256 hashes. It is a
 factual inventory, not legal advice. The license texts are in [`licenses/`](licenses/).
 
@@ -219,7 +219,7 @@ bundled in the OpenRGB archive.
 
 - **Inno Setup 6.7.3** (Inno Setup License, Copyright (C) 1997-2026 Jordan Russell /
   Portions Copyright (C) 2000-2026 Martijn Laan; <https://jrsoftware.org/isinfo.php>).
-  Airglow's Windows installers (`Airglow-Setup-3.1.1-windows-x64.exe` and
+  Airglow's Windows installers (`Airglow-Setup-3.1.2-windows-x64.exe` and
   `Airglow-Setup-windows-x64.exe`) are compiled with unmodified Inno Setup 6.7.3,
   retaining Inno Setup's built-in copyright notices and references.
 - **Geist and Geist Mono fonts** (SIL Open Font License 1.1, Copyright 2026 The Geist
@@ -282,7 +282,7 @@ libraries):
 >
 > **How to request corresponding source:** Open a source-request issue at
 > <https://github.com/Heavenlystorm/airglow/issues> referencing the Airglow release tag
-> (for example `v3.1.1`) and the component(s) requested, and we will provide direct access
+> (for example `v3.1.2`) and the component(s) requested, and we will provide direct access
 > to the exact corresponding source archive(s) matching the redistributed binaries.
 
 If you redistribute Airglow's combined installer or the helper pack, keep `LICENSE`, this

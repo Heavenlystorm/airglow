@@ -29,8 +29,9 @@ use std::time::{Duration, Instant};
 
 use airglow_core::automations::{ALL_DAYS_MASK, Action, AutomationRule, Trigger};
 use airglow_core::config::{
-    ACCENT_SWATCHES, CurvePoint, DesignId, FanChannelMode, OverviewTileKind, RigStyle, TempSource,
-    TempUnit, UpdateChannel, WindowState, ZoneConfig, ZoneOverride, format_hex_rgb, parse_hex_rgb,
+    ACCENT_SWATCHES, CurvePoint, DesignId, FanChannelMode, MIN_FAN_DUTY, OverviewTileKind,
+    RigStyle, TempSource, TempUnit, UpdateChannel, WindowState, ZoneConfig, ZoneOverride,
+    format_hex_rgb, parse_hex_rgb,
 };
 use airglow_core::effects::{
     BlendMode, EffectId, HARMONIES, Layer, LayerKind, LayerStack, SceneParams,
@@ -685,6 +686,7 @@ pub enum Message {
     ResetFanCurve(String),
     SelectTempSource(TempSource),
     SetFanHysteresis(f32),
+    SetFanMinDuty(u8),
     SetFanChannelMode(String, FanChannelMode),
     ToggleCoolingRecording,
     ExportCoolingCsv,
@@ -5185,6 +5187,23 @@ impl AirglowApp {
                     .settings
                     .fan_hysteresis_c = clamped;
                 self.send_engine(EngineCommand::SetFanHysteresis(clamped));
+                Task::none()
+            }
+            Message::SetFanMinDuty(val) => {
+                let clamped = val.min(MIN_FAN_DUTY);
+                let cfg = Arc::make_mut(&mut self.snapshot.config);
+                cfg.settings.fan_min_duty = clamped;
+                for pts in cfg.fan_curves.values_mut() {
+                    for pt in pts.iter_mut() {
+                        pt.duty = pt.duty.clamp(clamped, 100);
+                    }
+                }
+                for mode in cfg.fan_channels.values_mut() {
+                    if let FanChannelMode::Steady { duty } = mode {
+                        *duty = (*duty).clamp(clamped, 100);
+                    }
+                }
+                self.send_engine(EngineCommand::SetFanMinDuty(clamped));
                 Task::none()
             }
             Message::SetFanChannelMode(channel_id, mode) => {
