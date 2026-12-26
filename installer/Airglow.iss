@@ -5,11 +5,11 @@
 ; to install PawnIO, unpack the managed tools and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.4.0"
+  #define AppVersion "3.4.1"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.4.0.0"
+  #define NumericVersion "3.4.1.0"
 #endif
 
 #ifndef StageDir

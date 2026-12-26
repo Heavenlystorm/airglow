@@ -30,9 +30,9 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0"><strong>Linux stable</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1"><strong>Linux stable</strong></a>
   &nbsp;·&nbsp;
-  <a href="#install-airglow-340">Choose an installer</a>
+  <a href="#install-airglow-341">Choose an installer</a>
   &nbsp;·&nbsp;
   <a href="docs/FULL_INSTALL.md">Windows setup</a>
   &nbsp;·&nbsp;
@@ -65,25 +65,31 @@
 
 Airglow controls supported NZXT and ASUS Aura devices over USB and discovers other lights through the included OpenRGB service. Windows uses the bundled LibreHardwareMonitor tools. Linux reads sensors exposed by the kernel. Airglow is free, MIT licensed and works without an account.
 
-## Install Airglow 3.4.0
+## Install Airglow 3.4.1
 
-**Already using Airglow?** Open **Settings → Updates → Check for updates**. Select **Stable** to continue receiving stable versions after the beta. Windows updates stay on Windows. Linux updates match your installed package format.
+**Already using Airglow?** Open **Settings → Updates**, select **Stable** and choose **Check for updates**. Windows updates replace the app. Linux offers the same package type you installed.
 
 For a first installation, open **one full installer** from the table. The hardware tools and runtime libraries are included. Keep hardware setup selected on Windows.
 
 | Your computer | Open this file |
 | --- | --- |
-| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0/Airglow-Setup-3.4.0-windows-x64.exe) |
-| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Download the Debian package (.deb)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0/Airglow-Setup-3.4.0-linux-x86_64.deb) |
-| [Fedora x86-64](docs/LINUX.md) | [Download the Fedora package (.rpm)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0/Airglow-Setup-3.4.0-linux-x86_64.rpm) |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.1/Airglow-Setup-3.4.1-windows-x64.exe) |
+| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Download the Debian package (.deb)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
+| [Fedora x86-64](docs/LINUX.md) | [Download the Fedora package (.rpm)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
 
-The packages are unsigned. Each release has its own checksums and hardware notes. See [Windows 3.4.0](docs/RELEASE_NOTES_v3.4.0.md) or [Linux 3.4.0](docs/RELEASE_NOTES_linux-v3.4.0.md).
+The packages are unsigned. Each release has its own checksums and hardware notes. See [Windows 3.4.1](docs/RELEASE_NOTES_v3.4.1.md) or [Linux 3.4.1](docs/RELEASE_NOTES_linux-v3.4.1.md).
 
 Open **Airglow Preview** to try 17 layouts without changing your hardware. Choose a tower, compact case, laptop, handheld, keyboard or desk. Assign individual zones to mounts, rotate or nudge them, and cancel an arrangement without losing your earlier positions.
 
 ---
 
-## What's new in 3.4.0
+## What's new in 3.4.1
+
+**Quieter app startup on the five-port NZXT Control Hub** (`1e71:2022`). Airglow checks the hub’s live reports and skips fan detection when the fans are already configured. If the reports are missing or unclear, Airglow runs detection once.
+
+A timely first temperature reading lets Airglow start directly on your saved fan curve. Heat or missing readings can still raise fan speeds for safety. Fans may also spin up on a cold start, USB reconnect or wake from sleep.
+
+### 3.4.0
 
 - Install the native Linux app on Ubuntu, Debian or Fedora. Linux reads motherboard fan speeds and controls supported USB hubs.
 - Windows accepts padded USB reports from NZXT hubs, preventing the repeated fan detection that caused speed surges in beta 1.
@@ -410,7 +416,7 @@ pwsh -NoProfile -File installer/test-ready.ps1
 cargo build --locked --release -p airglow-ui -p airglow-setup
 
 # After a full installer build, verify the versions, checksums and archive contents
-pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.0
+pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.1
 ```
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.

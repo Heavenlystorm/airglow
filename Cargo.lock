@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-core"
-version = "3.4.0"
+version = "3.4.1"
 dependencies = [
  "airglow-setup",
  "anyhow",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-setup"
-version = "3.4.0"
+version = "3.4.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-ui"
-version = "3.4.0"
+version = "3.4.1"
 dependencies = [
  "airglow-core",
  "anyhow",
