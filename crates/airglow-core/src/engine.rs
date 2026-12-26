@@ -54,6 +54,10 @@ const SENSOR_STALE_AFTER: Duration = Duration::from_secs(8);
 const HW_RESCAN_HEALTHY_INTERVAL: Duration = Duration::from_secs(60);
 const HW_RESCAN_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const HW_FAN_RPM_POLL_INTERVAL: Duration = Duration::from_secs(1);
+// Leave firmware in control for at most one background tick while the
+// sensor worker starts. A completed poll, even a failed one, ends this wait.
+const FIRST_FAN_SAMPLE_WAIT: Duration = Duration::from_millis(250);
+
 /// Auto-tune channel id standing for every NZXT hub fan (they share one duty).
 const TUNE_HUB_ID: &str = "hub";
 /// Name of the fan curve the auto-tune proposes.
@@ -63,6 +67,12 @@ const CONFLICT_SCAN_INTERVAL_HIDDEN: Duration = Duration::from_secs(60);
 const AUTO_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(10);
 const AUTO_UPDATE_RECHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const IDENTIFY_SECS: f32 = 6.0;
+
+fn engine_tick_period(animated: bool, waiting_for_first: bool) -> Duration {
+    // The sensor channel does not wake the command receiver. A static
+    // scene must still consume the first report before the USB timeout.
+    Duration::from_millis(if animated || waiting_for_first { ACTIVE_TICK_MS } else { IDLE_TICK_MS })
+}
 
 /// `AIRGLOW_NO_HARDWARE=1` turns off every hardware write (HID LEDs, HID fan duty, OpenRGB,
 /// LibreHardwareMonitor fan targets) and also disables the localhost IPC HTTP server
@@ -1167,6 +1177,7 @@ struct HwDesiredState {
     fan_min_duty: u8,
     fan_power: FanPower,
     awaiting_sensor: bool,
+    first_sample_deadline: Option<Instant>,
     hubs: HubInterlock,
     openrgb_enabled: bool,
     openrgb_host: String,
@@ -1183,6 +1194,10 @@ struct HwDesiredState {
 }
 
 impl HwDesiredState {
+    fn waiting_for_first_sample(&self, now: Instant) -> bool {
+        self.first_sample_deadline.is_some_and(|deadline| now < deadline)
+    }
+
     fn refresh_hubs(&mut self, ports: Vec<(String, u8)>) -> bool {
         if self.hubs.ports == ports {
             return false;
@@ -1200,6 +1215,7 @@ impl HwDesiredState {
     }
 
     fn park_fans(&mut self, power: FanPower, blackout: bool, ack: u64) {
+        self.first_sample_deadline = None;
         if self.fan_power != FanPower::ShuttingDown {
             self.fan_power = power;
         }
@@ -1216,6 +1232,7 @@ impl HwDesiredState {
         if self.shutdown || self.fan_power == FanPower::ShuttingDown {
             return;
         }
+        self.first_sample_deadline = None;
         self.led_paused = false;
         self.fan_power = FanPower::Running;
         self.hubs.test = None;
@@ -1240,6 +1257,9 @@ impl HwDesiredState {
         if self.shutdown || self.fan_power != FanPower::Running {
             return false;
         }
+        // Release the worker under the same lock as the first target. It
+        // must never see the provisional failsafe between those two changes.
+        let first = self.first_sample_deadline.take().is_some();
         let was_waiting = self.awaiting_sensor;
         self.hubs.temperature_known = temperature_known;
         self.awaiting_sensor &= !temperature_known;
@@ -1248,7 +1268,7 @@ impl HwDesiredState {
         } else {
             duty
         };
-        let changed = self.fan_duty != Some(duty)
+        let changed = first || self.fan_duty != Some(duty)
             || self.fan_min_duty != min_duty
             || was_waiting != self.awaiting_sensor;
         self.fan_duty = Some(duty);
@@ -1269,6 +1289,7 @@ impl HwDesiredState {
             || self.fan_power != FanPower::Running
             || self.suspend_fan_gen != handled_suspend
             || self.resume_gen != handled_resume
+            || self.waiting_for_first_sample(Instant::now())
         {
             return None;
         }
@@ -4034,6 +4055,7 @@ fn run_engine_inner(
             fan_min_duty: config.settings.fan_min_duty,
             fan_power: FanPower::Running,
             awaiting_sensor: fan_output_enabled,
+            first_sample_deadline: fan_output_enabled.then(|| Instant::now() + FIRST_FAN_SAMPLE_WAIT),
             hubs: HubInterlock::default(),
             openrgb_enabled: config.settings.openrgb_enabled,
             openrgb_host: config.settings.openrgb_host.clone(),
@@ -4545,6 +4567,9 @@ fn run_engine_inner(
                     ) = {
                         let (lock, cvar) = &*desired;
                         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        // If we cross the deadline while evaluating the guard,
+                        // the wait below must be zero, not a whole RPM interval.
+                        let before_check = Instant::now();
                         if !guard.shutdown
                             && !hw_emergency.tripped.load(Ordering::Acquire)
                             && guard.frame_gen == last_frame_gen
@@ -4563,6 +4588,11 @@ fn run_engine_inner(
                                 || fan_write_retry_at.is_some_and(|t| Instant::now() < t))
                         {
                             let mut next_wakeup = next_hid_scan.min(next_openrgb_scan);
+                            if let Some(deadline) = guard.first_sample_deadline
+                                && deadline > before_check
+                            {
+                                next_wakeup = next_wakeup.min(deadline);
+                            }
                             if let Some(t) = fan_write_retry_at {
                                 next_wakeup = next_wakeup.min(t);
                             }
@@ -4914,7 +4944,10 @@ fn run_engine_inner(
                     if !no_hardware
                         && !hw_emergency.tripped.load(Ordering::Acquire)
                         && let Some((duty, fan_min_duty)) = current_duty
-                        && (last_requested_duty != Some(duty) || do_hid_scan || did_resume)
+                        // A poll can finish a startup check or report a firmware
+                        // reset. Only hubs needing a refresh will repeat a write.
+                        && (last_requested_duty != Some(duty) || do_hid_scan || did_resume
+                            || rpm_polled_at.is_some())
                         && fan_write_retry_at.is_none_or(|t| now >= t)
                     {
                         if hid_mgr.write_fan_duty_with_floor(duty, fan_min_duty) {
@@ -8025,14 +8058,23 @@ fn run_engine_inner(
             }
         };
         let min_fan_duty = config.settings.fan_min_duty.min(crate::config::MIN_FAN_DUTY);
+        // The dashboard can display the conservative fallback while the
+        // first poll is in flight. Do not feed an unsent duty into the ramp
+        // or it would take several seconds to reach the first live target.
+        let waiting_for_first = fan_output_enabled && fan_temp.is_none()
+            && !got_sensor_tick && !source_changed && !unavailable && !thermal_override
+            && hw_desired.0.lock().unwrap_or_else(|p| p.into_inner())
+                .waiting_for_first_sample(now);
+        let mut provisional_ramp = FanRamp::new();
+        let active_ramp = if waiting_for_first { &mut provisional_ramp } else { &mut fan_ramp };
         if fan_output_enabled && fan_temp.is_none() {
             hw_desired.0.lock().unwrap_or_else(|p| p.into_inner())
-                .hold_while_starting(&mut fan_ramp, config.settings.fan_failsafe_duty);
+                .hold_while_starting(active_ramp, config.settings.fan_failsafe_duty);
             // A stopped fan needs the configured floor immediately. The
             // sensor worker may already have applied it during a failed GET.
             let floor = config.settings.fan_failsafe_duty.clamp(crate::config::MIN_FAN_DUTY, 100);
-            if fan_ramp.current().is_none_or(|duty| duty < f32::from(floor)) {
-                fan_ramp.set(floor);
+            if active_ramp.current().is_none_or(|duty| duty < f32::from(floor)) {
+                active_ramp.set(floor);
             }
         }
         let fan_target = fans::curve_target_for_sample(
@@ -8041,7 +8083,7 @@ fn run_engine_inner(
             effective_fan_temp,
             &config.settings,
             thermal_override,
-            fan_ramp.current_u8_with_floor(min_fan_duty),
+            active_ramp.current_u8_with_floor(min_fan_duty),
         );
         // Use actual elapsed tick dt (unclamped across 33ms active vs 250ms idle ticks, capped at
         // 2s for sleep/resume) so `fan_max_step` is an accurate %/sec acoustic ramp rate.
@@ -8124,7 +8166,7 @@ fn run_engine_inner(
             }
         }
         let outputs = FanOutputs::step(
-            &mut fan_ramp,
+            active_ramp,
             fan_target,
             fan_dt,
             &config.settings,
@@ -8620,7 +8662,7 @@ fn run_engine_inner(
 
         // Hand off pooled Arc<Vec<ZoneFrame>> + fan duty zero-copy to airglow-hw worker.
         let request_hub = |hw: &mut HwDesiredState| {
-            if hw.shutdown || hw.fan_power != FanPower::Running {
+            if waiting_for_first || hw.shutdown || hw.fan_power != FanPower::Running {
                 return false;
             }
             let test = fan_tune_hub_generation
@@ -8789,17 +8831,12 @@ fn run_engine_inner(
             });
         }
 
-        let wait_ms = if crossfade_active
+        let animated = crossfade_active
             || active_identify.is_some()
             || studio_test_beat
             || (render_studio_preview && !studio_paused)
-            || fast_scene
-        {
-            ACTIVE_TICK_MS
-        } else {
-            IDLE_TICK_MS
-        };
-        let period = Duration::from_millis(wait_ms);
+            || fast_scene;
+        let period = engine_tick_period(animated, waiting_for_first);
         next_tick_deadline += period;
         let after_work = Instant::now();
         if next_tick_deadline < after_work {
@@ -12764,6 +12801,54 @@ mod tests {
     }
 
     #[test]
+    fn static_lighting_checks_a_prompt_sensor_report_before_the_fan_deadline() {
+        let now = Instant::now();
+        let hw = HwDesiredState {
+            first_sample_deadline: Some(now + FIRST_FAN_SAMPLE_WAIT),
+            ..Default::default()
+        };
+        let period = engine_tick_period(false, hw.waiting_for_first_sample(now));
+        // A report available at 50 ms must have a chance to reach a tray
+        // launch long before the worker has to take over with the failsafe.
+        assert!(!period.is_zero());
+        let mut tick = now + period;
+        while tick < now + Duration::from_millis(50) { tick += period; }
+        assert!(tick < now + FIRST_FAN_SAMPLE_WAIT);
+        assert_eq!(engine_tick_period(false, false), Duration::from_millis(IDLE_TICK_MS));
+    }
+
+    #[test]
+    fn startup_waits_for_the_first_result_without_writing_a_speculative_failsafe() {
+        let starting = || HwDesiredState {
+            fan_duty: Some(startup_hub_duty(35, true)),
+            awaiting_sensor: true,
+            first_sample_deadline: Some(Instant::now() + Duration::from_secs(30)),
+            ..Default::default()
+        };
+        let mut hw = starting();
+        hw.refresh_hubs(vec![("hub".into(), 0)]);
+        assert_eq!(hw.writable_fan_duty(0, 0, None, None), None);
+        assert!(hw.request_fan_duty(33, 20, true));
+        assert_eq!(hw.writable_fan_duty(0, 0, None, None), Some((33, 20)));
+
+        // A failed poll, a partial thermal alarm or a stalled reader must
+        // each be able to break the initial wait without a low curve write.
+        let mut failed = starting();
+        assert!(failed.request_fan_duty(30, 0, false));
+        assert_eq!(failed.writable_fan_duty(0, 0, None, None), Some((60, 0)));
+        let mut hot = starting();
+        hot.request_fan_duty(100, 0, false);
+        assert_eq!(hot.writable_fan_duty(0, 0, None, None), Some((100, 0)));
+        let mut late = starting();
+        late.first_sample_deadline = Some(Instant::now());
+        assert_eq!(late.writable_fan_duty(0, 0, None, None), Some((60, 0)));
+        let mut waking = starting();
+        waking.park_fans(FanPower::Suspended, false, 1);
+        waking.resume_fans();
+        assert_eq!(waking.writable_fan_duty(1, 1, None, Some(93)), Some((93, 0)));
+    }
+
+    #[test]
     fn blind_start_and_wake_hold_the_hub_and_reported_curve_until_fresh() {
         assert_eq!(startup_hub_duty(30, true), DEFAULT_DROP_FAILSAFE_DUTY);
         assert_eq!(startup_hub_duty(90, true), 90);
@@ -14462,6 +14547,7 @@ mod tests {
                 fan_min_duty: crate::config::MIN_FAN_DUTY,
                 fan_power: FanPower::Running,
                 awaiting_sensor: false,
+                first_sample_deadline: None,
                 hubs: HubInterlock::default(),
                 openrgb_enabled: false,
                 openrgb_host: String::new(),

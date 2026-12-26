@@ -1,11 +1,11 @@
 # Airglow for Linux
 
-Airglow 3.4.0 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
+Airglow 3.4.1 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
 
 | Your desktop | File to open |
 | --- | --- |
-| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0/Airglow-Setup-3.4.0-linux-x86_64.deb) |
-| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0/Airglow-Setup-3.4.0-linux-x86_64.rpm) |
+| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
+| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
 
 Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Use a file from a trusted source and check its SHA-256 against the matching build. Do not bypass a signature requirement on a managed PC.
 
@@ -38,9 +38,13 @@ Airglow uses product-specific [USB access rules](https://openrgb.org/udev.html) 
 - If there are no temperatures, check **Devices** for available readings and the selected temperature source. **Use Linux sensors** returns a custom connection to the local default. Demo readings and cached temperatures never drive real fan settings.
 - A desktop with no system tray can use the normal window. To exit completely, choose **Ctrl + K → Quit Airglow**.
 
+## NZXT Control Hub startup
+
+On the five-port NZXT Control Hub (`1e71:2022`), Airglow checks live reports at launch and skips detection if they confirm the fan setup. Missing or unclear reports trigger one detection pass. You can keep your existing USB fan curves.
+
 ## Upgrades and removal
 
-The update checker only offers Linux installers of the same type you installed. Choose **Stable** for normal updates. The optional **Beta** channel also offers prereleases. The [Linux release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0) includes the matching `SHA256SUMS` file.
+The update checker only offers Linux installers of the same type you installed. Choose **Stable** for normal updates. The optional **Beta** channel also offers prereleases. The [Linux release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1) includes the matching `SHA256SUMS` file.
 
 Quit Airglow and open the newer installer of the same type. To remove it, use your desktop's software manager. Your settings stay in `~/.config/airglow/` or the corresponding XDG configuration directory, including the private `OpenRGB/` and `Preview/` subfolders. The app lives in `/opt/airglow`. Licenses and source versions are in `/usr/share/licenses/airglow` on all three systems. Desktops that keep local documentation also include this guide in `/usr/share/doc/airglow`.
 

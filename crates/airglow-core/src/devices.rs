@@ -20,6 +20,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 // jitter, but never let three missed reports stand in for live feedback.
 const FAN_RPM_MAX_AGE: Duration = Duration::from_secs(3);
 const FAN_TELEMETRY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
+// A Control Hub detection took ~9 s in the captured launch. Do not keep
+// waiting forever if a driver drops the completion packet.
+const CONTROL_HUB_DETECTION_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// NZXT HUE 2 / Control Hub expect each LED as green, red, blue on the wire. A zone's
 /// `color_order` is a correction on top of that (RGB = LEDs behave normally), so the hub
@@ -693,6 +696,7 @@ struct OpenHidController {
     max_leds_written: Vec<usize>,
     active_leds_written: Vec<usize>,
     fan_feedback: NzxtFanFeedback,
+    fan_startup: FanStartup,
     consecutive_write_failures: u8,
     consecutive_read_failures: u8,
     rgb_error: Option<String>,
@@ -710,12 +714,12 @@ struct FanOutput {
     failed_duty: Option<u8>,
 }
 
-// A busy USB handle is not an unplug. Carry no RPM sample or retry state
-// across handles, only the history needed to resume the same physical hub.
+// A busy USB handle is not an unplug. Carry the startup phase and safety
+// history across handles, never an old RPM sample or a write error.
 struct HubHistory {
     acknowledged: Option<u8>,
     ever_spun_mask: u8,
-    needs_detection: bool,
+    fan_startup: FanStartup,
 }
 
 /// Prepares the RGB slice to transmit for one hardware channel, zero-padding/blacking out
@@ -895,11 +899,150 @@ fn handover_hubs<T>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScanMode {
     Probe,
+    Startup,
     Normal,
     Resume,
 }
 
+#[derive(Default, Clone, Copy)]
+enum FanStartup {
+    #[default]
+    Done,
+    CheckOnOpen,
+    Checking(Instant),
+    Detect,
+    Detecting(Instant),
+}
+
+// Only the five-port Control Hub has been verified with this layout. A
+// spinning fan alone does not mean the firmware has identified its type.
+fn configured_control_hub_ports(report: &[u8]) -> Option<u8> {
+    if report.len() < 45 || !report.starts_with(&[0x67, 0x02]) {
+        return None;
+    }
+    let mut configured = 0;
+    for (i, &mode) in report[16..21].iter().enumerate() {
+        if report[40 + i] > 100 {
+            return None;
+        }
+        match mode {
+            1 | 2 => configured |= 1 << i, // DC or PWM, including a stopped fan.
+            0 if report[24 + i * 2..26 + i * 2] == [0, 0] => (),
+            _ => return None,
+        }
+    }
+    (configured != 0).then_some(configured)
+}
+
 impl OpenHidController {
+    fn after_open(&mut self, mut mode: ScanMode, history: Option<HubHistory>) {
+        let mut attached = true;
+        if let Some(hub) = history {
+            self.fan.acknowledged = hub.acknowledged;
+            self.fan_feedback.ever_spun_mask = hub.ever_spun_mask;
+            match hub.fan_startup {
+                FanStartup::CheckOnOpen | FanStartup::Checking(_) => mode = ScanMode::Startup,
+                FanStartup::Detect => (),
+                phase => {
+                    self.fan_startup = phase;
+                    attached = false;
+                }
+            }
+        }
+        self.retry_telemetry = !attached;
+        self.after_scan(mode, attached);
+    }
+
+    fn detect_fans(&mut self) {
+        self.fan_startup = if self.pid == NZXT_CONTROL_HUB_PID {
+            FanStartup::Detecting(Instant::now() + CONTROL_HUB_DETECTION_TIMEOUT)
+        } else {
+            FanStartup::Done
+        };
+        self.fan_feedback.invalidate();
+        self.fan.refresh = true;
+        let mut detect = [0u8; 64];
+        detect[..2].copy_from_slice(&[0x60, 0x03]);
+        let _ = self.dev.write_complete(&detect);
+    }
+
+    fn receive_fan_report(&mut self, report: &[u8], ports: u8, now: Instant) {
+        if report.starts_with(&[0x61, 0x03]) {
+            // Detection can reset PWM even if our target has not changed.
+            self.fan.refresh = true;
+            self.fan_feedback.invalidate();
+            if matches!(self.fan_startup, FanStartup::Detecting(_)) {
+                self.fan_startup = FanStartup::Done;
+            }
+            return;
+        }
+        if !report.starts_with(&[0x67, 0x02]) || report.len() < 45 {
+            return;
+        }
+        if self.pid == NZXT_CONTROL_HUB_PID {
+            // Calibration RPM cannot establish the safety of an Auto-Tune step.
+            if matches!(self.fan_startup, FanStartup::Detecting(_) | FanStartup::Detect) {
+                return;
+            }
+            let Some(mask) = configured_control_hub_ports(report) else {
+                self.fan_feedback.invalidate();
+                return;
+            };
+            // Include even a configured fan stalled on its first report.
+            self.fan_feedback.ever_spun_mask |= mask;
+        }
+        self.fan_feedback.observe(report, ports, now);
+    }
+
+    fn poll_fans(&mut self, ports: u8) {
+        let mut buf = [0u8; 64];
+        // Bound each pass even if the driver ignored nonblocking mode.
+        // Allow for a burst of LED replies during initial discovery.
+        let limit = if matches!(self.fan_startup, FanStartup::Checking(_)) { 32 } else { 8 };
+        for _ in 0..limit {
+            match self.dev.read_now(&mut buf) {
+                Ok(n) => {
+                    self.consecutive_read_failures = 0;
+                    if n == 0 { break; }
+                    self.receive_fan_report(&buf[..n], ports, Instant::now());
+                }
+                Err(_) => {
+                    self.consecutive_read_failures = self.consecutive_read_failures.saturating_add(1);
+                    if self.consecutive_read_failures >= 2 {
+                        self.fan_feedback.invalidate();
+                    }
+                    break;
+                }
+            }
+        }
+        let now = Instant::now();
+        match self.fan_startup {
+            // Let the last full speed report in the batch decide, even at the deadline.
+            FanStartup::Checking(_) if self.fan_feedback.received_at.is_some() => {
+                self.fan_startup = FanStartup::Done;
+            }
+            FanStartup::Checking(until) if now >= until => {
+                self.fan_startup = FanStartup::Detect;
+                self.fan.refresh = true;
+            }
+            FanStartup::Detecting(until) if now >= until => {
+                // No completion. Recover telemetry and duty once without
+                // sending another detection command to a running hub.
+                self.fan_startup = FanStartup::Done;
+                self.fan.refresh = true;
+                self.retry_telemetry = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn subscribe_fans(&mut self, retry_at: Option<Instant>) {
+        self.telemetry_retry_at = retry_at;
+        let mut packet = [0u8; 64];
+        packet[..8].copy_from_slice(&[0x60, 0x02, 0x01, 0xE8, 3, 0x01, 0xE8, 3]);
+        self.retry_telemetry = self.dev.write_complete(&packet).is_err();
+    }
+
     fn has_error(&self) -> bool {
         self.rgb_error.is_some() || self.fan.error.is_some()
             || self.consecutive_read_failures >= 2 || self.retry_telemetry
@@ -922,12 +1065,13 @@ impl OpenHidController {
             }
         }
         if self.family.fan_ports() > 0 {
-            // Fan detection can run the pump and fans at maximum for seconds.
-            // A retry on a live hub only needs the telemetry subscription.
-            if initialize {
-                let mut detect = [0u8; 64];
-                detect[..2].copy_from_slice(&[0x60, 0x03]);
-                let _ = self.dev.write_complete(&detect);
+            // Detection can run the fans at full speed for several seconds.
+            // Subscribe first on process launch. Never block a safety write
+            // waiting for an RPM report, or repeat detection on a retry.
+            if initialize && mode == ScanMode::Startup && self.pid == NZXT_CONTROL_HUB_PID {
+                self.fan_startup = FanStartup::Checking(Instant::now() + FAN_RPM_MAX_AGE);
+            } else if initialize {
+                self.detect_fans();
             }
             let now = Instant::now();
             let silent = self.fan_feedback.expired(now);
@@ -940,10 +1084,7 @@ impl OpenHidController {
                 if silent {
                     self.fan_feedback.invalidate();
                 }
-                self.telemetry_retry_at = (!initialize).then_some(now + FAN_TELEMETRY_RETRY_INTERVAL);
-                let mut packet = [0u8; 64];
-                packet[..8].copy_from_slice(&[0x60, 0x02, 0x01, 0xE8, 3, 0x01, 0xE8, 3]);
-                self.retry_telemetry = self.dev.write_complete(&packet).is_err();
+                self.subscribe_fans((!initialize).then_some(now + FAN_TELEMETRY_RETRY_INTERVAL));
             }
         } else if initialize && self.family == Family::AsusAura {
             self.rgb_error = init_aura(&self.dev).err();
@@ -966,6 +1107,12 @@ impl OpenHidController {
         // for an emergency increase. Shutdown uses send_fan_duty directly.
         if self.fan.error.is_some() && (duty != 100 || self.fan.failed_duty == Some(100)) {
             return false;
+        }
+        // Suspend and shutdown bypass routine writes, so a pending check
+        // cannot start detection during handover.
+        if matches!(self.fan_startup, FanStartup::Detect) {
+            self.detect_fans();
+            self.subscribe_fans(None);
         }
         self.send_fan_duty(ports, duty, floor)
     }
@@ -1112,12 +1259,31 @@ impl HidOutputManager {
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
-        self.enumerate_controllers(ScanMode::Normal)
+        let mode = if self.ever_found_controller { ScanMode::Normal } else { ScanMode::Startup };
+        self.enumerate_controllers(mode)
     }
 
     /// Reinitialize both surviving and newly opened devices once per wake.
     pub fn rescan_after_resume(&mut self) -> Vec<DiscoveredDevice> {
         self.enumerate_controllers(ScanMode::Resume)
+    }
+
+    fn defer_busy_hub(
+        unavailable: &mut BTreeMap<String, HubHistory>,
+        id: String,
+        pid: u16,
+        mode: ScanMode,
+        history: Option<HubHistory>,
+    ) {
+        if let Some(hub) = history {
+            unavailable.insert(id, hub);
+        } else if mode == ScanMode::Startup && pid == NZXT_CONTROL_HUB_PID {
+            unavailable.insert(id, HubHistory {
+                acknowledged: None,
+                ever_spun_mask: 0,
+                fan_startup: FanStartup::CheckOnOpen,
+            });
+        }
     }
 
     // Called only after a successful OS enumeration. Only a failed open of
@@ -1129,13 +1295,13 @@ impl HidOutputManager {
                 previous.insert(ctrl.physical_id.clone(), HubHistory {
                     acknowledged: ctrl.fan.acknowledged,
                     ever_spun_mask: ctrl.fan_feedback.ever_spun_mask,
-                    needs_detection: false,
+                    fan_startup: ctrl.fan_startup,
                 });
             }
         }
         if mode == ScanMode::Resume {
             for entry in previous.values_mut() {
-                entry.needs_detection = true;
+                entry.fan_startup = FanStartup::Detect;
             }
         }
         previous
@@ -1339,7 +1505,6 @@ impl HidOutputManager {
             // acknowledgement. A replacement has no prior duty or identity.
             drop(previous);
             let history = prior_hubs.remove(&physical_id);
-            let attached = history.as_ref().is_none_or(|hub| hub.needs_detection);
             match cand.info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
@@ -1379,29 +1544,21 @@ impl HidOutputManager {
                         last_sent: vec![(Vec::new(), None, None); channel_slots],
                         max_leds_written: vec![default_clear_leds; channel_slots],
                         active_leds_written: vec![0; channel_slots],
-                        fan_feedback: NzxtFanFeedback {
-                            ever_spun_mask: history.as_ref().map_or(0, |hub| hub.ever_spun_mask),
-                            ..Default::default()
-                        },
+                        fan_feedback: NzxtFanFeedback::default(),
+                        fan_startup: FanStartup::Done,
                         consecutive_write_failures: 0,
                         consecutive_read_failures: 0,
                         rgb_error: None,
-                        retry_telemetry: !attached,
+                        retry_telemetry: false,
                         telemetry_retry_at: None,
-                        fan: FanOutput {
-                            acknowledged: history.and_then(|hub| hub.acknowledged),
-                            refresh: true,
-                            ..Default::default()
-                        },
+                        fan: FanOutput::default(),
                     };
-                    ctrl.after_scan(mode, attached);
+                    ctrl.after_open(mode, history);
                     self.controllers.push(ctrl);
                 }
                 Err(e) => {
                     any_offline = true;
-                    if let Some(hub) = history {
-                        self.unavailable_hubs.insert(physical_id, hub);
-                    }
+                    Self::defer_busy_hub(&mut self.unavailable_hubs, physical_id, cand.pid, mode, history);
                     discovered.push(DiscoveredDevice {
                         id: id.clone(),
                         name: cand.label.clone(),
@@ -1727,7 +1884,13 @@ impl HidOutputManager {
         }
         let duty = duty.clamp(MIN_FAN_DUTY, 100);
         handover_hubs(hubs, delay, |(ctrl, ports)| {
+            // A detection already in flight can overwrite the final duty.
+            // Keep the normal bounded attempts and never delay the first write.
+            if matches!(ctrl.fan_startup, FanStartup::Detecting(_)) {
+                ctrl.poll_fans(*ports);
+            }
             ctrl.send_fan_duty(*ports, duty, MIN_FAN_DUTY)
+                && !matches!(ctrl.fan_startup, FanStartup::Detecting(_))
         }) && self.unavailable_hubs.is_empty()
     }
 
@@ -1741,34 +1904,12 @@ impl HidOutputManager {
             out.clear();
             return true;
         }
-        let mut buf = [0u8; 64];
-
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
                 && fan_ports > 0
                 && ctrl.fan.error.is_none()
             {
-                for _ in 0..8 {
-                    // Bound this read even when the OS declined nonblocking mode.
-                    match ctrl.dev.read_now(&mut buf) {
-                        Ok(0) => {
-                            ctrl.consecutive_read_failures = 0;
-                            break;
-                        }
-                        Ok(n) => {
-                            ctrl.consecutive_read_failures = 0;
-                            ctrl.fan_feedback.observe(&buf[..n], fan_ports, Instant::now());
-                        }
-                        Err(_) => {
-                            ctrl.consecutive_read_failures =
-                                ctrl.consecutive_read_failures.saturating_add(1);
-                            if ctrl.consecutive_read_failures >= 2 {
-                                ctrl.fan_feedback.invalidate();
-                            }
-                            break;
-                        }
-                    }
-                }
+                ctrl.poll_fans(fan_ports);
             }
         }
         update_fan_readings(fan_readings(&self.controllers), &mut self.fan_labels, out)
@@ -1873,6 +2014,7 @@ mod tests {
     pub(super) struct FakeDevice {
         packets: RefCell<Vec<Vec<u8>>>,
         results: RefCell<VecDeque<Result<usize, String>>>,
+        reports: RefCell<VecDeque<Vec<u8>>>,
         fail_reads: Cell<bool>,
     }
 
@@ -1882,8 +2024,12 @@ mod tests {
             self.results.borrow_mut().pop_front().unwrap_or(Ok(packet.len()))
         }
 
-        pub(super) fn read_now(&self, _: &mut [u8]) -> Result<usize, String> {
-            if self.fail_reads.get() { Err("read failed".into()) } else { Ok(0) }
+        pub(super) fn read_now(&self, buf: &mut [u8]) -> Result<usize, String> {
+            if self.fail_reads.get() { return Err("read failed".into()); }
+            let Some(report) = self.reports.borrow_mut().pop_front() else { return Ok(0) };
+            let n = buf.len().min(report.len());
+            buf[..n].copy_from_slice(&report[..n]);
+            Ok(n)
         }
 
         fn count(&self, prefix: &[u8]) -> usize {
@@ -1914,12 +2060,204 @@ mod tests {
                 last_sent: vec![(Vec::new(), None, None); 5],
                 max_leds_written: vec![NZXT_MAX_LEDS; 5], active_leds_written: vec![0; 5],
                 fan_feedback: NzxtFanFeedback::default(),
+                fan_startup: FanStartup::Done,
                 consecutive_write_failures: 0, consecutive_read_failures: 0,
                 rgb_error: None, retry_telemetry: false, telemetry_retry_at: None,
                 fan: FanOutput::default(),
             });
         }
         mgr
+    }
+
+    // Control Hub 1e71:2022. Two PWM fans, two vacant ports and one DC fan.
+    fn running_control_hub_report() -> Vec<u8> {
+        let mut report = vec![0; 64];
+        report[..2].copy_from_slice(&[0x67, 2]);
+        report[16..21].copy_from_slice(&[2, 2, 0, 0, 1]);
+        report[24..34].copy_from_slice(&[0xe1, 2, 0xe5, 2, 0, 0, 0, 0, 0x22, 4]);
+        report[40..45].copy_from_slice(&[33; 5]);
+        report
+    }
+
+    #[test]
+    fn startup_reuses_a_configured_control_hub_without_spinning_up_the_fans() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Startup, true);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0, "detection drives the hub to full speed");
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2, 1, 0xe8, 3, 1, 0xe8, 3]), 1);
+        assert!(mgr.write_fan_duty(33));
+        fake(&mgr, 0).reports.borrow_mut().push_back(running_control_hub_report());
+        mgr.poll_fan_rpms();
+        assert_eq!(mgr.fan_port_rpms(), [(0, 737), (1, 741), (4, 1058)]);
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert!(mgr.write_fan_duty(33));
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 33, 33, 33, 33, 33]), 2);
+    }
+
+    #[test]
+    fn startup_preserves_detection_on_other_hubs_and_never_delays_emergency_output() {
+        let mut mgr = fake_hubs(2);
+        mgr.controllers[1].pid = 0x2006;
+        mgr.controllers[1].family = Family::Nzxt { channels: 2, fan_ports: 3 };
+        for ctrl in &mut mgr.controllers {
+            ctrl.after_scan(ScanMode::Startup, true);
+        }
+        assert!(mgr.write_fan_duty(100));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 100]), 1);
+        assert_eq!(fake(&mgr, 1).count(&[0x62, 1, 7, 100]), 1);
+        assert_eq!(fake(&mgr, 1).count(&[0x60, 3]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+        mgr.controllers[0].after_scan(ScanMode::Resume, false);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+    }
+
+    #[test]
+    fn startup_detects_only_the_unconfigured_hub_once_and_reasserts_unchanged_duty() {
+        let mut unknown = running_control_hub_report();
+        unknown[16..21].fill(0xff); // RPM can be valid before modes are known.
+        let mut mismatched = running_control_hub_report();
+        mismatched[17] = 0;
+        let mut malformed = running_control_hub_report();
+        malformed[44] = 255;
+        let mut empty = vec![0; 64];
+        empty[0..2].copy_from_slice(&[0x67, 2]);
+        let mut voltage = running_control_hub_report();
+        voltage[1] = 4;
+        for sample in [None, Some(unknown), Some(empty), Some(mismatched), Some(malformed),
+            Some(voltage), Some(running_control_hub_report()[..44].to_vec())]
+        {
+            let mut mgr = fake_hubs(2);
+            for ctrl in &mut mgr.controllers {
+                ctrl.after_scan(ScanMode::Startup, true);
+                ctrl.fan_startup = FanStartup::Checking(Instant::now());
+            }
+            assert!(mgr.write_fan_duty(35));
+            fake(&mgr, 0).reports.borrow_mut().extend(sample);
+            fake(&mgr, 1).reports.borrow_mut().push_back(running_control_hub_report());
+            mgr.poll_fan_rpms();
+            // A read must never trigger detection after a suspend or shutdown.
+            assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+            assert_eq!(mgr.fan_feedback_topology()[0].1, 0);
+            assert_eq!(mgr.fan_feedback_topology()[1].1, 0b10011);
+            for _ in 0..5 {
+                assert!(mgr.write_fan_duty(35));
+                mgr.poll_fan_rpms();
+            }
+            assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+            assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 2);
+            assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 35]), 2);
+            assert_eq!(fake(&mgr, 1).count(&[0x60, 3]), 0);
+            assert_eq!(fake(&mgr, 1).count(&[0x62, 1, 31, 35]), 1);
+
+            // The firmware can reset PWM on completion several seconds later.
+            fake(&mgr, 0).reports.borrow_mut().push_back(vec![0x61, 3]);
+            mgr.poll_fan_rpms();
+            assert!(mgr.write_fan_duty(35));
+            assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 35]), 3);
+            assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        }
+    }
+
+    #[test]
+    fn startup_never_treats_calibration_speed_or_unverified_ports_as_tuning_feedback() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Startup, true);
+        let mut unknown = running_control_hub_report();
+        unknown[16..21].fill(0xff);
+        fake(&mgr, 0).reports.borrow_mut().extend([running_control_hub_report(), unknown]);
+        mgr.poll_fan_rpms();
+        assert!(mgr.fan_port_rpms().is_empty());
+        mgr.controllers[0].fan_startup = FanStartup::Checking(Instant::now());
+        mgr.poll_fan_rpms();
+        assert!(mgr.write_fan_duty(39));
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        fake(&mgr, 0).reports.borrow_mut().push_back(running_control_hub_report());
+        mgr.poll_fan_rpms();
+        assert_eq!(mgr.fan_feedback_topology()[0].1, 0);
+        fake(&mgr, 0).reports.borrow_mut().push_back(vec![0x61, 3]);
+        mgr.poll_fan_rpms();
+        assert!(mgr.fan_port_rpms().is_empty());
+        assert!(mgr.write_fan_duty(39));
+        let mut stalled = running_control_hub_report();
+        stalled[24..26].fill(0);
+        fake(&mgr, 0).reports.borrow_mut().push_back(stalled);
+        mgr.poll_fan_rpms();
+        assert_eq!(mgr.fan_port_rpms(), [(0, 0), (1, 741), (4, 1058)]);
+        assert_eq!(mgr.fan_feedback_topology()[0].1, 0b10011);
+    }
+
+    #[test]
+    fn in_flight_control_hub_detection_cannot_confirm_a_premature_handover() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Normal, true);
+        assert!(mgr.write_fan_duty(34));
+        // A late firmware fan configuration can still reset the command.
+        // Attempt a safe output even while confirmation is unavailable.
+        assert!(!mgr.handover_fans(83, Duration::ZERO));
+        assert!(fake(&mgr, 0).count(&[0x62, 1, 31, 83]) >= 1);
+        fake(&mgr, 0).reports.borrow_mut().push_back(vec![0x61, 3]);
+        assert!(mgr.handover_fans(85, Duration::ZERO));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 85]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+    }
+
+    #[test]
+    fn startup_busy_first_open_still_checks_status_and_never_restarts_a_running_detection() {
+        let mut mgr = fake_hubs(1);
+        let mut ctrl = mgr.controllers.pop().unwrap();
+        let id = ctrl.physical_id.clone();
+        HidOutputManager::defer_busy_hub(&mut mgr.unavailable_hubs, id.clone(), ctrl.pid, ScanMode::Startup, None);
+        let mut previous = mgr.begin_hub_scan(ScanMode::Normal);
+        HidOutputManager::defer_busy_hub(&mut mgr.unavailable_hubs, id.clone(), ctrl.pid, ScanMode::Normal, previous.remove(&id));
+        ctrl.after_open(ScanMode::Normal, mgr.begin_hub_scan(ScanMode::Normal).remove(&id));
+        mgr.controllers.push(ctrl);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 1);
+        mgr.controllers[0].fan_startup = FanStartup::Checking(Instant::now());
+        mgr.poll_fan_rpms();
+        assert!(mgr.write_fan_duty(34));
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        let mut state = mgr.begin_hub_scan(ScanMode::Normal);
+        let mut replacement = fake_hubs(1);
+        replacement.controllers[0].after_open(ScanMode::Normal, state.remove(&id));
+        assert_eq!(fake(&replacement, 0).count(&[0x60, 3]), 0);
+        assert!(!replacement.handover_fans(66, Duration::ZERO));
+        // A real unplug loses both the pending check and the in-flight detection.
+        mgr.controllers.clear();
+        assert!(mgr.begin_hub_scan(ScanMode::Normal).is_empty());
+    }
+
+    #[test]
+    fn startup_missing_completion_restores_telemetry_without_restarting_detection() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Normal, true);
+        mgr.controllers[0].fan_startup = FanStartup::Detecting(Instant::now());
+        mgr.poll_fan_rpms();
+        assert!(mgr.needs_fast_rescan());
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 2);
+        fake(&mgr, 0).reports.borrow_mut().push_back(running_control_hub_report());
+        mgr.poll_fan_rpms();
+        assert_eq!(mgr.fan_port_rpms(), [(0, 737), (1, 741), (4, 1058)]);
+    }
+
+    #[test]
+    fn startup_status_check_survives_an_early_rescan_but_yields_to_handover() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Startup, true);
+        assert!(mgr.write_fan_duty(32));
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        mgr.poll_fan_rpms();
+        assert!(mgr.write_fan_duty(32));
+        let id = mgr.controllers[0].physical_id.clone();
+        assert!(matches!(mgr.begin_hub_scan(ScanMode::Normal)[&id].fan_startup, FanStartup::Checking(_)));
+        mgr.controllers[0].fan_startup = FanStartup::Checking(Instant::now());
+        mgr.poll_fan_rpms();
+        assert!(mgr.handover_fans(83, Duration::ZERO));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 83]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
     }
 
     #[test]
@@ -2643,13 +2981,12 @@ mod tests {
             assert_eq!(mgr.fan_feedback_topology(), [(id.clone(), 0)]);
             assert_eq!(mgr.last_fan_duty(), Some(94));
             let busy = mgr.begin_hub_scan(ScanMode::Normal);
-            assert!(!busy[&id].needs_detection);
+            assert!(matches!(busy[&id].fan_startup, FanStartup::Detecting(_)));
             mgr.unavailable_hubs = busy;
         }
-        let ready = mgr.begin_hub_scan(ScanMode::Normal);
+        let mut ready = mgr.begin_hub_scan(ScanMode::Normal);
         assert_eq!(ready[&id].ever_spun_mask, 0b110);
-        ctrl.retry_telemetry = true;
-        ctrl.after_scan(ScanMode::Normal, ready[&id].needs_detection);
+        ctrl.after_open(ScanMode::Normal, ready.remove(&id));
         mgr.controllers.push(ctrl);
         assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
         assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 2);
@@ -2657,7 +2994,7 @@ mod tests {
         let pending = mgr.begin_hub_scan(ScanMode::Resume);
         mgr.controllers.clear();
         mgr.unavailable_hubs = pending;
-        assert!(mgr.begin_hub_scan(ScanMode::Normal)[&id].needs_detection);
+        assert!(matches!(mgr.begin_hub_scan(ScanMode::Normal)[&id].fan_startup, FanStartup::Detect));
         // Absent from enumeration means a real detach. Forget the old identity.
         assert!(mgr.begin_hub_scan(ScanMode::Normal).is_empty());
         assert_eq!(mgr.last_fan_duty(), None);
