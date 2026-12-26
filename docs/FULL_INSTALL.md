@@ -2,7 +2,7 @@
 
 For Ubuntu, Debian or Fedora, see the [Linux installation guide](LINUX.md).
 
-For **3.4.0 beta 1**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
+For **3.4.0 beta 2**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.2/Airglow-Setup-3.4.0-beta.2-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
 
 Airglow runs on 64-bit Windows 10 (1809 or newer) and Windows 11. You can install
 the app for your account without administrator rights. Sign in with a Windows
@@ -16,7 +16,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.4.0-beta.1 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.4.0-beta.2 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -40,10 +40,10 @@ The [latest stable release](https://github.com/Heavenlystorm/airglow/releases/la
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.4.0-beta.1-windows-x64.exe` | Full Windows installer for this beta. |
+| `Airglow-Setup-3.4.0-beta.2-windows-x64.exe` | Full Windows installer for this beta. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.4.0-beta.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.4.0-beta.2-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
 
 To check a download in PowerShell:
@@ -268,7 +268,7 @@ choose **Set up automatically**. You can also start in Settings.
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.4.0-beta.1`), falling back to the latest release if that tag is not
+   own version (`v3.4.0-beta.2`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and

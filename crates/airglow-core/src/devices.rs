@@ -801,7 +801,9 @@ fn write_hub_duty(
     }
     let pkt = nzxt_fan_packet_with_floor(&duties[..count], ports, floor);
     let sent = write(&pkt)?;
-    if sent != pkt.len() {
+    // Windows HIDAPI can pad to the hub's output report size and return
+    // that larger count. Retrying a complete write can reinitialize the fans.
+    if sent < pkt.len() {
         return Err(format!(
             "Incomplete fan duty report ({sent} of {} bytes)",
             pkt.len()
@@ -2138,6 +2140,24 @@ mod tests {
     }
 
     #[test]
+    fn padded_nzxt_fan_writes_keep_the_hub_online() {
+        // The five-port NZXT Control Hub (1e71:2022) advertises 512-byte
+        // output reports. Windows HIDAPI counts the padding in a successful write.
+        let mut failures = 0;
+        let mut error = None;
+        for sent in [512, 512, 65, 64] {
+            let result = write_hub_duty(5, 31, MIN_FAN_DUTY, |packet| {
+                assert_eq!(&packet[..8], &[0x62, 1, 0x1f, 31, 31, 31, 31, 31]);
+                Ok(sent)
+            });
+            let accepted = record_fan_write_outcome(result.err(), &mut failures, &mut error);
+            assert!(accepted, "rejected a complete {sent}-byte fan report");
+        }
+        assert_eq!(failures, 0);
+        assert!(error.is_none());
+    }
+
+    #[test]
     fn fan_handover_retries_quarantined_hubs_and_requires_every_complete_report() {
         // The first hub accepts its report immediately. The second sees a
         // transport error and then a short write, triggering normal quarantine.
@@ -2151,7 +2171,7 @@ mod tests {
                 let result = write_hub_duty(3, 75, MIN_FAN_DUTY, |packet| {
                     assert_eq!(&packet[..6], &[0x62, 1, 0b111, 75, 75, 75]);
                     match (index, attempts[index]) {
-                        (0, 1) => Ok(packet.len()),
+                        (0, 1) => Ok(512), // Padded Windows HID report.
                         (1, 1) => Err("USB busy".to_owned()),
                         (1, 2) => Ok(packet.len() - 1),
                         (1, 3) => {
