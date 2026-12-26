@@ -18,6 +18,7 @@ Open the file with your desktop software installer, choose **Install** or **Upda
 ## Cooling and desktop support
 
 - Airglow tracks temperatures across CPU sockets and GPUs. A cooler device cannot hide a missing reading from a previously active sensor. A returning fan speed alone cannot lower the temperature fallback. Recovery on one USB hub leaves responsive hubs running.
+- Hardware readings labeled as thermal limits, margins or headroom are excluded from fan curves and emergency cooling decisions.
 - Linux motherboard RPM readings are read-only. Supported USB hubs can use manual curves. Auto-Tune is unavailable with native Linux sensors. Keep a working firmware cooling profile and check the readings on your own PC.
 - The dashboard supports X11 and Wayland. Screen ambience and desktop idle detection require X11. Audio ambience needs a compatible playback monitor. Without a tray host, Airglow opens a window.
 

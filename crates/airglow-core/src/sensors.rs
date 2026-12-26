@@ -155,13 +155,16 @@ impl LhmThermalHistory {
             self.known[i].iter().any(|id| !present[i].contains_key(id))
         });
         let mut visible_hot: [HashSet<String>; 4] = Default::default();
-        for ((role, _), (_, r)) in lhm_temperatures(&snap.readings) {
+        for (role, r, preferred) in lhm_temperatures(&snap.readings) {
             if lhm_device_path(&r.id).is_none() {
                 continue;
             }
             let i = role as usize;
-            // Don't learn a temporary substitute while its primary is absent.
-            if !missing[i] && self.known[i].len() < MAX_PEERS {
+            // A live fallback can retire when the discrete GPU wakes. Its
+            // alarm remains independent until this exact sensor reads cool.
+            if !preferred {
+                self.known[i].remove(&r.id.to_ascii_lowercase());
+            } else if !missing[i] && self.known[i].len() < MAX_PEERS {
                 self.known[i].insert(r.id.to_ascii_lowercase());
             }
             if r.value >= role.safety_limit() {
@@ -3023,14 +3026,22 @@ impl LhmRole {
     }
 }
 
+/// Limits and remaining headroom have temperature units but are not
+/// measurements of how hot the device is. Keep them out of fan control.
+fn temperature_reference(name: &str) -> bool {
+    ["tjmax", "tj max", "tj. max", "tj-max", "distance", "headroom", "margin", "limit"]
+        .iter()
+        .any(|word| contains_ascii_icase(name, word))
+}
+
 fn lhm_thermal_rank(r: &SensorReading) -> Option<(LhmRole, usize)> {
-    if !r.sensor_type.contains("temperature") {
+    if !r.sensor_type.contains("temperature") || temperature_reference(&r.name) {
         return None;
     }
     let matches = |words: &[&str]| words.iter().position(|word| contains_ascii_icase(&r.name, word));
     let silicon = SILICON_TEMP_SANITY_RANGE_C.contains(&r.value);
     match r.hw_kind.as_ref() {
-        "cpu" if silicon && matches(&["tjmax", "distance"]).is_none() => {
+        "cpu" if silicon => {
             let rank = matches(&["tctl/tdie", "tdie", "package", "core max", "core average"]);
             Some((LhmRole::Cpu, rank.unwrap_or(usize::MAX)))
         }
@@ -3038,7 +3049,7 @@ fn lhm_thermal_rank(r: &SensorReading) -> Option<(LhmRole, usize)> {
             if matches(&["memory", "vram", "gddr", "vrm", "vr "]).is_some() {
                 return None;
             }
-            if let Some(rank) = matches(&["hot spot", "hotspot", "junction"]) {
+            if let Some(rank) = matches(&["hot spot", "hotspot", "hot-spot", "hot_spot", "junction"]) {
                 Some((LhmRole::Hotspot, rank))
             } else {
                 let rank = matches(&["gpu core", "edge", "core"]);
@@ -3076,20 +3087,23 @@ fn lhm_peer_id(r: &SensorReading, role: LhmRole) -> String {
 
 /// A preferred label on one GPU or socket must not mask another device
 /// whose driver calls its primary temperature by a different name.
-fn lhm_temperatures(readings: &[SensorReading]) -> BTreeMap<(LhmRole, String), (usize, &SensorReading)> {
-    let discrete = readings.iter().any(|r| r.hw_kind == "gpu");
+fn lhm_temperatures(readings: &[SensorReading]) -> impl Iterator<Item = (LhmRole, &SensorReading, bool)> {
+    let mut discrete = [false; 4];
     let mut peers = BTreeMap::new();
     for r in readings {
-        if discrete && r.hw_kind == "igpu" {
-            continue;
-        }
         let Some((role, rank)) = lhm_thermal_rank(r) else { continue };
+        discrete[role as usize] |= r.hw_kind == "gpu";
         let best = peers.entry((role, lhm_peer_id(r, role))).or_insert((rank, r));
         if rank < best.0 || (rank == best.0 && r.value > best.1.value) {
             *best = (rank, r);
         }
     }
-    peers
+    // Load or power from a sleeping adapter is not a temperature. Decide
+    // separately for core and hotspot, after ranking within each device.
+    peers.into_iter().map(move |((role, _), (_, r))| {
+        let preferred = r.hw_kind != "igpu" || !discrete[role as usize];
+        (role, r, preferred)
+    })
 }
 
 #[inline]
@@ -3841,17 +3855,15 @@ fn finalize_lhm_snapshot(parsed: LhmParseOutput) -> SensorSnapshot {
                 if igpu_name_idx.is_none() && !r.hardware.is_empty() {
                     igpu_name_idx = Some(i);
                 }
-                if !has_discrete_gpu {
-                    if is_load {
-                        igpu.load
-                            .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
-                    } else if is_power {
-                        igpu.power.consider(
-                            &r.name,
-                            r.value,
-                            &["gpu package", "gpu power", "board power", "package", "total"],
-                        );
-                    }
+                if is_load {
+                    igpu.load
+                        .consider(&r.name, r.value, &["gpu core", "core", "d3d 3d"]);
+                } else if is_power {
+                    igpu.power.consider(
+                        &r.name,
+                        r.value,
+                        &["gpu package", "gpu power", "board power", "package", "total"],
+                    );
                 }
             }
             "storage" => {
@@ -3880,16 +3892,19 @@ fn finalize_lhm_snapshot(parsed: LhmParseOutput) -> SensorSnapshot {
         }
     }
 
-    let gpu = if has_discrete_gpu { dgpu } else { igpu };
     let mut hottest: [Option<&SensorReading>; 4] = [None; 4];
-    for ((role, _), (_, reading)) in lhm_temperatures(&flat) {
+    for (role, reading, preferred) in lhm_temperatures(&flat) {
+        if !preferred && reading.value < role.safety_limit() {
+            continue;
+        }
         let current = &mut hottest[role as usize];
         if current.is_none_or(|prev| reading.value > prev.value) {
             *current = Some(reading);
         }
     }
     let [cpu_temp, gpu_temp, hotspot, liquid] = hottest;
-    let gpu_idx = if has_discrete_gpu { gpu_name_idx } else { igpu_name_idx };
+    let discrete = gpu_temp.or(hotspot).map_or(has_discrete_gpu, |r| r.hw_kind == "gpu");
+    let (gpu, gpu_idx) = if discrete { (dgpu, gpu_name_idx) } else { (igpu, igpu_name_idx) };
     let mut snap = SensorSnapshot {
         cpu_name: cpu_temp.filter(|r| !r.hardware.is_empty())
             .or_else(|| cpu_name_idx.map(|i| &flat[i]))
@@ -4445,6 +4460,27 @@ mod tests {
     }
 
     #[test]
+    fn lhm_headroom_limits_and_hot_spots_cannot_trip_the_core_override() {
+        let mut sample = parse_lhm_bytes(br#"{"Children":[
+            {"Text":"Intel", "HardwareId":"/intelcpu/0", "Children":[
+                {"SensorId":"/intelcpu/0/temperature/1","Text":"CPU Core Headroom","Type":"Temperature","Value":"95 C"},
+                {"SensorId":"/intelcpu/0/temperature/2","Text":"CPU Package Tj Max","Type":"Temperature","Value":"100 C"}
+            ]},
+            {"Text":"AMD", "HardwareId":"/gpu-amd/0", "Children":[
+                {"SensorId":"/gpu-amd/0/temperature/1","Text":"GPU Core Thermal Limit","Type":"Temperature","Value":"100 C"},
+                {"SensorId":"/gpu-amd/0/temperature/2","Text":"GPU Hot-Spot","Type":"Temperature","Value":"99 C"},
+                {"SensorId":"/gpu-amd/0/temperature/3","Text":"GPU Distance to TjMax","Type":"Temperature","Value":"96 C"}
+            ]}
+        ]}"#).unwrap();
+        let mut history = LhmThermalHistory::default();
+        history.observe("http://a", &mut sample);
+        assert_eq!((sample.cpu_temp, sample.gpu_temp, sample.gpu_hotspot), (None, None, Some(99.0)));
+        assert!(!crate::fans::safety_override_triggered(&sample));
+        assert!(history.known[0].is_empty() && history.known[1].is_empty());
+        assert_eq!(history.known[2].len(), 1);
+    }
+
+    #[test]
     fn preserves_na_control_channels_and_stopped_fans() {
         let json = serde_json::json!({
             "Text": "Computer",
@@ -4747,6 +4783,65 @@ mod tests {
         assert!(!partial.thermal_incomplete());
         assert_eq!(history.source, "http://b");
         assert_eq!(history.known[1].len(), 1);
+    }
+
+    #[test]
+    fn hybrid_lhm_cannot_hide_a_hot_integrated_gpu_or_hotspot() {
+        let mut history = LhmThermalHistory::default();
+        let mut poll = |core: &str, hotspot: &str| {
+            let tree = serde_json::json!({"Children": [
+                {"Text":"NVIDIA", "HardwareId":"/gpu-nvidia/0", "Children":[
+                    {"SensorId":"/gpu-nvidia/0/temperature/0","Text":"GPU Core","Type":"Temperature","Value":"46 C"},
+                    {"SensorId":"/gpu-nvidia/0/temperature/1","Text":"Hot Spot","Type":"Temperature","Value":"58 C"},
+                    {"Text":"GPU Core","Type":"Load","Value":"5 %"}
+                ]},
+                {"Text":"AMD Radeon 780M Graphics", "HardwareId":"/gpu-amd/0", "Children":[
+                    {"SensorId":"/gpu-amd/0/temperature/0","Text":"GPU Core","Type":"Temperature","Value":core},
+                    {"SensorId":"/gpu-amd/0/temperature/1","Text":"Hot Spot","Type":"Temperature","Value":hotspot},
+                    {"SensorId":"/gpu-amd/0/temperature/2","Text":"Memory Junction","Type":"Temperature","Value":"119 C"},
+                    {"Text":"GPU Core","Type":"Load","Value":"96 %"}
+                ]}
+            ]});
+            let mut s = parse_lhm_bytes(&serde_json::to_vec(&tree).unwrap()).unwrap();
+            history.observe("http://a", &mut s);
+            let checks = crate::fans::thermal_checks(&s);
+            ((checks[1].1, checks[2].1), s)
+        };
+        let cool = (Some(false), Some(false));
+        let (checks, s) = poll("72 C", "93 C");
+        assert_eq!(checks, cool);
+        assert_eq!((s.gpu_name.as_str(), s.gpu_temp, s.gpu_load), ("NVIDIA", Some(46.0), 5.0));
+        let (checks, s) = poll("95 C", "108 C");
+        assert_eq!(checks, (Some(true), Some(true)));
+        assert_eq!(s.gpu_name, "AMD Radeon 780M Graphics");
+        assert_eq!((s.gpu_temp, s.gpu_hotspot, s.gpu_load), (Some(95.0), Some(108.0), 96.0));
+        assert_eq!(poll("0 C", "255 C").0, (None, None));
+        assert_eq!(poll("-", "88 C").0, (None, Some(false)));
+        assert_eq!(poll("44 C", "-").0, cool);
+        // A temporary alarm must not make an otherwise sleeping iGPU mandatory.
+        assert_eq!(poll("-", "-").0, cool);
+    }
+
+    #[test]
+    fn hybrid_lhm_discrete_load_alone_cannot_mask_the_only_live_gpu_temperature() {
+        let mut devices = vec![
+            serde_json::json!({"Text":"NVIDIA", "HardwareId":"/gpu-nvidia/0", "Children":[
+                {"SensorId":"/gpu-nvidia/0/temperature/0","Text":"GPU Core","Type":"Temperature","Value":"0 C"},
+                {"Text":"GPU Core","Type":"Load","Value":"0 %"}
+            ]}),
+            serde_json::json!({"Text":"Intel(R) Graphics", "HardwareId":"/gpu-intel/0", "Children":[
+                {"SensorId":"/gpu-intel/0/temperature/0","Text":"GPU Core","Type":"Temperature","Value":"76 C"},
+                {"Text":"GPU Core","Type":"Load","Value":"55 %"}
+            ]}),
+        ];
+        for _ in 0..2 {
+            let tree = serde_json::json!({"Children": devices});
+            let s = parse_lhm_bytes(&serde_json::to_vec(&tree).unwrap()).unwrap();
+            assert_eq!(s.gpu_temp, Some(76.0));
+            assert_eq!(s.gpu_name, "Intel(R) Graphics");
+            assert_eq!(s.gpu_load, 55.0);
+            devices.reverse();
+        }
     }
 
     #[test]

@@ -484,7 +484,7 @@ impl Scan {
             let normalized = label.as_deref().map(key).unwrap_or_default();
             let i = self.readings.len();
             match ch.sensor_type {
-                "temperature" => {
+                "temperature" if !super::temperature_reference(&normalized) => {
                     self.hwmon_zones.insert(driver.clone());
                     self.temperature(i, &driver, &normalized, ch.index, value);
                 }
@@ -566,9 +566,6 @@ impl Scan {
     }
 
     fn temperature(&mut self, i: usize, driver: &str, label: &str, index: u16, value: f32) {
-        if label.contains("distance") || label.contains("tjmax") || label.contains("headroom") {
-            return;
-        }
         let label = label
             .strip_suffix("temperature")
             .filter(|s| !s.is_empty())
