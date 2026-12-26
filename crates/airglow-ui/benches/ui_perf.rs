@@ -214,7 +214,11 @@ impl Runner {
         let reallocs = REALLOC_COUNT.load(Ordering::SeqCst) as f64 / alloc_iters as f64;
         let bytes = ALLOC_BYTES.load(Ordering::SeqCst) as f64 / alloc_iters as f64;
 
-        let ns_per_unit = (units_per_iter > 0).then(|| median_ns / units_per_iter as f64);
+        let ns_per_unit = if units_per_iter > 0 {
+            Some(median_ns / units_per_iter as f64)
+        } else {
+            None
+        };
         let unit_str = match ns_per_unit {
             Some(u) => format!("{u:6.1} ns/u"),
             None => "          ".to_string(),

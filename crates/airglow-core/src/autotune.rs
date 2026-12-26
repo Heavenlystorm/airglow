@@ -917,13 +917,17 @@ impl FanTune {
                 }
             }
         }
-        let temp_mean = (t_cnt > 0).then(|| t_sum / t_cnt as f32);
-        let power_mean = (p_cnt > 0).then(|| p_sum / p_cnt as f32);
-        if let (Some(temp), Some(&duty)) = (temp_mean, self.thermal_steps.get(idx)) {
+        if t_cnt > 0
+            && let Some(&duty) = self.thermal_steps.get(idx)
+        {
             self.thermal.push(ThermalPoint {
                 duty,
-                temp,
-                power_w: power_mean,
+                temp: t_sum / t_cnt as f32,
+                power_w: if p_cnt > 0 {
+                    Some(p_sum / p_cnt as f32)
+                } else {
+                    None
+                },
             });
         }
         self.window.clear();

@@ -14,6 +14,39 @@ fn setup_and_device_journey() {
 }
 
 #[test]
+fn keyboard_quit_preserves_the_tray_preference() {
+    isolated("keyboard_quit_preserves_the_tray_preference", false, || {
+        let store = ConfigStore::new(default_data_dir());
+        let mut config = AppConfig::default();
+        config.settings.lhm_url.clear();
+        config.settings.openrgb_enabled = false;
+        config.settings.minimize_to_tray_on_close = true;
+        config.auto_check_updates = false;
+        store.save(&config).unwrap();
+        let mut app = AirglowApp::new_headless(EngineHandle::start());
+        for action in [Message::CancelReview, Message::ConfirmReview] {
+            dispatch(&mut app, Message::ToggleCommandPalette);
+            dispatch(&mut app, Message::PaletteQueryChanged("quit".into()));
+            dispatch(&mut app, Message::PaletteExecuteIfOpen);
+            assert!(app.reviewing_change() && app.engine.is_alive());
+            dispatch(&mut app, action.clone());
+            assert!(!app.reviewing_change());
+            assert_eq!(
+                app.engine.is_alive(),
+                matches!(action, Message::CancelReview)
+            );
+        }
+        assert!(
+            store
+                .load_with_report()
+                .config
+                .settings
+                .minimize_to_tray_on_close
+        );
+    });
+}
+
+#[test]
 fn review_saved_changes_and_recover_an_import() {
     isolated(
         "review_saved_changes_and_recover_an_import",
