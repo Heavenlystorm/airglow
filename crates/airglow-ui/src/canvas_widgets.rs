@@ -2327,7 +2327,7 @@ pub enum GaugeFace {
     Meter,
 }
 
-fn draw_gauge_face(frame: &mut Frame, center: Point, size: f32, face: GaugeFace, ink: Color) {
+pub(crate) fn draw_gauge_face(frame: &mut Frame, center: Point, size: f32, face: GaugeFace, ink: Color) {
     let k = size / 100.0;
     let at = |x: f32, y: f32| Point::new(center.x + x * k, center.y + y * k);
     let line = Stroke::default()

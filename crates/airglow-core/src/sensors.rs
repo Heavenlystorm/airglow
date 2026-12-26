@@ -664,11 +664,9 @@ fn classify_http_status(code: u16) -> String {
     }
 }
 
-/// Splits a host[:port] into `(addr_str, original_host_header)` while properly handling
-/// case-insensitive `localhost`, IPv6 bracket notation `[::1]` / `[::1]:8085`, and DNS hostnames.
-pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, String), String> {
-    use std::net::ToSocketAddrs;
-
+/// Split the authority without resolving the address. Settings can validate drafts
+/// with the same syntax as the worker without performing DNS on the UI thread.
+fn split_lhm_host_port(host_port: &str) -> Result<(String, u16), String> {
     let host_port = host_port.trim();
     if host_port.is_empty() {
         return Err("LHM URL is missing a host".to_string());
@@ -713,6 +711,13 @@ pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, Stri
         host_part
     };
 
+    Ok((lookup_host, port))
+}
+
+pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, String), String> {
+    use std::net::ToSocketAddrs;
+
+    let (lookup_host, port) = split_lhm_host_port(host_port)?;
     let addr_str = format!("{lookup_host}:{port}");
     let addr: SocketAddr = addr_str
         .parse()
@@ -732,7 +737,7 @@ pub(crate) fn resolve_lhm_host_port(host_port: &str) -> Result<(SocketAddr, Stri
             first_v6.ok_or_else(|| format!("Could not resolve LHM host '{addr_str}'"))
         })?;
 
-    Ok((addr, host_port.to_string()))
+    Ok((addr, host_port.trim().to_string()))
 }
 
 /// Strips `?`/`#` query or fragment components, rejects embedded whitespace/control characters,
@@ -765,7 +770,7 @@ pub(crate) fn normalize_lhm_base_path(raw_path: &str) -> Result<String, String> 
     Ok(format!("/{trimmed}"))
 }
 
-fn parse_lhm_url(base_url: &str) -> Result<(SocketAddr, String, String), String> {
+fn split_lhm_url(base_url: &str) -> Result<(&str, String), String> {
     let trimmed = base_url.trim();
     if trimmed.bytes().any(|b| b < b' ' || b == 0x7F) {
         return Err("Invalid LHM URL (contains control characters)".to_string());
@@ -785,6 +790,33 @@ fn parse_lhm_url(base_url: &str) -> Result<(SocketAddr, String, String), String>
         Some((hp, p)) => (hp, normalize_lhm_base_path(p)?),
         None => (without_qf, String::new()),
     };
+    Ok((host_port, base_path))
+}
+
+/// Check a proposed address locally. This does not resolve a hostname or make a
+/// request. Fixed messages avoid reflecting credentials or URL parameters.
+pub fn validate_lhm_url_syntax(base_url: &str) -> Result<(), &'static str> {
+    let (authority, _) = split_lhm_url(base_url)
+        .map_err(|_| "Enter an HTTP address, such as http://127.0.0.1:8085, without spaces.")?;
+    if authority.contains('@') {
+        return Err("Keep credentials out of the address. Use lhm-auth.json for authentication.");
+    }
+    let (host, port) = split_lhm_host_port(authority)
+        .map_err(|_| "Enter a server name or IP address and an optional port from 1 to 65535.")?;
+    if port == 0 {
+        return Err("Use a port from 1 to 65535.");
+    }
+    if host.is_empty()
+        || host.contains('\\')
+        || (host.contains(['[', ']']) && format!("{host}:{port}").parse::<SocketAddr>().is_err())
+    {
+        return Err("Enter a server name or IP address. Use [::1]:8085 for IPv6 with a port.");
+    }
+    Ok(())
+}
+
+fn parse_lhm_url(base_url: &str) -> Result<(SocketAddr, String, String), String> {
+    let (host_port, base_path) = split_lhm_url(base_url)?;
     let (addr, host_header) = resolve_lhm_host_port(host_port)?;
     let path = format!("{base_path}/data.json");
     Ok((addr, host_header, path))
@@ -4238,6 +4270,37 @@ mod tests {
         assert_eq!(snap.total_power_w, Some(28.5));
         assert_eq!(snap.net_down_bps, Some(12.0 * 1024.0 * 1024.0));
         assert_eq!(snap.net_up_bps, Some(1.5 * 1024.0 * 1024.0));
+    }
+
+    #[test]
+    fn address_validation_accepts_client_syntax_without_resolving_hosts() {
+        for address in [
+            "http://localhost",
+            " HTTP://LOCALHOST:8085/data.json ",
+            "http://[::1]:8085/lhm/data.json",
+            "http://::1",
+            "http://127.0.0.1:8085/sub/data.json?x=1/2#top",
+            "http://no-such-host.invalid/monitor/",
+        ] {
+            assert_eq!(super::validate_lhm_url_syntax(address), Ok(()), "{address}");
+        }
+        for address in [
+            "",
+            "https://localhost",
+            "http://",
+            "http://:8085",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://[::1",
+            "http://[broken]:8085",
+            "http://localhost/bad path",
+            "http://local\r\nhost",
+            "http://user:secret@example.com:8085/?private",
+            "http://localhost:secret",
+        ] {
+            let error = super::validate_lhm_url_syntax(address).expect_err("invalid address");
+            assert!(!error.contains("secret") && !error.contains("private"));
+        }
     }
 
     #[test]

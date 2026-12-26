@@ -885,6 +885,15 @@ pub struct LhmFanController {
     attempt_counter: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 }
 
+/// The endpoint belongs to the channel handover. A pending settings edit may
+/// already point elsewhere by the time the shutdown or panic handler runs.
+#[derive(Clone, Default)]
+pub(crate) struct DrivenLhmChannels {
+    pub url: String,
+    pub auth: Option<String>,
+    pub ids: Vec<String>,
+}
+
 impl Default for LhmFanController {
     fn default() -> Self {
         Self::new()
@@ -949,6 +958,29 @@ impl LhmFanController {
         let mut ids: Vec<String> = self.sent.keys().cloned().collect();
         ids.sort();
         ids
+    }
+
+    pub(crate) fn driven_channels(&self) -> DrivenLhmChannels {
+        if self.sent.is_empty() {
+            return DrivenLhmChannels::default();
+        }
+        DrivenLhmChannels {
+            url: self.last_lhm_url.clone().unwrap_or_default(),
+            auth: self.last_auth_header.clone(),
+            ids: self.driven_ids(),
+        }
+    }
+
+    /// Return false if the previous server did not acknowledge every handover,
+    /// even if a transport error made us forget the dead connection.
+    pub(crate) fn release_driven_channels(&mut self) -> bool {
+        if !self.sent.is_empty()
+            && let Some(url) = self.last_lhm_url.clone()
+        {
+            let auth = self.last_auth_header.clone();
+            return self.release_all_inner(&url, auth.as_deref(), true);
+        }
+        self.sent.is_empty()
     }
 
     /// Marks all currently driven channels as stale so they will be resent on the next `apply`,
@@ -1097,9 +1129,9 @@ impl LhmFanController {
         lhm_url: &str,
         auth_header: Option<&str>,
         clear_on_transport_error: bool,
-    ) {
+    ) -> bool {
         if self.sent.is_empty() {
-            return;
+            return true;
         }
         if lhm_url.trim().is_empty() {
             if clear_on_transport_error {
@@ -1107,7 +1139,7 @@ impl LhmFanController {
                 self.retry_at.clear();
                 self.release_retry_at.clear();
             }
-            return;
+            return false;
         }
         let mut http = std::mem::replace(&mut self.http, LhmPostClient::new());
         let mut host_down_err: Option<String> = None;
@@ -1142,11 +1174,13 @@ impl LhmFanController {
             }
         });
         self.http = http;
+        let all_released = self.sent.is_empty();
         if clear_on_transport_error && host_down_err.is_some() {
             self.sent.clear();
             self.retry_at.clear();
             self.release_retry_at.clear();
         }
+        all_released
     }
 
     /// Hands one specific channel back to Auto (`value=null`).
@@ -1863,7 +1897,10 @@ mod tests {
 
         // 2. Shutdown release + second shutdown pass + Drop must total 1 attempt (not 15).
         attempts.store(0, Ordering::SeqCst);
-        ctrl.release_all_for_shutdown(&url, None);
+        assert!(
+            !ctrl.release_driven_channels(),
+            "transport failure must be reported"
+        );
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         assert!(
             ctrl.driven_ids().is_empty(),

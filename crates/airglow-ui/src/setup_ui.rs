@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+use airglow_core::config::AppSettings;
 use airglow_core::setup::{self, BackendSetupResult as SetupResult, BackendState};
 
 /// Approximate size of the portable helper pack, used in user-facing copy.
@@ -14,6 +15,133 @@ pub const HELPER_PACK_SIZE_HINT: &str = "~51 MB";
 
 /// Result delivered by the background full-install task.
 pub type SetupOutcome = Result<SetupResult, String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Endpoint {
+    Sensors,
+    OpenRgb,
+}
+
+/// Keep unfinished edits out of the running hardware engine. Host and port are
+/// validated and applied together. The two servers can be edited independently.
+#[derive(Debug, Clone)]
+pub struct EndpointDrafts {
+    pub lhm_url: String,
+    pub openrgb_host: String,
+    pub openrgb_port: String,
+}
+
+impl EndpointDrafts {
+    pub fn from_settings(settings: &AppSettings) -> Self {
+        Self {
+            lhm_url: settings.lhm_url.clone(),
+            openrgb_host: settings.openrgb_host.clone(),
+            openrgb_port: settings.openrgb_port.to_string(),
+        }
+    }
+
+    pub fn reset(&mut self, endpoint: Endpoint, settings: &AppSettings) {
+        match endpoint {
+            Endpoint::Sensors => self.lhm_url.clone_from(&settings.lhm_url),
+            Endpoint::OpenRgb => {
+                self.openrgb_host.clone_from(&settings.openrgb_host);
+                self.openrgb_port = settings.openrgb_port.to_string();
+            }
+        }
+    }
+
+    pub fn changed(&self, endpoint: Endpoint, settings: &AppSettings) -> bool {
+        match endpoint {
+            Endpoint::Sensors => self.lhm_url != settings.lhm_url,
+            Endpoint::OpenRgb => {
+                self.openrgb_host != settings.openrgb_host
+                    || self.openrgb_port != settings.openrgb_port.to_string()
+            }
+        }
+    }
+
+    pub fn is_local_default(&self, endpoint: Endpoint) -> bool {
+        match endpoint {
+            Endpoint::Sensors => is_default_lhm_url(&self.lhm_url),
+            Endpoint::OpenRgb => self
+                .openrgb_port
+                .trim()
+                .parse()
+                .is_ok_and(|port| is_default_openrgb_endpoint(&self.openrgb_host, port)),
+        }
+    }
+
+    fn openrgb_address(&self) -> Result<(&str, u16), &'static str> {
+        let host = self.openrgb_host.trim();
+        let port = self
+            .openrgb_port
+            .trim()
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or("Enter an OpenRGB port from 1 to 65535.")?;
+        // The socket client accepts bare IPv6 and bracketed IPv6. DNS hostnames
+        // are checked for syntax only. Never resolve a hostname on the UI thread.
+        let valid_ip = host.parse::<std::net::IpAddr>().is_ok()
+            || (host.starts_with('[')
+                && format!("{host}:{port}")
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok());
+        if !valid_ip
+            && (host.is_empty()
+                || host.contains([':', '/', '\\', '@', '?', '#', '[', ']'])
+                || host.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err("Enter a host name or IP address without a URL or port.");
+        }
+        Ok((host, port))
+    }
+
+    pub fn validate(&self, endpoint: Endpoint, tuning: bool) -> Result<(), &'static str> {
+        match endpoint {
+            Endpoint::Sensors if tuning => {
+                Err("Finish Auto-tune or cancel it in Fans before changing the sensor address.")
+            }
+            Endpoint::Sensors => airglow_core::sensors::validate_lhm_url_syntax(&self.lhm_url),
+            Endpoint::OpenRgb => self.openrgb_address().map(|_| ()),
+        }
+    }
+
+    pub fn apply_to(
+        &self,
+        endpoint: Endpoint,
+        settings: &mut AppSettings,
+        tuning: bool,
+    ) -> Result<(), &'static str> {
+        match endpoint {
+            Endpoint::Sensors => {
+                self.validate(endpoint, tuning)?;
+                settings.lhm_url = self.lhm_url.trim().into();
+            }
+            Endpoint::OpenRgb => {
+                let (host, port) = self.openrgb_address()?;
+                settings.openrgb_host = host.into();
+                settings.openrgb_port = port;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn sensor_address_notice(credentials: bool, assigned_fans: bool) -> Option<&'static str> {
+    match (credentials, assigned_fans) {
+        (true, true) => Some(
+            "Apply only to a trusted server. Airglow sends your saved credentials to the new address and applies your fan settings to matching headers.",
+        ),
+        (true, false) => Some(
+            "Apply only to a trusted server. Airglow sends your saved credentials to the new address.",
+        ),
+        (false, true) => Some(
+            "Airglow applies your saved fan settings to matching headers on the new server. Review your assignments in Fans first.",
+        ),
+        (false, false) => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupTone {
@@ -27,6 +155,23 @@ pub enum SetupTone {
 pub struct SetupSummary {
     pub headline: &'static str,
     pub tone: SetupTone,
+}
+
+/// Live connections can differ from the installed components, for example when
+/// the user runs their own server or a previous sensor sample is still on screen.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetupConnections {
+    pub lhm_connected: bool,
+    pub lhm_cached: bool,
+    pub openrgb_connected: bool,
+    pub openrgb_enabled: bool,
+    pub custom_endpoints: bool,
+}
+
+pub struct SetupAdvice {
+    pub summary: SetupSummary,
+    pub intro: String,
+    pub emphasize_install: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,8 +197,19 @@ pub enum SetupOp {
     Uninstall,
 }
 
+/// Exactly one disk probe can run at a time. Only an explicit recheck should replace
+/// the result of the operation the user just saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Probe {
+    #[default]
+    Loading,
+    Refreshing,
+    Idle,
+    Failed,
+}
+
 /// UI-side state for the full-install card and one-click entry points.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct SetupUiState {
     pub backend: Option<BackendState>,
     pub busy: bool,
@@ -67,27 +223,56 @@ pub struct SetupUiState {
     /// True when `result` came from a run in this app session (rather than the
     /// persisted `setup-result.json` loaded at boot or on "Check again").
     result_fresh: bool,
-    /// True while an async `RefreshSetupState` disk probe is in flight.
-    refresh_pending: bool,
-}
-
-impl Default for SetupUiState {
-    fn default() -> Self {
-        Self {
-            backend: None,
-            busy: false,
-            op: SetupOp::Install,
-            phase: Arc::new(Mutex::new(String::new())),
-            phase_line: String::new(),
-            last_error: None,
-            result: None,
-            result_fresh: false,
-            refresh_pending: false,
-        }
-    }
+    probe: Probe,
+    details_open: bool,
+    confirming_removal: bool,
 }
 
 impl SetupUiState {
+    pub fn checking(&self) -> bool {
+        matches!(self.probe, Probe::Loading | Probe::Refreshing)
+    }
+
+    pub fn check_failed(&self) -> bool {
+        self.probe == Probe::Failed
+    }
+
+    /// Never pick the install mode or target directory from an unknown/stale snapshot.
+    pub fn can_run(&self) -> bool {
+        self.probe == Probe::Idle
+            && self.backend.is_some()
+            && !self.busy
+            && !self.confirming_removal
+    }
+
+    pub fn toggle_details(&mut self) {
+        self.details_open = !self.details_open;
+        self.cancel_removal();
+    }
+
+    pub fn details_open(&self) -> bool {
+        self.details_open
+    }
+
+    pub fn request_removal(&mut self) {
+        if self.can_run() && self.details_open && self.backend.as_ref().is_some_and(|s| s.installed)
+        {
+            self.confirming_removal = true;
+        }
+    }
+
+    pub fn confirming_removal(&self) -> bool {
+        self.confirming_removal
+            && self.details_open
+            && !self.busy
+            && self.probe == Probe::Idle
+            && self.backend.as_ref().is_some_and(|s| s.installed)
+    }
+
+    pub fn cancel_removal(&mut self) {
+        self.confirming_removal = false;
+    }
+
     /// Loads the current managed-backend state from disk. Never touches the network.
     pub fn load() -> Self {
         let backend = setup::backend_state();
@@ -95,6 +280,7 @@ impl SetupUiState {
         Self {
             backend: Some(backend),
             result,
+            probe: Probe::Idle,
             ..Self::default()
         }
     }
@@ -103,13 +289,12 @@ impl SetupUiState {
     /// Does not clobber a setup run or result already started in this session, except when a
     /// manual "Check again" refresh (`begin_refresh`) requested `apply_refreshed_backend`.
     pub fn apply_loaded_backend(&mut self, backend: BackendState) {
-        if self.refresh_pending {
-            self.refresh_pending = false;
-            if !self.busy {
-                self.apply_refreshed_backend(backend);
-                return;
-            }
+        self.cancel_removal();
+        if self.probe == Probe::Refreshing && !self.busy {
+            self.apply_refreshed_backend(backend);
+            return;
         }
+        self.probe = Probe::Idle;
         if self.busy || self.result_fresh {
             self.backend = Some(backend);
             return;
@@ -121,15 +306,30 @@ impl SetupUiState {
     }
 
     /// Marks an async "Check again" refresh as pending for the next `SetupStateLoaded`.
-    pub fn begin_refresh(&mut self) {
-        self.refresh_pending = true;
+    pub fn begin_refresh(&mut self) -> bool {
+        if self.busy || self.checking() {
+            return false;
+        }
+        self.cancel_removal();
+        self.probe = Probe::Refreshing;
+        true
+    }
+
+    pub fn refresh_pending(&self) -> bool {
+        self.probe == Probe::Refreshing
+    }
+
+    pub fn fail_check(&mut self) {
+        self.probe = Probe::Failed;
+        self.cancel_removal();
     }
 
     /// Marks a full-install run as started and clears any previous task error.
     pub fn begin_run(&mut self, initial_phase: impl Into<String>) {
         self.op = SetupOp::Install;
         self.busy = true;
-        self.refresh_pending = false;
+        self.probe = Probe::Idle;
+        self.cancel_removal();
         self.last_error = None;
         self.result_fresh = false;
         self.set_phase(initial_phase.into());
@@ -139,7 +339,8 @@ impl SetupUiState {
     pub fn begin_uninstall(&mut self, initial_phase: impl Into<String>) {
         self.op = SetupOp::Uninstall;
         self.busy = true;
-        self.refresh_pending = false;
+        self.probe = Probe::Idle;
+        self.cancel_removal();
         self.last_error = None;
         self.result_fresh = false;
         self.set_phase(initial_phase.into());
@@ -182,6 +383,8 @@ impl SetupUiState {
     /// afterwards (`reload_backend`) so the rows reflect what the helper installed.
     pub fn finish(&mut self, outcome: SetupOutcome) {
         self.busy = false;
+        self.probe = Probe::Loading;
+        self.cancel_removal();
         self.set_phase(String::new());
         match outcome {
             Ok(result) => {
@@ -198,7 +401,7 @@ impl SetupUiState {
 
     /// Reloads managed-backend state from disk without network access.
     pub fn reload_backend(&mut self) {
-        self.backend = Some(setup::backend_state());
+        self.apply_loaded_backend(setup::backend_state());
     }
 
     /// "Check again": reloads state from disk, clears any stale task-level error, and
@@ -211,23 +414,15 @@ impl SetupUiState {
     /// Pure state transition for `refresh_from_disk`, separated so unit tests do not
     /// depend on `%LOCALAPPDATA%`.
     pub fn apply_refreshed_backend(&mut self, backend: BackendState) {
-        self.refresh_pending = false;
+        self.probe = Probe::Idle;
+        self.cancel_removal();
         self.last_error = None;
-        let prev_fresh_ts = self
-            .result_fresh
-            .then(|| self.result.as_ref().map(|r| r.finished_at_unix))
-            .flatten();
-        match backend.last_result.clone() {
-            Some(result) => {
-                self.result_fresh =
-                    prev_fresh_ts.is_some_and(|ts| ts > 0 && ts == result.finished_at_unix);
-                self.result = Some(result);
-            }
-            None => {
-                self.result = None;
-                self.result_fresh = false;
-            }
-        }
+        // The helper records timestamps to the second. A quick retry can share the
+        // timestamp of a different operation, including an unsuccessful one.
+        self.result_fresh = self.result_fresh
+            && self.result.as_ref().is_some_and(|r| r.finished_at_unix > 0)
+            && self.result == backend.last_result;
+        self.result = backend.last_result.clone();
         if !self.result_fresh {
             self.op = SetupOp::Install;
         }
@@ -237,17 +432,38 @@ impl SetupUiState {
     /// The error to show on the card: a task-level failure first, then a failed
     /// helper result (which stays visible until the next run).
     pub fn error_message(&self) -> Option<&str> {
-        if let Some(error) = self.last_error.as_deref() {
-            let trimmed = error.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
+        let error = self.last_error.as_deref().or_else(|| {
+            self.result
+                .as_ref()
+                .filter(|result| !result.ok)
+                .map(|result| result.message.as_str())
+        })?;
+        Some(match error.trim() {
+            "" => "The setup helper stopped without a message.",
+            message => message,
+        })
+    }
+
+    /// Keep the helper's exact error visible. These are recovery suggestions, not
+    /// guesses about whether a particular component succeeded.
+    pub fn recovery_hint(&self) -> Option<&'static str> {
+        let error = self.error_message()?;
+        if error.contains("permission was declined")
+            || (self.last_error.is_none() && self.result.as_ref().is_some_and(|r| r.exit_code == 5))
+        {
+            return Some(
+                "Try again from a Windows administrator account. You can still use supported USB lighting without setup.",
+            );
         }
-        self.result
-            .as_ref()
-            .filter(|result| !result.ok)
-            .map(|result| result.message.trim())
-            .filter(|message| !message.is_empty())
+        if error.contains("SHA-256 mismatch") || error.contains("payload check failed") {
+            return Some("Get a fresh installer from Airglow’s release page before trying again.");
+        }
+        if error.contains("SHA256SUMS.txt") || error.contains("download") {
+            return Some(
+                "Check your connection to GitHub Releases and try again, or use the full installer offline.",
+            );
+        }
+        None
     }
 
     pub fn success_result(&self) -> Option<&SetupResult> {
@@ -415,13 +631,11 @@ impl SetupUiState {
         if self.result_fresh {
             return true;
         }
-        if self.pawnio_reboot_pending() {
-            !lhm_connected
-        } else if self.vcredist_reboot_pending() {
-            openrgb_enabled && !openrgb_connected
-        } else {
-            !lhm_connected
-        }
+        // A single run may need to finish both components. The first one back
+        // online must not mask a pending restart for the other.
+        let vc = self.vcredist_reboot_pending();
+        (vc && openrgb_enabled && !openrgb_connected)
+            || ((!vc || self.pawnio_reboot_pending()) && !lhm_connected)
     }
 
     pub fn reboot_detail_text(&self) -> &'static str {
@@ -429,6 +643,8 @@ impl SetupUiState {
             result.reboot_required && result.message.contains("removing the previous PawnIO")
         }) {
             "Click Repair full install after the restart to finish installing PawnIO."
+        } else if self.pawnio_reboot_pending() && self.vcredist_reboot_pending() {
+            "Restart to finish setting up PawnIO and the Visual C++ runtime."
         } else if self.pawnio_reboot_pending() {
             "PawnIO finishes activating after the restart."
         } else if self.vcredist_reboot_pending() {
@@ -543,6 +759,13 @@ pub fn fans_setup_label(
     }
 }
 
+fn backend_complete(state: &BackendState) -> bool {
+    state.lhm_installed
+        && state.openrgb_installed
+        && state.pawnio_installed
+        && state.tasks_installed
+}
+
 /// Headline status next to the card title.
 pub fn summarize(
     state: Option<&BackendState>,
@@ -564,10 +787,16 @@ pub fn summarize(
     }
     let Some(state) = state else {
         return SetupSummary {
-            headline: "Not set up yet",
-            tone: SetupTone::Neutral,
+            headline: "Checking setup…",
+            tone: SetupTone::Info,
         };
     };
+    if reboot_pending {
+        return SetupSummary {
+            headline: "Restart Windows to finish",
+            tone: SetupTone::Warm,
+        };
+    }
     if !state.installed {
         return SetupSummary {
             headline: "Not set up yet",
@@ -580,19 +809,9 @@ pub fn summarize(
             tone: SetupTone::Info,
         };
     }
-    let complete = state.lhm_installed
-        && state.openrgb_installed
-        && state.pawnio_installed
-        && state.tasks_installed;
-    if !complete {
+    if !backend_complete(state) {
         return SetupSummary {
             headline: "Partially set up",
-            tone: SetupTone::Warm,
-        };
-    }
-    if reboot_pending {
-        return SetupSummary {
-            headline: "Restart Windows to finish",
             tone: SetupTone::Warm,
         };
     }
@@ -620,32 +839,25 @@ fn card_intro_from(
     installed: bool,
     needs_update: bool,
 ) -> String {
-    let mut text = String::from("Windows asks for administrator permission once. ");
+    let mut text = String::from(if installed && needs_update {
+        "Update the managed tools and restart their sign-in tasks. "
+    } else if installed {
+        "Repair reinstalls the managed tools and restarts their sign-in tasks. "
+    } else {
+        "Setup adds the PawnIO driver and the Visual C++ runtime as needed. LibreHardwareMonitor and OpenRGB start at sign-in. "
+    });
+    text.push_str("Windows asks for administrator approval.");
     match source {
         HelperSource::NeedsDownload => text.push_str(&format!(
-            "Airglow downloads a {HELPER_PACK_SIZE_HINT} helper pack and verifies its SHA-256 first. "
+            " Airglow verifies a {HELPER_PACK_SIZE_HINT} download first."
         )),
         HelperSource::Cached => {
-            text.push_str("Airglow unpacks the cached helper pack first. ");
+            text.push_str(" Airglow checks the cached helper pack first.");
         }
         HelperSource::Bundled | HelperSource::Downloaded if helper_stale => {
-            text.push_str("Airglow looks for the matching helper pack first. ");
+            text.push_str(" Airglow checks for a matching helper pack first.");
         }
         HelperSource::Bundled | HelperSource::Downloaded => {}
-    }
-    text.push_str("The helper ");
-    if needs_update {
-        text.push_str(
-            "updates the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime in Program Files and restarts the sign-in tasks.",
-        );
-    } else if installed {
-        text.push_str(
-            "reinstalls the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and restarts the sign-in tasks.",
-        );
-    } else {
-        text.push_str(
-            "installs the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and starts them at sign-in.",
-        );
     }
     text
 }
@@ -660,7 +872,88 @@ pub fn card_intro(state: Option<&BackendState>) -> String {
             state.installed,
             state.needs_update,
         ),
-        None => card_intro_from(HelperSource::Bundled, false, false, false),
+        None => "Looking for installed tools and the setup helper on this PC.".to_string(),
+    }
+}
+
+impl SetupUiState {
+    /// Choose the next action from the live connections, disk probe and latest run.
+    /// A disconnected service alone is never a reason to promote reinstalling it.
+    pub fn card_advice(&self, links: SetupConnections, reboot: bool) -> SetupAdvice {
+        let state = self.backend.as_ref();
+        let lhm_live = links.lhm_connected && !links.lhm_cached;
+        let rgb_live = links.openrgb_enabled && links.openrgb_connected;
+        let mut summary = summarize(
+            state,
+            self.busy,
+            self.op,
+            lhm_live,
+            rgb_live,
+            links.openrgb_enabled,
+            reboot,
+        );
+        let mut emphasize_install = false;
+        let intro = if self.busy {
+            String::new()
+        } else if self.checking() {
+            summary = SetupSummary {
+                headline: "Checking setup…",
+                tone: SetupTone::Info,
+            };
+            card_intro(None)
+        } else if self.check_failed() {
+            summary = SetupSummary {
+                headline: "Check failed",
+                tone: SetupTone::Warm,
+            };
+            if state.is_some() {
+                "The installed components may have changed since the last check. Check again before continuing.".into()
+            } else {
+                "Airglow couldn’t read the current installation. Check again to retry.".into()
+            }
+        } else if reboot {
+            "Restart Windows before running setup again. After signing in, check the connections below.".into()
+        } else if links.lhm_cached {
+            summary = SetupSummary {
+                headline: "Sensors reconnecting",
+                tone: SetupTone::Warm,
+            };
+            "Airglow is showing the last sensor readings while it reconnects to LibreHardwareMonitor.".into()
+        } else if !state.is_some_and(|s| s.installed) && (lhm_live || rgb_live) {
+            summary = SetupSummary {
+                headline: "Using your own tools",
+                tone: SetupTone::Info,
+            };
+            "You can keep your own tools. With administrator approval, setup stops other copies of LibreHardwareMonitor and OpenRGB and turns off their startup entries.".into()
+        } else if links.custom_endpoints && summary.tone == SetupTone::Ok {
+            summary = SetupSummary {
+                headline: "Custom connections",
+                tone: SetupTone::Info,
+            };
+            "Airglow is using your saved addresses. A repair keeps these addresses.".into()
+        } else if state.is_some_and(backend_complete) && summary.tone == SetupTone::Warm {
+            "Check again once the tools have started. If a connection stays offline, review its address below before repairing.".into()
+        } else {
+            emphasize_install = primary_is_emphasized(summary);
+            card_intro(state)
+        };
+        if !self.busy
+            && !self.checking()
+            && !self.check_failed()
+            && !reboot
+            && (self.last_error.is_some() || self.result_fresh)
+            && self.error_message().is_some()
+        {
+            summary = SetupSummary {
+                headline: self.result_title(),
+                tone: SetupTone::Warm,
+            };
+        }
+        SetupAdvice {
+            summary,
+            intro,
+            emphasize_install,
+        }
     }
 }
 
@@ -772,11 +1065,11 @@ pub fn openrgb_row_from(facts: OpenRgbFacts<'_>) -> SetupRow {
         Some(version) => format!("OpenRGB {version}"),
         None => "OpenRGB".to_string(),
     };
-    let detail = if facts.installed {
+    let detail = if !facts.enabled {
+        format!("{installed_label} · SDK bridge disabled in settings")
+    } else if facts.installed {
         if facts.connected {
             format!("{installed_label} · SDK bridge on 127.0.0.1:6742")
-        } else if !facts.enabled {
-            format!("{installed_label} · SDK bridge disabled in settings")
         } else {
             format!("{installed_label} · waiting for 127.0.0.1:6742")
         }
@@ -786,14 +1079,12 @@ pub fn openrgb_row_from(facts: OpenRgbFacts<'_>) -> SetupRow {
         "OpenRGB SDK bridge · 127.0.0.1:6742".to_string()
     };
 
-    let (status, tone) = if facts.connected {
+    let (status, tone) = if !facts.enabled {
+        ("Disabled", SetupTone::Neutral)
+    } else if facts.connected {
         ("Online", SetupTone::Ok)
     } else if facts.installed {
-        if facts.enabled {
-            ("Installed", SetupTone::Warm)
-        } else {
-            ("Disabled", SetupTone::Neutral)
-        }
+        ("Offline", SetupTone::Warm)
     } else {
         ("Not installed", SetupTone::Neutral)
     };
@@ -819,6 +1110,61 @@ pub fn openrgb_row(state: &BackendState, connected: bool, enabled: bool) -> Setu
     })
 }
 
+pub fn sensor_connection(connected: bool, cached: bool, demo: bool, count: usize) -> SetupRow {
+    let (status, tone, detail) = if cached {
+        (
+            "Reconnecting",
+            SetupTone::Warm,
+            "The last readings are still visible. Airglow will retry the connection automatically."
+                .into(),
+        )
+    } else if connected {
+        match count {
+            0 => ("No readings", SetupTone::Warm,
+                "The server is online. Check which sensors LibreHardwareMonitor can see, then reconnect.".into()),
+            1 => ("Online", SetupTone::Ok, "One sensor is reporting. Open Devices to see the reading.".into()),
+            n => ("Online", SetupTone::Ok, format!("{n} sensors are reporting. Open Devices to see live readings.")),
+        }
+    } else if demo {
+        (
+            "Demo",
+            SetupTone::Neutral,
+            "Some readings are simulated. Connect LibreHardwareMonitor to monitor your hardware."
+                .into(),
+        )
+    } else {
+        ("Offline", SetupTone::Warm,
+            "Use Full install above or start LibreHardwareMonitor as administrator and turn on Options → Remote Web Server → Run.".into())
+    };
+    SetupRow {
+        title: "LibreHardwareMonitor",
+        detail,
+        status,
+        tone,
+    }
+}
+
+/// The SDK can be online before OpenRGB has finished discovering devices. A live
+/// bridge with zero controllers has a different remedy from an offline bridge.
+pub fn openrgb_connection(enabled: bool, connected: bool, count: u32) -> SetupRow {
+    let (status, tone, detail) = match (enabled, connected, count) {
+        (false, _, _) => ("Disabled", SetupTone::Neutral,
+            "Enable the bridge to control supported devices through OpenRGB. Direct USB lighting works independently.".into()),
+        (true, false, _) => ("Offline", SetupTone::Warm,
+            "Check the SDK server’s host and port in OpenRGB, then rescan.".into()),
+        (true, true, 0) => ("No controllers", SetupTone::Warm,
+            "OpenRGB is connected. Let it finish detecting devices, then rescan. If the list stays empty, check device detection in OpenRGB.".into()),
+        (true, true, 1) => ("Online", SetupTone::Ok, "OpenRGB reports one controller. Open Devices to see it.".into()),
+        (true, true, count) => ("Online", SetupTone::Ok, format!("OpenRGB reports {count} controllers. Open Devices to see them.")),
+    };
+    SetupRow {
+        title: "OpenRGB",
+        detail,
+        status,
+        tone,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TasksFacts<'a> {
     pub sensors_task: Option<&'a str>,
@@ -838,7 +1184,7 @@ pub fn tasks_row_from(facts: TasksFacts<'_>) -> SetupRow {
         (Some(sensors), Some(openrgb)) => format!("{sensors} and {openrgb} start at sign-in"),
         (Some(sensors), None) => format!("{sensors} starts at sign-in · OpenRGB task missing"),
         (None, Some(openrgb)) => format!("{openrgb} starts at sign-in · sensors task missing"),
-        (None, None) => "Airglow Sensors and Airglow OpenRGB start at sign-in".to_string(),
+        (None, None) => "Setup adds Airglow Sensors and Airglow OpenRGB at sign-in".to_string(),
     };
     let (status, tone) = match (sensors.is_some(), openrgb.is_some()) {
         (true, true) => ("Installed", SetupTone::Ok),
@@ -938,7 +1284,11 @@ pub fn helper_row(state: &BackendState) -> SetupRow {
 
 /// True when `url` points at Airglow's default local managed LibreHardwareMonitor endpoint.
 pub fn is_default_lhm_url(url: &str) -> bool {
-    let trimmed = url.trim().trim_end_matches('/');
+    let raw = url.trim();
+    let trimmed = raw
+        .split_once(['?', '#'])
+        .map_or(raw, |(url, _)| url)
+        .trim_end_matches('/');
     let Some(rest) = trimmed
         .get(..7)
         .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
@@ -951,7 +1301,9 @@ pub fn is_default_lhm_url(url: &str) -> bool {
         _ => rest,
     }
     .trim_end_matches('/');
-    rest.eq_ignore_ascii_case("127.0.0.1:8085") || rest.eq_ignore_ascii_case("localhost:8085")
+    // Both clients use 8085 when the port is omitted.
+    let host = rest.strip_suffix(":8085").unwrap_or(rest);
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 
 /// True when `host` and `port` point at Airglow's default local managed OpenRGB SDK bridge.
@@ -978,26 +1330,12 @@ pub fn custom_endpoint_note(
     let orgb_host_trimmed = openrgb_host.trim();
     let custom_orgb =
         openrgb_enabled && !is_default_openrgb_endpoint(orgb_host_trimmed, openrgb_port);
-    let lhm_label = if lhm_trimmed.is_empty() {
-        "(empty)"
-    } else {
-        lhm_trimmed
-    };
-    let orgb_label = if orgb_host_trimmed.is_empty() || openrgb_port == 0 {
-        "(unconfigured)".to_string()
-    } else {
-        format!("{orgb_host_trimmed}:{openrgb_port}")
-    };
+    // The edit fields already contain the user's values. Never echo a URL with
+    // credentials, query parameters or a private hostname into the summary.
     match (custom_lhm, custom_orgb) {
-        (true, true) => Some(format!(
-            "Endpoints point outside the managed backend (LHM: {lhm_label}, OpenRGB: {orgb_label}) instead of 127.0.0.1:8085 and 127.0.0.1:6742."
-        )),
-        (true, false) => Some(format!(
-            "LibreHardwareMonitor endpoint is set to {lhm_label} instead of the managed http://127.0.0.1:8085 backend."
-        )),
-        (false, true) => Some(format!(
-            "OpenRGB bridge is set to {orgb_label} instead of the managed 127.0.0.1:6742 backend."
-        )),
+        (true, true) => Some("To use the installed tools, set LibreHardwareMonitor to http://127.0.0.1:8085 and OpenRGB to 127.0.0.1 on port 6742 below.".into()),
+        (true, false) => Some("To use the installed sensor service, set the LibreHardwareMonitor address below to http://127.0.0.1:8085.".into()),
+        (false, true) => Some("To use the installed OpenRGB service, set the host below to 127.0.0.1 and port 6742.".into()),
         (false, false) => None,
     }
 }
@@ -1065,6 +1403,355 @@ mod tests {
         }
     }
 
+    fn ready_ui() -> SetupUiState {
+        let mut ui = SetupUiState::default();
+        ui.apply_loaded_backend(installed_state());
+        ui
+    }
+
+    #[test]
+    fn editing_addresses_is_local_until_apply_and_revert_is_per_server() {
+        let mut settings = AppSettings::default();
+        let mut drafts = EndpointDrafts::from_settings(&settings);
+        assert!(drafts.is_local_default(Endpoint::Sensors));
+        assert!(drafts.is_local_default(Endpoint::OpenRgb));
+        drafts.lhm_url = " HTTP://[::1]:8085/rig/data.json ".into();
+        drafts.openrgb_host = " bridge-pc ".into();
+        drafts.openrgb_port = "6750".into();
+        assert!(drafts.changed(Endpoint::Sensors, &settings));
+        assert!(drafts.changed(Endpoint::OpenRgb, &settings));
+        assert_eq!(settings, AppSettings::default());
+        drafts
+            .apply_to(Endpoint::Sensors, &mut settings, false)
+            .unwrap();
+        assert_eq!(settings.lhm_url, "HTTP://[::1]:8085/rig/data.json");
+        assert_eq!(settings.openrgb_host, "127.0.0.1");
+        assert_eq!(settings.openrgb_port, 6742);
+        drafts.reset(Endpoint::Sensors, &settings);
+        assert!(!drafts.changed(Endpoint::Sensors, &settings));
+        assert!(drafts.changed(Endpoint::OpenRgb, &settings));
+        drafts
+            .apply_to(Endpoint::OpenRgb, &mut settings, false)
+            .unwrap();
+        assert_eq!(settings.openrgb_host, "bridge-pc");
+        assert_eq!(settings.openrgb_port, 6750);
+        drafts.reset(Endpoint::OpenRgb, &AppSettings::default());
+        assert!(drafts.is_local_default(Endpoint::OpenRgb));
+        assert!(!drafts.is_local_default(Endpoint::Sensors));
+        assert_eq!(settings.openrgb_host, "bridge-pc");
+        drafts.reset(Endpoint::OpenRgb, &settings);
+        assert!(!drafts.changed(Endpoint::OpenRgb, &settings));
+        assert!(is_default_lhm_url("http://LOCALHOST/data.json"));
+        assert!(!is_default_lhm_url(
+            "http://LOCALHOST/another-server/data.json"
+        ));
+    }
+
+    #[test]
+    fn validation_never_commits_partial_settings_or_echoes_credentials() {
+        let mut settings = AppSettings::default();
+        let mut drafts = EndpointDrafts::from_settings(&settings);
+        drafts.lhm_url = "http://name:secret@remote.invalid:8085/".into();
+        let err = drafts
+            .apply_to(Endpoint::Sensors, &mut settings, false)
+            .unwrap_err();
+        assert!(!err.contains("secret"));
+        drafts.openrgb_host = "other-pc".into();
+        for port in ["", "0", "65536", "4.5", "-1", "port"] {
+            drafts.openrgb_port = port.into();
+            assert!(
+                drafts
+                    .apply_to(Endpoint::OpenRgb, &mut settings, false)
+                    .is_err()
+            );
+            assert_eq!(settings, AppSettings::default());
+        }
+        drafts.openrgb_port = " 6750 ".into();
+        for host in [
+            "",
+            "http://user:secret@pc",
+            "name:6742",
+            "my pc",
+            "[bad]",
+            "pc/local",
+        ] {
+            drafts.openrgb_host = host.into();
+            let err = drafts
+                .apply_to(Endpoint::OpenRgb, &mut settings, false)
+                .unwrap_err();
+            assert!(!err.contains("secret"));
+            assert_eq!(settings, AppSettings::default());
+        }
+        for host in ["localhost", "my-pc.local", "127.0.0.1", "::1", "[::1]"] {
+            drafts.openrgb_host = host.into();
+            drafts
+                .apply_to(Endpoint::OpenRgb, &mut settings, false)
+                .unwrap();
+            assert_eq!(settings.openrgb_host, host);
+            assert_eq!(settings.openrgb_port, 6750);
+        }
+    }
+
+    #[test]
+    fn sensor_address_changes_wait_for_tuning_and_warn_about_reused_settings() {
+        let mut settings = AppSettings::default();
+        let mut drafts = EndpointDrafts::from_settings(&settings);
+        drafts.lhm_url = "http://new-pc.local:8085".into();
+        assert!(
+            drafts
+                .apply_to(Endpoint::Sensors, &mut settings, true)
+                .is_err()
+        );
+        assert_eq!(settings, AppSettings::default());
+        assert!(drafts.validate(Endpoint::OpenRgb, true).is_ok());
+        drafts
+            .apply_to(Endpoint::Sensors, &mut settings, false)
+            .unwrap();
+        assert_eq!(settings.lhm_url, drafts.lhm_url);
+        for credentials in [false, true] {
+            for fans in [false, true] {
+                let warning = sensor_address_notice(credentials, fans).unwrap_or_default();
+                assert_eq!(warning.contains("credentials"), credentials);
+                assert_eq!(warning.contains("fan settings"), fans);
+            }
+        }
+    }
+
+    fn live() -> SetupConnections {
+        SetupConnections {
+            lhm_connected: true,
+            openrgb_enabled: true,
+            openrgb_connected: true,
+            ..SetupConnections::default()
+        }
+    }
+
+    #[test]
+    fn probes_serialize_and_failed_probes_offer_a_retry_without_using_stale_state() {
+        let mut ui = SetupUiState::default();
+        assert!(ui.checking());
+        assert!(!ui.can_run());
+        assert!(!ui.begin_refresh());
+        assert_eq!(
+            ui.card_advice(live(), false).summary.headline,
+            "Checking setup…"
+        );
+        ui.fail_check();
+        assert!(ui.check_failed());
+        assert!(!ui.can_run());
+        assert_eq!(
+            ui.card_advice(live(), false).summary.headline,
+            "Check failed"
+        );
+        assert!(ui.begin_refresh());
+        assert!(ui.refresh_pending());
+        assert!(!ui.begin_refresh());
+        ui.apply_loaded_backend(installed_state());
+        assert!(ui.can_run());
+        assert!(!ui.refresh_pending());
+        assert!(ui.begin_refresh());
+        assert!(!ui.can_run());
+        ui.fail_check();
+        assert!(ui.backend.is_some());
+        assert!(!ui.can_run());
+        ui.toggle_details();
+        ui.request_removal();
+        assert!(!ui.confirming_removal());
+        assert!(ui.begin_refresh());
+        ui.apply_loaded_backend(base_state());
+        assert!(ui.can_run());
+        assert_eq!(
+            ui.card_advice(SetupConnections::default(), false)
+                .summary
+                .headline,
+            "Not set up yet"
+        );
+    }
+
+    #[test]
+    fn setup_and_removal_wait_for_the_post_run_probe_before_another_operation() {
+        let mut ui = ready_ui();
+        ui.begin_run("Preparing");
+        assert!(!ui.begin_refresh());
+        assert!(!ui.can_run());
+        ui.finish(Ok(SetupResult::ok("done", 0)));
+        assert!(ui.checking());
+        assert!(!ui.can_run());
+        assert!(!ui.begin_refresh());
+        ui.apply_loaded_backend(installed_state());
+        assert!(ui.can_run());
+        assert_eq!(ui.result_title(), "Setup complete");
+        ui.begin_uninstall("Removing");
+        assert!(!ui.can_run());
+        ui.finish(Err("cancelled".into()));
+        assert!(!ui.can_run());
+        ui.apply_loaded_backend(installed_state());
+        assert!(ui.can_run());
+        assert_eq!(
+            ui.card_advice(live(), false).summary.headline,
+            "Backend removal failed"
+        );
+    }
+
+    #[test]
+    fn removal_needs_an_installed_backend_and_explicit_active_confirmation() {
+        let mut ui = ready_ui();
+        ui.request_removal();
+        assert!(!ui.confirming_removal());
+        ui.toggle_details();
+        ui.request_removal();
+        assert!(ui.confirming_removal());
+        assert!(!ui.can_run());
+        ui.cancel_removal();
+        assert!(ui.can_run());
+        ui.request_removal();
+        ui.toggle_details();
+        assert!(!ui.confirming_removal());
+        ui.toggle_details();
+        ui.request_removal();
+        assert!(ui.begin_refresh());
+        assert!(!ui.confirming_removal());
+        ui.apply_loaded_backend(base_state());
+        ui.request_removal();
+        assert!(!ui.confirming_removal());
+        ui.apply_loaded_backend(installed_state());
+        ui.request_removal();
+        ui.begin_uninstall("Removing");
+        assert!(!ui.confirming_removal());
+        ui.request_removal();
+        assert!(!ui.confirming_removal());
+    }
+
+    #[test]
+    fn same_second_external_result_does_not_inherit_the_previous_operations_title() {
+        let mut ui = ready_ui();
+        let mut removed = SetupResult::ok("Removed", 0);
+        removed.finished_at_unix = 400;
+        ui.begin_uninstall("Removing");
+        ui.finish(Ok(removed));
+        ui.apply_loaded_backend(base_state());
+        assert_eq!(ui.result_title(), "Backend removed");
+        assert!(ui.begin_refresh());
+        let mut external = SetupResult::error("Other setup failed", 1);
+        external.finished_at_unix = 400;
+        ui.apply_loaded_backend(BackendState {
+            last_result: Some(external),
+            ..installed_state()
+        });
+        assert_eq!(ui.result_title(), "Last setup error");
+        assert_eq!(ui.op, SetupOp::Install);
+    }
+
+    #[test]
+    fn restart_is_prioritized_over_partial_install_or_update_even_with_two_components() {
+        let mut ui = ready_ui();
+        let mut result = SetupResult::ok("Restart to activate PawnIO and Visual C++", 3010);
+        result.reboot_required = true;
+        ui.apply_refreshed_backend(BackendState {
+            last_result: Some(result),
+            needs_update: true,
+            pawnio_installed: false,
+            ..installed_state()
+        });
+        assert!(ui.reboot_note_visible_for(true, false, true));
+        assert!(ui.reboot_note_visible_for(false, true, true));
+        assert!(!ui.reboot_note_visible_for(true, true, true));
+        assert!(!ui.reboot_note_visible_for(true, false, false));
+        let advice = ui.card_advice(live(), true);
+        assert_eq!(advice.summary.headline, "Restart Windows to finish");
+        assert!(!advice.emphasize_install);
+    }
+
+    #[test]
+    fn connection_advice_keeps_manual_tools_and_cached_readings_distinct_from_ready() {
+        let mut ui = ready_ui();
+        let advice = ui.card_advice(live(), false);
+        assert_eq!(advice.summary.tone, SetupTone::Ok);
+        assert!(!advice.emphasize_install);
+        for links in [
+            SetupConnections {
+                custom_endpoints: true,
+                ..live()
+            },
+            SetupConnections {
+                lhm_cached: true,
+                ..live()
+            },
+            SetupConnections {
+                openrgb_connected: false,
+                ..live()
+            },
+            SetupConnections {
+                lhm_connected: false,
+                ..live()
+            },
+        ] {
+            let advice = ui.card_advice(links, false);
+            assert_ne!(advice.summary.tone, SetupTone::Ok);
+            assert!(!advice.emphasize_install);
+        }
+        ui.apply_refreshed_backend(base_state());
+        let manual = ui.card_advice(live(), false);
+        assert_eq!(manual.summary.headline, "Using your own tools");
+        assert!(!manual.emphasize_install);
+        assert!(
+            ui.card_advice(SetupConnections::default(), false)
+                .emphasize_install
+        );
+    }
+
+    #[test]
+    fn disabled_stale_demo_and_zero_readings_have_distinct_statuses() {
+        assert_eq!(openrgb_connection(false, true, 3).status, "Disabled");
+        assert_eq!(openrgb_connection(true, false, 3).status, "Offline");
+        let no_devices = openrgb_connection(true, true, 0);
+        assert_eq!(no_devices.status, "No controllers");
+        assert!(no_devices.detail.contains("rescan"));
+        assert_eq!(openrgb_connection(true, true, 1).tone, SetupTone::Ok);
+        assert_eq!(
+            sensor_connection(true, true, false, 26).status,
+            "Reconnecting"
+        );
+        assert_eq!(sensor_connection(false, false, true, 0).status, "Demo");
+        assert_eq!(
+            sensor_connection(true, false, false, 0).status,
+            "No readings"
+        );
+        assert_eq!(sensor_connection(true, false, false, 12).status, "Online");
+        assert_eq!(sensor_connection(false, false, false, 0).status, "Offline");
+    }
+
+    #[test]
+    fn failures_leave_recovery_steps_and_never_repeat_private_addresses() {
+        let mut ui = ready_ui();
+        ui.finish(Ok(SetupResult::error(" ", 5)));
+        assert!(ui.error_message().is_some_and(|s| !s.is_empty()));
+        assert!(
+            ui.recovery_hint()
+                .is_some_and(|hint| hint.contains("administrator"))
+        );
+        ui.finish(Err("Could not fetch SHA256SUMS.txt".into()));
+        assert!(
+            ui.recovery_hint()
+                .is_some_and(|hint| hint.contains("connection"))
+        );
+        ui.finish(Err("Helper pack SHA-256 mismatch".into()));
+        assert!(
+            ui.recovery_hint()
+                .is_some_and(|hint| hint.contains("fresh installer"))
+        );
+        let note = custom_endpoint_note(
+            true,
+            "http://name:secret@my-pc:8085/?private",
+            true,
+            "my-pc",
+            123,
+        )
+        .unwrap();
+        assert!(!note.contains("secret") && !note.contains("private") && !note.contains("my-pc"));
+        assert!(note.contains("127.0.0.1:8085") && note.contains("6742"));
+    }
+
     #[test]
     fn primary_labels_follow_install_state() {
         let mut state = base_state();
@@ -1125,10 +1812,21 @@ mod tests {
         };
         assert_eq!(
             summarize(None, false, SetupOp::Install, false, false, true, false),
-            not_set_up
+            SetupSummary {
+                headline: "Checking setup…",
+                tone: SetupTone::Info
+            }
         );
         assert_eq!(
-            summarize(Some(&base_state()), false, SetupOp::Install, false, false, true, false),
+            summarize(
+                Some(&base_state()),
+                false,
+                SetupOp::Install,
+                false,
+                false,
+                true,
+                false
+            ),
             not_set_up
         );
 
@@ -1341,7 +2039,7 @@ mod tests {
             enabled: true,
         });
         assert_eq!(waiting.detail, "OpenRGB 1.1 · waiting for 127.0.0.1:6742");
-        assert_eq!(waiting.status, "Installed");
+        assert_eq!(waiting.status, "Offline");
         assert_eq!(waiting.tone, SetupTone::Warm);
 
         let disabled = openrgb_row_from(OpenRgbFacts {
@@ -1369,7 +2067,10 @@ mod tests {
         assert_eq!(external.status, "Online");
         assert_eq!(external.tone, SetupTone::Ok);
 
-        let none = openrgb_row_from(OpenRgbFacts::default());
+        let none = openrgb_row_from(OpenRgbFacts {
+            enabled: true,
+            ..OpenRgbFacts::default()
+        });
         assert_eq!(none.detail, "OpenRGB SDK bridge · 127.0.0.1:6742");
         assert_eq!(none.status, "Not installed");
         assert_eq!(none.tone, SetupTone::Neutral);
@@ -1412,7 +2113,7 @@ mod tests {
         let none = tasks_row_from(TasksFacts::default());
         assert_eq!(
             none.detail,
-            "Airglow Sensors and Airglow OpenRGB start at sign-in"
+            "Setup adds Airglow Sensors and Airglow OpenRGB at sign-in"
         );
         assert_eq!(none.status, "Not installed");
         assert_eq!(none.tone, SetupTone::Neutral);
@@ -1523,33 +2224,35 @@ mod tests {
     #[test]
     fn card_intro_adapts_to_bundled_portable_and_repair() {
         let base = card_intro_from(HelperSource::Bundled, false, false, false);
+        assert!(base.contains("PawnIO"));
+        assert!(base.contains("LibreHardwareMonitor and OpenRGB start at sign-in"));
+        assert!(base.contains("administrator approval"));
         assert_eq!(
-            base,
-            "Windows asks for administrator permission once. The helper installs the bundled LibreHardwareMonitor, PawnIO, OpenRGB and the Visual C++ runtime into Program Files and starts them at sign-in."
+            card_intro(None),
+            "Looking for installed tools and the setup helper on this PC."
         );
-        assert_eq!(card_intro(None), base);
 
         let portable = card_intro_from(HelperSource::NeedsDownload, false, false, false);
         assert!(portable.contains("~51 MB"));
-        assert!(portable.contains("SHA-256"));
-        assert!(portable.ends_with("and starts them at sign-in."));
+        assert!(portable.contains("verifies") && portable.contains("download"));
+        assert!(portable.contains("at sign-in"));
 
         let cached = card_intro_from(HelperSource::Cached, false, false, false);
-        assert!(cached.contains("unpacks the cached helper pack"));
+        assert!(cached.contains("checks the cached helper pack"));
         assert!(!cached.contains("~51 MB"));
 
         let repair = card_intro_from(HelperSource::Bundled, false, true, false);
-        assert!(repair.contains("reinstalls the bundled"));
-        assert!(repair.contains("restarts the sign-in tasks"));
+        assert!(repair.contains("reinstalls the managed tools"));
+        assert!(repair.contains("restarts their sign-in tasks"));
         assert!(!repair.contains("~51 MB"));
 
         let update = card_intro_from(HelperSource::Bundled, false, true, true);
-        assert!(update.contains("updates the bundled"));
-        assert!(update.contains("restarts the sign-in tasks"));
+        assert!(update.contains("Update the managed tools"));
+        assert!(update.contains("restart their sign-in tasks"));
 
         let stale = card_intro_from(HelperSource::Bundled, true, true, false);
         assert!(stale.contains("matching helper pack"));
-        assert!(stale.contains("reinstalls the bundled"));
+        assert!(stale.contains("reinstalls the managed tools"));
     }
 
     #[test]
@@ -1709,15 +2412,15 @@ mod tests {
         );
         assert!(
             custom_endpoint_note(true, "http://192.168.1.9:8085", true, "127.0.0.1", 6742)
-                .is_some_and(|msg| msg.contains("192.168.1.9:8085"))
+                .is_some_and(|msg| msg.contains("127.0.0.1:8085") && !msg.contains("192.168.1.9"))
         );
         assert!(
             custom_endpoint_note(true, "", true, "127.0.0.1", 6742)
-                .is_some_and(|msg| msg.contains("(empty)"))
+                .is_some_and(|msg| msg.contains("127.0.0.1:8085"))
         );
         assert!(
             custom_endpoint_note(true, "http://127.0.0.1:8085", true, "127.0.0.1", 6743)
-                .is_some_and(|msg| msg.contains("127.0.0.1:6743"))
+                .is_some_and(|msg| msg.contains("port 6742"))
         );
         // UTF-8 safety on arbitrary non-ASCII input.
         assert!(custom_endpoint_note(true, "http://éééééé", true, "127.0.0.1", 6742).is_some());

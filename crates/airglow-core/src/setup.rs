@@ -488,6 +488,31 @@ pub fn helper_locations() -> Vec<HelperLocation> {
     out
 }
 
+/// A newer app/helper does not imply newer hardware software. The helper is
+/// bundled with the app, while these pinned components are installed separately.
+/// Missing components are reported as partial setup by the connection checks.
+fn backend_needs_update(manifest: &BackendManifest) -> bool {
+    let pins = airglow_setup::payload::payload_lock();
+    let installed = &manifest.components;
+    for (component, pin) in [
+        (installed.lhm.as_ref(), &pins.lhm),
+        (installed.openrgb.as_ref(), &pins.openrgb),
+    ] {
+        let Some(component) = component else { continue };
+        if !semver_version_at_least(&component.version, &pin.version)
+            || (component.version == pin.version
+                && !component.sha256.is_empty()
+                && !component.sha256.eq_ignore_ascii_case(&pin.sha256))
+        {
+            return true;
+        }
+    }
+    installed
+        .pawnio
+        .as_ref()
+        .is_some_and(|driver| !semver_version_at_least(&driver.version, &pins.pawnio.version))
+}
+
 /// Reads the current backend state without touching the network or spawning subprocesses.
 /// Component presence is derived from live disk/driver checks rather than trusting a
 /// stale manifest alone, and `tasks_installed` requires both sign-in tasks.
@@ -509,10 +534,7 @@ pub fn backend_state() -> BackendState {
     let bundled_helper = helper.as_ref().is_some_and(|h| h.bundled);
     let helper_pack_zip = helper_pack_zip_file();
     let helper_pack_zip_cached = helper_pack_zip.is_file();
-    let needs_update = manifest.as_ref().is_some_and(|m| {
-        !m.helper_version.is_empty()
-            && !semver_version_at_least(&m.helper_version, env!("CARGO_PKG_VERSION"))
-    });
+    let needs_update = manifest.as_ref().is_some_and(backend_needs_update);
     BackendState {
         installed: manifest.is_some() || lhm_installed || openrgb_installed,
         lhm_installed,
@@ -1152,6 +1174,42 @@ pub fn payload_file(helper: &HelperLocation, kind: PayloadKind) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_only_upgrade_offers_updates_only_for_outdated_payloads() {
+        use airglow_setup::manifest::{InstalledComponent, InstalledPawnio};
+        let pins = airglow_setup::payload::payload_lock();
+        let mut state = BackendManifest {
+            helper_version: "3.0.1".into(),
+            ..BackendManifest::default()
+        };
+        assert!(!backend_needs_update(&state));
+        state.components.lhm = Some(InstalledComponent {
+            version: pins.lhm.version.clone(),
+            sha256: pins.lhm.sha256.to_ascii_uppercase(),
+            ..InstalledComponent::default()
+        });
+        state.components.openrgb = Some(InstalledComponent {
+            version: pins.openrgb.version.clone(),
+            sha256: pins.openrgb.sha256.clone(),
+            ..InstalledComponent::default()
+        });
+        state.components.pawnio = Some(InstalledPawnio {
+            version: pins.pawnio.version.clone(),
+            ..InstalledPawnio::default()
+        });
+        assert!(!backend_needs_update(&state));
+        state.components.openrgb.as_mut().unwrap().sha256 = "stale".into();
+        assert!(backend_needs_update(&state));
+        state.components.openrgb.as_mut().unwrap().version = "99.0.0".into();
+        assert!(!backend_needs_update(&state));
+        state.helper_version = env!("CARGO_PKG_VERSION").into();
+        state.components.lhm.as_mut().unwrap().version = "0.1.0".into();
+        assert!(backend_needs_update(&state));
+        state.components.lhm = None;
+        state.components.pawnio.as_mut().unwrap().version = "1.0.0".into();
+        assert!(backend_needs_update(&state));
+    }
 
     #[test]
     fn helper_pack_urls_are_https_and_fixed_name() {

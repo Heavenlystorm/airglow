@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.2.1",
+    [string]$Version = "3.3.0",
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,
@@ -56,6 +56,15 @@ function Get-NumericVersion([string]$RawVersion) {
 
 function Get-FileSha256([string]$Path) {
     return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function Assert-AirglowProductVersion([string]$Path, [string]$ExpectedVersion) {
+    # The PE string preserves prerelease labels. Inno pads it with trailing spaces.
+    $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Get-Item -LiteralPath $Path).FullName)
+    $actual = ([string]$info.ProductVersion).TrimEnd(' ')
+    if (!$actual -or $actual -cne $ExpectedVersion) {
+        throw "ProductVersion mismatch for '$Path'. Expected '$ExpectedVersion', found '$actual'. Rebuild the release binaries before packaging."
+    }
 }
 
 function Get-Payload([string]$Url, [string]$Asset, [string]$ExpectedSha, [int64]$ExpectedSize) {
@@ -117,7 +126,7 @@ $workspaceCargo = Get-Content -Raw -LiteralPath (Join-Path $repoAbs "Cargo.toml"
 if ($workspaceCargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
     throw "Could not read workspace version from Cargo.toml."
 }
-if ($Matches[1] -ne $Version) {
+if ($Matches[1] -cne $Version) {
     throw "Version $Version does not match workspace version $($Matches[1]) in Cargo.toml."
 }
 $numericVersion = Get-NumericVersion $Version
@@ -137,6 +146,10 @@ $airglowExe = Join-Path $targetRelease "airglow-ui.exe"
 $setupExe = Join-Path $targetRelease "airglow-setup.exe"
 if (-not (Test-Path -LiteralPath $airglowExe)) { throw "Missing $airglowExe. Run cargo build --release -p airglow-ui first." }
 if (-not (Test-Path -LiteralPath $setupExe)) { throw "Missing $setupExe. Run cargo build --release -p airglow-setup first." }
+
+# Reject stale -NoBuild artifacts before touching the previous package or staging tree.
+Assert-AirglowProductVersion $airglowExe $Version
+Assert-AirglowProductVersion $setupExe $Version
 
 # Clean the staging folders so removed payloads or licenses cannot linger in a build.
 if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
@@ -209,6 +222,7 @@ $portableStage = Join-Path $dist "installer\portable"
 if (Test-Path -LiteralPath $portableStage) { Remove-Item -LiteralPath $portableStage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
 Copy-Item -LiteralPath (Join-Path $dist "Airglow.exe") -Destination (Join-Path $portableStage "Airglow.exe") -Force
+Copy-Item -LiteralPath (Join-Path $repoAbs "installer\Preview.cmd") -Destination (Join-Path $portableStage "Preview.cmd") -Force
 Copy-Item -LiteralPath (Join-Path $repoAbs "airglow.ico") -Destination (Join-Path $portableStage "airglow.ico") -Force
 Copy-Item -LiteralPath (Join-Path $repoAbs "README.md") -Destination (Join-Path $portableStage "README.md") -Force
 Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $portableStage "LICENSE") -Force
@@ -240,6 +254,7 @@ if (-not $SkipInstaller) {
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
     $builtInstaller = Join-Path $outDir "Airglow-Setup-$Version-windows-x64.exe"
     if (-not (Test-Path -LiteralPath $builtInstaller)) { throw "Installer was not produced at $builtInstaller" }
+    Assert-AirglowProductVersion $builtInstaller $Version
     $installerPath = Join-Path $dist "Airglow-Setup-$Version-windows-x64.exe"
     $installerAliasPath = Join-Path $dist "Airglow-Setup-windows-x64.exe"
     Copy-Item -LiteralPath $builtInstaller -Destination $installerPath -Force

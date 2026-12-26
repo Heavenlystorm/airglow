@@ -6,7 +6,6 @@
 #![allow(dead_code)]
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::PI;
 use std::hash::{Hash, Hasher};
@@ -16,7 +15,7 @@ use std::time::Instant;
 use airglow_core::config::{DesignId, DesignPalette};
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::layout::{self, Layout};
-use iced::advanced::widget::Tree;
+use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Renderer as _, Widget, renderer};
 use iced::mouse;
 use iced::widget::canvas::{
@@ -1567,17 +1566,13 @@ impl UiIcon {
     ];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct IconCacheKey {
-    icon: UiIcon,
-    w_half: i32,
-    h_half: i32,
-    rgba_bits: [u32; 4],
-}
-
-thread_local! {
-    static SHARED_ICON_CACHE: RefCell<HashMap<IconCacheKey, canvas::Cache>> =
-        RefCell::new(HashMap::with_capacity(64));
+// A cached WGPU geometry has a single per-frame transform. Sharing it across
+// identical icons in different rows draws them all at the last row's position.
+// Retain the geometry per widget and only invalidate it when its content changes.
+#[derive(Default)]
+struct IconState {
+    key: Cell<Option<(UiIcon, Color)>>,
+    cache: canvas::Cache,
 }
 
 struct UiIconWidget {
@@ -1587,8 +1582,6 @@ struct UiIconWidget {
 }
 
 /// Renders a crisp, anti-aliased `LineCap::Round` geometric vector icon at `size × size`.
-/// Uses a zero-state custom `Widget` backed by a shared thread-local geometry cache so every
-/// icon avoids per-instance `Canvas` + `Tree::State` + `canvas::Cache` heap allocations.
 pub fn icon_canvas<'a, Message: 'a>(
     icon: UiIcon,
     color: Color,
@@ -1603,6 +1596,14 @@ pub fn icon_canvas<'a, Message: 'a>(
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for UiIconWidget {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<IconState>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(IconState::default())
+    }
+
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fixed(self.size), Length::Fixed(self.size))
     }
@@ -1634,26 +1635,13 @@ impl<Message> Widget<Message, Theme, Renderer> for UiIconWidget {
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
-        let key = IconCacheKey {
-            icon: self.icon,
-            w_half: (bounds.width * 2.0).round() as i32,
-            h_half: (bounds.height * 2.0).round() as i32,
-            rgba_bits: [
-                self.color.r.to_bits(),
-                self.color.g.to_bits(),
-                self.color.b.to_bits(),
-                self.color.a.to_bits(),
-            ],
-        };
-        let geom = SHARED_ICON_CACHE.with(|map_cell| {
-            let mut map = map_cell.borrow_mut();
-            if map.len() > 512 {
-                map.clear();
-            }
-            let cache = map.entry(key).or_default();
-            cache.draw(renderer, bounds.size(), |frame| {
-                self.draw_icon(frame, bounds);
-            })
+        let state = _tree.state.downcast_ref::<IconState>();
+        let key = Some((self.icon, self.color));
+        if state.key.replace(key) != key {
+            state.cache.clear();
+        }
+        let geom = state.cache.draw(renderer, bounds.size(), |frame| {
+            self.draw_icon(frame, bounds);
         });
         renderer.with_translation(Vector::new(bounds.x, bounds.y), |r| {
             r.draw_geometry(geom);

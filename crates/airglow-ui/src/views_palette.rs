@@ -1259,14 +1259,17 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
                 StaticPaletteAction::SleepTimer(mins),
             ));
         }
-        sleep_and_nav.push(mk(
-            "Rescan hardware".to_string(),
-            "Refresh USB HID controllers, OpenRGB SDK and LHM fans".to_string(),
-            "Devices",
-            UiIcon::Refresh,
-            Some([165, 222, 206]),
-            StaticPaletteAction::RescanHardware,
-        ));
+        if !crate::launch_flags().preview {
+            sleep_and_nav.push(mk(
+                "Rescan hardware".to_string(),
+                "Refresh USB HID controllers, OpenRGB SDK and LHM fans".to_string(),
+                "Devices",
+                UiIcon::Refresh,
+                Some([165, 222, 206]),
+                StaticPaletteAction::RescanHardware,
+            ));
+        }
+
         for (idx, &tab) in Tab::ALL.iter().enumerate() {
             sleep_and_nav.push(mk(
                 format!("Go to {}", tab.label()),
@@ -1746,17 +1749,34 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         || Message::OpenAddTileFromPalette,
     );
 
+    if !crate::launch_flags().preview {
+        try_push_palette_masked(
+            &mut out,
+            &pq,
+            cat.updates_mask,
+            cat.updates_bigrams,
+            "Check for updates",
+            cat.updates_subtitle.as_ref(),
+            "Updates",
+            UiIcon::Refresh,
+            Some([107, 203, 247]),
+            || Message::CheckForUpdates,
+        );
+    }
+
+    const GUIDE_HELP: &str = "Get started with lighting, fans, hardware and sensors";
+    const GUIDE_M: (u64, u64) = qm("Setup guide", "Help", GUIDE_HELP);
     try_push_palette_masked(
         &mut out,
         &pq,
-        cat.updates_mask,
-        cat.updates_bigrams,
-        "Check for updates",
-        cat.updates_subtitle.as_ref(),
-        "Updates",
-        UiIcon::Refresh,
-        Some([107, 203, 247]),
-        || Message::CheckForUpdates,
+        GUIDE_M.0,
+        GUIDE_M.1,
+        "Setup guide",
+        GUIDE_HELP,
+        "Help",
+        UiIcon::Devices,
+        None,
+        || Message::OpenSetupGuide(crate::SetupGoal::Lighting),
     );
 
     const SHORTCUTS_M: (u64, u64) = qm(

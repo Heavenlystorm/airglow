@@ -96,6 +96,8 @@ impl Args {
             let arg = raw.as_str();
             let mut take_value = |flag: &str| -> Result<String, String> {
                 iter.next()
+                    // A missing value must never turn --dry-run into a path or username.
+                    .filter(|value| !value.starts_with("--"))
                     .ok_or_else(|| format!("Missing value for {flag}"))
             };
             match arg {
@@ -164,6 +166,9 @@ impl Args {
         if !saw_mode {
             args.mode = Mode::Help;
         }
+        if args.dry_run && args.mode != Mode::Install {
+            return Err("--dry-run is only supported with --install.".to_string());
+        }
         if !components_set {
             args.components = Components::default();
         }
@@ -192,7 +197,8 @@ Options:\n\
   --log-file FILE       Write the setup log here (default: %LOCALAPPDATA%\\Airglow\\setup.log)\n\
   --summary-file FILE   Also write a short plain-text summary here (used by the installer)\n\
   --components LIST     Comma-separated components to install: lhm,openrgb (default: both)\n\
-  --dry-run             Extract and verify the payloads without touching the driver, tasks or processes\n\
+  --dry-run             With --install only. Verify and extract payloads without changing drivers, tasks or processes.\n\
+                        Unspecified outputs go into one fresh temporary folder. Choose paths outside Program Files\\Airglow.\n\
   --no-elevate          Do not relaunch elevated (used by dry runs and tests)\n\
   --no-stop-existing    Do not stop already-running LibreHardwareMonitor/OpenRGB processes\n\
   --remove-pawnio       With --uninstall, also uninstall the PawnIO driver\n\
@@ -255,6 +261,41 @@ mod tests {
                 openrgb: true
             }
         );
+    }
+
+    #[test]
+    fn dry_run_is_only_valid_for_install() {
+        assert!(Args::parse(["--dry-run"]).is_err());
+        for mode in [
+            "--uninstall",
+            "--stop-app",
+            "--status",
+            "--help",
+            "--version",
+        ] {
+            for command in [[mode, "--dry-run"], ["--dry-run", mode]] {
+                let error = Args::parse(command).unwrap_err();
+                assert!(error.contains("--install"), "{command:?}: {error}");
+            }
+        }
+        let args = Args::parse([
+            "--dry-run",
+            "--install",
+            "--no-elevate",
+            "--backend-dir",
+            r"C:\test\backend",
+        ])
+        .unwrap();
+        assert_eq!(args.mode, Mode::Install);
+        assert!(args.dry_run && args.no_elevate);
+    }
+
+    #[test]
+    fn missing_option_values_cannot_swallow_dry_run() {
+        for mode in ["--uninstall", "--stop-app", "--install"] {
+            let error = Args::parse([mode, "--app-dir", "--dry-run"]).unwrap_err();
+            assert!(error.contains("--app-dir"));
+        }
     }
 
     #[test]

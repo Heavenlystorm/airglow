@@ -2366,10 +2366,15 @@ fn handle_has_exited(handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
     }
 }
 
+fn backend_stop_fallback_allowed(name: &str) -> bool {
+    name.eq_ignore_ascii_case(crate::LHM_EXE) || name.eq_ignore_ascii_case(crate::OPENRGB_EXE)
+}
+
 /// Requests a graceful `WM_CLOSE` shutdown for matching processes first (waiting up to
 /// 2.5 s so `Airglow.exe` releases LHM Super I/O fan channels and parks NZXT USB fans,
 /// and `LibreHardwareMonitor.exe` restores Super I/O registers cleanly), then falls back
-/// to `TerminateProcess` only for matching processes still alive after the graceful window.
+/// to the existing forced stop only for the two hardware backends. The tray app
+/// must finish its own fan handover and flush pending settings before upgrading.
 pub fn kill_processes(
     names: &[&str],
     path_prefix: Option<&Path>,
@@ -2423,6 +2428,15 @@ pub fn kill_processes(
         }
     }
 
+    // Closing a window may only minimize Airglow to its tray. Never force it
+    // closed. stop_app checks for survivors and lets setup prompt for Quit.
+    let wanted: Vec<_> = wanted
+        .into_iter()
+        .filter(|name| backend_stop_fallback_allowed(name))
+        .collect();
+    if wanted.is_empty() {
+        return killed;
+    }
     let mut force_terminated = false;
     for proc in process_snapshot() {
         let name_lower = proc.name.to_ascii_lowercase();
@@ -3744,6 +3758,15 @@ mod tests {
         assert!(version_at_least(&ver, "10.0.0"), "ver={ver}");
         assert_eq!(format_version_tuple((3, 1, 0, 0)), "3.1.0");
         assert_eq!(format_version_tuple((3, 1, 0, 7)), "3.1.0.7");
+    }
+
+    #[test]
+    fn setup_must_wait_for_the_tray_app_to_release_fans_itself() {
+        assert!(!backend_stop_fallback_allowed("Airglow.exe"));
+        assert!(!backend_stop_fallback_allowed("AIRGLOW.EXE"));
+        assert!(!backend_stop_fallback_allowed("other.exe"));
+        assert!(backend_stop_fallback_allowed("openrgb.exe"));
+        assert!(backend_stop_fallback_allowed("LibreHardwareMonitor.exe"));
     }
 
     #[cfg(windows)]

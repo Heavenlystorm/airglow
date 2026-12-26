@@ -61,6 +61,9 @@ jobs:
           $iscc = Join-Path $innoDir "ISCC.exe"
           if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc after Inno Setup installation" }
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Test installer choices for new and existing users
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-ready.ps1 -IsccPath $env:ISCC_PATH
       - name: Build the installer
         shell: pwsh
         run: |
@@ -71,6 +74,9 @@ jobs:
           "SMOKE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
           pwsh -NoProfile -File installer/build.ps1 -Version $ver -IsccPath $env:ISCC_PATH -NoBuild
           if ($LASTEXITCODE -ne 0) { throw "installer build failed" }
+      - name: Verify packaged files and checksums
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-packages.ps1 -Version $env:SMOKE_VER
       - name: Install, check, uninstall
         shell: pwsh
         run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:SMOKE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"

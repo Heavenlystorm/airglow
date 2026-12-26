@@ -14,7 +14,8 @@
 //! The proposed curve runs at the floor when idle, reaches the knee at the temperature measured
 //! there under load, and ramps to 100 % before the 90 °C safety override. Nothing here touches
 //! the config: the engine only overrides fan targets while a run is active, so stopping a run
-//! (finished, cancelled or aborted) returns every fan to its normal settings.
+//! (finished, cancelled or aborted) releases its test targets. Physical RPM cannot be
+//! confirmed when the controller is offline.
 //!
 //! The run stops by itself at [`ABORT_TEMP_C`], when sensor readings stop, or when a tested fan
 //! stops spinning during the thermal stage. If the load goes away mid-run it pauses and gives up
@@ -536,16 +537,19 @@ impl FanTune {
             return false;
         }
         if !inp.sensors_ok {
-            self.stop("Sensor readings stopped. Fans are back on their normal settings.".into());
+            self.stop(
+                "Sensor readings stopped. Check fan speed and reconnect the sensor service before retrying."
+                    .into(),
+            );
             return true;
         }
         if let Some((t, limit, label)) = abort {
             let msg = match label {
                 Some(comp) => format!(
-                    "Stopped: {comp} reached {t:.0} °C (limit {limit:.0} °C). Fans are back on their normal settings."
+                    "{comp} reached {t:.0} °C (limit {limit:.0} °C). Check cooling before retrying."
                 ),
                 None => format!(
-                    "Stopped at {t:.0} °C (limit {limit:.0} °C). Fans are back on their normal settings."
+                    "Stopped at {t:.0} °C (limit {limit:.0} °C). Check cooling before retrying."
                 ),
             };
             self.stop(msg);
@@ -557,7 +561,7 @@ impl FanTune {
         }
         if inp.fan_temp.is_none() {
             self.stop(
-                "The selected temperature sensor is unavailable. Fans are back on their normal settings."
+                "The selected temperature sensor is unavailable. Check fan speed and select a live sensor."
                     .into(),
             );
             self.finish_partial_if_possible();
@@ -706,7 +710,7 @@ impl FanTune {
             }
         }
         if let Some(err) = self.error.take() {
-            self.stop(format!("{err} Fans are back on their normal settings."));
+            self.stop(err);
             return;
         }
         self.step_started = now;
@@ -828,7 +832,7 @@ impl FanTune {
             self.load_edge = None;
             self.window.clear();
             if now.duration_since(since) >= LOAD_WAIT_MAX {
-                self.stop("No load was detected for 10 minutes. Fans are back on their normal settings.".into());
+                self.stop("No load was detected for 10 minutes. Auto-tune ended.".into());
             }
         }
     }
@@ -875,7 +879,7 @@ impl FanTune {
                 && now.duration_since(self.step_started) >= SWEEP_MAX_SETTLE
             {
                 let msg = format!(
-                    "{} stopped spinning at {} %. Fans are back on their normal settings.",
+                    "{} stopped spinning at {} %. Check that the fan has restarted.",
                     c.res.name,
                     self.thermal_steps.get(idx).copied().unwrap_or(0)
                 );
@@ -935,7 +939,7 @@ impl FanTune {
         if self.load_gone(inp) {
             self.load_edge = None;
             if now.duration_since(since) >= PAUSE_MAX {
-                self.stop("The load stopped for 5 minutes. Fans are back on their normal settings.".into());
+                self.stop("The load stopped for 5 minutes. Auto-tune ended.".into());
                 self.finish_partial_if_possible();
             }
             return;
@@ -1468,6 +1472,7 @@ mod tests {
         tune.tick(&lost, t0);
         assert_eq!(tune.stage(), FanTuneStage::Stopped);
         assert_eq!(tune.duties(), TuneDuties::default());
+        assert!(tune.status().error.unwrap().contains("Check fan speed"));
 
         let mut tune = FanTune::start(chan(), 0, t0);
         tune.cancel("Cancelled.");
