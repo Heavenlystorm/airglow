@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish paired, independently verifiable Airglow desktop releases in CI."""
+"""Publish paired Airglow releases or an explicitly scoped Windows beta."""
 
 import argparse
 import hashlib
@@ -12,7 +12,9 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "Heavenlystorm/airglow"
-VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+WORKSPACE = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+VERSION = WORKSPACE["package"]["version"]
+WINDOWS_ONLY_BETA = WORKSPACE.get("metadata", {}).get("release", {}).get("windows-only-beta")
 
 
 def require(condition, message):
@@ -32,6 +34,16 @@ def tag_for(platform):
     return ("linux-v" if platform == "linux" else "v") + VERSION
 
 
+def release_platforms():
+    # A missing Linux tag or package must never silently turn a paired release
+    # into a Windows-only one. Scope the exception to one exact beta version.
+    if WINDOWS_ONLY_BETA == VERSION:
+        require(re.fullmatch(r"\d+\.\d+\.\d+-beta\.\d+", VERSION),
+                "Only a numbered beta may ship for Windows alone")
+        return ("windows",)
+    return ("linux", "windows")
+
+
 def notes(platform):
     return (ROOT / "docs" / f"RELEASE_NOTES_{tag_for(platform)}.md").read_text(encoding="utf-8")
 
@@ -42,7 +54,7 @@ def resolve():
     require(re.fullmatch(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?", VERSION),
             "Unsupported release version")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    for platform in ("linux", "windows"):
+    for platform in release_platforms():
         tag = tag_for(platform)
         require(api(f"commits/{tag}")["sha"] == sha, f"{tag} does not match the build commit")
         require(notes(platform).strip(), f"Missing release notes for {platform}")
@@ -116,6 +128,8 @@ def verify_release(release, platform, digests, draft):
 
 
 def publish(packages):
+    platforms = release_platforms()
+    require(set(packages) == set(platforms), "Unexpected release platforms")
     sha = resolve()
     previous = api("releases/latest")["tag_name"]
     require(re.fullmatch(r"v\d+\.\d+\.\d+", previous), "Latest is not a stable Windows release")
@@ -124,9 +138,9 @@ def publish(packages):
         require(tuple(map(int, VERSION.split("."))) > tuple(map(int, previous[1:].split("."))),
                 "Refusing to downgrade the Windows stable channel")
     drafts = {}
-    # Do not publish either release until all ten files have been verified on GitHub.
+    # Stage and verify every file on GitHub before making any release public.
     # In particular, some old Windows clients can select Setup if Airglow.exe is absent.
-    for platform in ("linux", "windows"):
+    for platform in platforms:
         tag = tag_for(platform)
         title = f"Airglow {VERSION} for {platform.capitalize()}"
         draft = api("releases", "POST", tag_name=tag, target_commitish=sha,
@@ -159,8 +173,9 @@ def main():
         sha = resolve()
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
             print(f"sha={sha}\nversion={VERSION}", file=outputs)
+            print(f"linux={'true' if 'linux' in release_platforms() else 'false'}", file=outputs)
         return
-    packages = {p: check_packages(p, ROOT / "dist" / p) for p in ("windows", "linux")}
+    packages = {p: check_packages(p, ROOT / "dist" / p) for p in release_platforms()}
     if action == "publish":
         publish(packages)
 

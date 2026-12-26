@@ -2000,6 +2000,47 @@ mod tests {
     }
 
     #[test]
+    fn windows_only_hotfix_reaches_only_windows_beta_clients() {
+        let windows = |tag| fixture_release(tag, &["Airglow.exe", "SHA256SUMS.txt"]);
+        let releases = [
+            windows("v3.4.0-beta.1"),
+            fixture_release(
+                "linux-v3.4.0-beta.1",
+                &[
+                    "Airglow-Setup-3.4.0-beta.1-linux-x86_64.deb",
+                    "Airglow-Setup-3.4.0-beta.1-linux-x86_64.rpm",
+                ],
+            ),
+            windows("v3.4.0-beta.2"),
+            windows("v3.3.0"),
+        ];
+        let select = |current: &str, channel, ext| {
+            select_platform_release(&releases, current, channel, "10:00".into(), ext)
+        };
+        let url = format!("{GITHUB_RELEASES_WEB}/download/v3.4.0-beta.2");
+        assert_eq!(
+            select("3.4.0-beta.1", UpdateChannel::Beta, None),
+            UpdateStatus::Available {
+                current: "3.4.0-beta.1".into(),
+                latest: "3.4.0-beta.2".into(),
+                notes: "Release notes".into(),
+                html_url: format!("{GITHUB_RELEASES_WEB}/tag/v3.4.0-beta.2"),
+                exe_url: Some(format!("{url}/Airglow.exe")),
+                sha256_url: Some(format!("{url}/SHA256SUMS.txt")),
+                is_prerelease: true,
+            }
+        );
+        for status in [
+            select("3.3.0", UpdateChannel::Stable, None),
+            select("3.4.0-beta.2", UpdateChannel::Beta, None),
+            select("3.4.0-beta.1", UpdateChannel::Beta, Some("deb")),
+            select("3.4.0-beta.1", UpdateChannel::Beta, Some("rpm")),
+        ] {
+            assert!(matches!(status, UpdateStatus::UpToDate { .. }));
+        }
+    }
+
+    #[test]
     fn windows_rejects_cross_release_links_even_with_correct_asset_names() {
         let mut win = fixture_release("v3.4.0", &["Airglow.exe", "SHA256SUMS.txt"]);
         for (idx, wrong) in [

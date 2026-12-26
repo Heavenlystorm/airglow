@@ -30,9 +30,9 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/v3.4.0-beta.1">Windows beta</a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/v3.4.0-beta.2">Windows beta 2</a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0-beta.1">Linux beta</a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0-beta.1">Linux beta 1</a>
   &nbsp;·&nbsp;
   <a href="docs/FULL_INSTALL.md">Windows setup</a>
   &nbsp;·&nbsp;
@@ -67,15 +67,17 @@ Airglow controls supported NZXT and ASUS Aura devices over USB and discovers oth
 
 ## Try the 3.4.0 beta
 
+**Windows beta 2** fixes repeated fan speed surges on NZXT USB controllers. If you have Windows beta 1, use **Settings → Updates → Beta → Check for updates** or install the Windows package below. Linux remains on beta 1.
+
 Choose **one full installer** and open it to start setup. No separate runtime, driver or RGB download is needed. The [stable Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) remains on 3.3.0.
 
 | Your computer | Open this file |
 | --- | --- |
-| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-windows-x64.exe) |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.2/Airglow-Setup-3.4.0-beta.2-windows-x64.exe) |
 | [Ubuntu or Debian x86-64](docs/LINUX.md) | [Download the Debian package (.deb)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.deb) |
 | [Fedora x86-64](docs/LINUX.md) | [Download the Fedora package (.rpm)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.rpm) |
 
-Windows and Linux have separate release pages, checksums and in-app updates. Windows users on Stable stay on stable Windows builds. Linux updates match the installed package type. These betas are unsigned. See the [Windows notes](docs/RELEASE_NOTES_v3.4.0-beta.1.md) or [Linux notes](docs/RELEASE_NOTES_linux-v3.4.0-beta.1.md) for verification and hardware limits.
+Windows and Linux have separate release pages, checksums and in-app updates. Windows users on Stable stay on stable Windows builds. Linux updates match the installed package type. These betas are unsigned. See the [Windows notes](docs/RELEASE_NOTES_v3.4.0-beta.2.md) or [Linux notes](docs/RELEASE_NOTES_linux-v3.4.0-beta.1.md) for verification and hardware limits.
 
 Open **Airglow Preview** to try 17 layouts without changing your hardware. Choose a tower, compact case, laptop, handheld, keyboard or desk. Assign individual zones to mounts, rotate or nudge them, and cancel an arrangement without losing your earlier positions.
 
@@ -399,7 +401,7 @@ pwsh -NoProfile -File installer/test-ready.ps1
 cargo build --locked --release -p airglow-ui -p airglow-setup
 
 # After a full installer build, verify the versions, checksums and archive contents
-pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.0-beta.1
+pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.0-beta.2
 ```
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.
