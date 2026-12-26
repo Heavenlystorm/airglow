@@ -14,6 +14,7 @@ Airglow 3.4.0 for Windows 10 and 11 (x64)
 
 - Windows can pad a 64-byte command to a full USB report. Airglow accepts completed padded writes and still retries genuine short writes. A failing hub no longer forces healthy hubs through the same recovery cycle.
 - Airglow checks for missing temperatures on multi-CPU and multi-GPU systems. When a temperature disappears, a lower queued fan target must wait for fresh readings. A returning RPM value alone cannot lower the fallback speed.
+- On hybrid laptops, Airglow uses the integrated GPU temperature when the dedicated GPU has no live reading. Either GPU can trigger emergency cooling. Thermal limits and remaining headroom no longer count as core temperatures.
 - Auto-Tune stops if a controller rejects speed changes, the connected hubs change or a monitored fan stalls during a pause. A fan that has restarted stays at or above its measured restart speed while the other fans finish their tests. Bulk curve assignment skips pumps and ambiguous headers.
 - Fan assignments follow the sensor server. In-app repair waits for confirmation that controlled motherboard fans have returned to Auto. Setup keeps existing OpenRGB services and protects previous sensor settings during repair.
 - In-place updates run as your normal Windows user and wait for hardware setup to finish before restarting. For protected app folders, quit Airglow and use the full installer.

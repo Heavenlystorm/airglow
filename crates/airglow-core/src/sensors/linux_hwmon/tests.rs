@@ -48,6 +48,33 @@ fn write(dir: &Path, attrs: &[(&str, &str)]) {
 }
 
 #[test]
+fn package_limits_and_core_margins_do_not_trigger_fans() {
+    let f = Fixture::new();
+    f.chip(
+        0,
+        "coretemp",
+        &[
+            ("temp1_label", "Package thermal limit"),
+            ("temp1_input", "100000"),
+            ("temp2_label", "Core 1 thermal margin"),
+            ("temp2_input", "99000"),
+            ("temp3_label", "Core 1"),
+            ("temp3_input", "44000"),
+        ],
+    );
+    f.chip(
+        1,
+        "amdgpu",
+        &[("temp1_label", "GPU Hot-Spot"), ("temp1_input", "99000")],
+    );
+    let sample = f.sampler().sample();
+    assert_eq!(sample.cpu_temp, Some(44.0));
+    assert_eq!(sample.gpu_temp, None);
+    assert_eq!(sample.gpu_hotspot, Some(99.0));
+    assert!(!crate::fans::safety_override_triggered(&sample));
+}
+
+#[test]
 fn dual_socket_packages_and_multiple_drives_have_distinct_ids_and_hottest_peers() {
     let f = Fixture::new();
     f.chip(
