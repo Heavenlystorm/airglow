@@ -1,6 +1,6 @@
 //! USB HID packet builders, device discovery, and active output writer for NZXT HUE 2 and ASUS Aura USB.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
 use crate::config::{ColorOrder, MIN_FAN_DUTY, ZoneConfig};
@@ -710,6 +710,14 @@ struct FanOutput {
     failed_duty: Option<u8>,
 }
 
+// A busy USB handle is not an unplug. Carry no RPM sample or retry state
+// across handles, only the history needed to resume the same physical hub.
+struct HubHistory {
+    acknowledged: Option<u8>,
+    ever_spun_mask: u8,
+    needs_detection: bool,
+}
+
 /// Prepares the RGB slice to transmit for one hardware channel, zero-padding/blacking out
 /// trailing LEDs once whenever the mapped LED count shrinks below `prev_active` or unmaps (`None`).
 /// Returns `Some((wire_colors, next_active_leds))` when a write is required, or `None` when the
@@ -985,6 +993,7 @@ impl OpenHidController {
 pub struct HidOutputManager {
     api: Option<hidapi::HidApi>,
     controllers: Vec<OpenHidController>,
+    unavailable_hubs: BTreeMap<String, HubHistory>,
     last_specs: Vec<HidControllerSpec>,
     last_zone_ids: Vec<String>,
     last_dismissed_ids: Vec<String>,
@@ -998,6 +1007,7 @@ impl HidOutputManager {
         Self {
             api: None,
             controllers: Vec::new(),
+            unavailable_hubs: BTreeMap::new(),
             last_specs: Vec::new(),
             last_zone_ids: Vec::new(),
             last_dismissed_ids: Vec::new(),
@@ -1052,8 +1062,8 @@ impl HidOutputManager {
         fan_readings(&self.controllers).collect()
     }
 
-    /// One entry per open hub, including hubs without usable readings. The
-    /// opaque device identity does not depend on RPM display labels.
+    /// Include previously opened hubs that are still present but inaccessible.
+    /// They cannot provide RPM feedback for another sweep.
     pub(crate) fn fan_feedback_topology(&self) -> Vec<(String, u8)> {
         let now = Instant::now();
         self.controllers.iter()
@@ -1063,6 +1073,7 @@ impl HidOutputManager {
                     .fold(0u8, |mask, (port, _)| mask | (1 << port));
                 (ctrl.physical_id.clone(), mask)
             })
+            .chain(self.unavailable_hubs.keys().map(|id| (id.clone(), 0)))
             .collect()
     }
 
@@ -1109,6 +1120,27 @@ impl HidOutputManager {
         self.enumerate_controllers(ScanMode::Resume)
     }
 
+    // Called only after a successful OS enumeration. Only a failed open of
+    // a still-visible hub can carry its entry forward into the next scan.
+    fn begin_hub_scan(&mut self, mode: ScanMode) -> BTreeMap<String, HubHistory> {
+        let mut previous = std::mem::take(&mut self.unavailable_hubs);
+        for ctrl in &self.controllers {
+            if ctrl.family.fan_ports() > 0 {
+                previous.insert(ctrl.physical_id.clone(), HubHistory {
+                    acknowledged: ctrl.fan.acknowledged,
+                    ever_spun_mask: ctrl.fan_feedback.ever_spun_mask,
+                    needs_detection: false,
+                });
+            }
+        }
+        if mode == ScanMode::Resume {
+            for entry in previous.values_mut() {
+                entry.needs_detection = true;
+            }
+        }
+        previous
+    }
+
     fn enumerate_controllers(&mut self, mode: ScanMode) -> Vec<DiscoveredDevice> {
         // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
         // fall back to its own curve after sleep/resume or a firmware reset while its handle
@@ -1132,6 +1164,7 @@ impl HidOutputManager {
                 }
             }
         }
+        let mut prior_hubs = self.begin_hub_scan(mode);
         let Some(api) = self.api.as_ref() else {
             self.last_scan_had_offline = true;
             return Vec::new();
@@ -1304,8 +1337,9 @@ impl HidOutputManager {
 
             // A new handle for a continuously attached hub keeps its last
             // acknowledgement. A replacement has no prior duty or identity.
-            let attached = previous.is_none() || fan_ports == 0;
-            let previous_ack = previous.and_then(|ctrl| ctrl.fan.acknowledged);
+            drop(previous);
+            let history = prior_hubs.remove(&physical_id);
+            let attached = history.as_ref().is_none_or(|hub| hub.needs_detection);
             match cand.info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
@@ -1345,14 +1379,17 @@ impl HidOutputManager {
                         last_sent: vec![(Vec::new(), None, None); channel_slots],
                         max_leds_written: vec![default_clear_leds; channel_slots],
                         active_leds_written: vec![0; channel_slots],
-                        fan_feedback: NzxtFanFeedback::default(),
+                        fan_feedback: NzxtFanFeedback {
+                            ever_spun_mask: history.as_ref().map_or(0, |hub| hub.ever_spun_mask),
+                            ..Default::default()
+                        },
                         consecutive_write_failures: 0,
                         consecutive_read_failures: 0,
                         rgb_error: None,
                         retry_telemetry: !attached,
                         telemetry_retry_at: None,
                         fan: FanOutput {
-                            acknowledged: previous_ack,
+                            acknowledged: history.and_then(|hub| hub.acknowledged),
                             refresh: true,
                             ..Default::default()
                         },
@@ -1362,6 +1399,9 @@ impl HidOutputManager {
                 }
                 Err(e) => {
                     any_offline = true;
+                    if let Some(hub) = history {
+                        self.unavailable_hubs.insert(physical_id, hub);
+                    }
                     discovered.push(DiscoveredDevice {
                         id: id.clone(),
                         name: cand.label.clone(),
@@ -1646,7 +1686,9 @@ impl HidOutputManager {
     /// A lower acknowledgement from a healthy sibling must not lower the
     /// handover floor for any hub still holding its previous duty.
     pub fn last_fan_duty(&self) -> Option<u8> {
-        self.controllers.iter().filter_map(|c| c.fan.acknowledged).max()
+        self.controllers.iter().filter_map(|c| c.fan.acknowledged)
+            .chain(self.unavailable_hubs.values().filter_map(|h| h.acknowledged))
+            .max()
     }
 
     /// Writes `duty` to every healthy NZXT fan hub controller using the default anti-stall floor.
@@ -1681,12 +1723,12 @@ impl HidOutputManager {
             })
             .collect();
         if hubs.is_empty() {
-            return true;
+            return self.unavailable_hubs.is_empty();
         }
         let duty = duty.clamp(MIN_FAN_DUTY, 100);
         handover_hubs(hubs, delay, |(ctrl, ports)| {
             ctrl.send_fan_duty(*ports, duty, MIN_FAN_DUTY)
-        })
+        }) && self.unavailable_hubs.is_empty()
     }
 
     /// Reads pending NZXT fan RPM HID reports into `out` and returns `true` only if `out`
@@ -2565,6 +2607,61 @@ mod tests {
             assert_eq!(attempts, [1, 3]);
             assert_eq!(consecutive, [0, if recover { 0 } else { 3 }]);
         }
+    }
+
+    #[test]
+    fn a_busy_but_enumerated_hub_cannot_report_successful_handover() {
+        let mut mgr = fake_hubs(2);
+        assert!(mgr.write_fan_duty(82));
+        // The OS still enumerates the original hub but cannot reopen it.
+        // The second hub must receive its handover even if the first is busy.
+        let mut history = mgr.begin_hub_scan(ScanMode::Normal);
+        let id = mgr.controllers.remove(0).physical_id;
+        mgr.unavailable_hubs.insert(id.clone(), history.remove(&id).unwrap());
+        mgr.last_specs[0].online = false;
+        mgr.last_scan_had_offline = true;
+        assert!(!mgr.handover_fans(90, Duration::ZERO));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 90]), 1);
+        let history = mgr.begin_hub_scan(ScanMode::Normal);
+        mgr.controllers.clear();
+        mgr.unavailable_hubs = history;
+        mgr.last_specs[1].online = false;
+        assert!(!mgr.handover_fans(90, Duration::ZERO));
+    }
+
+    #[test]
+    fn denied_reopens_subscribe_without_repeating_detection_until_detach_or_wake() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].after_scan(ScanMode::Normal, true);
+        assert!(mgr.write_fan_duty(94));
+        mgr.controllers[0].fan_feedback.ever_spun_mask = 0b110;
+        let id = mgr.controllers[0].physical_id.clone();
+        let active = mgr.begin_hub_scan(ScanMode::Normal);
+        let mut ctrl = mgr.controllers.pop().unwrap();
+        mgr.unavailable_hubs = active;
+        for _ in 0..10 {
+            assert_eq!(mgr.fan_feedback_topology(), [(id.clone(), 0)]);
+            assert_eq!(mgr.last_fan_duty(), Some(94));
+            let busy = mgr.begin_hub_scan(ScanMode::Normal);
+            assert!(!busy[&id].needs_detection);
+            mgr.unavailable_hubs = busy;
+        }
+        let ready = mgr.begin_hub_scan(ScanMode::Normal);
+        assert_eq!(ready[&id].ever_spun_mask, 0b110);
+        ctrl.retry_telemetry = true;
+        ctrl.after_scan(ScanMode::Normal, ready[&id].needs_detection);
+        mgr.controllers.push(ctrl);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 2);
+        // A busy handle at wake delays detection until the first successful open.
+        let pending = mgr.begin_hub_scan(ScanMode::Resume);
+        mgr.controllers.clear();
+        mgr.unavailable_hubs = pending;
+        assert!(mgr.begin_hub_scan(ScanMode::Normal)[&id].needs_detection);
+        // Absent from enumeration means a real detach. Forget the old identity.
+        assert!(mgr.begin_hub_scan(ScanMode::Normal).is_empty());
+        assert_eq!(mgr.last_fan_duty(), None);
+        assert!(mgr.handover_fans(90, Duration::ZERO));
     }
 
     #[test]
