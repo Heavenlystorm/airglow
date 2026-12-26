@@ -152,12 +152,10 @@ def shared_objects(app: Path, bridge: Path) -> dict[str, Path]:
 
 
 def collect_notices(doc: Path, libraries: dict[str, Path]):
-    copy(ROOT / "LICENSE", doc / "copyright")
     copy(ROOT / "LICENSE", doc / "LICENSE")
     copy(ROOT / "THIRD_PARTY_NOTICES.md", doc / "THIRD_PARTY_NOTICES.md")
     for path in (ROOT / "licenses").glob("*.txt"):
         copy(path, doc / "licenses" / path.name)
-    copy(ROOT / "docs/LINUX.md", doc / "LINUX.md")
     sources = []
     for directory, (project, rev) in UPSTREAM.items():
         tree = VENDOR / directory
@@ -241,7 +239,11 @@ exec /opt/airglow/airglow-ui "$@"
         target = share / f"icons/hicolor/{size}x{size}/apps/{APPID}.png"
         target.parent.mkdir(parents=True, exist_ok=True)
         icon.resize((size, size), Image.Resampling.LANCZOS if hasattr(Image, "Resampling") else Image.LANCZOS).save(target)
-    collect_notices(share / "doc/airglow", libs)
+    # Minimal Debian/Ubuntu images discard optional documentation at unpack
+    # time. Keep the same complete license tree on both package formats.
+    collect_notices(share / "licenses/airglow", libs)
+    copy(ROOT / "LICENSE", share / "doc/airglow/copyright")
+    copy(ROOT / "docs/LINUX.md", share / "doc/airglow/LINUX.md")
 
 
 def set_format(tree: Path, kind: str):
@@ -309,12 +311,6 @@ Includes Airglow, OpenRGB, device permissions and all application libraries.
 %install
 mkdir -p "%{{buildroot}}"
 cp -a "{tree}/opt" "{tree}/usr" "%{{buildroot}}/"
-# Keep source notices and license texts on desktops that omit optional docs.
-share="%{{buildroot}}/usr/share"
-mkdir -p "$share/licenses"
-mv "$share/doc/airglow" "$share/licenses/airglow"
-mkdir -p "$share/doc/airglow"
-mv "$share/licenses/airglow/LINUX.md" "$share/doc/airglow/"
 %post
 {refresh}
 %preun

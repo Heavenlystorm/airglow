@@ -2,6 +2,7 @@
 # Mount only a disposable display and the built files in each clean OS.
 # No host display, hardware devices, system bus, downloaded runtime or network.
 set -euo pipefail
+trap 'echo "Offline install check failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 [[ ${CI:-} = true ]]
 cd "$(dirname "$0")/../.."
 builder=${1:-airglow-builder}
@@ -64,7 +65,7 @@ check_package() {
     # can recreate missing files or rerun the package's post-install script.
     for pass in first repair; do
         echo "Checking $image ($format, $pass)"
-        docker exec "$client" bash -eu -c '
+        docker exec "$client" bash -eux -c '
             mkdir -p /tmp/user
             chown 65534:65534 /tmp/user
             if [[ $1 = deb ]]; then
@@ -91,7 +92,7 @@ check_package() {
         timeout 110s "${common[@]}" --env WAYLAND_DISPLAY=wayland-offline \
             --env XDG_SESSION_TYPE=wayland "$client" bash /test-installed.sh "$pass"
     done
-    docker exec "$client" bash -eu -c '
+    docker exec "$client" bash -eux -c '
         if [[ $1 = deb ]]; then dpkg -r airglow; else rpm -e airglow; fi
         test ! -e /opt/airglow/airglow-ui
         test ! -e /usr/bin/airglow
