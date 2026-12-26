@@ -1252,8 +1252,9 @@ impl SensorPoller {
         } else {
             0.0
         };
-        let ram_total_gb = (total_mem > 0).then(|| total_mem as f32 / (1024.0 * 1024.0 * 1024.0));
-        let ram_used_gb = (total_mem > 0).then(|| used_mem as f32 / (1024.0 * 1024.0 * 1024.0));
+        const BYTES_PER_GIB: f32 = 1024.0 * 1024.0 * 1024.0;
+        let ram_total_gb = (total_mem > 0).then_some(total_mem as f32 / BYTES_PER_GIB);
+        let ram_used_gb = (total_mem > 0).then_some(used_mem as f32 / BYTES_PER_GIB);
         (cpu_load, ram_load, ram_used_gb, ram_total_gb)
     }
 

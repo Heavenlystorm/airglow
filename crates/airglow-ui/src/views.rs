@@ -880,7 +880,7 @@ pub fn view_safety_override_banner<'a>(
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.hot)),
                     text(format!(
-                        "{reason} temperature exceeded the safety threshold — fans are forced to 100% until temperatures cool down."
+                        "{reason} reached its temperature limit. Airglow requests 100% on controlled fans until a fresh reading confirms cooling. Check the sensor connection if readings stop."
                     ))
                     .size(12)
                     .font(font)

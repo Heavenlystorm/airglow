@@ -821,10 +821,37 @@ fn should_auto_check_updates(
 struct SensorWorkerReport {
     lhm_source_gen: u64,
     sensors: Arc<SensorSnapshot>,
+    thermal_reason: Option<&'static str>,
     exes: Option<HashSet<String>>,
     conflicts: Option<Vec<ConflictingApp>>,
     lhm_errors: HashMap<String, String>,
     lhm_last_error: Option<String>,
+}
+
+/// Advance only on polls, never on a repeated queued target or an engine frame.
+/// A lost connection cannot establish that a hot component has cooled.
+#[derive(Default)]
+struct ThermalGuard {
+    active: [Option<&'static str>; 4],
+}
+
+impl ThermalGuard {
+    fn reason(&self) -> Option<&'static str> {
+        self.active.iter().flatten().copied().next()
+    }
+
+    fn observe(&mut self, sample: &SensorSnapshot) {
+        if !fan_sample_live(sample, false) {
+            return;
+        }
+        // A cool CPU cannot clear an alarm for a missing GPU or coolant
+        // sensor. Track simultaneous trips until each has a real reading.
+        for (active, (name, hot)) in self.active.iter_mut().zip(fans::thermal_checks(sample)) {
+            if let Some(hot) = hot {
+                *active = hot.then_some(name);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -870,6 +897,19 @@ impl WorkerSharedConfig {
         self.stop
             || self.lhm_source_gen != pending.lhm_source_gen
             || self.lhm_release_gen != pending.lhm_release_gen
+    }
+
+    fn accept_fan_poll(&mut self, current: &Self) -> bool {
+        if current.supersedes_poll(self) {
+            return false;
+        }
+        // A channel may have returned to Auto during GET. Never replay its
+        // old manual target, including on a hot recovery.
+        if current.lhm_targets_gen != self.lhm_targets_gen {
+            self.lhm_targets.clone_from(&current.lhm_targets);
+            self.tune_running = current.tune_running;
+        }
+        true
     }
 
     /// Once on loss of live telemetry, get the channels that were actually
@@ -919,14 +959,20 @@ impl WorkerSharedConfig {
         &mut self,
         controller: &mut LhmFanController,
         sample: &SensorSnapshot,
+        thermal: &ThermalGuard,
     ) {
         // After an outage, saved targets may include controls on a different board.
         // Filter this worker-local snapshot before both immediate and recovery writes.
-        self.lhm_targets.retain(|id, _| {
-            sample
-                .lhm_fan_channels
-                .iter()
-                .any(|channel| channel.id == *id)
+        self.lhm_targets.retain(|id, duty| {
+            let Some(ch) = sample.lhm_fan_channels.iter().find(|ch| ch.id == *id) else {
+                return false;
+            };
+            // A queued low target may predate this hot poll. Only raise existing
+            // controlled fans here. Pump policy stays with the engine.
+            if thermal.reason().is_some() && !ch.is_pump {
+                *duty = 100;
+            }
+            true
         });
         if self.tune_running {
             controller.apply_unthrottled(
@@ -3134,6 +3180,7 @@ fn run_engine_inner(
                 let mut last_lhm_release_gen = 0u64;
                 let mut last_watched_exes_gen = 0u64;
                 let mut last_lhm_live: Option<Arc<SensorSnapshot>> = None;
+                let mut thermal = ThermalGuard::default();
                 let mut next_poll_at = Instant::now();
 
                 loop {
@@ -3159,6 +3206,7 @@ fn run_engine_inner(
                         sensor_emergency.remember_driven_channels(&lhm_ctrl);
                         poller = SensorPoller::new();
                         last_lhm_live = None;
+                        thermal = ThermalGuard::default();
                         last_lhm_source_gen = cfg_snap.lhm_source_gen;
                         // The handover may have taken long enough for another edit.
                         if worker_cfg
@@ -3217,7 +3265,7 @@ fn run_engine_inner(
                         && !cfg_snap.lhm_url.trim().is_empty()
                         && let Some(sample) = last_lhm_live.as_deref()
                     {
-                        cfg_snap.apply_present_channels(&mut lhm_ctrl, sample);
+                        cfg_snap.apply_present_channels(&mut lhm_ctrl, sample, &thermal);
                         sensor_emergency.remember_driven_channels(&lhm_ctrl);
                         applied_before_poll = true;
                     }
@@ -3247,14 +3295,13 @@ fn run_engine_inner(
                         );
                         // No mutex is held across HTTP I/O. Ignore an old response when
                         // the user has since changed the address or requested release.
-                        if worker_cfg
-                            .0
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .supersedes_poll(&cfg_snap)
                         {
-                            continue;
+                            let current = worker_cfg.0.lock().unwrap_or_else(|p| p.into_inner());
+                            if !cfg_snap.accept_fan_poll(&current) {
+                                continue;
+                            }
                         }
+                        thermal.observe(&snap);
                         let was_connected = last_lhm_live.is_some();
                         last_lhm_live = (snap.lhm_connected && !snap.is_cached_fallback)
                             .then(|| Arc::clone(&snap));
@@ -3267,8 +3314,12 @@ fn run_engine_inner(
                         {
                             // Read-only telemetry or explicit/emergency release: never POST fan targets.
                         } else if snap.lhm_connected && !snap.is_cached_fallback {
-                            if !applied_before_poll || !was_connected || snap.recovered_from_miss {
-                                cfg_snap.apply_present_channels(&mut lhm_ctrl, &snap);
+                            if !applied_before_poll
+                                || !was_connected
+                                || snap.recovered_from_miss
+                                || thermal.reason().is_some()
+                            {
+                                cfg_snap.apply_present_channels(&mut lhm_ctrl, &snap, &thermal);
                                 sensor_emergency.remember_driven_channels(&lhm_ctrl);
                             }
                         } else if was_connected && cfg_snap.tune_running {
@@ -3310,6 +3361,7 @@ fn run_engine_inner(
                         let report = SensorWorkerReport {
                             lhm_source_gen: cfg_snap.lhm_source_gen,
                             sensors: snap,
+                            thermal_reason: thermal.reason(),
                             exes,
                             conflicts,
                             lhm_errors: lhm_ctrl.errors().clone(),
@@ -3373,6 +3425,7 @@ fn run_engine_inner(
         .ok();
 
     let mut sensors = Arc::new(SensorSnapshot::default());
+    let mut safety_override_reason_str = None;
     let mut running_exes: HashSet<String> = HashSet::new();
     let mut conflicts: Vec<ConflictingApp> = Vec::new();
     let mut lhm_errors: HashMap<String, String> = HashMap::new();
@@ -5439,7 +5492,7 @@ fn run_engine_inner(
                         "lhm_auth_configured": lhm_auth.is_some(),
                         "lhm_last_error": &lhm_last_error,
                         "lhm_fan_channels": sensors.lhm_fan_channels.len(),
-                        "safety_override_reason": fans::safety_override_reason(&sensors),
+                        "safety_override_reason": safety_override_reason_str,
                         "screen_last_error": &screen_last_error,
                         "audio_last_error": &audio_last_error,
                         "cooling_last_error": &cooling_last_error,
@@ -6210,6 +6263,7 @@ fn run_engine_inner(
             seen_lhm_live = false;
             last_sensor_report = None;
             sensors = Arc::new(SensorSnapshot::default());
+            safety_override_reason_str = None;
             lhm_last_error = None;
             lhm_errors.clear();
             fan_hysteresis.reset();
@@ -6262,6 +6316,7 @@ fn run_engine_inner(
                 last_sensor_report = Some(now);
                 awaiting_post_resume_sensor = false;
             }
+            safety_override_reason_str = report.thermal_reason;
             sensors = report.sensors;
             if let Some(exes) = report.exes {
                 if watched_exes_lower.is_empty() {
@@ -6768,12 +6823,7 @@ fn run_engine_inner(
         } else {
             None
         };
-        let thermal_override = sensors_live && fans::safety_override_triggered(&sensors);
-        let safety_override_reason_str = if thermal_override {
-            fans::safety_override_reason(&sensors)
-        } else {
-            None
-        };
+        let thermal_override = safety_override_reason_str.is_some();
         let safety_override_reason: Option<String> =
             safety_override_reason_str.map(str::to_string);
         let effective_fan_temp =
@@ -10327,6 +10377,146 @@ mod tests {
             stop: stop_srv,
             join: Some(srv),
         }
+    }
+
+    #[test]
+    fn thermal_guard_holds_usb_until_each_hot_sensor_reports_real_cooling() {
+        let mut thermal = ThermalGuard::default();
+        let mut sample = SensorSnapshot {
+            lhm_connected: true,
+            gpu_hotspot: Some(fans::SAFETY_HOTSPOT_TEMP_C),
+            ..SensorSnapshot::default()
+        };
+        let mut ramp = FanRamp::new();
+        let mut hub_test = Some(20);
+        let mut usb = |guard: &ThermalGuard| {
+            let out = FanOutputs::step(
+                &mut ramp,
+                25.0,
+                1.0,
+                &AppSettings::default(),
+                guard.reason().is_some(),
+                None,
+            );
+            out.usb_hub(true, &mut hub_test, Some(30))
+        };
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("GPU hotspot"));
+        assert_eq!(usb(&thermal), 100);
+        sample.gpu_hotspot = Some(65.0);
+        sample.is_cached_fallback = true;
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("GPU hotspot"));
+        sample.is_cached_fallback = false;
+        sample.lhm_connected = false; // simulated cool readings cannot clear it either
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("GPU hotspot"));
+        sample.lhm_connected = true;
+        sample.gpu_hotspot = Some(f32::NAN);
+        thermal.observe(&sample);
+        sample.gpu_hotspot = None;
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("GPU hotspot"));
+        assert_eq!(usb(&thermal), 100);
+
+        sample.cpu_temp = Some(fans::SAFETY_CORE_TEMP_C);
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("CPU"));
+        sample.cpu_temp = Some(55.0);
+        thermal.observe(&sample);
+        for _ in 0..30 {
+            thermal.observe(&sample);
+            assert_eq!(thermal.reason(), Some("GPU hotspot"));
+            assert_eq!(usb(&thermal), 100);
+        }
+        assert!(thermal.reason().is_some());
+        sample.is_cached_fallback = true;
+        thermal.observe(&sample);
+        sample.is_cached_fallback = false;
+        thermal.observe(&sample);
+        assert!(thermal.reason().is_some());
+        sample.gpu_hotspot = Some(65.0);
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), None);
+        let out = FanOutputs::step(&mut ramp, 25.0, 1.0, &AppSettings::default(), false, None);
+        assert!(out.usb_hub(true, &mut hub_test, None) < 100);
+    }
+
+    #[test]
+    fn thermal_guard_rejects_queued_lows_on_hot_reconnect_and_respects_auto() {
+        let fan = "/lpc/nct6798d/control/0";
+        let auto = "/lpc/nct6798d/control/1";
+        let missing = "/lpc/nct6798d/control/2";
+        let pump = "/lpc/nct6798d/control/3";
+        let server = mock_sensor_server(fan, 98);
+        let mut poller = SensorPoller::new();
+        let mut sample = (*poller.poll_arc(&server.url, None, false, 0.0)).clone();
+        let mut other = sample.lhm_fan_channels[0].clone();
+        other.id = auto.into();
+        sample.lhm_fan_channels.push(other.clone());
+        other.id = pump.into();
+        other.is_pump = true;
+        sample.lhm_fan_channels.push(other);
+        let mut thermal = ThermalGuard::default();
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("CPU"));
+        let mut controller = LhmFanController::new();
+        let queued = WorkerSharedConfig {
+            lhm_url: server.url.clone(),
+            lhm_targets: BTreeMap::from([
+                (fan.into(), 20),
+                (auto.into(), 50),
+                (missing.into(), 40),
+            ]),
+            ..WorkerSharedConfig::default()
+        };
+        let mut current = queued.clone();
+        current.lhm_targets.remove(auto);
+        current.lhm_targets_gen += 1;
+        for recovered in [false, true, true] {
+            if recovered {
+                sample.is_cached_fallback = true;
+                thermal.observe(&sample);
+                assert_eq!(thermal.reason(), Some("CPU"));
+                sample.is_cached_fallback = false;
+                sample.recovered_from_miss = true;
+                thermal.observe(&sample);
+                controller.resend_all();
+            }
+            let mut pending = queued.clone();
+            assert!(pending.accept_fan_poll(&current));
+            pending.apply_present_channels(&mut controller, &sample, &thermal);
+            assert_eq!(controller.driven_ids(), [fan]);
+            assert_eq!(pending.lhm_targets, BTreeMap::from([(fan.into(), 100)]));
+        }
+        {
+            let events = server.events.lock().unwrap();
+            let posts: Vec<_> = events
+                .iter()
+                .filter(|(line, _)| line.starts_with("POST "))
+                .collect();
+            assert_eq!(posts.len(), 3);
+            assert!(
+                posts
+                    .iter()
+                    .all(|(line, _)| line.contains("control%2F0&value=100"))
+            );
+        }
+        sample.cpu_temp = Some(53.0);
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), None);
+        current.apply_present_channels(&mut controller, &sample, &thermal);
+        assert!(
+            server
+                .events
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .0
+                .contains("control%2F0&value=20")
+        );
+        assert!(controller.release_driven_channels());
     }
 
     #[test]

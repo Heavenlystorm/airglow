@@ -1762,6 +1762,24 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
             Some([107, 203, 247]),
             || Message::CheckForUpdates,
         );
+        // Make a full exit reachable when Windows hides the tray icon. Keep it
+        // out of the default suggestions, and route it through the review sheet.
+        if !empty_query && !app.engine_dead {
+            const QUIT_HELP: &str = "Exit the tray app and stop Airglow fan control";
+            const QUIT_M: (u64, u64) = qm("Quit Airglow", "Action", QUIT_HELP);
+            try_push_palette_masked(
+                &mut out,
+                &pq,
+                QUIT_M.0,
+                QUIT_M.1,
+                "Quit Airglow",
+                QUIT_HELP,
+                "Action",
+                UiIcon::Close,
+                None,
+                || Message::QuitApp,
+            );
+        }
     }
 
     const GUIDE_HELP: &str = "Get started with lighting, fans, hardware and sensors";

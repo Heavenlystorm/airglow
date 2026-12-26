@@ -8490,7 +8490,7 @@ fn view_settings_general<'a>(
         (
             settings.minimize_to_tray_on_close,
             "Keep running when I close the window",
-            "Keep lighting and fan control active in the system tray. To stop Airglow, quit from the tray menu.",
+            "Keep lighting and fan control active in the system tray. To exit, press Ctrl + K and search for Quit Airglow.",
             Message::ToggleMinimizeToTray(!settings.minimize_to_tray_on_close),
         ),
         (

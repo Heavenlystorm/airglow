@@ -14,6 +14,7 @@ use crate::{AirglowApp, Message};
 
 #[derive(PartialEq)]
 enum Target {
+    Quit,
     Layout(OverviewWorkspace),
     Workspace(OverviewWorkspace),
     Automation(AutomationRule),
@@ -33,6 +34,14 @@ impl Review {
         let cfg = &app.snapshot.config;
         let unavailable = "This item has changed. Check the current selection and try again.";
         let target = match request {
+            // Exit preview and the engine-error banner already have their own
+            // direct exit buttons. The palette uses the normal dashboard.
+            Message::QuitApp if !crate::launch_flags().preview && !app.engine_dead => {
+                if app.setup.busy {
+                    return Err("Wait for hardware setup to finish before quitting.");
+                }
+                Target::Quit
+            }
             Message::ResetActiveWorkspace => Target::Layout(cfg.active_workspace().clone()),
             Message::DeleteWorkspace(id) => {
                 if cfg.overview_workspaces.len() <= 1 {
@@ -96,6 +105,7 @@ impl Review {
     pub fn still_current(&self, app: &AirglowApp) -> bool {
         let cfg = &app.snapshot.config;
         match &self.target {
+            Target::Quit => !app.setup.busy,
             Target::Layout(item) => cfg.active_workspace() == item,
             Target::Workspace(item) => {
                 cfg.overview_workspaces.len() > 1 && cfg.overview_workspaces.contains(item)
@@ -124,6 +134,11 @@ impl Review {
             )
         };
         match &self.target {
+            Target::Quit => (
+                "Quit Airglow?", "Lighting and fan control will stop".into(),
+                "Airglow will close the tray app and release the fans it controls. Reopen Airglow to resume your lighting and cooling settings.".into(),
+                "Quit Airglow",
+            ),
             Target::Layout(item) => (
                 "Reset this layout?", item.name.clone(),
                 "The starter tiles will replace your current arrangement. Your other workspaces and lighting profiles will stay the same.".into(),

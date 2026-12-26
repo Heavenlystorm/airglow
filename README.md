@@ -65,10 +65,10 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ## What's new in 3.3.0
 
-**Start with lighting, fans or sensors.** The new setup guide checks which controllers and services are available and suggests what to do next. To explore with hardware output off, choose **Airglow Preview** in the Start menu or open `Preview.cmd` from the portable ZIP.
+**Start with lighting, fans or sensors.** The new setup guide checks which controllers and services are available and suggests what to do next. The 3.3.0 installer adds **Airglow Preview** to the Start menu. After an in-app update, run `.\Airglow.exe --preview` in the app folder to explore with hardware output off.
 
 - Search all sensor readings and see which ones are pinned to your dashboard. Airglow labels simulated and cached data and distinguishes missing readings from zero.
-- Preview a lighting effect on the selected zones, edit profiles and review changes before replacing a saved Studio effect or tuned fan curve.
+- Apply an effect to one zone or the whole rig, edit profiles and review changes before replacing a saved Studio effect or tuned fan curve.
 - Restore a rig with a recovery copy of your previous setup. Server addresses and the OpenRGB connection preference stay local.
 - Choose optional hardware setup, startup and desktop shortcuts during installation. Upgrades keep your sign-in preference.
 
@@ -149,7 +149,7 @@ Drag a point to change the curve, double-click to add a point or right-click to 
     <td width="50%" valign="top">
       <a href="docs/screenshots/studio.png"><img src="docs/screenshots/studio.png" alt="Studio with a layer stack, lighting preview and colour controls" width="100%" /></a>
       <h3>Studio</h3>
-      <p>Layer effects, adjust their colours and try different blend modes on the preview. Select <strong>Use on my lights</strong> when you want to send the result to your rig.</p>
+      <p>Layer effects, adjust their colours and try different blend modes on the preview. Choose <strong>Apply Studio</strong> to send the result to connected lights. With the lights off or disconnected, choose <strong>Select Studio</strong> to keep the effect ready.</p>
     </td>
     <td width="50%" valign="top">
       <a href="docs/screenshots/devices.png"><img src="docs/screenshots/devices.png" alt="Devices with a virtual rig, lighting zones and sample sensors" width="100%" /></a>
@@ -259,11 +259,12 @@ Choose a [Windows download](https://airglowrgb.com/download/) and verify its SHA
 
 - **Try it alongside your installed app.** Choose **Airglow Preview** in the Start menu, open `Preview.cmd` from the extracted portable ZIP or run `.\Airglow.exe --preview`. Changes stay in `%APPDATA%\Airglow-rs\Preview`. The preview starts with simulated temperatures and power. It disables hardware output, the local API, setup, updates and global hotkeys. Close the window to quit.
 - **Install only what you need.** On **Ready to Install**, keep hardware setup selected for the managed services. Clear it to keep using your existing tools. On a fresh install you can also choose whether to start Airglow in the tray at sign-in and create a desktop shortcut. Upgrades keep your sign-in preference.
-- **Choose a goal.** On a new profile, pick **Lighting**, **Fans** or **Sensors**. The guide checks your connections and suggests a next step. **Go to Overview** skips it. Reopen it with **Ctrl + K → Setup guide** or `.\Airglow.exe --setup-guide`.
+- **Choose a goal.** On a new profile, pick **Lighting**, **Fans** or **Sensors**. The guide checks your connections and suggests a next step. **Go to Overview** skips it. Reopen it with **Ctrl + K → Setup guide**. If Airglow is closed, you can start it with `.\Airglow.exe --setup-guide`.
+- **Quit before upgrading.** Right-click the tray icon and choose **Quit Airglow**. From 3.3.0 you can also press **Ctrl + K**, search for **Quit Airglow** and confirm. Closing the window normally leaves Airglow in the tray.
 - **Check the data.** **Devices** lists controllers, zones and sensor readings. Search by device, sensor or unit, then choose **Pin**. New regular profiles use Windows readings until hardware sensors connect. To opt in to simulated readings, use **Settings → General**.
 - **Recover an import.** In **Settings → Backup and diagnostics**, review the selected file before restoring. Airglow saves your current rig locally first. Choose **Restore previous setup…** to bring it back. Each import replaces the previous recovery copy. Export a separate backup for longer-term storage.
 
-The installer puts the app in `%LOCALAPPDATA%\Programs\Airglow`. Your normal profile is `%APPDATA%\Airglow-rs\config.json`. Airglow imports supported 1.x settings on first launch. See the [full install guide](docs/FULL_INSTALL.md) for administrator permissions, server addresses, recovery, upgrades and removal.
+The installer puts the app in `%LOCALAPPDATA%\Programs\Airglow`. Your normal profile is `%APPDATA%\Airglow-rs\config.json`. Airglow imports supported 1.x settings on first launch. See the [full install guide](docs/FULL_INSTALL.md) for administrator permissions, server addresses, recovery, upgrades and removal. In an installed or extracted copy, open `FULL_INSTALL.md` beside `Airglow.exe`.
 
 ---
 

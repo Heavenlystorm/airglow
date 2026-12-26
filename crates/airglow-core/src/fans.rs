@@ -171,27 +171,22 @@ fn max_known(s: &SensorSnapshot) -> Option<f32> {
         .reduce(f32::max)
 }
 
+/// Preserve the distinction between a cool reading and an unavailable sensor.
+pub(crate) fn thermal_checks(s: &SensorSnapshot) -> [(&'static str, Option<bool>); 4] {
+    [
+        ("CPU", s.cpu_temp, SAFETY_CORE_TEMP_C),
+        ("GPU", s.gpu_temp, SAFETY_CORE_TEMP_C),
+        ("GPU hotspot", s.gpu_hotspot, SAFETY_HOTSPOT_TEMP_C),
+        ("Coolant", s.liquid_temp, SAFETY_LIQUID_TEMP_C),
+    ]
+    .map(|(name, reading, limit)| (name, reading.filter(|v| v.is_finite()).map(|v| v >= limit)))
+}
+
 /// Returns the overheating component label if any thermal emergency threshold is reached.
 pub fn safety_override_reason(sensors: &SensorSnapshot) -> Option<&'static str> {
-    if sensors.cpu_temp.is_some_and(|t| t >= SAFETY_CORE_TEMP_C) {
-        return Some("CPU");
-    }
-    if sensors.gpu_temp.is_some_and(|t| t >= SAFETY_CORE_TEMP_C) {
-        return Some("GPU");
-    }
-    if sensors
-        .gpu_hotspot
-        .is_some_and(|t| t >= SAFETY_HOTSPOT_TEMP_C)
-    {
-        return Some("GPU hotspot");
-    }
-    if sensors
-        .liquid_temp
-        .is_some_and(|t| t >= SAFETY_LIQUID_TEMP_C)
-    {
-        return Some("Coolant");
-    }
-    None
+    thermal_checks(sensors)
+        .into_iter()
+        .find_map(|(name, hot)| (hot == Some(true)).then_some(name))
 }
 
 /// Returns `true` when any component has reached its emergency 100% fan threshold.

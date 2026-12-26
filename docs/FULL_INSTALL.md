@@ -58,7 +58,7 @@ source is uncertain. See [Verify your download](https://airglowrgb.com/download/
 
 1. **Installs Airglow for your account.** The app goes into
    `%LOCALAPPDATA%\Programs\Airglow`. Its Start Menu folder contains Airglow,
-   this guide and the uninstaller. You can request a desktop shortcut. On a
+   Airglow Preview, this guide and the uninstaller. You can request a desktop shortcut. On a
    fresh install, the tray app starts at sign-in by default. Change this on the
    confirmation screen or under **Settings → General**. Upgrades preserve your
    existing sign-in choice. The installer also includes the README, license and
@@ -69,6 +69,7 @@ source is uncertain. See [Verify your download](https://airglowrgb.com/download/
    using your own tools or leave existing services unchanged. You can add the
    managed tools later in **Settings → Sensors and devices**.
 
+   When upgrading from 3.2.1, the hardware option starts checked.
    The installer remembers this checkbox on future upgrades, including silent
    runs. To change it, run the full installer again and review **Ready to Install**.
    Pass `/NOBACKEND` to skip hardware setup for one run while keeping the saved
@@ -108,7 +109,8 @@ there is nothing to report.
 
 Before upgrading, choose **Quit Airglow** in the system tray. Closing the window
 can leave Airglow running. Quitting lets the app save pending changes and hand
-back fan control. If setup reports a running copy, quit it from the tray and retry.
+back fan control. From 3.3.0 you can also press **Ctrl + K**, search for
+**Quit Airglow** and confirm. If setup reports a running copy, quit it and retry.
 
 When upgrading from Airglow 1.x, setup checks that the old copy has closed. Setup leaves
 its registration intact until it can proceed. After the upgrade, setup removes
@@ -141,9 +143,9 @@ installer if you want to skip the elevated backend step.)
 
 ## What starts at sign-in
 
-- **Airglow** — enabled at sign-in by default on fresh installs (pass `/NOAUTOSTART` to
-  skip), or toggle **Launch Airglow automatically with Windows** under **Settings →
-  General**. It starts in the tray.
+- **Airglow** starts in the tray by default on a fresh install. Change **Start Airglow
+  at sign-in** under **Settings → General**. For unattended installs, `/NOAUTOSTART`
+  skips creating a startup entry.
 - **Airglow Sensors** — starts `LibreHardwareMonitor.exe` 5 seconds after you sign in.
   The task runs in your interactive session with the highest available privileges, has
   no execution time limit, does not stop on battery power, and restarts up to three
@@ -195,8 +197,9 @@ Airglow can reach. Use **Rescan** after connecting a controller. You can leave w
   are labeled. New regular profiles start with simulation off.
 
 To explore the app alongside an existing install, choose **Airglow Preview**
-in the Start menu or open `Preview.cmd` in the extracted portable folder. From
-a terminal, run `.\Airglow.exe --preview`.
+in the Start menu or open `Preview.cmd` in the extracted portable folder.
+The 3.3.0 installer adds the Start menu shortcut. If you updated the app
+from within Airglow, run `.\Airglow.exe --preview` in the app folder.
 This opens a separate sample profile under `%APPDATA%\Airglow-rs\Preview`. The
 preview disables device output, system setup, global hotkeys and automatic updates.
 Close it and run Airglow normally to connect real devices.
@@ -244,16 +247,16 @@ backend:
 | Button | When it is shown | What the helper does |
 | --- | --- | --- |
 | **Install everything** | No managed backend is installed. | Installs the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies into Program Files and starts them at sign-in. |
-| **Repair full install** | A backend install or manifest exists. | Reinstalls the managed copies and restarts the sign-in tasks. |
-| **Update backend** | A backend is installed and its helper is older than the running Airglow version. | Updates the managed copies to the current bundled versions and restarts the sign-in tasks. |
+| **Repair full install** | A backend install or manifest exists and no component update is available. | Reinstalls the managed copies and restarts the sign-in tasks. |
+| **Update backend** | The installed manifest lists an older LibreHardwareMonitor, OpenRGB or PawnIO version, or a different archive checksum for the same LibreHardwareMonitor or OpenRGB version. | Updates the managed copies to the bundled versions and restarts the sign-in tasks. |
 
 Use **Check again** after a restart or a connection change. Open **Show details**
 to see the components and setup result. To remove the managed tools while keeping
 Airglow installed, choose **Show details → Remove backend… → Confirm removal**.
 Cancel or press **Esc** to leave them in place.
 
-On the **Fans** page, **Set up automatically** uses the same helper. The setup
-process works as follows.
+The setup action on the **Fans** page uses the same helper. For a new install,
+choose **Set up automatically**. You can also start in Settings.
 
 1. Click **Install everything** (or **Repair full install** / **Update backend**).
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
@@ -267,13 +270,10 @@ process works as follows.
 4. The helper installs the driver, the backends and the sign-in tasks exactly as the
    installer does, then Airglow shows the result.
 
-The helper pack keeps a fixed, versionless name so every release can publish a new pack
-at the same URL. Airglow prefers the pack for its own release, so a self-updated app does
-not fetch an older backend; the latest release is the fallback, and if the network is
-unavailable Airglow falls back to an existing helper so a broken install can still be
-repaired. A cached pack is reused when it matches the current helper; delete
-`%LOCALAPPDATA%\Airglow\setup-cache\Airglow-Helper-windows-x64.zip` to force a fresh
-download.
+Airglow checks for a current bundled or extracted helper before it looks for a
+verified cached ZIP. If the network is unavailable, install and repair can use
+an older local helper. **Update backend** requires a current helper. If none is
+available, reconnect to the internet or use the matching installer.
 
 ### Manual and offline setup
 
@@ -346,8 +346,8 @@ tasks, helper and setup result. **Check again** reloads the status and triggers 
 hardware rescan. Look in **Devices** for live readings and controllers.
 
 If the backend is missing, choose **Install everything**. To reinstall managed copies
-and restart their tasks, choose **Repair full install**. If the installed helper is
-older than Airglow, choose **Update backend**.
+and restart their tasks, choose **Repair full install**. If Airglow reports
+**Backend update available**, choose **Update backend**.
 
 ### From the command line
 
@@ -380,9 +380,10 @@ Get-ScheduledTask -TaskName 'Airglow Sensors','Airglow OpenRGB' | Format-Table T
 
 Re-running setup is the repair path:
 
-- **Installed copy:** run the installer again, or use **Install everything** / **Repair
-  full install** (or **Update backend** after an app update) in the app.
-- **Portable copy:** use **Install everything** / **Repair full install** again.
+- **Installed copy:** run the installer again with **Set up sensors, fan control
+  and OpenRGB** selected, or use the action under **Settings → Sensors and devices**.
+- **Portable copy:** choose **Install everything**, **Repair full install** or
+  **Update backend**, whichever appears under **Settings → Sensors and devices**.
 - **Manual:** run `AirglowSetup.exe --install` from an elevated prompt.
 
 A re-run stops the two tasks and any running `LibreHardwareMonitor.exe` / `OpenRGB.exe`
@@ -397,12 +398,13 @@ install again.
 
 ## Uninstall
 
-Use **Start Menu → Airglow → Uninstall Airglow**, or **Settings → Apps → Installed apps →
-Airglow → Uninstall** (**Apps & features** on Windows 10). The uninstaller first stops
-Airglow, the two sign-in tasks and the managed backend processes, then removes:
+Choose **Quit Airglow** in the system tray. Close Airglow Preview too if it is
+running. Use **Start Menu → Airglow → Uninstall Airglow**, or **Settings → Apps →
+Installed apps → Airglow → Uninstall** (**Apps & features** on Windows 10).
+The uninstaller stops the two sign-in tasks and managed backend processes, then removes
 
-- the Airglow app folder and its Start Menu folder (**Airglow**, **Full install guide**,
-  **Uninstall Airglow**),
+- the Airglow app folder and its Start Menu folder (**Airglow**, **Airglow Preview**,
+  **Full install guide**, **Uninstall Airglow**),
 - the desktop shortcut, if you created one,
 - the start-with-Windows entries (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Airglow`
   and its `StartupApproved\Run\Airglow` override),
@@ -574,9 +576,10 @@ keeps retrying and the setup log has the details.
 Both backends listen on loopback only:
 
 - LibreHardwareMonitor's web server is configured with `listenerIp = 127.0.0.1` on port
-  `8085`. Optional HTTP Basic Auth can be enabled and configured through
-  `%APPDATA%\Airglow-rs\lhm-auth.json`; the setup helper preserves existing LHM
-  authentication settings when it merges `LibreHardwareMonitor.config`.
+  `8085`. If you enable HTTP Basic Auth in LibreHardwareMonitor, put matching
+  `user` and `password` fields in `%APPDATA%\Airglow-rs\lhm-auth.json` and choose
+  **Reconnect** in Airglow. The setup helper preserves existing authentication
+  settings when it merges `LibreHardwareMonitor.config`.
 - OpenRGB runs as `OpenRGB.exe --server --server-host 127.0.0.1 --server-port 6742
   --noautoconnect`, so its SDK server is bound to loopback and, per OpenRGB's
   `--noautoconnect` option, it does not try to auto-connect to a local server at startup.
@@ -615,15 +618,14 @@ and hashes, the tasks, the target account and the helper version.
 
 ### Updating Airglow
 
-Later versions can be installed from **Settings → Updates and about**. The in-app updater
-replaces `Airglow.exe` only. After a self-update, **Settings → Sensors and devices** →
-**Full install** shows **Update backend**: it downloads the helper pack for the app's own
-release (falling back to the latest release), verifies its SHA-256, and refreshes the
-managed backend to the current bundled versions. Running the new installer with
-hardware setup selected also refreshes the managed tools. If the network is
-unavailable, Airglow falls back to an existing helper so it can still repair
-an install, and the helper pack keeps a fixed name so each
-release can publish a new pack at the same URL.
+Open **Settings → Updates and about** to update the app. The in-app updater
+replaces only `Airglow.exe`. If your hardware tools are current, you can leave
+them running. A newer app version alone does not require reinstalling them.
+
+If **Settings → Sensors and devices → Full install** shows **Update backend**,
+choose it to refresh the managed tools. Airglow uses a current local helper or
+downloads and verifies the helper pack. Running the new installer with hardware
+setup selected also refreshes the managed tools.
 
 ## Advanced: helper command line
 
@@ -636,7 +638,7 @@ Airglow downloads.
 | `--uninstall` | Stop and remove both tasks and the backend folder. Leaves PawnIO installed unless `--remove-pawnio` is given. |
 | `--uninstall --remove-pawnio` | Also uninstall the PawnIO driver. |
 | `--status` | Print and write a JSON status snapshot; does not change anything. |
-| `--stop-app` | Stop Airglow processes in the app folder (used by the installer before updating files). |
+| `--stop-app` | Ask Airglow in the app folder to close. If it stays in the tray, choose **Quit Airglow** and retry. |
 | `--install --dry-run` | Verify and extract payloads in a new temporary folder. The [package check](#manual-and-offline-setup) shows how to override the backend, log, result and summary paths. Other commands reject `--dry-run`. |
 | `--no-elevate` | Stay in the current token; useful for dry runs and tests. |
 | `--components lhm,openrgb` | Install only the selected backends (default: both). `--skip-lhm` / `--skip-openrgb` also work. PawnIO is still installed if needed, because both backends use it. Omitting a component preserves an already-installed component and its sign-in task, removing the task only when that component's executable is absent. |
