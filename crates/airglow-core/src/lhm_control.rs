@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
@@ -43,6 +43,70 @@ pub struct LhmFanChannel {
     pub duty: Option<f32>,
     pub is_pump: bool,
     pub mode: ChannelMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    Fan,
+    Pump,
+    NonFan,
+    Unknown,
+}
+
+/// Inspect the channel label, never the cooler's hardware name. A single
+/// AIO device can expose both a pump and several ordinary radiator fans.
+fn header_kind(label: &str) -> HeaderKind {
+    let lower = label.to_lowercase();
+    let mut pump = false;
+    let mut aio = false;
+    let mut fan = false;
+    let mut previous = "";
+    for word in lower.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()) {
+        match word {
+            "led" | "leds" | "rgb" | "argb" | "rgbw" | "lighting" | "light" | "lights"
+            | "backlight" | "brightness" | "dimmer" | "illumination" | "beleuchtung"
+            | "helligkeit" | "éclairage" | "voltage" | "spannung" | "vcore" | "clock"
+            | "frequency" | "temperature" | "limit" | "powerlimit" => return HeaderKind::NonFan,
+            "aio" => aio = true,
+            "fan" | "fans" | "cpufan" | "sysfan" | "chafan" | "chassisfan" | "casefan"
+            | "aiofan" | "pwrfan" | "cpuopt" | "ventilator" | "ventilateur" | "ventilador"
+            | "ventola" | "вентилятор" | "wiatrak" => fan = true,
+            "opt" if previous == "cpu" => fan = true,
+            _ => {
+                pump |= word.contains("pump") || word.contains("pomp") || word.contains("bomba")
+                    || word.contains("помпа") || word.contains("насос") || word.contains('泵')
+                    || word.contains("ポンプ") || word.contains("펌프");
+                fan |= word.ends_with("lüfter") || word.ends_with("luefter")
+                    || word.ends_with("lufter") || word.contains("风扇")
+                    || word.contains("風扇") || word.contains("ファン") || word.ends_with('팬');
+            }
+        }
+        previous = word;
+    }
+    if pump || (aio && !fan) {
+        HeaderKind::Pump
+    } else if fan {
+        HeaderKind::Fan
+    } else {
+        HeaderKind::Unknown
+    }
+}
+
+/// A matching numeric index alone does not make an LED control a fan.
+/// An ambiguous header remains available for an explicit individual choice.
+pub(crate) fn control_is_pump(control: &str, tachometer: Option<&str>) -> Option<bool> {
+    use HeaderKind::{NonFan, Pump};
+    match (header_kind(control), tachometer.map(header_kind)) {
+        (NonFan, _) | (_, Some(NonFan)) => None,
+        (Pump, _) | (_, Some(Pump)) => Some(true),
+        _ => Some(false),
+    }
+}
+
+/// Shared by bulk enrollment and both phases of Auto-Tune. The pump flag
+/// also covers a pump identified solely by the paired tachometer's label.
+pub fn can_auto_enroll(name: &str, is_pump: bool) -> bool {
+    !is_pump && header_kind(name) == HeaderKind::Fan
 }
 
 /// Validates an LHM control sensor ID (must start with `/`, 1..=200 chars, no control chars).
@@ -90,7 +154,7 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
 }
 
 #[inline]
-fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
+pub(crate) fn control_matches_fan_id(control_id: &str, fan_id: &str) -> bool {
     let Some((prefix, suffix)) = control_id.split_once("/control/") else {
         return false;
     };
@@ -199,8 +263,9 @@ pub fn parse_lhm_fan_channels(
             .and_then(|f| f.value)
             .filter(|v| *v >= 0.0)
             .map(|v| v.round() as u32);
-        let is_pump = contains_ascii_icase(s.name, "pump")
-            || paired_fan.is_some_and(|f| contains_ascii_icase(f.name, "pump"));
+        let Some(is_pump) = control_is_pump(s.name, paired_fan.map(|f| f.name)) else {
+            continue;
+        };
         let mode = configured.get(s.id).copied().unwrap_or(ChannelMode::Auto);
 
         channels.push(LhmFanChannel {
@@ -255,6 +320,7 @@ struct LhmSetReply<'a> {
     message: Option<Cow<'a, str>>,
 }
 
+#[derive(Clone)]
 struct ParsedLhmEndpoint {
     addr: SocketAddr,
     host_header: String,
@@ -318,8 +384,17 @@ fn build_sensor_set_request(
     sensor_id: &str,
     value_param: &str,
 ) -> Result<(SocketAddr, String)> {
-    let valid_auth = validate_lhm_auth_header(auth_header)?;
     let ep = parse_lhm_endpoint(lhm_url)?;
+    sensor_set_request_at(&ep, auth_header, sensor_id, value_param)
+}
+
+fn sensor_set_request_at(
+    ep: &ParsedLhmEndpoint,
+    auth_header: Option<&str>,
+    sensor_id: &str,
+    value_param: &str,
+) -> Result<(SocketAddr, String)> {
+    let valid_auth = validate_lhm_auth_header(auth_header)?;
     let query = format!(
         "action=Set&id={}&value={}",
         url_encode(sensor_id),
@@ -396,12 +471,22 @@ fn post_lhm_sensor_set(
     value_param: &str,
 ) -> Result<()> {
     let (addr, req) = build_sensor_set_request(lhm_url, auth_header, sensor_id, value_param)?;
+    send_sensor_request(addr, &req, None)
+}
 
-    let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
+fn send_sensor_request(addr: SocketAddr, req: &str, deadline: Option<Instant>) -> Result<()> {
+    let timeout = || {
+        let left = deadline.map_or(HTTP_TIMEOUT, |d| d.saturating_duration_since(Instant::now()));
+        if left.is_zero() {
+            bail!("LibreHardwareMonitor handover deadline reached");
+        }
+        Ok(left.min(HTTP_TIMEOUT))
+    };
+    let mut stream = TcpStream::connect_timeout(&addr, timeout()?)
         .context("LibreHardwareMonitor didn't answer (connect)")?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(crate::sensors::LHM_READ_DEADLINE));
-    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    stream.set_read_timeout(Some(crate::sensors::LHM_READ_DEADLINE))?;
+    stream.set_write_timeout(Some(timeout()?))?;
     stream
         .write_all(req.as_bytes())
         .context("LibreHardwareMonitor didn't answer (write)")?;
@@ -411,7 +496,7 @@ fn post_lhm_sensor_set(
         &mut stream,
         &mut raw,
         crate::sensors::LHM_MAX_BODY_BYTES,
-        Instant::now() + crate::sensors::LHM_READ_DEADLINE,
+        deadline.unwrap_or_else(|| Instant::now() + crate::sensors::LHM_READ_DEADLINE),
     )
     .context("LibreHardwareMonitor didn't answer (read)")?;
 
@@ -876,6 +961,9 @@ pub struct LhmFanController {
     errors: HashMap<String, String>,
     retry_at: HashMap<String, Instant>,
     release_retry_at: HashMap<String, Instant>,
+    // Failed Auto acknowledgements outlive a disconnected controller. Retain
+    // only the server fingerprint and header, never an address or credentials.
+    unconfirmed_auto: HashSet<(String, String)>,
     last_lhm_url: Option<String>,
     last_auth_header: Option<String>,
     min_duty: u8,
@@ -892,6 +980,29 @@ pub(crate) struct DrivenLhmChannels {
     pub url: String,
     pub auth: Option<String>,
     pub ids: Vec<String>,
+    endpoint: Option<ParsedLhmEndpoint>,
+}
+
+impl DrivenLhmChannels {
+    /// Only contact the endpoint that received the manual command. In
+    /// particular, never block a panic hook on a second DNS lookup.
+    pub(crate) fn emergency_release(&self, id: &str, deadline: Instant) {
+        let Some(endpoint) = &self.endpoint else { return };
+        if validate_sensor_id(id).is_err() || !self.ids.iter().any(|known| known == id) {
+            return;
+        }
+        let post = |value, until| {
+            let (addr, req) = sensor_set_request_at(endpoint, self.auth.as_deref(), id, value)?;
+            send_sensor_request(addr, &req, Some(until))
+        };
+        // Reserve half the remaining time for a dropped Auto reply. The
+        // original manual duty could already be 100% in a thermal emergency.
+        let now = Instant::now();
+        let auto_deadline = now + deadline.saturating_duration_since(now) / 2;
+        if post("null", auto_deadline).is_err() && Instant::now() < deadline {
+            let _ = post("100", deadline);
+        }
+    }
 }
 
 impl Default for LhmFanController {
@@ -922,6 +1033,7 @@ impl LhmFanController {
             errors: HashMap::new(),
             retry_at: HashMap::new(),
             release_retry_at: HashMap::new(),
+            unconfirmed_auto: HashSet::new(),
             last_lhm_url: None,
             last_auth_header: None,
             min_duty: MIN_FAN_DUTY,
@@ -960,6 +1072,49 @@ impl LhmFanController {
         ids
     }
 
+    /// Protect one already-driven fan when telemetry fails but POST may still
+    /// work. A lost acknowledgement leaves the actual setting uncertain.
+    pub(crate) fn raise_driven_to(&mut self, sid: &str, floor: u8, deadline: Instant) -> bool {
+        let Some((last, timestamp)) = self.sent.get_mut(sid) else {
+            return false;
+        };
+        let target = match (*last, *timestamp) {
+            (Some(duty), Some(_)) if duty >= floor => return true,
+            (Some(_), Some(_)) => floor.clamp(MIN_FAN_DUTY, 100),
+            _ => 100,
+        };
+        // A failed GET must not send a rescue command to a newly resolved
+        // address. Each driven channel has its own share of the recovery time.
+        let Some(endpoint) = self.http.cached_endpoint.as_ref() else {
+            return false;
+        };
+        if self.last_lhm_url.as_deref() != Some(self.http.cached_url.as_str())
+            || Instant::now() >= deadline
+        {
+            return false;
+        }
+        let result = validate_sensor_id(sid)
+            .and_then(|_| {
+                sensor_set_request_at(endpoint, self.last_auth_header.as_deref(), sid, &target.to_string())
+            })
+            .and_then(|(addr, req)| send_sensor_request(addr, &req, Some(deadline)));
+        match result {
+            Ok(()) => {
+                *last = Some(target);
+                *timestamp = Some(Instant::now());
+                self.errors.remove(sid);
+                self.retry_at.remove(sid);
+                self.release_retry_at.remove(sid);
+                true
+            }
+            Err(error) => {
+                *timestamp = None;
+                self.errors.insert(sid.to_string(), error.to_string());
+                false
+            }
+        }
+    }
+
     pub(crate) fn driven_channels(&self) -> DrivenLhmChannels {
         if self.sent.is_empty() {
             return DrivenLhmChannels::default();
@@ -968,17 +1123,45 @@ impl LhmFanController {
             url: self.last_lhm_url.clone().unwrap_or_default(),
             auth: self.last_auth_header.clone(),
             ids: self.driven_ids(),
+            endpoint: self.http.cached_endpoint.clone(),
         }
     }
 
     /// Return false if the previous server did not acknowledge every handover,
     /// even if a transport error made us forget the dead connection.
     pub(crate) fn release_driven_channels(&mut self) -> bool {
+        self.release_remembered(true)
+    }
+
+    pub(crate) fn switch_source(&mut self) -> bool {
+        let released = self.release_driven_channels();
+        let pending = std::mem::take(&mut self.unconfirmed_auto);
+        // Drop still provides a last-resort duty to a server that refused Auto.
+        *self = Self::new();
+        self.unconfirmed_auto = pending;
+        released
+    }
+
+    pub(crate) fn has_unconfirmed_auto(&self) -> bool {
+        !self.unconfirmed_auto.is_empty()
+    }
+
+    pub(crate) fn confirmed_duty(&self, sid: &str) -> Option<u8> {
+        self.sent.get(sid).and_then(|&(last, _)| last)
+    }
+
+    /// Setup can be retried after a network failure. Keep the unconfirmed
+    /// channels so a second attempt cannot report a spurious successful handoff.
+    pub(crate) fn release_for_maintenance(&mut self) -> bool {
+        self.release_remembered(false)
+    }
+
+    fn release_remembered(&mut self, forget_unreachable: bool) -> bool {
         if !self.sent.is_empty()
             && let Some(url) = self.last_lhm_url.clone()
         {
             let auth = self.last_auth_header.clone();
-            return self.release_all_inner(&url, auth.as_deref(), true);
+            return self.release_all_inner(&url, auth.as_deref(), forget_unreachable);
         }
         self.sent.is_empty()
     }
@@ -1389,7 +1572,18 @@ impl LhmFanController {
         F: FnMut(&str) -> std::result::Result<(), (anyhow::Error, bool)>,
     {
         self.retry_at.remove(sid);
-        match release_fn(sid) {
+        let result = release_fn(sid);
+        if (result.is_err() || !self.unconfirmed_auto.is_empty())
+            && let Some(server) = self.last_lhm_url.as_deref().and_then(crate::sensors::fan_server_key)
+        {
+            let key = (server, sid.to_owned());
+            if result.is_ok() {
+                self.unconfirmed_auto.remove(&key);
+            } else if self.sent.contains_key(sid) {
+                self.unconfirmed_auto.insert(key);
+            }
+        }
+        match result {
             Ok(()) => {
                 self.sent.remove(sid);
                 self.errors.remove(sid);
@@ -1399,15 +1593,15 @@ impl LhmFanController {
                 let now = Instant::now();
                 self.errors
                     .insert(sid.to_string(), format!("couldn't hand it back: {e}"));
+                // Keep the last confirmed duty as a lower bound for Drop.
+                // Invalidate dedup in case the Auto reply was simply lost.
+                self.sent
+                    .entry(sid.to_string())
+                    .and_modify(|(_, ts)| *ts = None)
+                    .or_insert((None, None));
                 if backoff_channel {
-                    self.sent.insert(sid.to_string(), (None, Some(now)));
                     self.release_retry_at
                         .insert(sid.to_string(), now + RETRY_BACKOFF);
-                } else {
-                    self.sent
-                        .entry(sid.to_string())
-                        .and_modify(|(_, ts)| *ts = None)
-                        .or_insert((None, None));
                 }
             }
         }
@@ -1966,6 +2160,124 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_loss_bounds_a_stalled_post_and_never_uses_an_expired_slot() {
+        // The socket accepts connections but never responds.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut ctrl = LhmFanController::new();
+        ctrl.http.cached_url.clone_from(&url);
+        ctrl.http.cached_endpoint = Some(parse_lhm_endpoint(&url).unwrap());
+        ctrl.last_lhm_url = Some(url);
+        let id = "/board/control/0";
+        let start = Instant::now();
+        ctrl.sent.insert(id.into(), (Some(25), Some(start)));
+        let raised = ctrl.raise_driven_to(id, 60, start + Duration::from_millis(100));
+        let elapsed = start.elapsed();
+        let expired = ctrl.raise_driven_to(id, 60, start);
+        ctrl.last_lhm_url = None;
+        assert!(!raised && !expired);
+        assert!(elapsed < Duration::from_secs(2), "POST outlived its slot: {elapsed:?}");
+        assert!(listener.accept().is_ok(), "the original request was never sent");
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert!(ctrl.errors.contains_key(id));
+        assert_eq!(ctrl.sent[id], (Some(25), None));
+    }
+
+    #[test]
+    fn telemetry_loss_only_raises_driven_channels_and_preserves_a_rejected_raise() {
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Simulate resolving the same name to a different address during an
+        // outage. Only the socket that received the manual command is eligible.
+        let replacement = TcpListener::bind("127.0.0.1:0").unwrap();
+        replacement.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/lhm", replacement.local_addr().unwrap());
+        let mut original = parse_lhm_endpoint(&url).unwrap();
+        original.addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut requests = Vec::new();
+            while requests.len() < 3 && Instant::now() < deadline {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+                let mut request = String::new();
+                use std::io::BufRead;
+                std::io::BufReader::new(&stream).read_line(&mut request).unwrap();
+                requests.push(request);
+                let result = if requests.len() == 3 { "error" } else { "ok" };
+                let body = format!(r#"{{"result":"{result}"}}"#);
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            requests
+        });
+
+        let mut ctrl = LhmFanController::new();
+        let low = "/board/control/0";
+        let high = "/board/control/1";
+        let unknown = "/board/control/2";
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(2);
+        ctrl.http.cached_endpoint = Some(original);
+        ctrl.http.cached_url.clone_from(&url);
+        ctrl.last_lhm_url = Some(url);
+        ctrl.sent.insert(low.into(), (Some(20), Some(now)));
+        ctrl.sent.insert(high.into(), (Some(100), Some(now)));
+        ctrl.sent.insert(unknown.into(), (None, None));
+        ctrl.errors.insert(low.into(), "old failure".into());
+        assert!(!ctrl.raise_driven_to("/board/control/3", 60, deadline));
+        assert!(ctrl.raise_driven_to(high, 60, deadline));
+        assert!(ctrl.raise_driven_to(low, 60, deadline));
+        assert!(!ctrl.errors.contains_key(low));
+        assert!(ctrl.raise_driven_to(low, 60, deadline));
+        assert!(ctrl.raise_driven_to(unknown, 60, deadline));
+        assert!(!ctrl.raise_driven_to(low, 100, deadline));
+        assert!(ctrl.errors.contains_key(low));
+        assert_eq!(ctrl.sent[low].0, Some(60));
+        assert_eq!(ctrl.sent[high], (Some(100), Some(now)));
+        assert_eq!(ctrl.sent[unknown].0, Some(100));
+        assert_eq!(ctrl.sent.len(), 3);
+        ctrl.last_lhm_url = None;
+        let requests = server.join().unwrap();
+        assert_eq!(replacement.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(requests.len(), 3);
+        for (request, channel) in requests.iter().zip(["0&value=60", "2&value=100", "0&value=100"]) {
+            assert!(request.starts_with(&format!("POST /lhm/Sensor?action=Set&id=%2Fboard%2Fcontrol%2F{channel} HTTP/")));
+        }
+    }
+
+    #[test]
+    fn rejected_auto_preserves_the_higher_duty_without_deduplicating_a_new_request() {
+        let mut ctrl = LhmFanController::new();
+        let id = "/lpc/nct6798d/0/control/0".to_string();
+        let targets = BTreeMap::from([(id.clone(), 100)]);
+        ctrl.apply_with(&targets, false, |_, _| Ok(()));
+        ctrl.release_all_with(|_| bail!("Auto unavailable"));
+        let mut writes = Vec::new();
+        ctrl.failsafe_with(60, |_, duty| {
+            writes.push(duty);
+            Ok(())
+        });
+        assert_eq!(writes, [Some(100)]);
+
+        // A missing acknowledgement can also mean Auto actually took effect.
+        // Re-selecting the old duty must still send it.
+        ctrl.release_all_with(|_| bail!("lost reply"));
+        ctrl.apply_with(&targets, false, |_, duty| {
+            writes.push(duty);
+            Ok(())
+        });
+        assert_eq!(writes, [Some(100), Some(100)]);
+        assert!(ctrl.errors().is_empty());
+    }
+
+    #[test]
     fn release_all_for_shutdown_keeps_live_rejected_channel_for_drop_failsafe() {
         use std::net::TcpListener;
         use std::sync::{Arc, Mutex};
@@ -2262,6 +2574,26 @@ mod tests {
             Ok(())
         });
         assert_eq!(sent_unthrottled, 9);
+    }
+
+    #[test]
+    fn auto_enrollment_requires_a_recognizable_non_pump_fan_header() {
+        for name in [
+            "Fan #1", "CPU_FAN", "CHA FAN2", "SYSFAN3", "CPU_OPT", "AIO Fan 1",
+            "AIOFAN2", "Radiator Fans", "Gehäuselüfter 2", "CPU-LUEFTER",
+            "Ventilateur 1", "Ventilador 2", "Ventola 3", "风扇 1",
+        ] {
+            assert!(can_auto_enroll(name, false), "{name}");
+            assert!(!can_auto_enroll(name, true), "paired pump: {name}");
+        }
+        for name in [
+            "AIO", "AIO_PWM", "AIO1", "AIO PUMP", "Pump Fan", "PUMP_FAN1",
+            "W_PUMP+", "Wasserpumpe", "Pompe à eau", "Pompa", "Bomba",
+            "Насос", "水泵", "Fan LED Brightness", "ARGB Header", "PWM 2",
+            "Header 3", "Rear", "Control #1", "Power Limit", "Fanatic", "",
+        ] {
+            assert!(!can_auto_enroll(name, false), "{name}");
+        }
     }
 
     #[test]

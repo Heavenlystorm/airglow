@@ -1766,6 +1766,9 @@ mod win_reg {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux_desktop::desktop_config_base;
+
 /// Per-user freedesktop autostart. The application owns only its exact
 /// generated entry. Explicit edits or unrelated files at that path survive.
 #[cfg(target_os = "linux")]
@@ -1822,12 +1825,49 @@ mod linux_desktop {
             && !super::is_ephemeral_or_dev_exe_path(exe, Some(&std::env::temp_dir()))
     }
 
-    fn entry_path(home: &Path) -> Result<PathBuf> {
+    /// Resolve only the desktop user's XDG configuration root. Never follow
+    /// links within autostart or Airglow's private bridge profile.
+    pub(crate) fn desktop_config_base(home: &Path) -> std::io::Result<PathBuf> {
+        use std::io::Error;
         if !absolute_path(home) {
-            bail!("A user configuration directory is required for sign-in.");
+            return Err(Error::other("A user configuration directory is required."));
         }
+        let link = match fs::symlink_metadata(home) {
+            Ok(meta) if meta.is_symlink() => meta,
+            Ok(_) => return Ok(home.to_owned()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(home.to_owned()),
+            Err(e) => return Err(e),
+        };
+        // SAFETY: geteuid has no preconditions or failure case.
+        let uid = unsafe { libc::geteuid() };
+        let parent = home
+            .parent()
+            .ok_or_else(|| Error::other("Missing config parent"))?;
+        let target = parent.join(fs::read_link(home)?);
+        if link.uid() != uid || !absolute_path(&target) {
+            return Err(Error::other("Untrusted configuration link."));
+        }
+        // Inspect both paths, including the resolved directory. A sticky
+        // ancestor such as /tmp may contain a private directory, but the
+        // selected configuration directory itself must be user-controlled.
+        for dir in parent.ancestors().chain(target.ancestors()) {
+            let meta = fs::symlink_metadata(dir)?;
+            let shared = meta.mode() & 0o022 != 0;
+            if !meta.is_dir()
+                || (meta.uid() != 0 && meta.uid() != uid)
+                || (shared && meta.mode() & 0o1000 == 0)
+                || (dir == target && (shared || meta.uid() != uid))
+            {
+                return Err(Error::other("Unsafe linked configuration directory."));
+            }
+        }
+        Ok(target)
+    }
+
+    fn entry_path(home: &Path) -> Result<PathBuf> {
+        let home = desktop_config_base(home)?;
         let directory = home.join("autostart");
-        for parent in [home, directory.as_path()] {
+        for parent in [home.as_path(), directory.as_path()] {
             match fs::symlink_metadata(parent) {
                 Ok(metadata) if !metadata.is_dir() => {
                     bail!(
@@ -2138,6 +2178,55 @@ mod linux_desktop {
             assert!(current(&home).unwrap().enabled());
             assert!(update(&home, &moved, Action::Disable).unwrap());
             assert!(!path.exists());
+        }
+
+        #[test]
+        fn linked_xdg_base_allows_startup_without_following_autostart_links() {
+            let scratch = Scratch::new();
+            let base = scratch.0.join("private");
+            let home = scratch.0.join("config");
+            let exe = scratch.fake_exe("Airglow");
+            fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+            symlink(&base, &home).unwrap();
+            assert!(update(&home, &exe, Action::Enable).unwrap());
+            assert!(current(&home).unwrap().enabled());
+            let dir = base.canonicalize().unwrap().join("autostart");
+            let path = dir.join("airglow.desktop");
+            assert_eq!(entry_path(&home).unwrap(), path);
+            assert!(path.is_file());
+            assert!(update(&home, &exe, Action::Disable).unwrap());
+            assert!(!path.exists());
+            symlink(&exe, &path).unwrap();
+            assert!(update(&home, &exe, Action::Disable).is_err());
+            assert!(path.is_symlink());
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(&dir).unwrap();
+            symlink(&scratch.0, &dir).unwrap();
+            assert!(update(&home, &exe, Action::Enable).is_err());
+            assert!(!scratch.0.join("airglow.desktop").exists());
+        }
+
+        #[test]
+        fn linked_xdg_base_rejects_broken_shared_and_traversing_paths() {
+            let scratch = Scratch::new();
+            let base = scratch.0.join("shared");
+            let home = scratch.0.join("config");
+            let exe = scratch.fake_exe("Airglow");
+            symlink(&base, &home).unwrap();
+            assert!(update(&home, &exe, Action::Enable).is_err());
+            assert!(!base.exists());
+            fs::create_dir(&base).unwrap();
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(update(&home, &exe, Action::Enable).is_err());
+            fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(update(&base.join("../config"), &exe, Action::Enable).is_err());
+            let chain = scratch.0.join("chain");
+            symlink(&home, &chain).unwrap();
+            assert!(update(&chain, &exe, Action::Enable).is_err());
+            let indirect = scratch.0.join("indirect");
+            symlink("shared/../shared", &indirect).unwrap();
+            assert!(update(&indirect, &exe, Action::Enable).is_err());
+            assert!(!base.join("autostart").exists());
         }
 
         #[test]

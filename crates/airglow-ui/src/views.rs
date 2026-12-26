@@ -985,7 +985,11 @@ pub fn view_update_available_banner<'a>(
                             .size(12.5)
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(p.ok)),
-                        text("Update verified and staged — restart Airglow whenever you're ready.")
+                        text(if app.setup.busy {
+                            "You can restart when hardware setup finishes."
+                        } else {
+                            "Update verified. Restart Airglow when you’re ready."
+                        })
                             .size(11.5)
                             .font(font)
                             .color(theme::rgb(p.ink)),
@@ -999,7 +1003,7 @@ pub fn view_update_available_banner<'a>(
                     )
                     .padding([5, 12])
                     .style(theme::btn_primary(t))
-                    .on_press(Message::ApplyStagedUpdateAndRestart),
+                    .on_press_maybe((!app.setup.busy).then_some(Message::ApplyStagedUpdateAndRestart)),
                     button(text("Later").size(11).font(font))
                         .padding([5, 11])
                         .class(theme::btn_secondary_cls(false))
@@ -1462,7 +1466,8 @@ fn view_overview_masthead<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    if s.is_cached_fallback || s.native_thermal_incomplete()
+    let partial = !app.engine_dead && s.has_live_sensors() && s.thermal_incomplete();
+    if s.is_cached_fallback || partial
         || (s.is_simulated() && app.snapshot.config.settings.demo_mode)
     {
         subtitle_row = subtitle_row
@@ -1476,8 +1481,8 @@ fn view_overview_masthead<'a>(
                 container(
                     text(if s.is_cached_fallback {
                         "Last readings"
-                    } else if s.native_thermal_incomplete() {
-                        "Sensor lost"
+                    } else if partial {
+                        "Partial readings"
                     } else {
                         "Demo mode"
                     })
@@ -3233,12 +3238,14 @@ fn render_hardware_tile<'a>(
     .align_y(Alignment::Center);
 
     if !app.edit_tiles_mode {
-        let (dot_col, status_txt) = if s.is_cached_fallback {
+        let (dot_col, status_txt) = if app.engine_dead {
+            (p.hot, "Offline")
+        } else if s.is_cached_fallback {
             (p.warm, "Last readings")
+        } else if s.has_live_sensors() && s.thermal_incomplete() {
+            (p.warm, if s.has_native_sensors() { "Linux partial" } else { "LHM partial" })
         } else if s.lhm_connected {
             (p.ok, "LHM live")
-        } else if s.has_native_sensors() && s.native_thermal_incomplete() {
-            (p.warm, "Sensor lost")
         } else if s.has_native_sensors() {
             (p.ok, "Linux live")
         } else if s.online {
@@ -3730,6 +3737,18 @@ impl ReadingSource {
     }
 }
 
+/// Explain a partial live snapshot even when another device still supplies the same metric.
+pub(crate) fn missing_temperature_hint(s: &sensors::SensorSnapshot) -> &'static str {
+    let m = s.thermal_status();
+    match (m.cpu_missing, m.gpu_missing, m.hotspot_missing, m.liquid_missing) {
+        (true, false, false, false) => "A CPU temperature is missing. Check the readings in Devices.",
+        (false, true, false, false) => "A GPU temperature is missing. Check the readings in Devices.",
+        (false, false, true, false) => "A GPU hotspot reading is missing. Check the readings in Devices.",
+        (false, false, false, true) => "A coolant temperature is missing. Check the readings in Devices.",
+        _ => "Some temperatures are missing. Check the readings in Devices.",
+    }
+}
+
 /// The OS continues to refresh CPU load, memory and networking while LHM
 /// reconnects. Demo mode can substitute download traffic on a quiet adapter.
 fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> ReadingSource {
@@ -3755,6 +3774,14 @@ fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> Readi
             .any(|r| r.id == *sensor_id && r.value.is_finite()),
         _ => false,
     };
+    let status = s.thermal_status();
+    let partial = match kind {
+        CpuTemp => status.cpu_missing,
+        GpuTemp => status.gpu_missing,
+        GpuHotspot => status.hotspot_missing,
+        LiquidTemp => status.liquid_missing,
+        _ => false,
+    };
     if !available {
         Missing
     } else if matches!(kind, CpuLoad | RamUsage | NetUp) {
@@ -3763,13 +3790,7 @@ fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> Readi
         Cached
     } else if s.is_simulated() {
         Demo
-    } else if s.native.is_some_and(|native| match kind {
-        CpuTemp => native.cpu_missing,
-        GpuTemp => native.gpu_missing,
-        GpuHotspot => native.hotspot_missing,
-        LiquidTemp => native.liquid_missing,
-        _ => false,
-    }) {
+    } else if partial {
         Partial
     } else {
         Current
@@ -5716,7 +5737,7 @@ pub fn view_compact_companion<'a>(
 
     let compact_footer = container(
         row![
-            status_dot(if s.has_live_sensors() && !s.native_thermal_incomplete() { p.ok } else { p.warm }, 6.5),
+            status_dot(if !app.engine_dead && s.has_live_sensors() && !s.thermal_incomplete() { p.ok } else { p.warm }, 6.5),
             text(format!("Power {power_str}"))
                 .size(10.5)
                 .font(mono)
@@ -7715,6 +7736,39 @@ mod tests {
             load_detail(Some(85.1), Some(62.1), TempUnit::C).as_deref(),
             Some("85 W · 62°C")
         );
+    }
+
+    #[test]
+    fn partial_telemetry_tiles_flag_only_affected_lhm_temperatures() {
+        use super::{ReadingSource::*, reading_source};
+        use airglow_core::{config::OverviewTileKind::*, sensors::SensorSnapshot};
+        let mut s = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            cpu_temp: Some(53.0),
+            gpu_temp: Some(47.0),
+            gpu_hotspot: Some(68.0),
+            liquid_temp: Some(37.0),
+            ..Default::default()
+        };
+        s.lhm_thermal.gpu_missing = true;
+        assert_eq!(reading_source(&s, &GpuTemp), Partial);
+        assert_eq!(reading_source(&s, &CpuTemp), Current);
+        assert_eq!(reading_source(&s, &GpuHotspot), Current);
+        s.lhm_thermal.cpu_missing = true;
+        s.lhm_thermal.hotspot_missing = true;
+        s.lhm_thermal.liquid_missing = true;
+        for kind in [CpuTemp, GpuTemp, GpuHotspot, LiquidTemp] {
+            assert_eq!(reading_source(&s, &kind), Partial);
+        }
+        s.gpu_temp = None;
+        assert_eq!(reading_source(&s, &GpuTemp), Missing);
+        s.is_cached_fallback = true;
+        assert_eq!(reading_source(&s, &CpuTemp), Cached);
+        s.is_cached_fallback = false;
+        s.lhm_connected = false;
+        s.online = false;
+        assert_eq!(reading_source(&s, &CpuTemp), Missing);
     }
 
     #[test]

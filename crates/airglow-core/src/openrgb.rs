@@ -537,6 +537,7 @@ struct ConnectedSession {
     controllers: Vec<OpenRgbControllerInfo>,
     controller_meta: Vec<OpenRgbControllerMeta>,
     mode_packets: Vec<ControllerMode>,
+    location_aliases: Vec<Option<String>>,
 }
 
 struct ProbeOutcome {
@@ -552,6 +553,27 @@ enum StreamLiveness {
     Dead,
 }
 
+/// The SDK writer shares a thread with fan control. A socket timeout applies
+/// to just one send, so charge partial and interrupted sends to the same budget.
+fn write_batch_with_budget(
+    mut bytes: &[u8],
+    mut budget: impl FnMut() -> Option<Duration>,
+    mut send: impl FnMut(&[u8], Duration) -> std::io::Result<usize>,
+) -> bool {
+    while !bytes.is_empty() {
+        let Some(timeout) = budget() else {
+            return false;
+        };
+        match send(bytes, timeout) {
+            Ok(0) => return false,
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 fn check_stream_liveness(stream: &mut TcpStream) -> StreamLiveness {
     check_stream_liveness_with_deadline(stream, Instant::now() + LIVENESS_DEADLINE)
 }
@@ -561,7 +583,7 @@ fn check_stream_liveness_with_deadline(
     deadline: Instant,
 ) -> StreamLiveness {
     if stream.set_nonblocking(true).is_err() {
-        return StreamLiveness::Alive;
+        return StreamLiveness::Dead;
     }
     let mut state = StreamLiveness::Alive;
     let mut hdr = [0u8; 16];
@@ -656,6 +678,12 @@ fn check_stream_liveness_with_deadline(
             state = StreamLiveness::DeviceListUpdated;
             break;
         }
+        // Only a drained queue is safe. The next uninspected header might
+        // invalidate the very controller indexes we are about to write.
+        if pkt_idx + 1 == MAX_SKIPPED_ASYNC_PACKETS {
+            state = StreamLiveness::Dead;
+            break;
+        }
         if body_len > 0 {
             if stream.set_nonblocking(false).is_err() {
                 state = StreamLiveness::Dead;
@@ -701,8 +729,9 @@ fn check_stream_liveness_with_deadline(
     if stream.set_nonblocking(false).is_err() && state == StreamLiveness::Alive {
         state = StreamLiveness::Dead;
     }
-    let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
+    if state == StreamLiveness::Alive && stream.set_read_timeout(Some(PACKET_READ_TIMEOUT)).is_err() {
+        return StreamLiveness::Dead;
+    }
     state
 }
 
@@ -929,7 +958,7 @@ fn enumerate_controllers(
         );
     }
 
-    disambiguate_controller_location_keys(&mut controller_meta);
+    let location_aliases = disambiguate_controller_location_keys(&mut controller_meta);
 
     let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
@@ -947,12 +976,22 @@ fn enumerate_controllers(
         controllers,
         controller_meta,
         mode_packets,
+        location_aliases,
     };
     (status, Some(session))
 }
 
 type ZoneFrameCache = HashMap<(usize, u32), (Vec<[u8; 3]>, Option<Instant>)>;
-type UnmatchedZoneGroups = HashMap<(String, Option<String>), Vec<(u32, usize)>>;
+
+fn parse_zone_id(id: &str) -> Option<(&str, Option<&str>, u32)> {
+    let (prefix, number) = id.strip_prefix("openrgb:")?.rsplit_once("/z")?;
+    let (slug, location) = match prefix.split_once(':') {
+        Some((_, "")) => return None,
+        Some((slug, location)) => (slug, Some(location)),
+        None => (prefix, None),
+    };
+    (!slug.is_empty()).then_some((slug, location, number.parse().ok()?))
+}
 
 struct ControllerMode {
     packet: Vec<u8>,
@@ -974,6 +1013,7 @@ pub struct OpenRgbClient {
     controllers: Vec<OpenRgbControllerInfo>,
     controller_meta: Vec<OpenRgbControllerMeta>,
     controller_slugs: Vec<String>,
+    location_aliases: Vec<Option<String>>,
     pending_modes: Vec<ControllerMode>,
     native_paths: Vec<(String, u16, u16)>,
     native_vid_pids: Vec<(u16, u16)>,
@@ -999,6 +1039,7 @@ impl OpenRgbClient {
             controllers: Vec::new(),
             controller_meta: Vec::new(),
             controller_slugs: Vec::new(),
+            location_aliases: Vec::new(),
             pending_modes: Vec::new(),
             native_paths: Vec::new(),
             native_vid_pids: Vec::new(),
@@ -1049,6 +1090,7 @@ impl OpenRgbClient {
         self.controllers.clear();
         self.controller_meta.clear();
         self.controller_slugs.clear();
+        self.location_aliases.clear();
         self.pending_modes.clear();
         self.native_slots.clear();
         self.last_sent.clear();
@@ -1072,6 +1114,7 @@ impl OpenRgbClient {
             .collect();
         self.controllers = session.controllers;
         self.controller_meta = session.controller_meta;
+        self.location_aliases = session.location_aliases;
         self.pending_modes = session.mode_packets;
         self.last_sent = vec![Vec::new(); self.controllers.len()];
         self.last_send_at = vec![None; self.controllers.len()];
@@ -1119,12 +1162,23 @@ impl OpenRgbClient {
     /// Stop using indexed IDs as soon as the server reports a list update.
     /// This also protects an active animation between periodic idle scans.
     fn flush_packets(&mut self) {
+        self.flush_packets_until(Instant::now() + LIVENESS_DEADLINE);
+    }
+
+    fn flush_packets_until(&mut self, deadline: Instant) {
         if self.pkt_buf.is_empty() {
             return;
         }
         if let Some(stream) = self.stream.as_mut()
-            && (check_stream_liveness(stream) != StreamLiveness::Alive
-                || stream.write_all(&self.pkt_buf).is_err())
+            && (check_stream_liveness_with_deadline(stream, deadline) != StreamLiveness::Alive
+                || !write_batch_with_budget(
+                    &self.pkt_buf,
+                    || remaining_timeout(deadline, LIVENESS_DEADLINE),
+                    |bytes, timeout| {
+                        stream.set_write_timeout(Some(timeout))?;
+                        stream.write(bytes)
+                    },
+                ))
         {
             self.disconnect();
         }
@@ -1328,6 +1382,15 @@ impl OpenRgbClient {
         zone_ids: &[String],
         native_hid_vid_pids: &[(u16, u16)],
     ) -> OpenRgbZoneRoutes {
+        self.build_routes_for_zones_with_dismissed(zone_ids, native_hid_vid_pids, &[])
+    }
+
+    pub fn build_routes_for_zones_with_dismissed(
+        &self,
+        zone_ids: &[String],
+        native_hid_vid_pids: &[(u16, u16)],
+        dismissed_zone_ids: &[String],
+    ) -> OpenRgbZoneRoutes {
         let skip_fallback: Vec<bool> = self
             .controller_meta
             .iter()
@@ -1349,65 +1412,52 @@ impl OpenRgbClient {
             };
         }
 
-        // Parse (slug, optional location_key, zone_num, zone_index)
-        let mut parsed: Vec<(String, Option<String>, u32, usize)> = zone_ids
-            .iter()
-            .enumerate()
-            .filter_map(|(zi, id)| {
-                let rest = id.strip_prefix("openrgb:")?;
-                let (prefix, znum_str) = rest.rsplit_once("/z")?;
-                let znum = znum_str.parse::<u32>().ok()?;
-                let (slug, loc) = match prefix.split_once(':') {
-                    Some((s, l)) if !s.is_empty() => (
-                        s.to_string(),
-                        (!l.is_empty()).then(|| l.to_string()),
-                    ),
-                    _ if !prefix.is_empty() => (prefix.to_string(), None),
-                    _ => return None,
-                };
-                Some((slug, loc, znum, zi))
-            })
-            .collect();
-        parsed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-
+        // Bind explicit IDs before any legacy group. A missing physical location must
+        // never turn into a model-only match after a controller is unplugged.
         let mut assigned_zones: Vec<Vec<(u32, usize)>> = vec![Vec::new(); self.controllers.len()];
-        let mut unmatched_groups: UnmatchedZoneGroups = HashMap::new();
-
-        for (slug, loc, znum, zi) in parsed {
-            let exact_slot = loc.as_deref().and_then(|lk| {
-                self.controller_meta
-                    .iter()
-                    .position(|m| m.slug == slug && m.location_key == lk)
+        let mut legacy: HashMap<&str, Vec<(u32, usize)>> = HashMap::new();
+        for (zi, id) in zone_ids.iter().enumerate() {
+            let Some((slug, loc, znum)) = parse_zone_id(id) else {
+                continue;
+            };
+            let Some(location) = loc else {
+                legacy.entry(slug).or_default().push((znum, zi));
+                continue;
+            };
+            let exact = self.controller_meta.iter().position(|m| {
+                m.slug == slug && m.location_key == location
             });
-            if let Some(slot) = exact_slot {
+            let slot = exact.or_else(|| {
+                // A shared serial becomes the canonical ID again when only one
+                // sibling remains. Accept its old location only if it is unique.
+                let mut matching = self.controller_meta.iter().enumerate().filter(|(i, m)| {
+                    m.slug == slug && self.location_aliases.get(*i).and_then(Option::as_deref)
+                        == Some(location)
+                });
+                let (slot, _) = matching.next()?;
+                matching.next().is_none().then_some(slot)
+            });
+            if let Some(slot) = slot {
                 assigned_zones[slot].push((znum, zi));
-            } else {
-                unmatched_groups.entry((slug, loc)).or_default().push((znum, zi));
             }
         }
 
-        // Deterministically assign remaining legacy zone groups (e.g. migrated from Python Airglow)
-        // to free controllers with the same slug, preventing 4 identical RAM sticks from receiving
-        // concatenated 4x LED arrays.
-        let mut remaining: Vec<_> = unmatched_groups.into_iter().collect();
-        remaining.sort_by(|a, b| a.0.cmp(&b.0));
-
-        for ((slug, _loc), zones) in remaining {
-            let free_slot = self
-                .controller_slugs
-                .iter()
-                .enumerate()
-                .filter(|(slot, cs)| {
-                    *cs == &slug && assigned_zones[*slot].is_empty()
-                        && skip_fallback.get(*slot) != Some(&true)
+        // Old slug-only profiles target one deterministic local device. Keep
+        // all of its zones on that device, even when some have been dismissed.
+        for (slug, zones) in legacy {
+            let free_slot = self.controller_meta.iter().enumerate()
+                .filter(|(slot, m)| {
+                    m.slug == slug && !m.remote_sdk && assigned_zones[*slot].is_empty()
+                        && !skip_fallback[*slot]
                 })
-                .min_by_key(|(slot, _)| self.controller_meta.get(*slot).map(|m| &m.location_key))
+                .min_by_key(|(_, m)| &m.location_key)
                 .map(|(slot, _)| slot);
             if let Some(slot) = free_slot {
-                assigned_zones[slot].extend(zones);
+                assigned_zones[slot] = zones;
             }
         }
 
+        let dismissed: Vec<_> = dismissed_zone_ids.iter().filter_map(|id| parse_zone_id(id)).collect();
         let mut routes = Vec::new();
         let mut route_zones = Vec::new();
         for (slot, mut zpairs) in assigned_zones.into_iter().enumerate() {
@@ -1415,7 +1465,18 @@ impl OpenRgbClient {
                 continue;
             }
             if let Some(meta) = self.controller_meta.get(slot) {
+                let alias = self.location_aliases.get(slot).and_then(Option::as_deref);
+                let serial = slugify(&meta.serial);
+                zpairs.sort_by_key(|pair| pair.0);
                 zpairs.retain(|&(z, _)| {
+                    if dismissed.iter().any(|&(slug, loc, number)| {
+                        slug == meta.slug && number == z && (loc.is_none()
+                            || loc == Some(meta.location_key.as_str())
+                            || loc == alias
+                            || (!is_placeholder_serial(&serial) && loc == Some(serial.as_str())))
+                    }) {
+                        return false;
+                    }
                     if meta.zones.is_empty() {
                         z == 0
                     } else {
@@ -2002,9 +2063,33 @@ pub(crate) fn is_placeholder_serial(slug: &str) -> bool {
         || (slug.len() >= 4 && slug.bytes().all(|b| b == b'f' || b == b'-'))
 }
 
+/// Keep the physical key alongside a serial-backed ID so an unplugged
+/// identical sibling cannot redirect a previously disambiguated zone.
+fn serial_location_alias(m: &OpenRgbControllerMeta) -> Option<String> {
+    if is_placeholder_serial(&slugify(&m.serial)) {
+        return None;
+    }
+    let key = if !m.remote_sdk
+        && let Some(path) = hid_location(&m.location)
+        && path.starts_with("/dev/hidraw")
+    {
+        // Only resolve sysfs on the background discovery thread. Raw hidraw
+        // numbers can be reused by an unrelated device after hotplug.
+        let stable = crate::devices::stable_hid_path(path);
+        if stable == path {
+            return None;
+        }
+        format!("usb-{:08x}", fnv1a_32(&stable))
+    } else {
+        slugify(&m.location)
+    };
+    (!key.is_empty() && key != m.location_key).then_some(key)
+}
+
 /// Ensures every controller gets a unique `(slug, location_key)` pair even when identical DIMMs
 /// or USB devices report the same placeholder serial or identical bus location string.
-fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) {
+fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) -> Vec<Option<String>> {
+    let aliases: Vec<_> = metas.iter().map(serial_location_alias).collect();
     let mut pair_counts: HashMap<(String, String), usize> = HashMap::new();
     for m in metas.iter() {
         *pair_counts
@@ -2012,23 +2097,17 @@ fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) {
             .or_insert(0) += 1;
     }
     if pair_counts.values().all(|&c| c <= 1) {
-        return;
+        return aliases;
     }
-    // First pass: for colliding entries that came from a shared serial, prefer location slug.
-    for m in metas.iter_mut() {
-        if pair_counts
-            .get(&(m.slug.clone(), m.location_key.clone()))
-            .copied()
-            .unwrap_or(0)
-            > 1
+    // A non-unique serial does not identify a physical controller.
+    for (m, alias) in metas.iter_mut().zip(&aliases) {
+        if let Some(location) = alias
+            && pair_counts.get(&(m.slug.clone(), m.location_key.clone())) > Some(&1)
         {
-            let loc_slug = slugify(&m.location);
-            if !loc_slug.is_empty() && loc_slug != m.location_key {
-                m.location_key = loc_slug;
-            }
+            m.location_key.clone_from(location);
         }
     }
-    // Second pass: suffix any still-colliding `(slug, location_key)` with `-<occurrence>` (`-2`, `-3`, ...).
+    // Suffix any still-colliding keys with the occurrence number.
     let mut seen: HashMap<(String, String), usize> = HashMap::new();
     for m in metas.iter_mut() {
         let base = (m.slug.clone(), m.location_key.clone());
@@ -2045,6 +2124,7 @@ fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) {
             m.location_key = candidate;
         }
     }
+    aliases
 }
 
 /// Parses an OpenRGB `PKT_REQUEST_CONTROLLER_DATA` payload (protocol versions 0–5) into
@@ -2818,6 +2898,106 @@ mod tests {
         assert_eq!(plan.routes, vec![(0, vec![0]), (1, vec![1])]);
     }
 
+    fn ram_routes(serial: &str, locations: &[&str]) -> OpenRgbClient {
+        let mut client = OpenRgbClient::new();
+        for (i, location) in locations.iter().enumerate() {
+            let raw = build_mock_controller_data(
+                "RAM", "Vendor", serial, location, &["Direct"],
+                &[("Left", 1, 2), ("Right", 1, 2)], 3,
+            );
+            let (meta, _) = parse_controller_data(i as u32, &raw, 3);
+            client.controllers.push(OpenRgbControllerInfo {
+                index: meta.index,
+                name: meta.name.clone(),
+                led_count: meta.led_count,
+            });
+            client.controller_slugs.push(meta.slug.clone());
+            client.controller_meta.push(meta);
+        }
+        client.location_aliases = disambiguate_controller_location_keys(&mut client.controller_meta);
+        client
+    }
+
+    #[test]
+    fn missing_location_never_drives_a_different_local_or_remote_controller() {
+        let mut client = ram_routes("", &["Slot B"]);
+        let saved = ["openrgb:ram:slot-a/z0".to_string()];
+        for remote in [false, true] {
+            client.controller_meta[0].remote_sdk = remote;
+            let plan = client.build_routes_for_zones(&saved, &[]);
+            assert!(plan.has_openrgb_zones, "do not fall through to generic output");
+            assert!(plan.routes.is_empty() && plan.route_zones.is_empty());
+            let exact = [client.controller_meta[0].zone_id(0)];
+            assert_eq!(client.build_routes_for_zones(&exact, &[]).routes, [(0, vec![0])]);
+        }
+    }
+
+    #[test]
+    fn dismissed_controller_receives_no_mode_frame_or_blackout_after_sibling_unplug() {
+        let mut client = ram_routes("", &["Slot B"]);
+        let saved = ["openrgb:ram:slot-a/z0".to_string()];
+        let dismissed = [client.controller_meta[0].zone_id(0)];
+        let plan = client.build_routes_for_zones_with_dismissed(&saved, &[], &dismissed);
+        let (mut writer, mut peer) = loopback_writer();
+        client.stream = writer.stream.take();
+        client.pending_modes.push(ControllerMode {
+            packet: encode_packet(0, PKT_UPDATE_MODE, &[]),
+            active: false,
+        });
+        for colors in [vec![[1, 2, 3]; 2], vec![[0, 0, 0]; 64]] {
+            let frame = crate::engine::ZoneFrame {
+                zone_id: saved[0].clone(),
+                zone_name: String::new(),
+                enabled: true,
+                layout: crate::geometry::ZoneLayout::Strip {
+                    leds: colors.len(),
+                    x: 0.5,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.3,
+                    reverse: false,
+                },
+                canvas_pos: Arc::new(Vec::new()),
+                fan_rings: Arc::new(Vec::new()),
+                colors,
+            };
+            client.push_routed_plan_with_orders(&plan, &[frame], &[]);
+        }
+        client.disconnect();
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0, "unexpected SDK traffic");
+    }
+
+    #[test]
+    fn same_serial_survivor_matches_only_its_own_historical_location_and_dismissals() {
+        let pair = ram_routes("shared", &["Slot A", "Slot B"]);
+        let a = pair.controller_meta[0].zone_id(0);
+        let b = pair.controller_meta[1].zone_id(0);
+        let single = ram_routes("shared", &["Slot B"]);
+        let current = single.controller_meta[0].zone_id(0);
+        assert_ne!(b, current);
+        let plan = single.build_routes_for_zones(&[a, b.clone()], &[]);
+        assert_eq!(plan.routes, [(0, vec![1])]);
+        let plan = single.build_routes_for_zones_with_dismissed(
+            &[current.clone(), single.controller_meta[0].zone_id(1)], &[], &[b],
+        );
+        assert_eq!(plan.route_zones, [(0, vec![(1, 1)])]);
+        // A shared serial by itself cannot select one of two matching sticks.
+        assert!(pair.build_routes_for_zones(&[current], &[]).routes.is_empty());
+    }
+
+    #[test]
+    fn legacy_slug_only_routes_stay_together_and_respect_per_zone_dismissals() {
+        let client = ram_routes("", &["Slot B", "Slot A"]);
+        let zones = ["openrgb:ram/z1".to_string(), "openrgb:ram/z0".to_string()];
+        let plan = client.build_routes_for_zones(&zones, &[]);
+        assert_eq!(plan.route_zones, [(1, vec![(0, 1), (1, 0)])]);
+        let dismissed = [client.controller_meta[1].zone_id(0)];
+        let plan = client.build_routes_for_zones_with_dismissed(&zones, &[], &dismissed);
+        assert_eq!(plan.route_zones, [(1, vec![(1, 0)])]);
+        let plan = client.build_routes_for_zones_with_dismissed(&zones, &[], &zones);
+        assert!(plan.routes.is_empty() && plan.route_zones.is_empty());
+    }
+
     #[test]
     fn poll_connect_does_not_block_caller_while_probing() {
         let mut client = OpenRgbClient::new();
@@ -3155,6 +3335,86 @@ mod tests {
         assert_eq!(u16::from_le_bytes(p_full.2[4..6].try_into().unwrap()), 6);
     }
 
+    fn loopback_writer() -> (OpenRgbClient, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = OpenRgbClient::new();
+        client.stream = Some(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
+        let (peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        (client, peer)
+    }
+
+    #[test]
+    fn expired_output_budget_stops_even_a_writable_socket_after_the_idle_probe() {
+        let (mut client, mut peer) = loopback_writer();
+        client.pkt_buf = encode_packet(0, PKT_UPDATE_LEDS, &[1, 2, 3]);
+        client.flush_packets_until(Instant::now());
+        assert!(!client.is_connected(), "no budget left to send even the first byte");
+        assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+    }
+
+    #[test]
+    fn async_packet_limit_must_not_hide_a_queued_controller_list_change() {
+        let (mut client, mut peer) = loopback_writer();
+        let mut events = encode_packet(0, PKT_SET_CLIENT_NAME, &[]).repeat(MAX_SKIPPED_ASYNC_PACKETS);
+        events.extend(encode_packet(0, PKT_DEVICE_LIST_UPDATED, &[]));
+        peer.write_all(&events).unwrap();
+        let stream = client.stream.as_ref().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert!(stream.peek(&mut [0; 1]).unwrap() > 0);
+        client.pkt_buf = encode_packet(0, PKT_UPDATE_MODE, &[]);
+        client.flush_packets();
+        assert!(!client.is_connected(), "uninspected events cannot authorize a mode change");
+        // A close with unread bytes can cause a TCP reset on Windows.
+        match peer.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            result => panic!("unexpected outbound traffic: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn short_sends_do_not_restart_the_budget_or_retry_a_partial_frame_after_expiry() {
+        let (mut client, mut peer) = loopback_writer();
+        let stream = client.stream.as_mut().unwrap();
+        let mut budget = [Duration::from_millis(40), Duration::from_millis(5)].into_iter();
+        let mut timeouts = Vec::new();
+        let sent = write_batch_with_budget(
+            &[1, 2, 3, 4],
+            || budget.next(),
+            |bytes, timeout| {
+                timeouts.push(timeout.as_millis());
+                stream.write(&bytes[..1])
+            },
+        );
+        assert!(!sent);
+        assert_eq!(timeouts, [40, 5]);
+        client.disconnect();
+        let mut received = Vec::new();
+        peer.read_to_end(&mut received).unwrap();
+        assert_eq!(received, [1, 2]);
+    }
+
+    #[test]
+    fn large_controller_batches_reach_a_healthy_loopback_peer_intact() {
+        let (mut client, mut peer) = loopback_writer();
+        for index in 0..4 {
+            append_update_leds_packet(
+                index, &vec![[index as u8, 2, 3]; MAX_ZONE_LEDS], ColorOrder::Rgb,
+                &mut client.pkt_buf,
+            );
+        }
+        let expected = client.pkt_buf.clone();
+        let reader = thread::spawn(move || {
+            let mut actual = vec![0; expected.len()];
+            peer.read_exact(&mut actual).unwrap();
+            assert!(actual == expected, "frame batch changed in transit");
+        });
+        client.flush_packets();
+        assert!(client.is_connected());
+        reader.join().unwrap();
+    }
+
     #[test]
     fn check_stream_liveness_handles_split_headers_and_rejects_corrupt_streams() {
         use std::net::TcpListener;
@@ -3389,7 +3649,7 @@ mod tests {
             remote_sdk: false,
         };
         let mut metas = vec![mk(0, "I2C: 0x58"), mk(1, "I2C: 0x58"), mk(2, "I2C: 0x5A")];
-        disambiguate_controller_location_keys(&mut metas);
+        let _ = disambiguate_controller_location_keys(&mut metas);
         let keys: std::collections::HashSet<&str> =
             metas.iter().map(|m| m.location_key.as_str()).collect();
         assert_eq!(keys.len(), 3, "duplicate controllers must get unique keys: {metas:?}");

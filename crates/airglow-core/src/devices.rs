@@ -19,6 +19,7 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 // NZXT telemetry and the reader both run once per second. Allow scheduling
 // jitter, but never let three missed reports stand in for live feedback.
 const FAN_RPM_MAX_AGE: Duration = Duration::from_secs(3);
+const FAN_TELEMETRY_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 
 /// NZXT HUE 2 / Control Hub expect each LED as green, red, blue on the wire. A zone's
 /// `color_order` is a correction on top of that (RGB = LEDs behave normally), so the hub
@@ -413,6 +414,13 @@ enum Family {
 }
 
 impl Family {
+    fn fan_ports(self) -> u8 {
+        match self {
+            Self::Nzxt { fan_ports, .. } => fan_ports,
+            Self::AsusAura => 0,
+        }
+    }
+
     fn rgb_channels(self) -> u8 {
         match self {
             Self::Nzxt { channels, .. } => channels,
@@ -623,6 +631,10 @@ impl NzxtFanFeedback {
         self.received_at = None;
     }
 
+    fn expired(&self, now: Instant) -> bool {
+        self.received_at.is_some_and(|at| now.saturating_duration_since(at) >= FAN_RPM_MAX_AGE)
+    }
+
     fn readings(&self, now: Instant) -> impl Iterator<Item = (u8, u16)> + '_ {
         let fresh = self.received_at.is_some_and(|at| {
             now.saturating_duration_since(at) < FAN_RPM_MAX_AGE
@@ -636,23 +648,66 @@ impl NzxtFanFeedback {
     }
 }
 
+// The tests use the same controller and output paths with scripted reports.
+enum ReportDevice {
+    Hid(hidapi::HidDevice),
+    #[cfg(test)]
+    Fake(tests::FakeDevice),
+}
+
+impl ReportDevice {
+    fn write(&self, packet: &[u8]) -> Result<usize, String> {
+        match self {
+            Self::Hid(dev) => dev.write(packet).map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::Fake(dev) => dev.write(packet),
+        }
+    }
+
+    fn write_complete(&self, packet: &[u8]) -> Result<(), String> {
+        verify_report(self.write(packet)?, packet.len())
+    }
+
+    fn read_now(&self, buf: &mut [u8]) -> Result<usize, String> {
+        match self {
+            Self::Hid(dev) => dev.read_timeout(buf, 0).map_err(|e| e.to_string()),
+            #[cfg(test)]
+            Self::Fake(dev) => dev.read_now(buf),
+        }
+    }
+}
+
 struct OpenHidController {
     id: String,
     path: String,
+    // Independent of the public ID, which can gain/lose a suffix when
+    // another device with the same serial is plugged in or removed.
+    physical_id: String,
     channel_routes: [Option<usize>; 8],
     vid: u16,
     pid: u16,
     name: String,
     family: Family,
-    dev: hidapi::HidDevice,
+    dev: ReportDevice,
     last_sent: Vec<LastSentChannel>,
     max_leds_written: Vec<usize>,
     active_leds_written: Vec<usize>,
     fan_feedback: NzxtFanFeedback,
     consecutive_write_failures: u8,
-    consecutive_fan_write_failures: u8,
     consecutive_read_failures: u8,
-    last_error: Option<String>,
+    rgb_error: Option<String>,
+    retry_telemetry: bool,
+    telemetry_retry_at: Option<Instant>,
+    fan: FanOutput,
+}
+
+#[derive(Default)]
+struct FanOutput {
+    acknowledged: Option<u8>,
+    refresh: bool,
+    consecutive_failures: u8,
+    error: Option<String>,
+    failed_duty: Option<u8>,
 }
 
 /// Prepares the RGB slice to transmit for one hardware channel, zero-padding/blacking out
@@ -699,10 +754,7 @@ fn fan_readings(controllers: &[OpenHidController]) -> impl Iterator<Item = (u8, 
     let now = Instant::now();
     controllers
         .iter()
-        .filter(|c| {
-            c.last_error.is_none()
-                && matches!(c.family, Family::Nzxt { fan_ports, .. } if fan_ports > 0)
-        })
+        .filter(|c| c.family.fan_ports() > 0)
         .flat_map(move |ctrl| ctrl.fan_feedback.readings(now))
 }
 
@@ -800,14 +852,14 @@ fn write_hub_duty(
         *slot = (p as u8, duty);
     }
     let pkt = nzxt_fan_packet_with_floor(&duties[..count], ports, floor);
-    let sent = write(&pkt)?;
+    verify_report(write(&pkt)?, pkt.len())
+}
+
+fn verify_report(sent: usize, expected: usize) -> Result<(), String> {
     // Windows HIDAPI can pad to the hub's output report size and return
     // that larger count. Retrying a complete write can reinitialize the fans.
-    if sent < pkt.len() {
-        return Err(format!(
-            "Incomplete fan duty report ({sent} of {} bytes)",
-            pkt.len()
-        ));
+    if sent < expected {
+        return Err(format!("Incomplete HID report ({sent} of {expected} bytes)"));
     }
     Ok(())
 }
@@ -832,16 +884,101 @@ fn handover_hubs<T>(
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanMode {
+    Probe,
+    Normal,
+    Resume,
+}
+
 impl OpenHidController {
+    fn has_error(&self) -> bool {
+        self.rgb_error.is_some() || self.fan.error.is_some()
+            || self.consecutive_read_failures >= 2 || self.retry_telemetry
+            || self.fan_feedback.expired(Instant::now())
+    }
+
+    fn after_scan(&mut self, mode: ScanMode, newly_attached: bool) {
+        if mode == ScanMode::Probe {
+            return;
+        }
+        let initialize = newly_attached || mode == ScanMode::Resume;
+        self.fan.refresh = true;
+        self.rgb_error = None;
+        self.consecutive_write_failures = 0;
+        if initialize {
+            self.fan_feedback.invalidate();
+            for slot in &mut self.last_sent {
+                slot.1 = None;
+                slot.2 = None;
+            }
+        }
+        if self.family.fan_ports() > 0 {
+            // Fan detection can run the pump and fans at maximum for seconds.
+            // A retry on a live hub only needs the telemetry subscription.
+            if initialize {
+                let mut detect = [0u8; 64];
+                detect[..2].copy_from_slice(&[0x60, 0x03]);
+                let _ = self.dev.write_complete(&detect);
+            }
+            let now = Instant::now();
+            let silent = self.fan_feedback.expired(now);
+            self.retry_telemetry |= self.consecutive_read_failures >= 2;
+            if initialize || ((self.retry_telemetry || silent)
+                && self.telemetry_retry_at.is_none_or(|at| now >= at))
+            {
+                // A silent stream can produce only successful empty reads.
+                // Retry once per outage. A complete new report rearms recovery.
+                if silent {
+                    self.fan_feedback.invalidate();
+                }
+                self.telemetry_retry_at = (!initialize).then_some(now + FAN_TELEMETRY_RETRY_INTERVAL);
+                let mut packet = [0u8; 64];
+                packet[..8].copy_from_slice(&[0x60, 0x02, 0x01, 0xE8, 3, 0x01, 0xE8, 3]);
+                self.retry_telemetry = self.dev.write_complete(&packet).is_err();
+            }
+        } else if initialize && self.family == Family::AsusAura {
+            self.rgb_error = init_aura(&self.dev).err();
+        }
+        self.consecutive_read_failures = 0;
+    }
+
+    fn needs_reopen(&self) -> bool {
+        // A broken LED channel or RPM reader must not interrupt a working
+        // fan writer or trigger another round of fan detection.
+        self.fan.error.is_some() || (self.family.fan_ports() == 0 && self.rgb_error.is_some())
+    }
+
+    fn apply_fan_duty(&mut self, duty: u8, floor: u8) -> bool {
+        let ports = self.family.fan_ports();
+        if ports == 0 || (!self.fan.refresh && self.fan.acknowledged == Some(duty)) {
+            return true;
+        }
+        // After two failed transfers wait for discovery, with one exception
+        // for an emergency increase. Shutdown uses send_fan_duty directly.
+        if self.fan.error.is_some() && (duty != 100 || self.fan.failed_duty == Some(100)) {
+            return false;
+        }
+        self.send_fan_duty(ports, duty, floor)
+    }
+
     fn send_fan_duty(&mut self, ports: u8, duty: u8, floor: u8) -> bool {
-        let result = write_hub_duty(ports, duty, floor, |pkt| {
-            self.dev.write(pkt).map_err(|e| e.to_string())
-        });
-        record_fan_write_outcome(
+        let result = write_hub_duty(ports, duty, floor, |pkt| self.dev.write(pkt));
+        let sent = record_fan_write_outcome(
             result.err(),
-            &mut self.consecutive_fan_write_failures,
-            &mut self.last_error,
-        )
+            &mut self.fan.consecutive_failures,
+            &mut self.fan.error,
+        );
+        self.fan.refresh = !sent;
+        self.fan.failed_duty = (!sent).then_some(duty);
+        if sent {
+            self.fan.acknowledged = Some(duty);
+            self.fan.error = None;
+        } else if self.fan.error.is_some() {
+            // Auto-tune cannot attribute RPM to an unconfirmed output.
+            self.fan_feedback.invalidate();
+        }
+        sent
     }
 }
 
@@ -852,8 +989,6 @@ pub struct HidOutputManager {
     last_zone_ids: Vec<String>,
     last_dismissed_ids: Vec<String>,
     fan_labels: [Vec<String>; 8],
-    last_duty: Option<u8>,
-    last_ack_duty: Option<u8>,
     last_scan_had_offline: bool,
     ever_found_controller: bool,
 }
@@ -867,8 +1002,6 @@ impl HidOutputManager {
             last_zone_ids: Vec::new(),
             last_dismissed_ids: Vec::new(),
             fan_labels: Default::default(),
-            last_duty: None,
-            last_ack_duty: None,
             last_scan_had_offline: false,
             ever_found_controller: false,
         }
@@ -880,8 +1013,7 @@ impl HidOutputManager {
     pub fn active_vid_pids(&self) -> Vec<(u16, u16)> {
         let mut out = Vec::with_capacity(self.controllers.len());
         for c in &self.controllers {
-            if c.last_error.is_none()
-                && c.family.rgb_channels() > 0
+            if c.family.rgb_channels() > 0
                 && !out.contains(&(c.vid, c.pid))
             {
                 out.push((c.vid, c.pid));
@@ -900,7 +1032,7 @@ impl HidOutputManager {
     pub fn active_rgb_paths(&self) -> Vec<(String, u16, u16)> {
         self.controllers
             .iter()
-            .filter(|c| c.last_error.is_none() && c.family.rgb_channels() > 0)
+            .filter(|c| c.family.rgb_channels() > 0)
             .map(|c| (physical_hid_key(&c.path), c.vid, c.pid))
             .collect()
     }
@@ -909,17 +1041,8 @@ impl HidOutputManager {
     /// controller and invalidates cached frames/duties. Call after Windows sleep/resume so ASUS
     /// Aura boards and NZXT hubs never remain stuck in hardware rainbow or firmware fan curves.
     pub fn reinit_all_direct_mode(&mut self) {
-        self.last_duty = None;
         for ctrl in &mut self.controllers {
-            if ctrl.last_error.is_some() {
-                continue;
-            }
-            ctrl.fan_feedback.invalidate();
-            init_controller(&ctrl.dev, ctrl.family);
-            for slot in &mut ctrl.last_sent {
-                slot.1 = None;
-                slot.2 = None;
-            }
+            ctrl.after_scan(ScanMode::Resume, false);
         }
     }
 
@@ -929,12 +1052,23 @@ impl HidOutputManager {
         fan_readings(&self.controllers).collect()
     }
 
+    /// One entry per open hub, including hubs without usable readings. The
+    /// opaque device identity does not depend on RPM display labels.
+    pub(crate) fn fan_feedback_topology(&self) -> Vec<(String, u8)> {
+        let now = Instant::now();
+        self.controllers.iter()
+            .filter(|ctrl| ctrl.family.fan_ports() > 0)
+            .map(|ctrl| {
+                let mask = ctrl.fan_feedback.readings(now)
+                    .fold(0u8, |mask, (port, _)| mask | (1 << port));
+                (ctrl.physical_id.clone(), mask)
+            })
+            .collect()
+    }
+
     /// True when at least one active HID controller has controllable/readable fan ports.
     pub fn has_fan_ports(&self) -> bool {
-        self.controllers.iter().any(|c| {
-            c.last_error.is_none()
-                && matches!(c.family, Family::Nzxt { fan_ports, .. } if fan_ports > 0)
-        })
+        self.controllers.iter().any(|c| c.family.fan_ports() > 0)
     }
 
     /// True when at least one active HID controller is open.
@@ -947,7 +1081,7 @@ impl HidOutputManager {
     pub fn is_healthy(&self) -> bool {
         !self.controllers.is_empty()
             && !self.last_scan_had_offline
-            && self.controllers.iter().all(|c| c.last_error.is_none())
+            && !self.has_error()
     }
 
     /// True when periodic rescans should run at the fast retry cadence (10s) rather than
@@ -957,24 +1091,31 @@ impl HidOutputManager {
     /// OpenRGB-only or telemetry-only setups do not re-enumerate USB HID every 10s forever.
     pub fn needs_fast_rescan(&self) -> bool {
         self.last_scan_had_offline
-            || self.controllers.iter().any(|c| c.last_error.is_some())
+            || self.has_error()
             || (self.ever_found_controller && self.controllers.is_empty())
     }
 
     /// True when any currently open HID controller encountered an I/O write error.
     pub fn has_error(&self) -> bool {
-        self.controllers.iter().any(|c| c.last_error.is_some())
+        self.controllers.iter().any(OpenHidController::has_error)
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
-        self.enumerate_controllers(true)
+        self.enumerate_controllers(ScanMode::Normal)
     }
 
-    fn enumerate_controllers(&mut self, initialize: bool) -> Vec<DiscoveredDevice> {
+    /// Reinitialize both surviving and newly opened devices once per wake.
+    pub fn rescan_after_resume(&mut self) -> Vec<DiscoveredDevice> {
+        self.enumerate_controllers(ScanMode::Resume)
+    }
+
+    fn enumerate_controllers(&mut self, mode: ScanMode) -> Vec<DiscoveredDevice> {
         // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
         // fall back to its own curve after sleep/resume or a firmware reset while its handle
         // stays valid, and a single 64-byte write per scan is cheap.
-        self.last_duty = None;
+        for controller in &mut self.controllers {
+            controller.fan.refresh = true;
+        }
         // Reuse persistent HidApi handle across rescans via refresh_devices() to avoid
         // repeatedly tearing down and re-initializing hidapi global state.
         let refreshed = match self.api.as_mut() {
@@ -1001,7 +1142,6 @@ impl HidOutputManager {
         let mut existing: HashMap<String, OpenHidController> = self
             .controllers
             .drain(..)
-            .filter(|c| c.last_error.is_none())
             .map(|c| (c.path.clone(), c))
             .collect();
 
@@ -1125,13 +1265,14 @@ impl HidOutputManager {
                 Family::AsusAura => (3, 0, false, true),
             };
 
-            if let Some(mut ctrl) = existing.remove(&cand.path)
-                && ctrl.vid == cand.vid
-                && ctrl.pid == cand.pid
-                && ctrl.family == cand.family
-                && ctrl.id == id
-            {
+            let physical_id = path_qualified_id(&identity.0, &identity.2);
+            let mut previous = existing.remove(&cand.path).filter(|ctrl| {
+                ctrl.vid == cand.vid && ctrl.pid == cand.pid
+                    && ctrl.family == cand.family && ctrl.physical_id == physical_id
+            });
+            if let Some(mut ctrl) = previous.take_if(|ctrl| !ctrl.needs_reopen()) {
                 ctrl.id = id;
+                ctrl.after_scan(mode, false);
                 let note = controller_online_note(ctrl.family);
                 discovered.push(DiscoveredDevice {
                     id: ctrl.id.clone(),
@@ -1161,12 +1302,14 @@ impl HidOutputManager {
             let channel_slots = rgb_channels as usize;
             let default_clear_leds = if is_asus_aura { 120 } else { NZXT_MAX_LEDS };
 
+            // A new handle for a continuously attached hub keeps its last
+            // acknowledgement. A replacement has no prior duty or identity.
+            let attached = previous.is_none() || fan_ports == 0;
+            let previous_ack = previous.and_then(|ctrl| ctrl.fan.acknowledged);
             match cand.info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
-                    if initialize {
-                        init_controller(&dev, cand.family);
-                    }
+                    let dev = ReportDevice::Hid(dev);
                     let note = controller_online_note(cand.family);
                     discovered.push(DiscoveredDevice {
                         id: id.clone(),
@@ -1189,9 +1332,10 @@ impl HidOutputManager {
                         is_nzxt,
                         is_asus_aura,
                     });
-                    self.controllers.push(OpenHidController {
+                    let mut ctrl = OpenHidController {
                         id,
                         path: cand.path,
+                        physical_id,
                         channel_routes: [None; 8],
                         vid: cand.vid,
                         pid: cand.pid,
@@ -1203,10 +1347,18 @@ impl HidOutputManager {
                         active_leds_written: vec![0; channel_slots],
                         fan_feedback: NzxtFanFeedback::default(),
                         consecutive_write_failures: 0,
-                        consecutive_fan_write_failures: 0,
                         consecutive_read_failures: 0,
-                        last_error: None,
-                    });
+                        rgb_error: None,
+                        retry_telemetry: !attached,
+                        telemetry_retry_at: None,
+                        fan: FanOutput {
+                            acknowledged: previous_ack,
+                            refresh: true,
+                            ..Default::default()
+                        },
+                    };
+                    ctrl.after_scan(mode, attached);
+                    self.controllers.push(ctrl);
                 }
                 Err(e) => {
                     any_offline = true;
@@ -1237,9 +1389,6 @@ impl HidOutputManager {
 
         if !self.controllers.is_empty() || any_offline {
             self.ever_found_controller = true;
-        }
-        if !self.has_fan_ports() {
-            self.last_ack_duty = None;
         }
         self.last_scan_had_offline = any_offline;
         self.last_specs = specs;
@@ -1286,7 +1435,7 @@ impl HidOutputManager {
         let mut aura_pad = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
 
         for ctrl in &mut self.controllers {
-            if ctrl.last_error.is_some() {
+            if ctrl.rgb_error.is_some() {
                 continue;
             }
             let mut attempted = 0usize;
@@ -1330,8 +1479,8 @@ impl HidOutputManager {
                         attempted += 1;
                         let mut write_err: Option<String> = None;
                         for_each_nzxt_stream_packet(wire_colors, ch, order, |pkt| {
-                            if let Err(e) = ctrl.dev.write(pkt) {
-                                write_err = Some(e.to_string());
+                            if let Err(e) = ctrl.dev.write_complete(pkt) {
+                                write_err = Some(e);
                                 false
                             } else {
                                 true
@@ -1395,8 +1544,8 @@ impl HidOutputManager {
                         attempted += 1;
                         let mut write_err: Option<String> = None;
                         for_each_aura_direct_packet(idx as u8, wire_colors, order, |pkt| {
-                            if let Err(e) = ctrl.dev.write(pkt) {
-                                write_err = Some(e.to_string());
+                            if let Err(e) = ctrl.dev.write_complete(pkt) {
+                                write_err = Some(e);
                                 false
                             } else {
                                 true
@@ -1433,7 +1582,7 @@ impl HidOutputManager {
                 failed,
                 last_err,
                 &mut ctrl.consecutive_write_failures,
-                &mut ctrl.last_error,
+                &mut ctrl.rgb_error,
             );
         }
     }
@@ -1494,10 +1643,10 @@ impl HidOutputManager {
         );
     }
 
-    /// Last fan duty acknowledged by an active hub controller, preserved across transient
-    /// write errors and periodic `last_duty` retry clears for shutdown/panic handover.
+    /// A lower acknowledgement from a healthy sibling must not lower the
+    /// handover floor for any hub still holding its previous duty.
     pub fn last_fan_duty(&self) -> Option<u8> {
-        self.last_duty.or(self.last_ack_duty)
+        self.controllers.iter().filter_map(|c| c.fan.acknowledged).max()
     }
 
     /// Writes `duty` to every healthy NZXT fan hub controller using the default anti-stall floor.
@@ -1512,38 +1661,12 @@ impl HidOutputManager {
     pub fn write_fan_duty_with_floor(&mut self, duty: u8, min_duty: u8) -> bool {
         let floor = min_duty.min(MIN_FAN_DUTY);
         let duty = duty.clamp(floor, 100);
-        if self.last_duty == Some(duty) {
-            return true;
-        }
-        let mut any_sent = false;
-        let mut any_failed = false;
+        let mut complete = true;
         for ctrl in &mut self.controllers {
-            if ctrl.last_error.is_some() {
-                continue;
-            }
-            if let Family::Nzxt { fan_ports, .. } = ctrl.family
-                && fan_ports > 0
-            {
-                if ctrl.send_fan_duty(fan_ports, duty, floor) {
-                    any_sent = true;
-                } else {
-                    any_failed = true;
-                }
-            }
+            // Always service every hub, even after a previous one failed.
+            complete &= ctrl.apply_fan_duty(duty, floor);
         }
-        if any_failed {
-            self.last_duty = None;
-            if any_sent {
-                self.last_ack_duty = Some(self.last_ack_duty.map_or(duty, |p| p.max(duty)));
-            }
-            false
-        } else {
-            if any_sent {
-                self.last_duty = Some(duty);
-                self.last_ack_duty = Some(duty);
-            }
-            true
-        }
+        complete
     }
 
     /// Suspend and exit require a fresh, complete output report on every open
@@ -1561,17 +1684,9 @@ impl HidOutputManager {
             return true;
         }
         let duty = duty.clamp(MIN_FAN_DUTY, 100);
-        let mut any_sent = false;
-        let all_sent = handover_hubs(hubs, delay, |(ctrl, ports)| {
-            let sent = ctrl.send_fan_duty(*ports, duty, MIN_FAN_DUTY);
-            any_sent |= sent;
-            sent
-        });
-        self.last_duty = all_sent.then_some(duty);
-        if any_sent {
-            self.last_ack_duty = self.last_ack_duty.max(Some(duty));
-        }
-        all_sent
+        handover_hubs(hubs, delay, |(ctrl, ports)| {
+            ctrl.send_fan_duty(*ports, duty, MIN_FAN_DUTY)
+        })
     }
 
     /// Reads pending NZXT fan RPM HID reports into `out` and returns `true` only if `out`
@@ -1589,11 +1704,11 @@ impl HidOutputManager {
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
                 && fan_ports > 0
-                && ctrl.last_error.is_none()
+                && ctrl.fan.error.is_none()
             {
                 for _ in 0..8 {
                     // Bound this read even when the OS declined nonblocking mode.
-                    match ctrl.dev.read_timeout(&mut buf, 0) {
+                    match ctrl.dev.read_now(&mut buf) {
                         Ok(0) => {
                             ctrl.consecutive_read_failures = 0;
                             break;
@@ -1602,11 +1717,10 @@ impl HidOutputManager {
                             ctrl.consecutive_read_failures = 0;
                             ctrl.fan_feedback.observe(&buf[..n], fan_ports, Instant::now());
                         }
-                        Err(e) => {
+                        Err(_) => {
                             ctrl.consecutive_read_failures =
                                 ctrl.consecutive_read_failures.saturating_add(1);
                             if ctrl.consecutive_read_failures >= 2 {
-                                ctrl.last_error = Some(format!("HID read failed: {e}"));
                                 ctrl.fan_feedback.invalidate();
                             }
                             break;
@@ -1628,15 +1742,11 @@ impl HidOutputManager {
         let dark_nzxt = [[0u8; 3]; NZXT_MAX_LEDS];
         let dark_aura = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
         for ctrl in &mut self.controllers {
-            if ctrl.last_error.is_some() {
-                continue;
-            }
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
                     for ch in 0..channels.min(8) {
                         for_each_nzxt_stream_packet(&dark_nzxt, ch, ColorOrder::Grb, |pkt| {
-                            let _ = ctrl.dev.write(pkt);
-                            true
+                            ctrl.dev.write_complete(pkt).is_ok()
                         });
                     }
                 }
@@ -1653,8 +1763,7 @@ impl HidOutputManager {
                             &dark_aura[..clear_len],
                             ColorOrder::Rgb,
                             |pkt| {
-                                let _ = ctrl.dev.write(pkt);
-                                true
+                                ctrl.dev.write_complete(pkt).is_ok()
                             },
                         );
                     }
@@ -1695,42 +1804,303 @@ fn installer_product_catalog_matches_discovery_without_duplicate_or_wildcard_ids
     }
 }
 
-fn init_controller(dev: &hidapi::HidDevice, family: Family) {
-    match family {
-        Family::Nzxt { fan_ports, .. } => {
-            if fan_ports > 0 {
-                let mut pkt1 = [0u8; 64];
-                pkt1[0] = 0x60;
-                pkt1[1] = 0x03;
-                let _ = dev.write(&pkt1);
-
-                let mut pkt2 = [0u8; 64];
-                pkt2[..8].copy_from_slice(&[0x60, 0x02, 0x01, 0xE8, 3, 0x01, 0xE8, 3]);
-                let _ = dev.write(&pkt2);
-            }
-        }
-        Family::AsusAura => {
-            let mut pkt_init = [0u8; 65];
-            pkt_init[..5].copy_from_slice(&[0xEC, 0x52, 0x53, 0x00, 0x01]);
-            let _ = dev.write(&pkt_init);
-            for ch in 0..=4u8 {
-                let mut pkt_dir = [0u8; 65];
-                pkt_dir[..6].copy_from_slice(&[0xEC, 0x35, ch, 0x00, 0x00, 0xFF]);
-                let _ = dev.write(&pkt_dir);
-            }
-        }
+fn init_aura(dev: &ReportDevice) -> Result<(), String> {
+    let mut packet = [0u8; 65];
+    packet[..5].copy_from_slice(&[0xEC, 0x52, 0x53, 0x00, 0x01]);
+    dev.write_complete(&packet)?;
+    for ch in 0..=4u8 {
+        packet[..6].copy_from_slice(&[0xEC, 0x35, ch, 0x00, 0x00, 0xFF]);
+        dev.write_complete(&packet)?;
     }
+    Ok(())
 }
 
 /// Check HID availability without sending initialization, lighting, or fan reports.
 pub fn scan_hid_devices() -> Vec<DiscoveredDevice> {
     let mut mgr = HidOutputManager::new();
-    mgr.enumerate_controllers(false)
+    mgr.enumerate_controllers(ScanMode::Probe)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    #[derive(Default)]
+    pub(super) struct FakeDevice {
+        packets: RefCell<Vec<Vec<u8>>>,
+        results: RefCell<VecDeque<Result<usize, String>>>,
+        fail_reads: Cell<bool>,
+    }
+
+    impl FakeDevice {
+        pub(super) fn write(&self, packet: &[u8]) -> Result<usize, String> {
+            self.packets.borrow_mut().push(packet.to_vec());
+            self.results.borrow_mut().pop_front().unwrap_or(Ok(packet.len()))
+        }
+
+        pub(super) fn read_now(&self, _: &mut [u8]) -> Result<usize, String> {
+            if self.fail_reads.get() { Err("read failed".into()) } else { Ok(0) }
+        }
+
+        fn count(&self, prefix: &[u8]) -> usize {
+            self.packets.borrow().iter().filter(|p| p.starts_with(prefix)).count()
+        }
+    }
+
+    fn fake(mgr: &HidOutputManager, index: usize) -> &FakeDevice {
+        let ReportDevice::Fake(io) = &mgr.controllers[index].dev else { panic!("real device") };
+        io
+    }
+
+    fn fake_hubs(count: usize) -> HidOutputManager {
+        let mut mgr = HidOutputManager::new();
+        for index in 0..count {
+            let id = format!("nzxt-2022-{index:08x}");
+            mgr.last_specs.push(HidControllerSpec {
+                id: id.clone(), path_alias: None, name: "Hub".into(),
+                vid: NZXT_VID, pid: NZXT_CONTROL_HUB_PID, rgb_channels: 5, fan_ports: 5,
+                online: true, is_nzxt: true, is_asus_aura: false,
+            });
+            mgr.controllers.push(OpenHidController {
+                id, path: format!("usb-{index}"), channel_routes: [None; 8],
+                physical_id: format!("identity-{index}"),
+                vid: NZXT_VID, pid: NZXT_CONTROL_HUB_PID, name: "Hub".into(),
+                family: Family::Nzxt { channels: 5, fan_ports: 5 },
+                dev: ReportDevice::Fake(FakeDevice::default()),
+                last_sent: vec![(Vec::new(), None, None); 5],
+                max_leds_written: vec![NZXT_MAX_LEDS; 5], active_leds_written: vec![0; 5],
+                fan_feedback: NzxtFanFeedback::default(),
+                consecutive_write_failures: 0, consecutive_read_failures: 0,
+                rgb_error: None, retry_telemetry: false, telemetry_retry_at: None,
+                fan: FanOutput::default(),
+            });
+        }
+        mgr
+    }
+
+    #[test]
+    fn hub_detection_runs_once_per_attachment_or_wake_not_on_rgb_or_rpm_retry() {
+        let mut mgr = fake_hubs(2);
+        mgr.controllers[0].after_scan(ScanMode::Probe, true);
+        assert!(fake(&mgr, 0).packets.borrow().is_empty());
+        mgr.controllers[0].after_scan(ScanMode::Normal, true);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 1);
+        let ctrl = &mut mgr.controllers[0];
+        ctrl.rgb_error = Some("lights".into());
+        ctrl.consecutive_read_failures = 2;
+        assert!(!ctrl.needs_reopen());
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(63), Ok(512)]);
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert!(mgr.needs_fast_rescan());
+        mgr.controllers[0].telemetry_retry_at = Some(Instant::now());
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert!(!mgr.needs_fast_rescan());
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 3);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 1);
+        // A surviving hub and a new one are both enumerated at wake.
+        mgr.controllers[0].after_scan(ScanMode::Resume, false);
+        mgr.controllers[1].after_scan(ScanMode::Resume, true);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 2);
+        assert_eq!(fake(&mgr, 1).count(&[0x60, 3]), 1);
+    }
+
+    #[test]
+    fn silent_rpm_stream_resubscribes_once_without_detection_or_disturbing_its_sibling() {
+        let mut mgr = fake_hubs(2);
+        let mut report = [0; 64];
+        report[..2].copy_from_slice(&[0x67, 2]);
+        report[24..26].copy_from_slice(&900u16.to_le_bytes());
+        let stale = Instant::now() - FAN_RPM_MAX_AGE;
+        mgr.controllers[0].fan_feedback.observe(&report, 5, stale);
+        mgr.controllers[1].fan_feedback.observe(&report, 5, Instant::now());
+
+        // read_timeout(.., 0) returns Ok(0) for a silent stream, not an I/O error.
+        assert_eq!(mgr.poll_fan_rpms(), [("Fan 1".into(), 900)]);
+        assert_eq!(mgr.fan_feedback_topology()[0].1, 0);
+        assert!(mgr.needs_fast_rescan());
+        assert!(!mgr.controllers[0].needs_reopen());
+        for _ in 0..12 {
+            for ctrl in &mut mgr.controllers {
+                ctrl.after_scan(ScanMode::Normal, false);
+            }
+        }
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+        assert_eq!(fake(&mgr, 1).count(&[0x60]), 0);
+        assert!(!mgr.needs_fast_rescan());
+        assert_eq!(mgr.fan_feedback_topology()[0].1, 0);
+        report[24..26].fill(0);
+        mgr.controllers[0].fan_feedback.observe(&report, 5, Instant::now());
+        assert_eq!(mgr.fan_port_rpms(), [(0, 0), (0, 900)]);
+        assert!(mgr.write_fan_duty(100));
+
+        // A subsequent outage is eligible after the cooldown. Subscribe
+        // without repeating device detection, even on a previously stopped fan.
+        mgr.controllers[0].fan_feedback.observe(&report, 5, stale);
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 1);
+        mgr.controllers[0].telemetry_retry_at = Some(Instant::now());
+        mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 2);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+    }
+
+    #[test]
+    fn failed_telemetry_subscription_cannot_storm_during_manual_rescans() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].retry_telemetry = true;
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(0), Ok(512)]);
+        for _ in 0..12 {
+            mgr.controllers[0].after_scan(ScanMode::Normal, false);
+        }
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 2]), 1);
+        assert_eq!(fake(&mgr, 0).count(&[0x60, 3]), 0);
+        assert!(mgr.needs_fast_rescan());
+    }
+
+    #[test]
+    fn emergency_retry_is_bounded_and_a_new_handle_for_the_same_hub_reasserts_duty() {
+        let mut mgr = fake_hubs(1);
+        assert!(mgr.write_fan_duty(31));
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(0), Ok(63), Ok(0)]);
+        assert!(!mgr.write_fan_duty(45));
+        assert!(!mgr.write_fan_duty(45));
+        assert!(mgr.controllers[0].needs_reopen());
+        for _ in 0..10 {
+            assert!(!mgr.write_fan_duty(100));
+        }
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 100]), 1);
+        let mut replacement = fake_hubs(1);
+        let ctrl = &mut replacement.controllers[0];
+        ctrl.fan.acknowledged = mgr.last_fan_duty();
+        ctrl.retry_telemetry = true;
+        ctrl.after_scan(ScanMode::Normal, false);
+        assert_eq!(fake(&replacement, 0).count(&[0x60, 3]), 0);
+        assert_eq!(fake(&replacement, 0).count(&[0x60, 2]), 1);
+        assert!(replacement.write_fan_duty(31));
+        assert_eq!(fake(&replacement, 0).count(&[0x62, 1, 31, 31]), 1);
+    }
+
+    #[test]
+    fn aura_short_writes_stop_before_applying_an_incomplete_channel() {
+        let mut mgr = fake_hubs(1);
+        mgr.controllers[0].family = Family::AsusAura;
+        mgr.last_specs[0].is_nzxt = false;
+        mgr.last_specs[0].is_asus_aura = true;
+        mgr.last_specs[0].rgb_channels = 3;
+        let zones = ["asus-aura/argb1".into()];
+        let colors = [vec![[1, 2, 3]; 21]];
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(64), Ok(65), Ok(65)]);
+        mgr.write_zone_colors(&colors, &[], &zones);
+        assert_eq!(fake(&mgr, 0).count(&[0xec, 0x40, 0x80]), 0);
+        mgr.write_zone_colors(&colors, &[], &zones);
+        assert_eq!(fake(&mgr, 0).count(&[0xec, 0x40, 0x80]), 1);
+        assert_eq!(mgr.controllers[0].active_leds_written[0], 21);
+    }
+
+    #[test]
+    fn fan_topology_tracks_hub_loss_stalls_and_control_recovery_without_relabeling() {
+        let mut mgr = fake_hubs(2);
+        let mut report = [0; 64];
+        report[..2].copy_from_slice(&[0x67, 2]);
+        report[24..26].copy_from_slice(&900u16.to_le_bytes());
+        mgr.controllers[0].fan_feedback.observe(&report, 5, Instant::now());
+        report[32..34].copy_from_slice(&925u16.to_le_bytes());
+        mgr.controllers[1].fan_feedback.observe(&report, 5, Instant::now());
+        let both = vec![("identity-0".into(), 1), ("identity-1".into(), 17)];
+        assert_eq!(mgr.fan_feedback_topology(), both);
+        report[32..34].fill(0);
+        mgr.controllers[1].fan_feedback.observe(&report, 5, Instant::now());
+        assert_eq!(mgr.fan_feedback_topology(), both);
+        assert_eq!(mgr.fan_port_rpms(), [(0, 900), (0, 900), (4, 0)]);
+        let stale = Instant::now() - FAN_RPM_MAX_AGE;
+        mgr.controllers[0].fan_feedback.observe(&report, 5, stale);
+        assert_eq!(mgr.fan_feedback_topology(), [("identity-0".into(), 0), ("identity-1".into(), 17)]);
+        mgr.controllers[0].fan_feedback.observe(&report, 5, Instant::now());
+        assert_eq!(mgr.fan_feedback_topology(), both);
+        fake(&mgr, 1).results.borrow_mut().extend([Ok(0), Ok(1)]);
+        assert!(!mgr.write_fan_duty(31));
+        assert!(!mgr.write_fan_duty(31));
+        assert_eq!(mgr.fan_feedback_topology(), [("identity-0".into(), 1), ("identity-1".into(), 0)]);
+        assert_eq!(mgr.fan_port_rpms(), [(0, 900)]);
+        assert!(mgr.write_fan_duty(100));
+        // A recovered writer needs a new sample. A true zero is still valid.
+        assert_eq!(mgr.fan_feedback_topology()[1].1, 0);
+        mgr.controllers[1].fan_feedback.observe(&report, 5, Instant::now());
+        assert_eq!(mgr.fan_feedback_topology(), both);
+        mgr.controllers.remove(0);
+        assert_eq!(mgr.fan_feedback_topology(), [("identity-1".into(), 17)]);
+    }
+
+    #[test]
+    fn failed_rgb_frame_never_suppresses_a_fan_emergency_or_releases_rgb_ownership() {
+        let mut mgr = fake_hubs(1);
+        assert!(mgr.write_fan_duty(31));
+        fake(&mgr, 0).results.borrow_mut().extend([Err("LED".into()), Err("LED".into())]);
+        let zones = ["nzxt-hub/ch1".into(), "nzxt-hub/ch2".into()];
+        let colors = [vec![[1, 2, 3]], vec![[4, 5, 6]]];
+        mgr.write_zone_colors(&colors, &[], &zones);
+        assert!(mgr.needs_fast_rescan());
+        assert!(mgr.write_fan_duty(100));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 100]), 1);
+        assert_eq!(mgr.active_vid_pids(), [(NZXT_VID, NZXT_CONTROL_HUB_PID)]);
+        assert!(mgr.has_fan_ports());
+    }
+
+    #[test]
+    fn read_failure_withdraws_rpm_without_disabling_fan_output() {
+        let mut mgr = fake_hubs(1);
+        assert!(mgr.write_fan_duty(31));
+        let mut report = [0; 64];
+        report[..2].copy_from_slice(&[0x67, 2]);
+        report[24..26].copy_from_slice(&900u16.to_le_bytes());
+        mgr.controllers[0].fan_feedback.observe(&report, 5, Instant::now());
+        fake(&mgr, 0).fail_reads.set(true);
+        assert_eq!(mgr.poll_fan_rpms(), [("Fan 1".into(), 900)]);
+        assert!(mgr.poll_fan_rpms().is_empty());
+        assert!(mgr.needs_fast_rescan());
+        assert!(mgr.write_fan_duty(100));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 100]), 1);
+    }
+
+    #[test]
+    fn intermittent_hub_failure_preserves_its_ack_and_does_not_spam_healthy_siblings() {
+        let mut mgr = fake_hubs(2);
+        assert!(mgr.write_fan_duty(90));
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(63), Err("offline".into())]);
+        assert!(!mgr.write_fan_duty(31));
+        assert!(!mgr.write_fan_duty(31));
+        for _ in 0..20 {
+            assert!(!mgr.write_fan_duty(31), "a quarantined hub cannot acknowledge 31%");
+        }
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 31]), 2);
+        assert_eq!(fake(&mgr, 1).count(&[0x62, 1, 31, 31]), 1);
+        assert_eq!(mgr.last_fan_duty(), Some(90));
+        assert!(mgr.handover_fans(mgr.last_fan_duty().unwrap(), Duration::ZERO));
+        for index in 0..2 {
+            assert_eq!(fake(&mgr, index).count(&[0x62, 1, 31, 90]), 2);
+        }
+    }
+
+    #[test]
+    fn short_rgb_reports_are_never_committed_or_cached_and_padded_reports_are_valid() {
+        let mut mgr = fake_hubs(1);
+        let zone = ["nzxt-hub/ch1".into()];
+        let colors = [vec![[1, 2, 3]]];
+        fake(&mgr, 0).results.borrow_mut().extend([Ok(63), Ok(512), Ok(512)]);
+        mgr.write_zone_colors(&colors, &[], &zone);
+        assert_eq!(fake(&mgr, 0).count(&[0x22, 0xa0]), 0);
+        assert_eq!(mgr.controllers[0].active_leds_written[0], 0);
+        mgr.write_zone_colors(&colors, &[], &zone);
+        mgr.write_zone_colors(&colors, &[], &zone);
+        assert_eq!(fake(&mgr, 0).count(&[0x22, 0x10]), 2);
+        assert_eq!(fake(&mgr, 0).count(&[0x22, 0xa0]), 1);
+        assert_eq!(mgr.controllers[0].active_leds_written[0], 1);
+    }
 
     #[test]
     fn nzxt_packets_send_grb_on_the_wire_and_append_commit() {
@@ -2209,13 +2579,13 @@ mod tests {
 
     #[test]
     fn last_fan_duty_survives_retry_cache_clear() {
-        let mut mgr = HidOutputManager::new();
+        let mut mgr = fake_hubs(1);
         assert_eq!(mgr.last_fan_duty(), None);
-        mgr.last_duty = Some(45);
-        mgr.last_ack_duty = Some(45);
-        // Simulate transient write error or rescan clearing `last_duty`.
-        mgr.last_duty = None;
+        assert!(mgr.write_fan_duty(45));
+        mgr.controllers[0].fan.refresh = true;
         assert_eq!(mgr.last_fan_duty(), Some(45));
+        assert!(mgr.write_fan_duty(45));
+        assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 45]), 2);
     }
 
     #[test]

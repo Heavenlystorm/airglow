@@ -73,20 +73,24 @@ pub fn decode_config_bytes(bytes: &[u8]) -> Result<String, String> {
 /// Duplicate managed keys and `<remove>` entries for managed keys are cleaned up, and
 /// managed keys are always placed after any `<clear />` so `.NET` sees the managed values.
 pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
+    existing
+        .and_then(|text| merge_existing_lhm_config(text, port))
+        .unwrap_or_else(|| fresh_lhm_config(port))
+}
+
+/// Never silently synthesize settings during a repair. The installer needs to
+/// preserve the exact input bytes first when a section is truncated.
+pub(crate) fn merge_existing_lhm_config(existing: &str, port: u16) -> Option<String> {
     let port_text = port.to_string();
     let mut overrides: Vec<(&str, &str)> = SETTINGS.to_vec();
     if let Some(entry) = overrides.iter_mut().find(|(k, _)| *k == "listenerPort") {
         entry.1 = &port_text;
     }
 
-    let source = existing
-        .map(|s| s.trim_start_matches('\u{feff}'))
-        .unwrap_or("");
+    let source = existing.trim_start_matches('\u{feff}');
     let nl = if source.contains("\r\n") { "\r\n" } else { "\n" };
 
-    let Some(cfg_span) = find_element_span(source, "configuration") else {
-        return fresh_config(&overrides, nl);
-    };
+    let cfg_span = find_element_span(source, "configuration").ok()??;
 
     if let ElementSpan::SelfClosing { start, end } = cfg_span {
         let block = render_app_settings_block(&overrides, nl);
@@ -95,16 +99,16 @@ pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
         out.push_str(&source[..start]);
         out.push_str(&replacement);
         out.push_str(&source[end..]);
-        return ensure_trailing_newline(out, nl);
+        return Some(ensure_trailing_newline(out, nl));
     }
 
-    let Some(app_settings) = find_element_span(source, "appSettings") else {
+    let Some(app_settings) = find_element_span(source, "appSettings").ok()? else {
         let ElementSpan::Block {
             close_start: cfg_close_start,
             ..
         } = cfg_span
         else {
-            return fresh_config(&overrides, nl);
+            return None;
         };
         let block = render_app_settings_block(&overrides, nl);
         let mut out = String::with_capacity(source.len() + block.len() + 16);
@@ -121,10 +125,10 @@ pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
         out.push_str(&block);
         out.push_str(nl);
         out.push_str(&source[cfg_close_start..]);
-        return ensure_trailing_newline(out, nl);
+        return Some(ensure_trailing_newline(out, nl));
     };
 
-    match app_settings {
+    Some(match app_settings {
         ElementSpan::SelfClosing { start, end } => {
             let block = render_app_settings_block(&overrides, nl);
             let mut out = String::with_capacity(source.len() + block.len());
@@ -138,14 +142,14 @@ pub fn merge_lhm_config(existing: Option<&str>, port: u16) -> String {
             close_start,
         } => {
             let body = &source[body_start..close_start];
-            let rewritten_body = rewrite_app_settings_body(body, &overrides, nl);
+            let rewritten_body = rewrite_app_settings_body(body, &overrides, nl)?;
             let mut out = String::with_capacity(source.len() + 256);
             out.push_str(&source[..body_start]);
             out.push_str(&rewritten_body);
             out.push_str(&source[close_start..]);
             ensure_trailing_newline(out, nl)
         }
-    }
+    })
 }
 
 fn render_app_settings_block(overrides: &[(&str, &str)], nl: &str) -> String {
@@ -194,19 +198,15 @@ fn match_closing_tag(text: &str, at: usize, tag_name: &str) -> Option<usize> {
     }
 }
 
-/// Finds the first non-comment, non-CDATA `<{tag_name}>` element in `text`.
-fn find_element_span(text: &str, tag_name: &str) -> Option<ElementSpan> {
+/// Distinguish an absent section (safe to insert) from a truncated one.
+fn find_element_span(text: &str, tag_name: &str) -> Result<Option<ElementSpan>, ()> {
     let bytes = text.as_bytes();
     let open_prefix = format!("<{tag_name}");
     let mut i = 0usize;
     while i < bytes.len() {
-        match skip_comment_or_cdata(text, i) {
-            Ok(Some(next)) => {
-                i = next;
-                continue;
-            }
-            Err(()) => return None,
-            Ok(None) => {}
+        if let Some(next) = skip_comment_or_cdata(text, i)? {
+            i = next;
+            continue;
         }
         if text[i..].starts_with(&open_prefix) {
             let after_name = i + open_prefix.len();
@@ -214,25 +214,25 @@ fn find_element_span(text: &str, tag_name: &str) -> Option<ElementSpan> {
                 .get(after_name)
                 .is_some_and(|&b| matches!(b, b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n'));
             if boundary_ok {
-                let tag_end = find_tag_end(text, after_name)?;
+                let tag_end = find_tag_end(text, after_name).ok_or(())?;
                 let open_slice = &text[i..=tag_end];
                 if open_slice[..open_slice.len() - 1].trim_end().ends_with('/') {
-                    return Some(ElementSpan::SelfClosing {
+                    return Ok(Some(ElementSpan::SelfClosing {
                         start: i,
                         end: tag_end + 1,
-                    });
+                    }));
                 }
                 let body_start = tag_end + 1;
-                let (close_start, _) = find_closing_tag_span(text, body_start, tag_name)?;
-                return Some(ElementSpan::Block {
+                let (close_start, _) = find_closing_tag_span(text, body_start, tag_name).ok_or(())?;
+                return Ok(Some(ElementSpan::Block {
                     body_start,
                     close_start,
-                });
+                }));
             }
         }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
-    None
+    Ok(None)
 }
 
 fn find_closing_tag_span(text: &str, start: usize, tag_name: &str) -> Option<(usize, usize)> {
@@ -249,6 +249,10 @@ fn find_closing_tag_span(text: &str, start: usize, tag_name: &str) -> Option<(us
         if let Some(close_end) = match_closing_tag(text, i, tag_name) {
             return Some((i, close_end));
         }
+        // A missing closing tag must not consume the next setting as content.
+        if text.as_bytes()[i] == b'<' && matches!(tag_name, "add" | "remove" | "clear") {
+            return None;
+        }
         i += text[i..].chars().next().map_or(1, char::len_utf8);
     }
     None
@@ -261,6 +265,9 @@ fn find_tag_end(text: &str, from: usize) -> Option<usize> {
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'<' {
+            return None;
+        }
         match quote {
             Some(q) if b == q => quote = None,
             Some(_) => {}
@@ -342,18 +349,14 @@ struct SettingsItem<'a> {
 /// Scans `<add ...>`, `<remove ...>`, and `<clear ...>` elements inside an `<appSettings>`
 /// body, skipping XML comments (`<!-- ... -->`) and `<![CDATA[ ... ]]>` sections and
 /// accepting optional whitespace before `>` in closing tags (`</add >`).
-fn scan_settings_items(body: &str) -> Vec<SettingsItem<'_>> {
+fn scan_settings_items(body: &str) -> Option<Vec<SettingsItem<'_>>> {
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        match skip_comment_or_cdata(body, i) {
-            Ok(Some(next)) => {
-                i = next;
-                continue;
-            }
-            Err(()) => break,
-            Ok(None) => {}
+        if let Some(next) = skip_comment_or_cdata(body, i).ok()? {
+            i = next;
+            continue;
         }
         let matched_tag = [
             ("add", SettingsItemKind::Add),
@@ -371,31 +374,26 @@ fn scan_settings_items(body: &str) -> Vec<SettingsItem<'_>> {
         });
         if let Some((tag_name, kind)) = matched_tag {
             let after_name = i + 1 + tag_name.len();
-            if let Some(tag_end) = find_tag_end(body, after_name) {
-                let open_tag = &body[i..=tag_end];
-                let elem_end = if open_tag[..open_tag.len() - 1].trim_end().ends_with('/') {
-                    tag_end + 1
-                } else if let Some((_, close_end)) =
-                    find_closing_tag_span(body, tag_end + 1, tag_name)
-                {
-                    close_end
-                } else {
-                    tag_end + 1
-                };
-                out.push(SettingsItem {
-                    kind,
-                    start: i,
-                    end: elem_end,
-                    key: extract_attr(open_tag, "key"),
-                    value: extract_attr(open_tag, "value"),
-                });
-                i = elem_end;
-                continue;
-            }
+            let tag_end = find_tag_end(body, after_name)?;
+            let open_tag = &body[i..=tag_end];
+            let elem_end = if open_tag[..open_tag.len() - 1].trim_end().ends_with('/') {
+                tag_end + 1
+            } else {
+                find_closing_tag_span(body, tag_end + 1, tag_name)?.1
+            };
+            out.push(SettingsItem {
+                kind,
+                start: i,
+                end: elem_end,
+                key: extract_attr(open_tag, "key"),
+                value: extract_attr(open_tag, "value"),
+            });
+            i = elem_end;
+            continue;
         }
         i += body[i..].chars().next().map_or(1, char::len_utf8);
     }
-    out
+    Some(out)
 }
 
 fn trim_removed_element_span(body: &str, cursor: usize, start: usize, end: usize) -> (usize, usize) {
@@ -412,8 +410,8 @@ fn trim_removed_element_span(body: &str, cursor: usize, start: usize, end: usize
     (trim_start, trim_end)
 }
 
-fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -> String {
-    let items = scan_settings_items(body);
+fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -> Option<String> {
+    let items = scan_settings_items(body)?;
     let last_clear_end = items
         .iter()
         .filter(|it| it.kind == SettingsItemKind::Clear)
@@ -472,13 +470,13 @@ fn rewrite_app_settings_body(body: &str, overrides: &[(&str, &str)], nl: &str) -
                 out.truncate(trimmed_len);
                 out.push_str(&insertions);
                 out.push_str(&trailing_ws);
-                return out;
+                return Some(out);
             }
             out.push_str(nl);
         }
         out.push_str(&insertions);
     }
-    out
+    Some(out)
 }
 
 fn fresh_config(overrides: &[(&str, &str)], nl: &str) -> String {
@@ -525,13 +523,13 @@ fn config_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     let ElementSpan::Block {
         body_start,
         close_start,
-    } = find_element_span(source, "appSettings")?
+    } = find_element_span(source, "appSettings").ok()??
     else {
         return None;
     };
     let body = &source[body_start..close_start];
     let mut found = None;
-    for elem in scan_settings_items(body) {
+    for elem in scan_settings_items(body)? {
         match elem.kind {
             SettingsItemKind::Clear => found = None,
             SettingsItemKind::Remove if elem.key == Some(key) => found = None,
@@ -612,6 +610,24 @@ mod tests {
     fn invalid_existing_config_is_replaced() {
         let xml = merge_lhm_config(Some("not xml"), 8085);
         assert!(xml.contains("<add key=\"runWebServerMenuItem\" value=\"true\" />"));
+    }
+
+    #[test]
+    fn repair_requires_a_backup_if_a_broken_setting_would_swallow_authentication() {
+        let auth = "<add key='authenticationEnabled' value='True'></add>";
+        for broken in [
+            "<add key='listenerPort' value='8000'>",
+            "<add key='listenerPort' value='8000'",
+            "<add key='listenerPort' value='8000'/> <remove key='listenerPort'>",
+        ] {
+            let xml = format!("<configuration><appSettings>{broken}{auth}</appSettings></configuration>");
+            assert!(merge_existing_lhm_config(&xml, 8085).is_none());
+        }
+        let truncated = format!("<configuration><appSettings>{auth}</configuration>");
+        assert!(merge_existing_lhm_config(&truncated, 8085).is_none());
+        let valid = format!("<configuration><appSettings><add key='listenerPort' value='8000'><!-- keep --></add>{auth}</appSettings></configuration>");
+        let merged = merge_existing_lhm_config(&valid, 8085).unwrap();
+        assert!(merged.contains(auth));
     }
 
     #[test]

@@ -1132,8 +1132,14 @@ pub fn command_line(exe: &Path, args: &[String]) -> String {
     line
 }
 
-#[cfg(windows)]
 pub fn is_elevated() -> bool {
+    try_is_elevated().unwrap_or(false)
+}
+
+/// Returns None if Windows could not establish the current process's elevation.
+/// Callers that require a non-elevated token must check for Some(false).
+#[cfg(windows)]
+pub fn try_is_elevated() -> Option<bool> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -1144,7 +1150,7 @@ pub fn is_elevated() -> bool {
     unsafe {
         let mut token = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
+            return None;
         }
         let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
         let mut returned = 0u32;
@@ -1156,13 +1162,13 @@ pub fn is_elevated() -> bool {
             &mut returned,
         );
         CloseHandle(token);
-        ok != 0 && elevation.TokenIsElevated != 0
+        (ok != 0).then_some(elevation.TokenIsElevated != 0)
     }
 }
 
 #[cfg(not(windows))]
-pub fn is_elevated() -> bool {
-    false
+pub fn try_is_elevated() -> Option<bool> {
+    None
 }
 
 /// Returns the current process token user's SID string (e.g. `S-1-5-21-...`).

@@ -494,12 +494,19 @@ fn helper_recovery(message: String) -> String {
     )
 }
 
-fn verify_launch_helper(helper: &HelperLocation) -> Result<(), String> {
+fn supports_setup_action(version: Option<&str>, install: bool) -> bool {
+    // The beta helpers can remove their own tools, but cannot preserve
+    // damaged sensor configurations reliably during an install or repair.
+    supports_managed_openrgb(version)
+        && (!install || version.is_some_and(|v| semver_version_at_least(v, "3.4.0")))
+}
+
+fn verify_launch_helper(helper: &HelperLocation, install: bool) -> Result<(), String> {
     // The extracted cache may have changed since the UI last checked it.
     let version = helper_exe_version(&helper.helper_exe);
-    if !supports_managed_openrgb(version.as_deref()) {
+    if !supports_setup_action(version.as_deref(), install) {
         return Err(helper_recovery(
-            "This setup helper cannot safely manage your OpenRGB startup settings.".into(),
+            "This setup helper is too old to manage the hardware tools safely.".into(),
         ));
     }
     Ok(())
@@ -1112,8 +1119,9 @@ pub fn run_helper_install(
     backend_dir: &Path,
     user: &str,
     app_dir: Option<&Path>,
+    lhm_url: &str,
 ) -> Result<SetupResult, String> {
-    verify_launch_helper(helper)?;
+    verify_launch_helper(helper, true)?;
     let result_path = result_file();
     if let Some(parent) = result_path.parent() {
         std::fs::create_dir_all(parent)
@@ -1134,6 +1142,7 @@ pub fn run_helper_install(
         "--result-file".to_string(),
         result_path.display().to_string(),
     ];
+    protect_external_sensors(&mut args, lhm_url);
     if let Some(sid) = airglow_setup::win::current_user_sid() {
         args.push("--user-sid".to_string());
         args.push(sid);
@@ -1173,6 +1182,15 @@ pub fn run_helper_install(
     }
 }
 
+fn protect_external_sensors(args: &mut Vec<String>, url: &str) {
+    if !url.trim().is_empty()
+        && crate::sensors::fan_server_key(url)
+            != crate::sensors::fan_server_key("http://127.0.0.1:8085")
+    {
+        args.push("--no-stop-existing".into());
+    }
+}
+
 fn build_helper_uninstall_args(
     backend_dir: &Path,
     user: &str,
@@ -1205,7 +1223,7 @@ pub fn run_helper_uninstall(
     helper: &HelperLocation,
     backend_dir: &Path,
 ) -> Result<SetupResult, String> {
-    verify_launch_helper(helper)?;
+    verify_launch_helper(helper, false)?;
     let result_path = result_file();
     if let Some(parent) = result_path.parent() {
         std::fs::create_dir_all(parent)
@@ -1585,6 +1603,33 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["--user-sid", "S-1-5-21-1000-2000-3000-1001"])
         );
+    }
+
+    #[test]
+    fn setup_with_custom_sensor_endpoint_preserves_external_services() {
+        for (url, protect) in [
+            ("", false),
+            ("http://LOCALHOST/data.json", false),
+            ("http://127.0.0.1:8085/", false),
+            ("http://localhost:9000", true),
+            ("http://127.0.0.1:8085/lab", true),
+            ("http://other-pc.local:8085", true),
+        ] {
+            let mut args = vec!["--install".into()];
+            protect_external_sensors(&mut args, url);
+            assert_eq!(args.iter().any(|arg| arg == "--no-stop-existing"), protect);
+            assert!(!args.iter().any(|arg| arg == url));
+        }
+    }
+
+    #[test]
+    fn repair_requires_a_helper_that_preserves_existing_sensor_settings() {
+        for beta in ["3.4.0-beta.1", "3.4.0-beta.2"] {
+            assert!(!supports_setup_action(Some(beta), true));
+            assert!(supports_setup_action(Some(beta), false));
+        }
+        assert!(supports_setup_action(Some("3.4.0"), true));
+        assert!(!supports_setup_action(None, true));
     }
 
     #[test]

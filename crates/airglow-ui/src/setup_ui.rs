@@ -135,13 +135,13 @@ impl EndpointDrafts {
 pub fn sensor_address_notice(credentials: bool, assigned_fans: bool) -> Option<&'static str> {
     match (credentials, assigned_fans) {
         (true, true) => Some(
-            "Apply only to a trusted server. Airglow sends your saved credentials to the new address and applies your fan settings to matching headers.",
+            "Apply only to a trusted server. Airglow sends your saved credentials to this address. Each server keeps its own fan settings.",
         ),
         (true, false) => Some(
             "Apply only to a trusted server. Airglow sends your saved credentials to the new address.",
         ),
         (false, true) => Some(
-            "Airglow applies your saved fan settings to matching headers on the new server. Review your assignments in Fans first.",
+            "Each server keeps its own fan settings. New servers start on Auto. Review the headers in Fans after connecting.",
         ),
         (false, false) => None,
     }
@@ -1023,7 +1023,7 @@ impl SetupUiState {
                 headline: "Using your own tools",
                 tone: SetupTone::Info,
             };
-            "Setup keeps an active OpenRGB server and its startup settings. With administrator approval, it stops other copies of LibreHardwareMonitor and disables their startup entries.".into()
+            "Setup keeps an existing OpenRGB server. With the default sensor address, setup may stop other LibreHardwareMonitor copies and disable their startup entries once the replacement is ready.".into()
         } else if links.custom_endpoints && summary.tone == SetupTone::Ok {
             summary = SetupSummary {
                 headline: "Custom connections",

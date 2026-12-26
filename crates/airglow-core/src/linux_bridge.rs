@@ -27,12 +27,17 @@ fn wants_bridge(enabled: bool, host: &str, port: u16) -> bool {
 
 use airglow_setup::openrgb::seed_managed_profile;
 
+fn prepare_profile(home: &Path) -> io::Result<std::path::PathBuf> {
+    let root = crate::system::desktop_config_base(home)?.join("airglow");
+    seed_managed_profile(&root.join("OpenRGB"))?;
+    Ok(root)
+}
+
 fn spawn() -> io::Result<Child> {
     // OpenRGB also reads preferences before parsing --config. Override the
     // XDG root so even those early files stay out of an external installation.
-    let root = crate::config::default_data_dir();
+    let root = prepare_profile(&crate::config::linux_config_home())?;
     let profile = root.join("OpenRGB");
-    seed_managed_profile(&profile)?;
     let parent = std::process::id();
     let mut cmd = Command::new(BINARY);
     cmd.args([
@@ -79,8 +84,50 @@ pub(crate) struct BundledBridge {
     failure: Option<String>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ChildAction {
+    NoChild,
+    Keep,
+    Restart,
+}
+
+fn port_available() -> bool {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).is_ok()
+}
+
 impl BundledBridge {
-    pub fn reconcile(&mut self, enabled: bool, host: &str, port: u16, connected: bool) {
+    fn child_action(
+        &self,
+        owned_running: bool,
+        connected: bool,
+        explicit_rescan: bool,
+        now: Instant,
+        available: impl FnOnce() -> bool,
+    ) -> ChildAction {
+        if !owned_running {
+            return ChildAction::NoChild;
+        }
+        // A successful handshake permanently clears this child's deadline,
+        // including a valid server that currently has no lighting devices.
+        // Check the port last so routine polling never tries to reserve it.
+        if explicit_rescan
+            && !connected
+            && self.startup_deadline.is_some_and(|until| now >= until)
+            && available()
+        {
+            return ChildAction::Restart;
+        }
+        ChildAction::Keep
+    }
+
+    pub fn reconcile(
+        &mut self,
+        enabled: bool,
+        host: &str,
+        port: u16,
+        connected: bool,
+        explicit_rescan: bool,
+    ) {
         if !wants_bridge(enabled, host, port) {
             self.stop();
             self.retry_at = None;
@@ -97,8 +144,23 @@ impl BundledBridge {
                         Some("The included OpenRGB service stopped. Airglow will retry.".into());
                     self.retry_at = Some(now + RETRY);
                 }
-                Ok(None) | Err(_) => return,
+                Ok(None) => {}
+                Err(_) => return,
             }
+        }
+        if connected {
+            self.startup_deadline = None;
+        }
+        match self.child_action(
+            self.child.is_some(),
+            connected,
+            explicit_rescan,
+            now,
+            port_available,
+        ) {
+            ChildAction::NoChild => {}
+            ChildAction::Keep => return,
+            ChildAction::Restart => self.stop(),
         }
         if connected {
             self.failure = None;
@@ -122,7 +184,7 @@ impl BundledBridge {
             self.retry_at = Some(now + RETRY);
             return;
         }
-        if TcpListener::bind((Ipv4Addr::LOCALHOST, PORT)).is_err() {
+        if !port_available() {
             self.failure = Some("Port 6742 is busy. Airglow will use an existing OpenRGB server if available. Close the other app to start the included OpenRGB service.".into());
             self.retry_at = Some(now + Duration::from_secs(3));
             return;
@@ -231,6 +293,74 @@ mod tests {
     }
 
     #[test]
+    fn bridge_recovery_requires_an_explicit_rescan_after_deadline_on_a_free_port() {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let bridge = BundledBridge {
+            startup_deadline: Some(deadline),
+            child: None,
+            retry_at: None,
+            failure: None,
+        };
+        let before = deadline - Duration::from_millis(1);
+        let later = deadline + Duration::from_secs(45);
+        let no_probe = || panic!("ordinary polling must not try to reserve the port");
+        assert_eq!(
+            bridge.child_action(true, false, false, later, no_probe),
+            ChildAction::Keep
+        );
+        assert_eq!(
+            bridge.child_action(true, false, true, before, no_probe),
+            ChildAction::Keep
+        );
+        assert_eq!(
+            bridge.child_action(true, false, true, later, || false),
+            ChildAction::Keep
+        );
+        assert_eq!(
+            bridge.child_action(true, false, true, deadline, || true),
+            ChildAction::Restart
+        );
+    }
+
+    #[test]
+    fn bridge_recovery_never_restarts_external_or_previously_live_sessions() {
+        let now = Instant::now();
+        let mut bridge = BundledBridge {
+            startup_deadline: Some(now),
+            child: None,
+            retry_at: None,
+            failure: None,
+        };
+        let no_probe = || panic!("a live or external server must be left alone");
+        assert_eq!(
+            bridge.child_action(false, true, true, now, no_probe),
+            ChildAction::NoChild
+        );
+        assert_eq!(
+            bridge.child_action(false, false, true, now, no_probe),
+            ChildAction::NoChild
+        );
+        assert_eq!(
+            bridge.child_action(true, true, true, now, no_probe),
+            ChildAction::Keep
+        );
+        bridge.observe(
+            OpenRgbStatus {
+                starting: false,
+                connected: true,
+                controller_count: 0,
+                message: String::new(),
+                controllers: Vec::new(),
+            },
+            now,
+        );
+        assert_eq!(
+            bridge.child_action(true, false, true, now + RETRY, no_probe),
+            ChildAction::Keep
+        );
+    }
+
+    #[test]
     fn only_enabled_default_loopback_endpoints_are_managed() {
         for local in ["127.0.0.1", "localhost", "LOCALHOST."] {
             assert!(wants_bridge(true, local, PORT));
@@ -247,6 +377,45 @@ mod tests {
         ] {
             assert!(!wants_bridge(true, other, PORT));
         }
+    }
+
+    #[test]
+    fn linked_xdg_base_prepares_only_the_private_bridge_profile() {
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+        let scratch = std::env::temp_dir().join(format!(
+            "airglow-linked-xdg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&scratch).unwrap();
+        let home = scratch.join("config");
+        let base = scratch.join("private");
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        symlink("private", &home).unwrap();
+        let root = prepare_profile(&home).unwrap();
+        assert_eq!(root, base.canonicalize().unwrap().join("airglow"));
+        let private = root.join("OpenRGB");
+        let settings = private.join("OpenRGB.json");
+        assert!(settings.is_file());
+        assert!(!base.join("OpenRGB").exists());
+        fs::remove_file(&settings).unwrap();
+        let foreign = scratch.join("foreign");
+        fs::create_dir(&foreign).unwrap();
+        let other = foreign.join("OpenRGB.json");
+        fs::write(&other, b"preserve").unwrap();
+        symlink(&other, &settings).unwrap();
+        assert!(prepare_profile(&home).is_err());
+        fs::remove_file(&settings).unwrap();
+        fs::remove_dir(&private).unwrap();
+        symlink(&foreign, &private).unwrap();
+        assert!(prepare_profile(&home).is_err());
+        fs::remove_file(&private).unwrap();
+        fs::remove_dir(&root).unwrap();
+        symlink(&foreign, &root).unwrap();
+        assert!(prepare_profile(&home).is_err());
+        assert!(!foreign.join("OpenRGB").exists());
+        assert_eq!(fs::read(&other).unwrap(), b"preserve");
+        fs::remove_dir_all(scratch).unwrap();
     }
 
     #[test]

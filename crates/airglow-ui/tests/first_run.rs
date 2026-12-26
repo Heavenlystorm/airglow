@@ -6,6 +6,7 @@ use airglow_core::engine::{EngineHandle, active_profile_dir, hardware_output_dis
 use airglow_ui::setup_ui::Endpoint;
 use airglow_ui::{AirglowApp, DeviceAction, Message, SettingsSection, SetupGoal, Tab};
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[test]
@@ -81,7 +82,10 @@ fn isolated(test_name: &str, preview: bool, test: fn()) {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("airglow_ui_{}_{nonce}", std::process::id()));
+    // Parallel test threads can read the same Windows clock tick.
+    static NEXT_ID: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("airglow_ui_{}_{nonce}_{id}", std::process::id()));
     std::fs::create_dir(&root).unwrap();
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
@@ -92,7 +96,7 @@ fn isolated(test_name: &str, preview: bool, test: fn()) {
         .env("LOCALAPPDATA", root.join("Local"))
         .env("AIRGLOW_NO_HARDWARE", if preview { "0" } else { "1" })
         .env("AIRGLOW_PREVIEW", if preview { "1" } else { "0" })
-        .env("AIRGLOW_INSTANCE_TAG", format!("test{nonce}"))
+        .env("AIRGLOW_INSTANCE_TAG", format!("test{id}_{nonce}"))
         .output()
         .unwrap();
     std::fs::remove_dir_all(&root).unwrap();

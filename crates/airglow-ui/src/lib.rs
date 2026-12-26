@@ -3298,6 +3298,11 @@ impl AirglowApp {
         if self.shutting_down {
             return Task::none();
         }
+        if matches!(self.snapshot.update_status, UpdateStatus::Restarting)
+            && matches!(message, Message::RunFullSetup | Message::RequestBackendRemoval | Message::UninstallBackend)
+        {
+            return Task::none();
+        }
         if !cfg!(windows)
             && matches!(message, Message::RunFullSetup | Message::RequestBackendRemoval
                 | Message::UninstallBackend | Message::ImportPythonSettings
@@ -6136,11 +6141,7 @@ impl AirglowApp {
                     return Task::none();
                 }
                 let resume = self.setup.continuation() == setup::SetupContinuation::Ready;
-                let require_current = self
-                    .setup
-                    .backend
-                    .as_ref()
-                    .is_some_and(|backend| backend.needs_update);
+                let prepare_setup = self.engine.prepare_backend_setup();
                 let backend_dir = self
                     .setup
                     .backend
@@ -6170,7 +6171,7 @@ impl AirglowApp {
                                         setup::bundled_resume_helper()?
                                     } else {
                                         setup::ensure_helper_available_for_mode(
-                                            require_current,
+                                            true,
                                             move |text, pct| {
                                                 if let Ok(mut shared) = progress_phase.lock() {
                                                     *shared = setup_ui::format_phase(text, pct);
@@ -6184,11 +6185,13 @@ impl AirglowApp {
                                     }
                                     let worker_phase = Arc::clone(&phase);
                                     tokio::task::spawn_blocking(move || {
+                                        let fan_guard = prepare_setup()?;
                                         let outcome = setup::run_helper_install(
                                             &helper,
                                             &backend_dir,
                                             &user,
                                             app_dir.as_deref(),
+                                            &fan_guard.lhm_url,
                                         );
                                         if let Ok(mut shared) = worker_phase.lock() {
                                             *shared = if matches!(&outcome, Ok(result) if result.ok) {
@@ -6261,6 +6264,7 @@ impl AirglowApp {
                     .and_then(|backend| backend.helper.clone())
                     .or_else(setup::helper_location);
                 self.setup.begin_uninstall("Removing managed backend…");
+                let prepare_setup = self.engine.prepare_backend_setup();
                 let phase = Arc::clone(&self.setup.phase);
                 Task::perform(
                     async move {
@@ -6286,6 +6290,7 @@ impl AirglowApp {
                                         *shared = "Removing managed backend…".to_string();
                                     }
                                     tokio::task::spawn_blocking(move || {
+                                        let _fan_guard = prepare_setup()?;
                                         setup::run_helper_uninstall(&helper, &backend_dir)
                                     })
                                     .await
@@ -6404,6 +6409,10 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ApplyStagedUpdateAndRestart => {
+                if self.setup.busy {
+                    self.show_toast("Wait for hardware setup to finish before restarting.", 0xf2b94b);
+                    return Task::none();
+                }
                 self.flush_window_state();
                 if self.send_engine(EngineCommand::ApplyStagedUpdateAndRestart) {
                     self.show_toast(
@@ -6562,15 +6571,23 @@ impl AirglowApp {
                 } else {
                     FanChannelMode::Auto
                 };
-                // Pumps keep whatever mode they have: a bulk switch must not hand an AIO pump to
-                // a temperature curve (it could idle at the 20% floor).
+                // Ambiguous headers require an individual choice. They can
+                // still be handed back to Auto if assigned previously.
                 let ids: Vec<String> = self
                     .snapshot
                     .lhm_channels
                     .iter()
-                    .filter(|ch| !ch.is_pump)
+                    .filter(|ch| if enable_curve {
+                        airglow_core::lhm_control::can_auto_enroll(&ch.name, ch.is_pump)
+                    } else {
+                        !ch.is_pump && ch.mode != FanChannelMode::Auto
+                    })
                     .map(|ch| ch.id.clone())
                     .collect();
+                if ids.is_empty() {
+                    self.show_toast("No eligible fan headers to change.", self.tokens().p.warm);
+                    return Task::none();
+                }
                 let mut all_ok = true;
                 for channel_id in ids {
                     if !self.send_engine(EngineCommand::SetFanChannelMode { channel_id, mode }) {
@@ -6581,7 +6598,7 @@ impl AirglowApp {
                 if all_ok {
                     self.show_toast(
                         if enable_curve {
-                            "Motherboard fan headers switched to Airglow curve"
+                            "Recognized fan headers switched to the Airglow curve"
                         } else {
                             "Motherboard fan headers returned to BIOS Auto"
                         },
@@ -6715,6 +6732,10 @@ impl AirglowApp {
                 Task::none()
             }
             Message::ApplyEndpoint(endpoint) => {
+                if self.setup.busy && endpoint == setup_ui::Endpoint::Sensors {
+                    self.show_toast("Wait for setup to finish before changing the sensor address.", self.tokens().p.warm);
+                    return Task::none();
+                }
                 let mut settings = self.snapshot.config.settings.clone();
                 if let Err(reason) = self.endpoint_drafts.apply_to(
                     endpoint,

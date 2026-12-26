@@ -16,6 +16,7 @@ use airglow_core::config::{
 use airglow_core::engine::{FanRpmSource, TUNED_CURVE};
 use airglow_core::fans::{SAFETY_HOTSPOT_TEMP_C, SAFETY_LIQUID_TEMP_C};
 use airglow_core::geometry::ZoneLayout;
+use airglow_core::lhm_control::can_auto_enroll;
 use airglow_core::sensors;
 use airglow_core::updates::{UpdateStatus, current_version, platform_release_page};
 use iced::widget::{
@@ -33,7 +34,7 @@ use crate::sensor_browser::PinTarget;
 use crate::theme::{self, DesignTokens};
 use crate::views::{
     cap_first, color_dot, int_cow, labeled_slider, pct_cow, pill_toggle, quantity, short_hw_name,
-    short_hw_str, status_dot, thermal_temp_color, truncate_str,
+    missing_temperature_hint, short_hw_str, status_dot, thermal_temp_color, truncate_str,
     view_conflict_banner,
 };
 use crate::views_palette::{ascii_contains_ignore_case, watch_text_input};
@@ -452,6 +453,7 @@ fn card_header<'a>(t: DesignTokens, icon: UiIcon, hex: u32, title: &'a str) -> i
 enum FanSource {
     Live,
     Native,
+    Partial,
     Cached,
     Demo,
     Disabled,
@@ -461,7 +463,7 @@ enum FanSource {
 
 impl FanSource {
     fn is_live(self) -> bool {
-        matches!(self, Self::Live | Self::Native)
+        matches!(self, Self::Live | Self::Native | Self::Partial)
     }
 }
 
@@ -479,6 +481,8 @@ fn fan_source(
         if fan_temp.is_none() && airglow_core::fans::source_temp(s, settings.temp_source).is_some()
         {
             FanSource::Cached
+        } else if s.thermal_incomplete() {
+            FanSource::Partial
         } else if s.has_native_sensors() {
             FanSource::Native
         } else {
@@ -508,6 +512,16 @@ enum TuneReadiness {
     NeedHubRpm,
 }
 
+fn bulk_fan_counts(headers: &[airglow_core::engine::LhmChannelStatus]) -> (usize, usize) {
+    let eligible = headers.iter().filter(|ch| can_auto_enroll(&ch.name, ch.is_pump)).count();
+    // Auto also releases a header the user previously configured by hand.
+    let controlled = headers
+        .iter()
+        .filter(|ch| !ch.is_pump && ch.mode != FanChannelMode::Auto)
+        .count();
+    (eligible, controlled)
+}
+
 fn tune_readiness(
     source: FanSource,
     fan_temp: Option<f32>,
@@ -526,7 +540,7 @@ fn tune_readiness(
     let mut untested = 0;
     for ch in headers
         .iter()
-        .filter(|ch| !ch.is_pump && ch.mode == FanChannelMode::Curve)
+        .filter(|ch| ch.mode == FanChannelMode::Curve && can_auto_enroll(&ch.name, ch.is_pump))
     {
         if ch.rpm.is_some_and(|rpm| rpm > 0) {
             tested += 1;
@@ -541,7 +555,7 @@ fn tune_readiness(
         } else {
             TuneReadiness::Ready
         }
-    } else if headers.iter().any(|ch| !ch.is_pump) {
+    } else if headers.iter().any(|ch| can_auto_enroll(&ch.name, ch.is_pump)) {
         TuneReadiness::ChooseCurve
     } else if has_hub {
         TuneReadiness::NeedHubRpm
@@ -572,11 +586,12 @@ fn fan_curve_reading(
     unit: TempUnit,
 ) -> String {
     match (source, fan_temp, drives_curve) {
-        (FanSource::Live | FanSource::Native, Some(temp), true) => {
+        (_, Some(temp), true) if source.is_live() => {
             format!("{} → {duty}% target", unit.format_temp(temp))
         }
-        (FanSource::Live | FanSource::Native, Some(temp), false) => format!("{} · Preview", unit.format_temp(temp)),
-        (FanSource::Live | FanSource::Native, None, _) => "No source reading".into(),
+        (_, Some(temp), false) if source.is_live() => format!("{} · Preview", unit.format_temp(temp)),
+        (FanSource::Partial, None, _) => "Partial readings".into(),
+        (_, None, _) if source.is_live() => "No source reading".into(),
         (FanSource::Cached, _, _) => "Waiting for readings".into(),
         (FanSource::Demo, _, _) => "Demo preview".into(),
         _ if drives_curve => "No live temperature".into(),
@@ -594,7 +609,11 @@ pub fn view_fans<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
     let settings = &app.snapshot.config.settings;
     let fan_temp = app.snapshot.fan_temp.filter(|value| value.is_finite());
-    let source = fan_source(s, settings, fan_temp, app.snapshot.lhm_last_error.is_some());
+    let source = if app.engine_dead {
+        FanSource::Offline
+    } else {
+        fan_source(s, settings, fan_temp, app.snapshot.lhm_last_error.is_some())
+    };
     let usb_rpms = match app.snapshot.fan_rpm_source {
         FanRpmSource::Usb => app.snapshot.fan_rpms.as_slice(),
         _ => &[],
@@ -717,7 +736,7 @@ pub fn view_fans<'a>(
         fan_curve_reading(source, fan_temp, drives_curve, app.snapshot.fan_duty, unit)
     };
     let following = match tune_status {
-        _ if s.native_thermal_incomplete() => "A temperature sensor stopped reporting. Check the available readings in Devices.",
+        _ if source == FanSource::Partial => missing_temperature_hint(s),
         _ if source == FanSource::Native && fan_temp.is_none() => "Choose a source with a temperature reading below.",
         TuneReadiness::NeedTemperature => "Choose a sensor with a live temperature below.",
         _ => "Drag a point to adjust speed. Double-click to add one or right-click to remove it.",
@@ -1003,6 +1022,7 @@ pub fn view_fans<'a>(
 
     let rec_note = match source {
         FanSource::Live | FanSource::Native => None,
+        FanSource::Partial => Some("Some temperatures are missing from this recording."),
         FanSource::Demo => Some("Temperature readings in this recording are simulated."),
         FanSource::Cached => Some("Temperature readings may repeat until sensors reconnect."),
         _ => Some("Temperature data will be missing until sensors connect."),
@@ -1087,7 +1107,7 @@ pub fn view_fans<'a>(
         .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
     let stacked_fans = app.window_size.width < 960.0;
-    let tune_card = fan_tune_card(app, t, font, tune_status);
+    let tune_card = fan_tune_card(app, t, font, source, tune_status);
 
 
     // -----------------------------------------------------------------------
@@ -1159,14 +1179,14 @@ pub fn view_fans<'a>(
             .class(theme::rich_instrument_card_cls(card_tint(t, accent), false))
     };
 
-    let telemetry_strip: Element<'a, Message> = if matches!(
-        source,
-        FanSource::Live | FanSource::Native | FanSource::Demo
-    ) {
+    let telemetry_strip: Element<'a, Message> = if source.is_live() || source == FanSource::Demo {
+        let missing = s.thermal_status();
         let watts = |w: f32| format!("{w:.0} W");
-        let extra = |w: Option<f32>| {
+        let extra = |w: Option<f32>, partial: bool| {
             if source == FanSource::Demo {
                 Some("Demo".to_owned())
+            } else if partial {
+                Some("Partial".to_owned())
             } else if app.window_size.width >= 1200.0 || stacked_fans {
                 w.map(watts)
             } else {
@@ -1176,7 +1196,7 @@ pub fn view_fans<'a>(
         let cpu_pill = mini_thermal_pill(
             "CPU",
             s.cpu_temp.map(|temp| unit.format_temp(temp)),
-            extra(s.cpu_power_w),
+            extra(s.cpu_power_w, missing.cpu_missing),
             &app.snapshot.cpu_temp_history,
             (25.0, 95.0),
             t.data_primary,
@@ -1185,24 +1205,24 @@ pub fn view_fans<'a>(
         let gpu_pill = mini_thermal_pill(
             "GPU",
             s.gpu_temp.map(|temp| unit.format_temp(temp)),
-            extra(s.gpu_power_w),
+            extra(s.gpu_power_w, missing.gpu_missing),
             &app.snapshot.gpu_temp_history,
             (25.0, 95.0),
             t.data_secondary,
             thermal_temp_color(s.gpu_temp, t, p.ink),
         );
-        let third = if source == FanSource::Native && s.liquid_temp.is_some() {
+        let third = if s.has_native_sensors() && s.liquid_temp.is_some() {
             mini_thermal_pill(
-                "Coolant", s.liquid_temp.map(|v| unit.format_temp(v)), None, &[], (20.0, 60.0),
+                "Coolant", s.liquid_temp.map(|v| unit.format_temp(v)), extra(None, missing.liquid_missing), &[], (20.0, 60.0),
                 p.brass_hi, if s.liquid_temp.is_some_and(|v| v >= SAFETY_LIQUID_TEMP_C) { p.hot } else { p.ink },
             )
-        } else if source == FanSource::Native && s.gpu_hotspot.is_some() {
+        } else if s.has_native_sensors() && s.gpu_hotspot.is_some() {
             mini_thermal_pill(
-                "Hotspot", s.gpu_hotspot.map(|v| unit.format_temp(v)), None,
+                "Hotspot", s.gpu_hotspot.map(|v| unit.format_temp(v)), extra(None, missing.hotspot_missing),
                 &app.snapshot.gpu_hotspot_history, (25.0, 115.0), p.brass_hi,
                 if s.gpu_hotspot.is_some_and(|v| v >= SAFETY_HOTSPOT_TEMP_C) { p.hot } else { p.ink },
             )
-        } else if source == FanSource::Native {
+        } else if s.has_native_sensors() {
             mini_thermal_pill(
                 "Drive", s.ssd_temp.map(|v| unit.format_temp(v)), None,
                 &app.snapshot.ssd_temp_history, (20.0, 85.0), p.brass_hi, p.ink,
@@ -1211,7 +1231,7 @@ pub fn view_fans<'a>(
             mini_thermal_pill(
                 "Est. power",
                 s.total_power_w.map(watts),
-                extra(None),
+                extra(None, false),
                 &app.snapshot.total_power_history,
                 (0.0, app.snapshot.power_peak_w.max(240.0)),
                 p.brass_hi,
@@ -1292,30 +1312,14 @@ pub fn view_fans<'a>(
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
     let mut channels_list = column![].spacing(list_gap(t, 9));
     if !app.snapshot.lhm_channels.is_empty() {
-        let fan_count = app
-            .snapshot
-            .lhm_channels
-            .iter()
-            .filter(|ch| !ch.is_pump)
-            .count();
-        let pump_count = app
-            .snapshot
-            .lhm_channels
-            .iter()
-            .filter(|ch| ch.is_pump)
-            .count();
-        let any_fan_controlled = app
-            .snapshot
-            .lhm_channels
-            .iter()
-            .any(|ch| !ch.is_pump && !matches!(ch.mode, FanChannelMode::Auto));
-        if fan_count > 0 && !any_fan_controlled && source == FanSource::Live && fan_temp.is_some() {
+        let (fan_count, controlled) = bulk_fan_counts(&app.snapshot.lhm_channels);
+        if fan_count > 0 && controlled == 0 && source == FanSource::Live && fan_temp.is_some() {
             let opt_title = format!(
-                "{fan_count} motherboard fan {} currently on BIOS Auto",
+                "{fan_count} recognized fan {} on BIOS Auto",
                 if fan_count == 1 { "header is" } else { "headers are" }
             );
-            let opt_sub = if pump_count > 0 {
-                "Use the Airglow curve for these fans or choose a mode below. Pump settings stay unchanged."
+            let opt_sub = if fan_count < app.snapshot.lhm_channels.len() {
+                "Enable the curve for these fans. Pumps and unrecognized headers stay unchanged."
             } else {
                 "Use the Airglow curve for these fans or choose a mode for each header below."
             };
@@ -1774,7 +1778,7 @@ pub fn view_fans<'a>(
             );
         } else if app.snapshot.lhm_channels.is_empty() && !crate::launch_flags().preview {
             let setup = &app.setup;
-            let lhm_live = source == FanSource::Live;
+            let lhm_live = source.is_live() && s.lhm_connected;
             let reboot_note = setup.reboot_note_visible_for(
                 lhm_live,
                 windows_openrgb_check(app).ready(),
@@ -2343,6 +2347,7 @@ fn fan_tune_card<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
     font: iced::Font,
+    source: FanSource,
     readiness: TuneReadiness,
 ) -> Element<'a, Message> {
     use airglow_core::autotune::FanTuneStage as Stage;
@@ -2423,6 +2428,7 @@ fn fan_tune_card<'a>(
     let mut has_actions = false;
     let running = st.stage.is_running();
     let (why_blocked, remedy) = match readiness {
+        _ if app.engine_dead => (Some("Restart Airglow to reconnect to your hardware."), None),
         _ if crate::launch_flags().preview => (
             Some(
                 "Drag a point to change the curve. Auto-tune tests physical fans, so it’s available when you open Airglow normally.",
@@ -2431,8 +2437,12 @@ fn fan_tune_card<'a>(
         ),
         TuneReadiness::Ready | TuneReadiness::NoSpeedFeedback => (None, None),
         TuneReadiness::NeedSensors if app.snapshot.sensors.native.is_some() => (
-            Some("Auto-tune is unavailable with Linux sensors in this beta. Adjust the curve above for supported USB fans."),
+            Some("Auto-tune is unavailable with Linux sensors. Adjust the curve above for supported USB fans."),
             None,
+        ),
+        TuneReadiness::NeedSensors if source == FanSource::Partial => (
+            Some("Auto-tune needs all previously detected temperatures. Check the missing readings in Devices."),
+            Some(("Check sensors", Message::SelectTab(crate::Tab::Devices))),
         ),
         TuneReadiness::NeedSensors if app.snapshot.sensors.lhm_connected => (
             Some("Wait for fresh temperatures before tuning. You can keep editing the curve."),
@@ -2455,13 +2465,13 @@ fn fan_tune_card<'a>(
         ),
         TuneReadiness::ChooseCurve => (
             Some(
-                "Select Curve on at least one fan. Auto-tune skips pumps and fans set to Auto or Steady.",
+                "Select Curve on a recognized fan header. Auto-tune skips pumps and unrecognized headers.",
             ),
             None,
         ),
         TuneReadiness::NeedFan => (
             Some(
-                "Auto-tune needs a fan set to Curve or a supported USB fan reporting its speed. Pumps are excluded.",
+                "Auto-tune needs a recognized fan header set to Curve or a supported USB fan reporting its speed.",
             ),
             Some(("Check devices", Message::SelectTab(crate::Tab::Devices))),
         ),
@@ -2473,7 +2483,7 @@ fn fan_tune_card<'a>(
         ),
     };
     if running {
-        if st.stage == Stage::WaitLoad {
+        if st.stage == Stage::WaitLoad && why_blocked.is_none() {
             head = head.push(secondary("Start now", Message::FanTuneStartLoadNow));
         }
         head = head.push(
@@ -2683,7 +2693,7 @@ mod fans_tests {
     fn header(mode: FanChannelMode, rpm: Option<u16>) -> LhmChannelStatus {
         LhmChannelStatus {
             id: "board/fan".into(),
-            name: "Rear".into(),
+            name: "Rear Fan".into(),
             hardware: "Board".into(),
             mode,
             rpm,
@@ -2727,6 +2737,42 @@ mod fans_tests {
             fan_source(&s, &settings, Some(42.0), false),
             FanSource::Cached
         );
+    }
+
+    #[test]
+    fn partial_telemetry_blocks_tuning_even_with_a_live_cpu_and_spinning_hub() {
+        let settings = AppSettings {
+            temp_source: TempSource::Cpu,
+            ..AppSettings::default()
+        };
+        let mut s = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            cpu_temp: Some(52.0),
+            gpu_temp: Some(51.0),
+            ..Default::default()
+        };
+        let rpms = [("Fan 1".into(), 900)];
+        let readiness = |s: &SensorSnapshot| {
+            let source = fan_source(s, &settings, s.cpu_temp, false);
+            tune_readiness(source, s.cpu_temp, &[], true, &rpms)
+        };
+        assert_eq!(readiness(&s), TuneReadiness::Ready);
+        s.lhm_thermal.gpu_missing = true;
+        assert_eq!(readiness(&s), TuneReadiness::NeedSensors);
+        assert!(fan_source(&s, &settings, s.cpu_temp, false).is_live());
+        assert_eq!(fan_source(&s, &settings, None, false), FanSource::Cached);
+        s.lhm_thermal.gpu_missing = false;
+        s.lhm_thermal.hotspot_missing = true;
+        assert_eq!(readiness(&s), TuneReadiness::NeedSensors);
+        s.lhm_thermal.hotspot_missing = false;
+        s.lhm_thermal.liquid_missing = true;
+        assert_eq!(readiness(&s), TuneReadiness::NeedSensors);
+        s.is_cached_fallback = true;
+        assert_eq!(fan_source(&s, &settings, s.cpu_temp, false), FanSource::Cached);
+        s.is_cached_fallback = false;
+        s.lhm_thermal.liquid_missing = false;
+        assert_eq!(readiness(&s), TuneReadiness::Ready);
     }
 
     #[test]
@@ -2812,6 +2858,38 @@ mod fans_tests {
     }
 
     #[test]
+    fn fan_eligibility_excludes_unknown_headers_even_when_manually_configured() {
+        let readiness = |headers: &[LhmChannelStatus]| {
+            tune_readiness(FanSource::Live, Some(45.0), headers, false, &[])
+        };
+        for mode in [FanChannelMode::Curve, FanChannelMode::Auto, FanChannelMode::Steady { duty: 40 }] {
+            let mut unknown = header(mode, Some(820));
+            unknown.name = "Rear".into();
+            assert_eq!(readiness(std::slice::from_ref(&unknown)), TuneReadiness::NeedFan);
+            assert_eq!(
+                readiness(&[unknown, header(FanChannelMode::Auto, None)]),
+                TuneReadiness::ChooseCurve
+            );
+        }
+    }
+
+    #[test]
+    fn fan_eligibility_bulk_curve_is_selective_but_auto_also_releases_unknowns() {
+        let mut unknown = header(FanChannelMode::Auto, Some(900));
+        unknown.name = "Rear".into();
+        assert_eq!(bulk_fan_counts(std::slice::from_ref(&unknown)), (0, 0));
+        unknown.mode = FanChannelMode::Curve;
+        assert_eq!(bulk_fan_counts(std::slice::from_ref(&unknown)), (0, 1));
+        let mut pump = header(FanChannelMode::Steady { duty: 80 }, Some(1600));
+        pump.is_pump = true;
+        assert_eq!(bulk_fan_counts(std::slice::from_ref(&pump)), (0, 0));
+        assert_eq!(
+            bulk_fan_counts(&[pump, unknown, header(FanChannelMode::Auto, None)]),
+            (1, 1)
+        );
+    }
+
+    #[test]
     fn only_a_spinning_usb_fan_can_qualify_without_a_board_curve() {
         let check = |channels: &[LhmChannelStatus], usb_rpms: &[(String, u16)]| {
             tune_readiness(FanSource::Live, Some(45.0), channels, true, usb_rpms)
@@ -2821,11 +2899,11 @@ mod fans_tests {
         assert_eq!(check(&[], &[("Hub".into(), 900)]), TuneReadiness::Ready);
         assert_eq!(check(&auto, &[]), TuneReadiness::ChooseCurve);
         // A genuine USB reading can exactly match a motherboard header.
-        assert_eq!(check(&auto, &[("Rear".into(), 900)]), TuneReadiness::Ready);
+        assert_eq!(check(&auto, &[("Rear Fan".into(), 900)]), TuneReadiness::Ready);
         let mut pump = header(FanChannelMode::Auto, Some(900));
         pump.is_pump = true;
         assert_eq!(
-            check(&[pump], &[("Rear".into(), 900)]),
+            check(&[pump], &[("Rear Fan".into(), 900)]),
             TuneReadiness::Ready
         );
         assert_eq!(fan_channel_summary(1, 2, false), "1 header · 2 USB");
@@ -4711,6 +4789,24 @@ fn matches_builtin_reading(row: &GlassSensorRowData<'_>, query: &str) -> bool {
     })
 }
 
+fn device_sensor_status(
+    s: &sensors::SensorSnapshot,
+    engine_dead: bool,
+) -> (&'static str, &'static str) {
+    if engine_dead {
+        ("Offline", "Restart Airglow")
+    } else if s.is_cached_fallback {
+        ("Cached", "Reconnecting")
+    } else if s.has_live_sensors() {
+        let provider = if s.has_native_sensors() { "Linux sensors" } else { "LibreHardwareMonitor" };
+        (if s.thermal_incomplete() { "Partial" } else { "Live" }, provider)
+    } else if s.is_simulated() {
+        ("Demo", "Includes simulated data")
+    } else {
+        ("Basic", "System readings")
+    }
+}
+
 pub fn view_devices<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -4846,19 +4942,8 @@ pub fn view_devices<'a>(
     } else {
         ("Online", "Lighting service")
     };
-    let (sensor_label, sensor_detail) = if s.is_cached_fallback {
-        ("Cached", "Reconnecting")
-    } else if s.lhm_connected {
-        ("Live", "LibreHardwareMonitor")
-    } else if s.has_native_sensors() && s.native_thermal_incomplete() {
-        ("Partial", "Linux sensor lost")
-    } else if s.has_native_sensors() {
-        ("Live", "Linux sensors")
-    } else if s.is_simulated() {
-        ("Demo", "Includes simulated data")
-    } else {
-        ("Basic", "System readings")
-    };
+    let (sensor_label, sensor_detail) = device_sensor_status(s, app.engine_dead);
+    let partial = !app.engine_dead && s.has_live_sensors() && s.thermal_incomplete();
     let zone_detail = if app.snapshot.using_sample_zones {
         Cow::Borrowed("Sample layout")
     } else if !crate::views::has_rgb_controller(app) {
@@ -4915,7 +5000,7 @@ pub fn view_devices<'a>(
             int_cow(sensor_count as i32),
             Cow::Borrowed(sensor_label),
             Cow::Borrowed(sensor_detail),
-            t.data_primary,
+            if partial || app.engine_dead || s.is_cached_fallback { p.warm } else { t.data_primary },
         ),
     ]
     .spacing(t.sp(12));
@@ -5458,9 +5543,11 @@ pub fn view_devices<'a>(
                 if q.is_empty() {
                     format!(
                         "{match_count} {}",
-                        if s.is_cached_fallback {
+                        if app.engine_dead {
+                            "last known"
+                        } else if s.is_cached_fallback {
                             "cached"
-                        } else if s.readings.is_empty() {
+                        } else if s.readings.is_empty() || partial || !s.has_live_sensors() {
                             "available"
                         } else {
                             "live"
@@ -5500,14 +5587,18 @@ pub fn view_devices<'a>(
     if let Some(controls) = page.controls(t) {
         explorer_col = explorer_col.push(controls);
     }
-    if s.has_native_sensors() {
-        let detail = if s.native_thermal_incomplete() {
-            "A temperature sensor stopped reporting. Only current readings appear here."
+    if app.engine_dead || partial {
+        let detail = if app.engine_dead {
+            "The hardware engine stopped. Restart Airglow to refresh these readings."
         } else {
-            "Linux hardware readings are read-only. Pin a sensor to track it on Overview."
+            "A temperature sensor stopped reporting. Airglow checks for it automatically."
         };
-        explorer_col = explorer_col.push(text(detail).size(12).font(font)
-            .color(theme::rgb(if s.native_thermal_incomplete() { p.warm } else { p.ink_2 })));
+        explorer_col = explorer_col.push(text(detail).size(12).font(font).color(theme::rgb(p.warm)));
+    } else if s.has_native_sensors() {
+        explorer_col = explorer_col.push(
+            text("Linux hardware readings are read-only. Pin a sensor to track it on Overview.")
+                .size(12).font(font).color(theme::rgb(p.ink_2)),
+        );
     } else if !s.lhm_connected || s.is_cached_fallback {
         let detail = if s.is_cached_fallback {
             "Last readings shown. Reconnecting to LibreHardwareMonitor…"
@@ -6624,6 +6715,7 @@ fn view_full_install_card<'a>(
             sensors.status = "Reconnecting";
             sensors.tone = SetupTone::Warm;
         }
+        apply_sensor_health(&mut sensors, app);
         if openrgb_enabled
             && !is_default_openrgb_endpoint(&settings.openrgb_host, settings.openrgb_port)
         {
@@ -7914,7 +8006,11 @@ fn view_settings_updates<'a>(
                         .size(14.5)
                         .font(theme::display_semibold(t.design))
                         .color(theme::rgb(p.ok)),
-                    text("Binary staged and SHA-256 verified. Restart Airglow to swap cleanly.")
+                    text(if app.setup.busy {
+                        "You can restart when hardware setup finishes."
+                    } else {
+                        "Update verified. Restart Airglow to install it."
+                    })
                         .size(11.5)
                         .font(font)
                         .color(theme::rgb(p.ink_2)),
@@ -7928,7 +8024,7 @@ fn view_settings_updates<'a>(
                 )
                 .padding([8, 16])
                 .style(theme::btn_primary(t))
-                .on_press(Message::ApplyStagedUpdateAndRestart),
+                .on_press_maybe((!app.setup.busy).then_some(Message::ApplyStagedUpdateAndRestart)),
             ]
             .spacing(12)
             .align_y(Alignment::Center),
@@ -8454,8 +8550,13 @@ fn view_settings_updates<'a>(
                 ),
                 kv_row(
                     "Sensor bridge",
-                    if s.is_cached_fallback {
+                    if app.engine_dead {
+                        "Offline · Restart Airglow".to_owned()
+                    } else if s.is_cached_fallback {
                         "Last readings · Reconnecting".to_string()
+                    } else if s.has_live_sensors() && s.thermal_incomplete() {
+                        let provider = if s.has_native_sensors() { "Linux" } else { "LHM" };
+                        format!("{provider} · Partial ({} readings)", s.readings.len())
                     } else if s.lhm_connected {
                         format!("LHM active ({} sensors)", s.readings.len())
                     } else if s.has_native_sensors() {
@@ -8905,12 +9006,6 @@ fn view_settings_lighting_cooling<'a>(
         );
     }
 
-    let lhm_any_controlled = app
-        .snapshot
-        .lhm_channels
-        .iter()
-        .any(|c| !matches!(c.mode, FanChannelMode::Auto));
-
     let hyst_txt = format_temp_delta(hyst, settings.temp_unit);
     let hyst_value: Element<'a, Message> = if t.glass {
         text(hyst_txt)
@@ -9028,26 +9123,32 @@ fn view_settings_lighting_cooling<'a>(
     .padding(if t.glass { [12, 2] } else { [9, 11] })
     .style(list_row_style(t));
 
-    let lhm_switch = switch_row(
-        t,
-        font,
-        lhm_any_controlled,
-        Message::ToggleLhmFanControl(!lhm_any_controlled),
-        "Motherboard and AIO fan header control",
-        if app.snapshot.lhm_channels.is_empty() {
-            if app.setup.backend.as_ref().is_some_and(|b| b.installed) {
-                "Waiting for the sensor backend to report board fan headers.".to_string()
-            } else {
-                "Run Full install under Sensors and devices to manage board fan headers."
-                    .to_string()
-            }
+    let (eligible, controlled) = bulk_fan_counts(&app.snapshot.lhm_channels);
+    let title = "Motherboard and AIO fan header control";
+    let lhm_switch = if controlled > 0 {
+        switch_row(
+            t, font, true, Message::ToggleLhmFanControl(false), title,
+            format!("Turn off to return {} to Auto. Pumps stay unchanged.",
+                quantity(controlled, "assigned header", "assigned headers")),
+        )
+    } else if eligible > 0 {
+        switch_row(
+            t, font, false, Message::ToggleLhmFanControl(true), title,
+            format!("Turn on to use Curve for {}. Other headers stay unchanged.",
+                quantity(eligible, "recognized fan header", "recognized fan headers")),
+        )
+    } else {
+        let detail = if !app.snapshot.lhm_channels.is_empty() {
+            "No recognized fan headers. Check individual channels in Fans."
+        } else if cfg!(target_os = "linux") && settings.lhm_url.trim().is_empty() {
+            "Linux fan speeds are read-only. Use a supported USB controller to adjust fans."
+        } else if cfg!(windows) && !app.setup.backend.as_ref().is_some_and(|b| b.installed) {
+            "Run Full install under Sensors and devices to manage board fan headers."
         } else {
-            format!(
-                "{} available.",
-                quantity(app.snapshot.lhm_channels.len(), "header", "headers")
-            )
-        },
-    );
+            "Waiting for the sensor server to report board fan headers."
+        };
+        setting_line(t, font, title, Some(detail.into()), Space::new())
+    };
 
     let cooling_body: Element<'a, Message> = if t.glass {
         column![
@@ -9273,6 +9374,19 @@ fn linux_hardware_card<'a>(
         .into()
 }
 
+fn apply_sensor_health(row: &mut SetupRow, app: &AirglowApp) {
+    let s = &app.snapshot.sensors;
+    if app.engine_dead {
+        row.status = "Offline";
+        row.tone = SetupTone::Warm;
+        row.detail = "The hardware engine stopped. Restart Airglow to reconnect.".into();
+    } else if s.has_live_sensors() && s.thermal_incomplete() {
+        row.status = "Partial";
+        row.tone = SetupTone::Warm;
+        row.detail = missing_temperature_hint(s).into();
+    }
+}
+
 fn linux_connections(app: &AirglowApp) -> (SetupRow, SetupRow) {
     let settings = &app.snapshot.config.settings;
     let s = &app.snapshot.sensors;
@@ -9281,8 +9395,8 @@ fn linux_connections(app: &AirglowApp) -> (SetupRow, SetupRow) {
         sensor = if s.has_native_sensors() {
             SetupRow {
                 title: "Linux sensors",
-                status: if s.native_thermal_incomplete() { "Partial" } else { "Live" },
-                tone: if s.native_thermal_incomplete() { SetupTone::Warm } else { SetupTone::Ok },
+                status: "Live",
+                tone: SetupTone::Ok,
                 detail: format!("{} from Linux. Motherboard fan speeds are read-only. Supported USB controllers can adjust fans.", quantity(s.readings.len(), "reading", "readings")),
             }
         } else if s.is_simulated() {
@@ -9337,7 +9451,7 @@ fn view_settings_sensors_devices<'a>(
             .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink }))
     };
 
-    let (lhm, orgb) = if cfg!(target_os = "linux") {
+    let (mut lhm, orgb) = if cfg!(target_os = "linux") {
         linux_connections(app)
     } else {
         (
@@ -9345,6 +9459,7 @@ fn view_settings_sensors_devices<'a>(
             checked_openrgb_connection(windows_openrgb_check(app)),
         )
     };
+    apply_sensor_health(&mut lhm, app);
     let full_install_card = if cfg!(target_os = "linux") {
         linux_hardware_card(app, t, font, lhm.clone(), orgb.clone())
     } else {
@@ -9893,6 +10008,31 @@ mod tests {
         normalize_angle_deg,
     };
     use airglow_core::config::TempUnit;
+
+    #[test]
+    fn partial_telemetry_device_summary_keeps_provider_and_prioritizes_cached_or_stopped() {
+        use airglow_core::sensors::{NativeSensorStatus, SensorSnapshot};
+        let mut sample = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            gpu_temp: Some(53.0),
+            ..Default::default()
+        };
+        assert_eq!(super::device_sensor_status(&sample, false).0, "Live");
+        sample.lhm_thermal.gpu_missing = true;
+        assert_eq!(super::device_sensor_status(&sample, false), ("Partial", "LibreHardwareMonitor"));
+        assert!(super::missing_temperature_hint(&sample).contains("GPU"));
+        sample.is_cached_fallback = true;
+        assert_eq!(super::device_sensor_status(&sample, false).0, "Cached");
+        assert_eq!(super::device_sensor_status(&sample, true).0, "Offline");
+        sample.is_cached_fallback = false;
+        sample.lhm_connected = false;
+        sample.native = Some(NativeSensorStatus { liquid_missing: true, ..Default::default() });
+        assert_eq!(super::device_sensor_status(&sample, false), ("Partial", "Linux sensors"));
+        assert!(super::missing_temperature_hint(&sample).contains("coolant"));
+        sample.online = false;
+        assert_eq!(super::device_sensor_status(&sample, false).0, "Basic");
+    }
 
     #[test]
     fn sensor_rows_preserve_real_zeroes_and_omit_missing_or_invalid_readings() {
