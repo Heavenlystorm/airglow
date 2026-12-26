@@ -638,29 +638,31 @@ fn resolve_local_app_data(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     }
 }
 
-/// Resolves the user-writable staging path used when the installed executable folder is
-/// write-protected (e.g. `C:\Program Files\Airglow`): `%LOCALAPPDATA%\Airglow\updates\Airglow.new.exe`.
-pub fn elevated_staged_update_path() -> PathBuf {
-    if let Some(local_app_data) =
-        resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
-    {
-        return local_app_data
-            .join("Airglow")
-            .join("updates")
-            .join("Airglow.new.exe");
+/// The swapper consumes a per-user script and download. Neither may run
+/// with an administrator token, even if the app was started elevated.
+fn check_update_target(exe_path: Option<&Path>, elevated: Option<bool>) -> Result<()> {
+    let Some(elevated) = elevated else {
+        bail!(
+            "Could not verify Airglow's privileges. Use the full Windows installer from GitHub Releases."
+        );
+    };
+    if elevated {
+        bail!(
+            "Restart Airglow without administrator privileges to update in place, or use the full Windows installer from GitHub Releases."
+        );
     }
-    std::env::temp_dir()
-        .join("Airglow")
-        .join("updates")
-        .join("Airglow.new.exe")
+    let Some(target) = exe_path else {
+        bail!("Cannot locate Airglow. Use the full Windows installer from GitHub Releases.");
+    };
+    check_install_dir_writable(target)
 }
 
-fn resolve_staging_dest_for_exe(exe_path: Option<&Path>) -> PathBuf {
-    if exe_path.is_some_and(|p| check_install_dir_writable(p).is_ok()) {
-        staged_update_path()
-    } else {
-        elevated_staged_update_path()
-    }
+fn resolve_staging_dest_for_exe(
+    exe_path: Option<&Path>,
+    elevated: Option<bool>,
+) -> Result<PathBuf> {
+    check_update_target(exe_path, elevated)?;
+    Ok(staged_update_path())
 }
 
 /// Resolves the staging path for a downloaded update (`%LOCALAPPDATA%\Airglow\Airglow.new.exe`,
@@ -716,38 +718,24 @@ pub fn take_last_update_error_from(path: &Path) -> Option<String> {
 /// catching write-protected locations (such as `C:\Program Files\Airglow\`) before downloading
 /// or exiting to swap the binary.
 pub fn check_install_dir_writable(exe_path: &Path) -> Result<()> {
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let Some(dir) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         bail!(
-            "Cannot determine install folder for {} — download the update manually from GitHub Releases.",
-            exe_path.display()
+            "Cannot locate Airglow's folder. Use the full Windows installer from GitHub Releases."
         );
     };
-    let seq = PROBE_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
-    let probe = dir.join(format!(
-        ".airglow-write-probe-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    match fs::OpenOptions::new()
+    let probe = dir.join(format!(".airglow-write-probe-{}.tmp", unique_file_nonce()));
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
-    {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            Ok(())
-        }
-        Err(e) => {
-            let _ = fs::remove_file(&probe);
-            bail!(
-                "Cannot update in place because Airglow's folder ({}) is not writable ({e}). \
-                 Move Airglow.exe to a user-writable folder (for example %LOCALAPPDATA%\\Programs\\Airglow) \
-                 or download the latest release manually from GitHub Releases.",
-                dir.display()
-            );
-        }
-    }
+        .with_context(|| format!(
+            "Airglow's folder ({}) is not writable. Use the full Windows installer from GitHub Releases.",
+            dir.display()
+        ))?;
+    drop(file);
+    fs::remove_file(probe).context(
+        "Airglow cannot remove files from its folder. Use the full Windows installer from GitHub Releases.",
+    )
 }
 
 /// Verifies that the directory containing the currently running Airglow executable is writable.
@@ -1343,6 +1331,13 @@ where
     if cfg!(test) || crate::engine::hardware_output_disabled() {
         return UpdateStatus::Idle;
     }
+    let dest = match resolve_staging_dest_for_exe(
+        std::env::current_exe().ok().as_deref(),
+        airglow_setup::win::try_is_elevated(),
+    ) {
+        Ok(dest) => dest,
+        Err(error) => return UpdateStatus::Error(error.to_string()),
+    };
 
     let client = match shared_http_client() {
         Ok(c) => c,
@@ -1403,7 +1398,6 @@ where
             "Update download exceeded the 256 MB safety limit.".to_string(),
         );
     }
-    let dest = resolve_staging_dest_for_exe(std::env::current_exe().ok().as_deref());
     if let Some(parent) = dest.parent()
         && let Err(e) = fs::create_dir_all(parent)
     {
@@ -1716,132 +1710,36 @@ Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n"
 /// a search-order-hijacked `powershell.exe` from the app folder.
 #[cfg(windows)]
 fn system_powershell_exe() -> PathBuf {
-    let ps = airglow_setup::win::system_directory()
+    airglow_setup::win::system_directory()
         .join("WindowsPowerShell")
         .join("v1.0")
-        .join("powershell.exe");
-    if ps.is_file() {
-        ps
-    } else {
-        PathBuf::from("powershell.exe")
-    }
+        .join("powershell.exe")
 }
 
-#[cfg(windows)]
-fn spawn_swap_powershell_elevated(powershell_exe: &Path, script_path: &Path) -> Result<()> {
-    use core::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-
-    const SW_HIDE: i32 = 0;
-    const ERROR_CANCELLED: u32 = 1223;
-
-    #[repr(C)]
-    struct ShellExecuteInfoW {
-        cb_size: u32,
-        f_mask: u32,
-        hwnd: *mut c_void,
-        lp_verb: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show: i32,
-        h_inst_app: *mut c_void,
-        lp_id_list: *mut c_void,
-        lp_class: *const u16,
-        hkey_class: *mut c_void,
-        dw_hot_key: u32,
-        h_icon_or_monitor: *mut c_void,
-        h_process: *mut c_void,
-    }
-
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetLastError() -> u32;
-    }
-
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let file_wide: Vec<u16> = powershell_exe
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let params_str = format!(
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
-        script_path.display()
-    );
-    let params_wide: Vec<u16> = params_str
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let mut info = ShellExecuteInfoW {
-        cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-        f_mask: 0,
-        hwnd: std::ptr::null_mut(),
-        lp_verb: verb.as_ptr(),
-        lp_file: file_wide.as_ptr(),
-        lp_parameters: params_wide.as_ptr(),
-        lp_directory: std::ptr::null(),
-        n_show: SW_HIDE,
-        h_inst_app: std::ptr::null_mut(),
-        lp_id_list: std::ptr::null_mut(),
-        lp_class: std::ptr::null(),
-        hkey_class: std::ptr::null_mut(),
-        dw_hot_key: 0,
-        h_icon_or_monitor: std::ptr::null_mut(),
-        h_process: std::ptr::null_mut(),
-    };
-
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok == 0 {
-        let code = unsafe { GetLastError() };
-        if code == ERROR_CANCELLED {
-            bail!(
-                "Administrator permission was declined — Airglow needs elevation once to update {}",
-                script_path.display()
-            );
-        }
-        bail!("Could not launch elevated update swapper (Win32 error {code})");
-    }
-    Ok(())
-}
-
-/// Verifies `staged` and spawns the detached PowerShell swap script to replace `target` once the
-/// current Airglow process exits, requesting UAC elevation (`ShellExecuteExW` `"runas"`) ONLY when
-/// `target`'s install folder is not user-writable (e.g. `C:\Program Files\Airglow`).
+/// Verify the destination again at restart. Folder permissions may have
+/// changed since staging. Only launch the swapper as the current desktop user.
 pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
     if !cfg!(windows) || cfg!(test) || crate::engine::hardware_output_disabled() {
         bail!("In-place updates are unavailable in this session.");
     }
+    check_update_target(Some(target), airglow_setup::win::try_is_elevated())?;
     if !staged.is_file() {
         bail!("Staged update binary not found at {}", staged.display());
     }
     verify_staged_update_sha256(staged)?;
     verify_windows_image(fs::File::open(staged)?)?;
-    let Some(target_dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        bail!(
-            "Cannot determine target install folder for {}",
-            target.display()
-        );
-    };
-    if !target_dir.is_dir() {
-        bail!(
-            "Target install folder does not exist: {}",
-            target_dir.display()
-        );
-    }
-    let needs_elevation = check_install_dir_writable(target).is_err();
     let pid = std::process::id();
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
 
+        let ps_exe = system_powershell_exe();
+        if !ps_exe.is_absolute() || !ps_exe.is_file() {
+            bail!(
+                "Windows PowerShell is unavailable. Use the full Windows installer from GitHub Releases."
+            );
+        }
         let temp_dir = std::env::temp_dir();
         let err_log_path = update_error_log_path();
         let (script_path, mut script_file) = reserve_unique_swap_script(&temp_dir, pid)?;
@@ -1855,26 +1753,20 @@ pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
             return Err(e).context("write update swap script");
         }
 
-        let ps_exe = system_powershell_exe();
-        let launch_res = if needs_elevation {
-            spawn_swap_powershell_elevated(&ps_exe, &script_path)
-        } else {
-            std::process::Command::new(&ps_exe)
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-ExecutionPolicy",
-                    "Bypass",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-File",
-                    &script_path.to_string_lossy(),
-                ])
-                .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
-                .spawn()
-                .map(|_| ())
-                .context("launch detached update swapper")
-        };
+        let launch_res = std::process::Command::new(&ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+            ])
+            .arg(&script_path)
+            .creation_flags(UPDATE_SPAWNER_CREATION_FLAGS)
+            .spawn()
+            .context("launch detached update swapper");
         if let Err(e) = launch_res {
             let _ = fs::remove_file(&script_path);
             return Err(e);
@@ -1884,7 +1776,7 @@ pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
 
     #[cfg(not(windows))]
     {
-        let _ = (needs_elevation, pid);
+        let _ = pid;
         bail!("In-place restart updates are only supported on Windows")
     }
 }
@@ -2349,6 +2241,35 @@ mod tests {
     }
 
     #[test]
+    fn protected_or_elevated_windows_updates_require_the_full_installer() {
+        let dir = std::env::temp_dir().join(format!("airglow-update-{}", unique_file_nonce()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("Airglow.exe");
+        fs::write(&target, b"current app").unwrap();
+        let protected = dir.join("unwritable").join("Airglow.exe");
+
+        // Simulate denied write access with an unavailable parent. Do not rely
+        // on the permissions of the machine running the test.
+        let per_user = resolve_staging_dest_for_exe(Some(&target), Some(false));
+        let denied = [
+            resolve_staging_dest_for_exe(Some(&protected), Some(false)),
+            resolve_staging_dest_for_exe(Some(&target), Some(true)),
+            resolve_staging_dest_for_exe(Some(&target), None),
+            resolve_staging_dest_for_exe(None, Some(false)),
+        ];
+        let unchanged = fs::read(&target).unwrap();
+        fs::remove_file(&target).unwrap();
+        fs::remove_dir(&dir).unwrap(); // No write probe should be left behind.
+
+        assert_eq!(per_user.unwrap(), staged_update_path());
+        for result in denied {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("full Windows installer"), "{error}");
+        }
+        assert_eq!(unchanged, b"current app");
+    }
+
+    #[test]
     fn install_dir_writability_and_take_last_update_error_work() {
         let dir =
             std::env::temp_dir().join(format!("airglow_upd_check_test_{}", std::process::id()));
@@ -2493,17 +2414,6 @@ mod tests {
         assert_ne!(part_a, part_b);
         assert!(part_a.to_string_lossy().ends_with(".part"));
         assert_ne!(part_a, dest.with_extension("exe.part"));
-
-        // Non-writable target directory stages into %LOCALAPPDATA%\Airglow\updates\Airglow.new.exe.
-        let non_writable = dir.join("missing-program-files").join("Airglow.exe");
-        let staged_for_ro = resolve_staging_dest_for_exe(Some(&non_writable));
-        assert!(
-            staged_for_ro
-                .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case("updates")),
-            "staged_for_ro: {}",
-            staged_for_ro.display()
-        );
 
         let cache_file = dir.join("update-etag-cache.json");
         let mut map = HashMap::new();

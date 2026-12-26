@@ -367,13 +367,38 @@ fn newly_loaded_hwmon_driver_cannot_hide_a_still_hot_thermal_zone() {
     assert_eq!(thermal_checks(&sampler.sample())[0].1, Some(true));
     f.chip(0, "x86_pkg_temp", &[("temp1_input", "48500")]);
     let transition = sampler.sample();
-    assert_eq!(thermal_checks(&transition)[0].1, None);
+    assert_eq!(thermal_checks(&transition)[0].1, Some(true));
     assert_eq!(source_temp(&transition, TempSource::Max), None);
     write(&zone, &[("temp", "48000")]);
     assert_eq!(thermal_checks(&sampler.sample())[0].1, Some(false));
     let current = sampler.sample();
     assert_eq!(current.readings.len(), 1);
     assert_eq!(source_temp(&current, TempSource::Max), Some(48.5));
+}
+
+#[test]
+fn zone_first_crossing_its_limit_during_driver_handover_trips_until_cool() {
+    for (role, zone_name, chip_name) in [
+        (0, "x86_pkg_temp", "x86_pkg_temp"),
+        (1, "gpu_thermal", "amdgpu"),
+    ] {
+        let f = Fixture::new();
+        let zone = f.zone(1, zone_name, "45000");
+        let mut sampler = f.sampler();
+        assert_eq!(thermal_checks(&sampler.sample())[role].1, Some(false));
+        write(&zone, &[("temp", "98000")]);
+        f.chip(0, chip_name, &[("temp1_input", "48500")]);
+        let transition = sampler.sample();
+        assert_eq!(thermal_checks(&transition)[role].1, Some(true));
+        assert_eq!(source_temp(&transition, TempSource::Max), None);
+        assert_eq!([transition.cpu_temp, transition.gpu_temp][role], Some(98.0));
+        fs::remove_file(zone.join("temp")).unwrap();
+        assert_eq!(thermal_checks(&sampler.sample())[role].1, None);
+        write(&zone, &[("temp", "48000")]);
+        let recovered = sampler.sample();
+        assert_eq!(thermal_checks(&recovered)[role].1, Some(false));
+        assert_eq!(source_temp(&recovered, TempSource::Max), Some(48.5));
+    }
 }
 
 #[test]
@@ -425,7 +450,7 @@ fn peer_and_fallback_cannot_clear_a_missing_package_while_other_data_remains_usa
     assert_eq!(thermal_checks(&sampler.sample())[0].1, Some(true));
     fs::remove_file(hot.join("temp1_input")).unwrap();
     let s = sampler.sample();
-    assert_eq!(s.cpu_temp, Some(42.5));
+    assert_eq!(s.cpu_temp, Some(46.0));
     assert_eq!(source_temp(&s, TempSource::Cpu), None);
     assert_eq!(source_temp(&s, TempSource::Max), None);
     assert_eq!(source_temp(&s, TempSource::Gpu), Some(47.0));
@@ -440,6 +465,40 @@ fn peer_and_fallback_cannot_clear_a_missing_package_while_other_data_remains_usa
     let recovered = sampler.sample();
     assert_eq!(thermal_checks(&recovered)[0].1, Some(false));
     assert_eq!(source_temp(&recovered, TempSource::Max), Some(47.0));
+}
+
+#[test]
+fn hotter_socket_with_only_core_readings_drives_the_curve_and_tracks_loss() {
+    for (a, b) in [(0, 1), (1, 0)] {
+        let f = Fixture::new();
+        f.chip(
+            a,
+            "coretemp",
+            &[("temp1_label", "Package id 0"), ("temp1_input", "42000")],
+        );
+        let second = f.chip(
+            b,
+            "coretemp",
+            &[
+                ("temp2_label", "Core 0"),
+                ("temp2_input", "90000"),
+                ("temp3_label", "Core 1"),
+                ("temp3_input", "61000"),
+            ],
+        );
+        let mut sampler = f.sampler();
+        let sample = sampler.sample();
+        assert_eq!(source_temp(&sample, TempSource::Cpu), Some(90.0));
+        assert_eq!(source_temp(&sample, TempSource::Max), Some(90.0));
+        assert_eq!(thermal_checks(&sample)[0].1, Some(false));
+        write(&second, &[("temp2_fault", "1")]);
+        let partial = sampler.sample();
+        assert_eq!(partial.cpu_temp, Some(61.0));
+        assert_eq!(source_temp(&partial, TempSource::Cpu), None);
+        assert_eq!(thermal_checks(&partial)[0].1, None);
+        write(&second, &[("temp2_fault", "0"), ("temp2_input", "43000")]);
+        assert_eq!(source_temp(&sampler.sample(), TempSource::Max), Some(61.0));
+    }
 }
 
 #[test]
@@ -468,7 +527,7 @@ fn cool_peer_package_cannot_mask_an_independent_socket_emergency() {
         fs::remove_file(chip.join("temp1_input")).unwrap();
         write(&chip, &[("temp2_input", "99000"), ("temp3_input", "95000")]);
         let tripped = sampler.sample();
-        assert_eq!(tripped.cpu_temp, Some(42.5));
+        assert_eq!(tripped.cpu_temp, Some(99.0));
         assert_eq!(source_temp(&tripped, TempSource::Max), None);
         assert_eq!(thermal_checks(&tripped)[0].1, Some(true));
         assert_eq!(crate::fans::safety_override_reason(&tripped), Some("CPU"));
@@ -517,6 +576,32 @@ fn valid_die_on_the_same_socket_suppresses_a_control_offset() {
     assert_eq!(thermal_checks(&sampler.sample())[0].1, None);
     write(&chip, &[("temp1_fault", "0"), ("temp1_input", "60000")]);
     assert_eq!(thermal_checks(&sampler.sample())[0].1, Some(false));
+}
+
+#[test]
+fn alternating_thermal_native_coolant_requires_a_cool_reading_from_the_hot_outlet() {
+    let f = Fixture::new();
+    let chip = f.chip(
+        0,
+        "aquacomputer",
+        &[("temp1_label", "Water In"), ("temp2_label", "Water Out")],
+    );
+    let mut sampler = f.sampler();
+    let mut poll = |inlet: &str, outlet: &str| {
+        write(&chip, &[("temp1_input", inlet), ("temp2_input", outlet)]);
+        let s = sampler.sample();
+        (
+            s.liquid_temp,
+            s.thermal_status().liquid_missing,
+            thermal_checks(&s)[3].1,
+        )
+    };
+    assert_eq!(poll("30000", "-"), (Some(30.0), false, Some(false)));
+    assert_eq!(poll("-", "60000"), (Some(60.0), true, Some(true)));
+    for invalid in ["-", "255000", "-"] {
+        assert_eq!(poll("32000", invalid), (Some(32.0), true, None));
+    }
+    assert_eq!(poll("32000", "36000"), (Some(36.0), false, Some(false)));
 }
 
 #[test]

@@ -156,30 +156,36 @@ pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {
-    let missing = sensors.native.unwrap_or_default();
-    match source {
-        TempSource::Cpu => sensors.cpu_temp.filter(|_| !missing.cpu_missing),
-        TempSource::Gpu => sensors.gpu_temp.filter(|_| !missing.gpu_missing),
-        TempSource::Liquid => sensors.liquid_temp.filter(|_| !missing.liquid_missing),
-        TempSource::Max => max_known(sensors),
-    }
-}
-
-fn max_known(s: &SensorSnapshot) -> Option<f32> {
-    // A CPU-only machine is fine. A GPU disappearing after a valid reading
-    // must not let a cooler CPU lower the curve, or vice versa.
-    if s.native_core_missing() {
+    let missing = sensors.thermal_status();
+    let incomplete = match source {
+        TempSource::Cpu => missing.cpu_missing,
+        TempSource::Gpu => missing.gpu_missing,
+        TempSource::Liquid => missing.liquid_missing,
+        TempSource::Max => missing.cpu_missing || missing.gpu_missing,
+    };
+    if incomplete {
         return None;
     }
-    [s.cpu_temp, s.gpu_temp]
-        .into_iter()
-        .flatten()
-        .reduce(f32::max)
+    remaining_temp(sensors, source)
+}
+
+fn remaining_temp(s: &SensorSnapshot, source: TempSource) -> Option<f32> {
+    match source {
+        TempSource::Cpu => s.cpu_temp,
+        TempSource::Gpu => s.gpu_temp,
+        TempSource::Liquid => s.liquid_temp,
+        TempSource::Max => [s.cpu_temp, s.gpu_temp]
+            .into_iter()
+            .flatten()
+            .filter(|t| t.is_finite())
+            .reduce(f32::max),
+    }
+    .filter(|t| t.is_finite())
 }
 
 /// Preserve the distinction between a cool reading and an unavailable sensor.
 pub(crate) fn thermal_checks(s: &SensorSnapshot) -> [(&'static str, Option<bool>); 4] {
-    let missing = s.native.unwrap_or_default();
+    let missing = s.thermal_status();
     let mut checks = [
         ("CPU", s.cpu_temp, SAFETY_CORE_TEMP_C, missing.cpu_missing),
         ("GPU", s.gpu_temp, SAFETY_CORE_TEMP_C, missing.gpu_missing),
@@ -269,6 +275,38 @@ pub fn hold_when_blind(target: f32, temp: Option<f32>, current: Option<u8>) -> f
         return target;
     }
     target.max(current.map_or(0.0, f32::from)).min(100.0)
+}
+
+pub(crate) fn curve_target_for_sample(
+    points: &[CurvePoint],
+    live: Option<&SensorSnapshot>,
+    effective_temp: Option<f32>,
+    settings: &crate::config::AppSettings,
+    safety_override: bool,
+    current: Option<u8>,
+) -> f32 {
+    let target = target_duty_with_temp_and_floor(
+        points,
+        effective_temp,
+        settings.fan_failsafe_duty,
+        safety_override,
+        settings.temp_source,
+        settings.fan_min_duty,
+    );
+    let held = hold_when_blind(target, effective_temp, current);
+    // A sleeping GPU does not prove it has cooled. Keep the floor and any
+    // higher running duty, but follow a heating CPU (and vice versa).
+    if effective_temp.is_none()
+        && let Some(temp) = live.and_then(|s| remaining_temp(s, settings.temp_source))
+    {
+        return held.max(interpolate_curve_with_floor(
+            points,
+            temp,
+            settings.temp_source,
+            settings.fan_min_duty,
+        ));
+    }
+    held
 }
 
 pub fn step_toward_with_floor(current: Option<u8>, target: f32, max_step: u8, min_duty: u8) -> u8 {
@@ -512,6 +550,40 @@ mod tests {
         assert_eq!(hold_when_blind(30.0, None, None), 30.0);
         // A known temperature is left to the curve.
         assert_eq!(hold_when_blind(35.0, Some(40.0), Some(80)), 35.0);
+    }
+
+    #[test]
+    fn sleeping_gpu_never_prevents_heating_cpu_from_raising_the_curve() {
+        let settings = crate::config::AppSettings {
+            temp_source: TempSource::Max,
+            fan_failsafe_duty: 35,
+            ..Default::default()
+        };
+        let mut sample = SensorSnapshot {
+            online: true,
+            cpu_temp: Some(40.0),
+            native: Some(crate::sensors::NativeSensorStatus {
+                gpu_missing: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let curve = balanced();
+        let target = |s: &SensorSnapshot, current| {
+            let temp = source_temp(s, settings.temp_source);
+            curve_target_for_sample(&curve, Some(s), temp, &settings, false, Some(current))
+        };
+        assert_eq!(target(&sample, 30), 35.0);
+        sample.cpu_temp = Some(88.0);
+        assert_eq!(source_temp(&sample, TempSource::Max), None);
+        assert_eq!(target(&sample, 35), 90.0);
+        // Stale telemetry must not be used, even to walk the curve up.
+        assert_eq!(curve_target_for_sample(&curve, None, None, &settings, false, Some(40)), 40.0);
+        sample.cpu_temp = Some(40.0);
+        assert_eq!(target(&sample, 90), 90.0);
+        sample.gpu_temp = Some(45.0);
+        sample.native.as_mut().unwrap().gpu_missing = false;
+        assert_eq!(target(&sample, 90), 35.0);
     }
 
     #[test]

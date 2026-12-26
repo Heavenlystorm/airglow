@@ -56,7 +56,7 @@ fn usb_summary(devices: &[DiscoveredDevice]) -> Usb {
 enum SensorSource {
     Live,
     Native,
-    NativePartial,
+    Partial,
     NativeOffline,
     Cached,
     Simulated,
@@ -66,14 +66,12 @@ enum SensorSource {
 fn sensor_source(s: &airglow_core::sensors::SensorSnapshot, demo: bool) -> SensorSource {
     if s.is_cached_fallback {
         SensorSource::Cached
+    } else if s.has_live_sensors() && s.thermal_incomplete() {
+        SensorSource::Partial
     } else if s.lhm_connected {
         SensorSource::Live
     } else if s.has_native_sensors() {
-        if s.native_thermal_incomplete() {
-            SensorSource::NativePartial
-        } else {
-            SensorSource::Native
-        }
+        SensorSource::Native
     } else if s.native.is_some() {
         SensorSource::NativeOffline
     } else if demo && s.online {
@@ -177,7 +175,7 @@ impl Connections {
                 "Airglow checks Linux automatically. This system currently exposes no hardware readings. Processor and memory usage are available on Overview.",
                 Devices,
             ),
-            Cooling | Sensors if self.sensors == SensorSource::NativePartial => Step(
+            Cooling | Sensors if self.sensors == SensorSource::Partial => Step(
                 "Check missing temperatures",
                 "A sensor stopped reporting. Devices shows the readings still available. Airglow checks for the missing sensor on each poll.",
                 Devices,
@@ -489,9 +487,9 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
             format!("Linux reports {}. Fan speeds are read-only.",
                 quantity(snapshot.sensors.readings.len(), "reading", "readings")),
         ),
-        SensorSource::NativePartial => (
+        SensorSource::Partial => (
             "Partial",
-            "A temperature sensor stopped reporting. The remaining readings are current.".into(),
+            views::missing_temperature_hint(&snapshot.sensors).into(),
         ),
         SensorSource::NativeOffline => (
             "System only",
@@ -541,7 +539,7 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
             state: sensors.into(),
             detail: sensor_hint,
             live: matches!(c.sensors, SensorSource::Live | SensorSource::Native),
-            destination: if snapshot.sensors.native.is_some() {
+            destination: if snapshot.sensors.native.is_some() || c.sensors == SensorSource::Partial {
                 Destination::Devices
             } else {
                 Destination::Setup
@@ -669,7 +667,7 @@ fn hardware<'a>(
     } else if app.setup.check_failed() {
         Some("Could not check the installed components. Try Rescan.")
     } else if app.setup.reboot_note_visible_for(
-        c.sensors == SensorSource::Live,
+        app.snapshot.sensors.lhm_connected && !app.snapshot.sensors.is_cached_fallback,
         c.sdk_online,
         c.sdk_enabled,
     ) {
@@ -1004,6 +1002,31 @@ mod tests {
     }
 
     #[test]
+    fn partial_telemetry_guide_sends_missing_lhm_peers_to_devices() {
+        let mut sample = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            cpu_temp: Some(51.0),
+            gpu_temp: Some(45.0),
+            ..Default::default()
+        };
+        sample.lhm_thermal.gpu_missing = true;
+        let mut current = offline();
+        current.sensors = sensor_source(&sample, true);
+        current.fan_temp = true;
+        current.fan_channels = 2;
+        for goal in [SetupGoal::Cooling, SetupGoal::Sensors] {
+            assert_eq!(current.next_step(goal).2, Destination::Devices);
+        }
+        sample.is_cached_fallback = true;
+        assert_eq!(sensor_source(&sample, true), SensorSource::Cached);
+        sample.is_cached_fallback = false;
+        sample.online = false;
+        sample.lhm_connected = false;
+        assert_eq!(sensor_source(&sample, true), SensorSource::Windows);
+    }
+
+    #[test]
     fn linux_hwmon_guide_distinguishes_live_partial_and_unavailable_sensors() {
         use airglow_core::sensors::NativeSensorStatus;
         let mut sample = SensorSnapshot {
@@ -1018,7 +1041,7 @@ mod tests {
         assert_eq!(current.next_step(SetupGoal::Cooling).2, Destination::Fans);
         assert!(current.next_step(SetupGoal::Cooling).1.contains("read-only"));
         sample.native.as_mut().unwrap().cpu_missing = true;
-        assert_eq!(sensor_source(&sample, true), SensorSource::NativePartial);
+        assert_eq!(sensor_source(&sample, true), SensorSource::Partial);
         sample.online = false;
         assert_eq!(sensor_source(&sample, false), SensorSource::NativeOffline);
     }

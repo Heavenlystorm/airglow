@@ -2,7 +2,7 @@
 
 For Ubuntu, Debian or Fedora, see the [Linux installation guide](LINUX.md).
 
-For **3.4.0 beta 2**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.2/Airglow-Setup-3.4.0-beta.2-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
+For **3.4.0**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0/Airglow-Setup-3.4.0-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
 
 Airglow runs on 64-bit Windows 10 (1809 or newer) and Windows 11. You can install
 the app for your account without administrator rights. Sign in with a Windows
@@ -16,7 +16,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.4.0-beta.2 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.4.0 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -35,15 +35,15 @@ also sit next to this guide in the app folder.
 
 ## Download options
 
-The [latest stable release](https://github.com/Heavenlystorm/airglow/releases/latest) and beta have different builds. Choose the full installer from the release you intend to use. The other files support portable users and in-app updates.
+Choose the full installer from the [latest Windows release](https://github.com/Heavenlystorm/airglow/releases/latest). The other files support portable users and in-app updates.
 
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.4.0-beta.2-windows-x64.exe` | Full Windows installer for this beta. |
+| `Airglow-Setup-3.4.0-windows-x64.exe` | Full Windows installer for 3.4.0. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.4.0-beta.2-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.4.0-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
 
 To check a download in PowerShell:
@@ -96,8 +96,9 @@ source is uncertain. See [Verify your download](https://airglowrgb.com/download/
 7. **Sets up sign-in for the installing account.** Airglow starts its own sensors
    and, if the local SDK port is free, a private OpenRGB server. Setup recognizes
    existing servers even if they currently report zero controllers.
-8. **Avoids competing services.** Setup may stop other LibreHardwareMonitor copies
-   and disable their sign-in entries. It leaves external OpenRGB processes and
+8. **Avoids competing services.** Managed setup may stop other LibreHardwareMonitor
+   copies. It only disables competing sign-in entries after confirming the managed
+   sensor service is available. It leaves external OpenRGB processes and
    startup entries alone. A busy port without a valid SDK response is reported
    separately. See [using existing tools](#i-already-run-librehardwaremonitor-or-openrgb-myself).
 9. **Starts both backends and checks them.** Setup waits for LibreHardwareMonitor's web
@@ -171,8 +172,9 @@ omits the second lighting task. To switch, close your server and choose
 **Repair full install**. The private server keeps its settings under
 `%ProgramFiles%\Airglow\Backend\OpenRGBProfile\OpenRGB`.
 
-The list of disabled LibreHardwareMonitor entries is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
-(`disabled_autostarts`), and the uninstaller turns each entry back on.
+Airglow records disabled LibreHardwareMonitor entries in
+`%ProgramFiles%\Airglow\Backend\backend.json` under `disabled_autostarts`.
+Uninstall uses that list to restore the previous sign-in entries.
 
 ## Installing step by step
 
@@ -180,8 +182,8 @@ The list of disabled LibreHardwareMonitor entries is kept in `%ProgramFiles%\Air
 2. Review **Ready to Install**. Select the hardware option for the managed
    tools. Leave it unchecked if you already run your own copies or use a standard
    Windows account. Choose your sign-in and shortcut preferences. Save any changes
-   in open RGB utilities before clicking **Install**. The helper may stop them
-   and disable duplicate sign-in entries.
+   in LibreHardwareMonitor before clicking **Install**. Managed setup may
+   stop the existing sensor process.
 3. For managed hardware, approve the Windows prompt. Declining leaves the desktop
    app installed. Use **Settings → Sensors and devices** to finish setup later.
 4. Restart Windows if requested. Otherwise open Airglow from the Start Menu or
@@ -225,7 +227,8 @@ that copy. Export a separate backup if you want to keep several versions.
 Restoring a rig or manually importing 1.x settings keeps this PC’s sensor and
 OpenRGB server addresses and whether OpenRGB is enabled. It also keeps sign-in
 and tray behavior, hotkeys, the local API setting, window position and update
-preferences. Check the fan assignments after importing.
+preferences. If the backup points to another sensor server, Airglow keeps
+this PC’s server-specific fan assignments. Check the assignments after importing.
 The preview stores its exports separately in `%APPDATA%\Airglow-rs\Preview`.
 
 ### Use your own services
@@ -237,10 +240,12 @@ or press **Enter** in that field. Use **Revert** to restore the saved value or
 **Use local address** to fill in the default, then **Apply**.
 
 Only use a trusted destination. If you configured LibreHardwareMonitor credentials,
-Airglow uses them at the new address. Saved fan modes can apply to matching channels.
-Finish or cancel auto-tune before switching. Airglow requests automatic control on
-the previous server and checks the new readings before sending fan targets.
-If the previous server cannot confirm the handover, check fan control on that system.
+Airglow uses them at the new address. Finish or cancel Auto-Tune before switching.
+Airglow asks the previous server to return its fans to Auto. A new server starts
+with its own assignments, even when two boards use identical header names.
+Returning to a saved address restores its assignments after fresh readings arrive.
+If the previous server cannot confirm the handover, check its fans, reconnect
+and return them to Auto before running in-app repair.
 
 ## Portable Airglow and in-app setup
 
@@ -268,18 +273,19 @@ choose **Set up automatically**. You can also start in Settings.
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.4.0-beta.2`), falling back to the latest release if that tag is not
+   own version (`v3.4.0`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
-3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and
-   runs `AirglowSetup.exe --install` with a UAC prompt once.
+3. Airglow unpacks downloaded tools to `%LOCALAPPDATA%\Airglow\helper-pack\extracted`.
+   Before requesting administrator approval, it waits for the sensor service to
+   confirm automatic control of the fans it was driving. In-app setup with a
+   custom sensor address leaves separate sensor processes and sign-in entries alone.
 4. The helper installs the driver, the backends and the sign-in tasks exactly as the
    installer does, then Airglow shows the result.
 
-Airglow checks for a current bundled or extracted helper before it looks for a
-verified cached ZIP. If the network is unavailable, install and repair can use
-an older local helper. **Update backend** requires a current helper. If none is
-available, reconnect to the internet or use the matching installer.
+Install, repair and **Update backend** require a current helper. A verified cached
+pack works offline. If you updated the app alone and have only an older helper,
+run the matching full Windows installer or connect to download the helper pack.
 
 ### Manual and offline setup
 
@@ -511,8 +517,10 @@ check fails, leave the file closed and obtain a fresh copy from the release page
 - Hardware setup may stop a separate LibreHardwareMonitor process and disable
   its sign-in task, Run entry or Startup folder shortcut. The finish page lists
   changes. To keep full control of your sensor server, clear hardware setup.
-- An older managed backend is replaced in place. Its `LibreHardwareMonitor.config`
-  (including any Basic Auth settings) is preserved.
+- Managed upgrades preserve readable settings, including Basic Auth, and keep an
+  existing `LibreHardwareMonitor.config.bak`. If setup cannot read the current file
+  and a different backup already exists, it stops before replacing either file.
+  Keep both files somewhere safe before retrying.
 - An existing PawnIO 2.2.0 or newer is detected and left alone; older versions are
   upgraded.
 - If you want Airglow to use a different LHM or OpenRGB endpoint, set it under
@@ -622,9 +630,13 @@ and hashes, the tasks, the target account and the helper version.
 
 ### Updating Airglow
 
-Open **Settings → Updates and about** to update the app. The in-app updater
+Open **Settings → Updates** to update the app. The in-app updater
 replaces only `Airglow.exe`. If your hardware tools are current, you can leave
 them running. A newer app version alone does not require reinstalling them.
+
+Run Airglow as your normal desktop user to update in place. If the app folder
+requires administrator permission, quit Airglow and use the full Windows
+installer. If hardware setup is in progress, let it finish before restarting.
 
 If **Settings → Sensors and devices → Full install** shows **Update backend**,
 choose it to refresh the managed tools. Airglow uses a current local helper or
@@ -690,4 +702,4 @@ hardware tools may rely on it. You can remove PawnIO separately as described und
 
 ---
 
-**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.3.0](https://github.com/Heavenlystorm/airglow/releases/tag/v3.3.0) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)
+**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.4.0](https://github.com/Heavenlystorm/airglow/releases/tag/v3.4.0) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)

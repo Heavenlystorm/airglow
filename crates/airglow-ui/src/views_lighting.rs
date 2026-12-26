@@ -1511,17 +1511,26 @@ fn temperature_status(
     sensors: &airglow_core::sensors::SensorSnapshot,
     unit: airglow_core::config::TempUnit,
 ) -> (String, bool) {
+    let available = sensors.online || sensors.lhm_connected || sensors.is_cached_fallback;
+    let missing = sensors.thermal_status();
+    let partial = sensors.has_live_sensors()
+        && match (effect, source) {
+            (EffectId::Heatmap, _) | (_, TempSource::Max) => missing.cpu_missing || missing.gpu_missing,
+            (_, TempSource::Cpu) => missing.cpu_missing,
+            (_, TempSource::Gpu) => missing.gpu_missing,
+            (_, TempSource::Liquid) => missing.liquid_missing,
+        };
     let qualifier = if sensors.is_cached_fallback {
         "Last reading · "
     } else if sensors.is_simulated() {
         "Simulated · "
-    } else if sensors.has_native_sensors() && sensors.native_core_missing() {
+    } else if partial {
         "Partial · "
     } else {
         ""
     };
     if effect == EffectId::Heatmap {
-        if sensors.cpu_temp.is_none() && sensors.gpu_temp.is_none() {
+        if !available || (sensors.cpu_temp.is_none() && sensors.gpu_temp.is_none()) {
             return ("No readings. Using sample temperatures.".into(), true);
         }
         let reading = |v: Option<f32>| {
@@ -1534,16 +1543,16 @@ fn temperature_status(
                 reading(sensors.cpu_temp),
                 reading(sensors.gpu_temp)
             ),
-            sensors.cpu_temp.is_none() || sensors.gpu_temp.is_none() || sensors.native_core_missing(),
+            sensors.cpu_temp.is_none() || sensors.gpu_temp.is_none() || partial,
         );
     }
     let label = source.label();
     match airglow_core::fans::source_temp(sensors, source) {
-        Some(temp) => (
+        Some(temp) if available => (
             format!("{qualifier}{label} · {}", unit.format_temp(temp)),
             false,
         ),
-        None => (format!("{label} unavailable. Using the cool colour."), true),
+        _ => (format!("{qualifier}{label} unavailable. Using the cool colour."), true),
     }
 }
 
@@ -2914,12 +2923,11 @@ pub fn view_lighting<'a>(
                 ));
         }
         EffectId::Temperature | EffectId::Heatmap => {
-            let (reading, missing) = temperature_status(
-                active_effect,
-                active_params.temp_source,
-                &app.snapshot.sensors,
-                unit,
-            );
+            let (reading, missing) = if app.engine_dead {
+                ("Hardware engine stopped. Restart Airglow.".into(), true)
+            } else {
+                temperature_status(active_effect, active_params.temp_source, &app.snapshot.sensors, unit)
+            };
             let mut sensor_line = row![
                 text(reading)
                     .size(12)
@@ -3422,6 +3430,31 @@ mod tests {
         sensors.is_cached_fallback = true;
         let (text, missing) = status(EffectId::Temperature, &sensors);
         assert!(text.contains("Last reading") && !missing);
+    }
+
+    #[test]
+    fn partial_telemetry_heatmap_discloses_a_missing_lhm_gpu_despite_a_live_peer() {
+        use airglow_core::{config::TempUnit, sensors::SensorSnapshot};
+        let mut s = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            cpu_temp: Some(53.0),
+            gpu_temp: Some(58.0),
+            ..Default::default()
+        };
+        s.lhm_thermal.gpu_missing = true;
+        let summary = |s: &SensorSnapshot| {
+            temperature_status(EffectId::Heatmap, TempSource::Max, s, TempUnit::C)
+        };
+        let (heatmap, warning) = summary(&s);
+        assert!(warning && heatmap.contains("Partial") && heatmap.contains("58°C"));
+        s.is_cached_fallback = true;
+        assert!(summary(&s).0.contains("Last reading"));
+        s.is_cached_fallback = false;
+        s.online = false;
+        s.lhm_connected = false;
+        let (dead, warning) = summary(&s);
+        assert!(warning && !dead.contains("58°C") && !dead.contains("Partial"));
     }
 
     #[test]

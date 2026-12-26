@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 
 use crate::args::Components;
 use crate::autostart;
-use crate::config_xml::{decode_config_bytes, merge_lhm_config};
+use crate::config_xml::{decode_config_bytes, fresh_lhm_config, merge_existing_lhm_config};
 use crate::log::Log;
 use crate::manifest::{
     BackendManifest, InstalledComponent, InstalledComponents, InstalledPawnio, InstalledTasks,
@@ -531,6 +531,15 @@ fn openrgb_dir(backend_dir: &Path) -> PathBuf {
     backend_dir.join(OPENRGB_DIR_NAME)
 }
 
+fn competing_startup_programs(
+    no_stop_existing: bool,
+    sensor_task: Option<&str>,
+    sensor_status: LhmStatus,
+) -> Vec<&'static str> {
+    let confirmed = sensor_task == Some(LHM_TASK_NAME) && sensor_status == LhmStatus::Ready;
+    autostart::programs_for(!no_stop_existing && confirmed, false)
+}
+
 fn endpoint_note(endpoint: probe::Endpoint) -> Option<String> {
     match endpoint {
         probe::Endpoint::Offline => None,
@@ -608,37 +617,64 @@ fn swap_directory_atomic(
     Ok(moved_to_backup.then(|| backup.to_path_buf()))
 }
 
-enum OldConfigRead {
-    Absent,
-    Parsed(String),
-    Unreadable {
-        reason: String,
-        raw_bytes: Option<Vec<u8>>,
-    },
+fn read_lhm_settings(path: &Path) -> Result<Option<Vec<u8>>> {
+    crate::win::reject_reparse_points_for_write(path)?;
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => bail!("Could not read {}. The existing settings were left intact. {e}", path.display()),
+    }
 }
 
-fn inspect_existing_lhm_config(config_path: &Path) -> OldConfigRead {
-    match std::fs::read(config_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => OldConfigRead::Absent,
-        Err(e) => OldConfigRead::Unreadable {
-            reason: format!("could not read {}: {e}", config_path.display()),
-            raw_bytes: None,
+/// Prepare the replacement before moving the old directory. A failed read,
+/// merge backup or verification must leave the original settings in place.
+fn stage_lhm_settings(current: &Path, staged: &Path) -> Result<Option<String>> {
+    let backup_name = format!("{LHM_CONFIG_FILE}.bak");
+    let backup_path = current.join(&backup_name);
+    let mut backup = read_lhm_settings(&backup_path)?;
+    let mut warning = None;
+    let mut config = match read_lhm_settings(&current.join(LHM_CONFIG_FILE))? {
+        None => fresh_lhm_config(LHM_PORT),
+        Some(raw) => match decode_config_bytes(&raw)
+            .ok()
+            .and_then(|text| merge_existing_lhm_config(&text, LHM_PORT))
+        {
+            Some(merged) => merged,
+            None => {
+                if backup.as_ref().is_some_and(|prior| prior != &raw) {
+                    bail!(
+                        "Could not read {LHM_CONFIG_FILE}. Move the earlier backup {} to a safe location before retrying. Both files were left intact.",
+                        backup_path.display()
+                    );
+                }
+                backup = Some(raw);
+                warning = Some(format!(
+                    "The damaged {LHM_CONFIG_FILE} was backed up to {}. Check your settings and authentication in LibreHardwareMonitor before using the fresh configuration.",
+                    backup_path.display()
+                ));
+                fresh_lhm_config(LHM_PORT)
+            }
         },
-        Ok(bytes) => match decode_config_bytes(&bytes) {
-            Ok(decoded) if decoded.contains("<configuration") => OldConfigRead::Parsed(decoded),
-            Ok(_) => OldConfigRead::Unreadable {
-                reason: format!(
-                    "{} did not contain a valid <configuration> element",
-                    config_path.display()
-                ),
-                raw_bytes: Some(bytes),
-            },
-            Err(err) => OldConfigRead::Unreadable {
-                reason: format!("{} could not be decoded ({err})", config_path.display()),
-                raw_bytes: Some(bytes),
-            },
-        },
+    };
+    if let Some(raw) = backup {
+        let dest = staged.join(&backup_name);
+        std::fs::write(&dest, &raw)
+            .with_context(|| format!("Could not preserve {backup_name}. Original files left intact."))?;
+        if std::fs::read(&dest).as_deref().ok() != Some(raw.as_slice()) {
+            bail!("Could not verify {backup_name}. Original files left intact.");
+        }
     }
+
+    // The merged document is written as UTF-8 even for a UTF-16 input file.
+    if config.starts_with("<?xml")
+        && let Some(end) = config.find("?>")
+        && let Some((start, len)) = find_xml_encoding_attr(&config[..end])
+    {
+        config.replace_range(start..start + len, "encoding=\"utf-8\"");
+    }
+    std::fs::write(staged.join(LHM_CONFIG_FILE), config)
+        .with_context(|| format!("Could not write {LHM_CONFIG_FILE}. Original files left intact."))?;
+    Ok(warning)
 }
 
 fn extract_lhm(
@@ -666,35 +702,8 @@ fn extract_lhm(
         .ok_or_else(|| anyhow::anyhow!("LibreHardwareMonitor.exe has no parent folder"))?
         .to_path_buf();
     let target = lhm_dir(backend_dir);
-    let old_config_state = inspect_existing_lhm_config(&target.join(LHM_CONFIG_FILE));
+    let warning = stage_lhm_settings(&target, &source_dir)?;
     let backup_opt = swap_directory_atomic(&source_dir, &target, &backup)?;
-    let old_config = match old_config_state {
-        OldConfigRead::Absent => None,
-        OldConfigRead::Parsed(text) => Some(text),
-        OldConfigRead::Unreadable { reason, raw_bytes } => {
-            let bak_path = target.join(format!("{LHM_CONFIG_FILE}.bak"));
-            let backed_up = if let Some(bytes) = raw_bytes {
-                std::fs::write(&bak_path, bytes).is_ok()
-            } else if let Some(prev_dir) = backup_opt.as_deref() {
-                std::fs::copy(prev_dir.join(LHM_CONFIG_FILE), &bak_path).is_ok()
-            } else {
-                false
-            };
-            let note = if backed_up {
-                format!(
-                    "Existing {LHM_CONFIG_FILE} was unreadable ({reason}) and was backed up to {} before writing a fresh configuration.",
-                    bak_path.display()
-                )
-            } else {
-                format!(
-                    "Existing {LHM_CONFIG_FILE} was unreadable ({reason}); writing a fresh configuration."
-                )
-            };
-            log.warn(&note);
-            warnings.push(note);
-            None
-        }
-    };
     swapped_dirs.push(DirSwapRecord {
         target: target.clone(),
         backup: backup_opt,
@@ -706,10 +715,10 @@ fn extract_lhm(
             exe.display()
         );
     }
-    let config = merge_lhm_config(old_config.as_deref(), LHM_PORT);
-    let config_path = target.join(LHM_CONFIG_FILE);
-    std::fs::write(&config_path, config)
-        .with_context(|| format!("write {}", config_path.display()))?;
+    if let Some(note) = warning {
+        log.warn(&note);
+        warnings.push(note);
+    }
     log.info(format!(
         "Installed LibreHardwareMonitor {} to {}",
         lock_for(PayloadKind::Lhm).version,
@@ -1568,15 +1577,22 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         log.info("Skipping backend launch until Windows restarts to finish removing the previous PawnIO driver.");
     }
 
-    // Verification succeeded: commit the install and clean up backups, then turn off
-    // competing start-with-Windows entries (persisting each change immediately).
+    // Installation can finish with the sensor service offline, waiting for
+    // credentials or pending a reboot. Only verified data permits a new
+    // startup change. The manifest retains previous records for uninstall.
     rollback.commit();
 
+    let programs = competing_startup_programs(
+        opts.no_stop_existing,
+        tasks.sensors.as_deref(),
+        sensor_status,
+    );
     let mut newly_disabled = Vec::new();
     if opts.no_stop_existing {
         log.info("Leaving other LibreHardwareMonitor/OpenRGB start-with-Windows entries alone (--no-stop-existing).");
+    } else if programs.is_empty() {
+        log.info("No verified replacement sensor service. Other startup entries were left unchanged.");
     } else {
-        let programs = autostart::programs_for(tasks.sensors.is_some(), false);
         let user_sid = opts
             .user_sid
             .as_deref()
@@ -1991,6 +2007,16 @@ pub(crate) fn _probe_schtasks() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn competing_lhm_startup_requires_confirmed_data_and_permission() {
+        let task = Some(LHM_TASK_NAME);
+        assert!(competing_startup_programs(false, task, LhmStatus::Unavailable).is_empty());
+        assert!(competing_startup_programs(false, task, LhmStatus::AuthenticationRequired).is_empty());
+        assert!(competing_startup_programs(false, None, LhmStatus::Ready).is_empty());
+        assert!(competing_startup_programs(true, task, LhmStatus::Ready).is_empty());
+        assert_eq!(competing_startup_programs(false, task, LhmStatus::Ready), [LHM_EXE]);
+    }
 
     #[test]
     fn existing_sdk_and_busy_ports_are_explained_without_stopping_their_owners() {
@@ -2439,8 +2465,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn extract_lhm_merges_utf16_bom_config_and_backs_up_corrupt_config() {
+    fn lhm_repair_fixture() -> (StagingGuard, PathBuf, PathBuf, Log) {
         use std::io::Write;
         let root = std::env::temp_dir().join(format!(
             "airglow_lhm_utf16_cfg_{}_{}",
@@ -2459,9 +2484,64 @@ mod tests {
             zip.finish().unwrap();
         }
 
-        // 1. Existing UTF-16LE BOM config with HTTP Basic Auth is decoded and preserved.
         let lhm_folder = lhm_dir(&root);
         std::fs::create_dir_all(&lhm_folder).unwrap();
+        let log = Log::new(root.join("setup.log"));
+        (StagingGuard(root), zip_path, lhm_folder, log)
+    }
+
+    #[test]
+    fn extract_lhm_preserves_truncated_xml_through_another_repair() {
+        let (root, zip, dir, log) = lhm_repair_fixture();
+        let settings = dir.join(LHM_CONFIG_FILE);
+        let backup = dir.join(format!("{LHM_CONFIG_FILE}.bak"));
+        let raw = b"<configuration><appSettings><add key='authenticationPassword' value='example-only'/>";
+        std::fs::write(&settings, raw).unwrap();
+        let mut warnings = Vec::new();
+        let mut swapped = Vec::new();
+        extract_lhm(&zip, &root.0, &mut swapped, &mut warnings, &log).unwrap();
+        assert!(backup.is_file(), "repair discarded the truncated settings");
+        assert_eq!(std::fs::read(&backup).unwrap(), raw);
+        assert_eq!(warnings.len(), 1);
+        assert!(!warnings[0].contains("example-only"));
+        assert!(!std::fs::read_to_string(log.path()).unwrap().contains("example-only"));
+        warnings.clear();
+        extract_lhm(&zip, &root.0, &mut swapped, &mut warnings, &log).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(std::fs::read(&backup).unwrap(), raw);
+    }
+
+    #[test]
+    fn extract_lhm_does_not_replace_an_unreadable_config() {
+        let (root, zip, dir, log) = lhm_repair_fixture();
+        let settings = dir.join(LHM_CONFIG_FILE);
+        std::fs::create_dir(&settings).unwrap();
+        let mut swapped = Vec::new();
+        let err = extract_lhm(&zip, &root.0, &mut swapped, &mut Vec::new(), &log).unwrap_err();
+        assert!(err.to_string().contains(LHM_CONFIG_FILE));
+        assert!(settings.is_dir() && swapped.is_empty());
+    }
+
+    #[test]
+    fn extract_lhm_keeps_both_originals_if_backup_would_be_overwritten() {
+        let (root, zip, dir, log) = lhm_repair_fixture();
+        let settings = dir.join(LHM_CONFIG_FILE);
+        let backup = dir.join(format!("{LHM_CONFIG_FILE}.bak"));
+        std::fs::write(&settings, b"broken XML").unwrap();
+        std::fs::write(&backup, b"earlier backup").unwrap();
+        let mut swapped = Vec::new();
+        let err = extract_lhm(&zip, &root.0, &mut swapped, &mut Vec::new(), &log).unwrap_err();
+        assert!(err.to_string().contains(".bak"));
+        assert!(swapped.is_empty());
+        assert_eq!(std::fs::read(&settings).unwrap(), b"broken XML");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"earlier backup");
+    }
+
+    #[test]
+    fn extract_lhm_merges_utf16_bom_config_and_backs_up_corrupt_config() {
+        let (guard, zip_path, lhm_folder, log) = lhm_repair_fixture();
+        let root = guard.0.as_path();
+        // 1. Existing UTF-16LE BOM config with HTTP Basic Auth is decoded and preserved.
         let utf16_cfg = "<?xml version=\"1.0\" encoding=\"utf-16\"?>\r\n<configuration>\r\n  <appSettings>\r\n    <add key=\"authenticationEnabled\" value=\"true\" />\r\n    <add key=\"authenticationUserName\" value=\"admin\" />\r\n  </appSettings>\r\n</configuration>\r\n";
         let mut utf16_bytes = vec![0xFF, 0xFE];
         for u in utf16_cfg.encode_utf16() {
@@ -2469,12 +2549,12 @@ mod tests {
         }
         std::fs::write(lhm_folder.join(LHM_CONFIG_FILE), &utf16_bytes).unwrap();
 
-        let log = Log::new(root.join("setup.log"));
         let mut swapped = Vec::new();
         let mut warnings = Vec::new();
-        extract_lhm(&zip_path, &root, &mut swapped, &mut warnings, &log).unwrap();
+        extract_lhm(&zip_path, root, &mut swapped, &mut warnings, &log).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         let merged = std::fs::read_to_string(lhm_folder.join(LHM_CONFIG_FILE)).unwrap();
+        assert!(merged.starts_with("<?xml version=\"1.0\" encoding=\"utf-8\"?>"));
         assert!(merged.contains("authenticationEnabled\" value=\"true\""));
         assert!(merged.contains("authenticationUserName\" value=\"admin\""));
         assert!(crate::config_xml::lhm_config_is_managed(&merged, LHM_PORT));
@@ -2487,16 +2567,13 @@ mod tests {
         // 2. Corrupt/non-XML config is backed up to `.bak` with a user-facing warning.
         let corrupt_bytes = vec![0x80, 0xFF, 0x00, 0x42];
         std::fs::write(lhm_folder.join(LHM_CONFIG_FILE), &corrupt_bytes).unwrap();
-        extract_lhm(&zip_path, &root, &mut swapped, &mut warnings, &log).unwrap();
+        extract_lhm(&zip_path, root, &mut swapped, &mut warnings, &log).unwrap();
         assert_eq!(warnings.len(), 1);
         assert!(warnings[0].contains("backed up"), "{}", warnings[0]);
         let bak = lhm_folder.join(format!("{LHM_CONFIG_FILE}.bak"));
         assert_eq!(std::fs::read(&bak).unwrap(), corrupt_bytes);
         let fresh = std::fs::read_to_string(lhm_folder.join(LHM_CONFIG_FILE)).unwrap();
         assert!(crate::config_xml::lhm_config_is_managed(&fresh, LHM_PORT));
-
-        drop(log);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(windows)]

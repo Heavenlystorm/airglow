@@ -45,23 +45,18 @@ impl Sampler {
         // never old temperatures or open descriptors to hot-unplugged devices.
         let mut scan = Scan::default();
         for path in numbered_dirs(&self.root.join("class/hwmon"), "hwmon") {
-            scan.hwmon(&self.root, &path);
+            scan.hwmon(&self.root, &path, &self.cpu);
         }
         for path in numbered_dirs(&self.root.join("class/thermal"), "thermal_zone") {
             scan.zone(&path, &self.cpu, &self.gpu);
         }
         let readings = &scan.readings;
         let gpu_load = scan.gpu_load.value(readings);
-        // The dashboard prefers package sensors globally. A different socket
-        // can be running on a lower-ranked sensor. Remember every such trip
-        // until that same channel reports a safe temperature again.
-        let mut cpu_peer_hot = false;
-        for &(i, rank) in &scan.hot_cpu_inputs {
-            if rank < scan.cpu.rank {
-                cpu_peer_hot = true;
-                remember(&mut self.cpu, &readings[i], rank);
-            }
-        }
+        let cpu_peer_hot = scan.cpu.indices.iter().any(|pick| {
+            pick.rank < scan.cpu.rank
+                && pick.selected(scan.cpu.rank)
+                && readings[pick.index].value >= SAFETY_CORE_TEMP_C
+        });
         let native = NativeSensorStatus {
             cpu_peer_hot,
             cpu_missing: scan
@@ -82,7 +77,8 @@ impl Sampler {
             ),
             gpu_load_available: gpu_load.is_some(),
         };
-        let gpu = scan.gpu.best(readings);
+        let cpu = scan.cpu.core_reading(readings, &self.cpu);
+        let gpu = scan.gpu.core_reading(readings, &self.gpu);
         let gpu_name = gpu
             .or_else(|| scan.hotspot.best(readings))
             .or_else(|| readings.iter().find(|r| r.hw_kind == "gpu"))
@@ -92,7 +88,7 @@ impl Sampler {
         SensorSnapshot {
             online: !readings.is_empty(),
             native: Some(native),
-            cpu_temp: scan.cpu.value(readings),
+            cpu_temp: cpu.map(|r| r.value),
             gpu_temp: gpu.map(|r| r.value),
             gpu_hotspot: scan.hotspot.value(readings),
             liquid_temp: scan.liquid.value(readings),
@@ -119,26 +115,73 @@ fn remember(expected: &mut Expected, reading: &SensorReading, rank: u8) {
         .or_insert(rank);
 }
 
-/// Prefer labelled package/die readings over individual cores or generic
-/// thermal zones. Among equivalent sources use the hottest device, independent
-/// of kernel enumeration order. The raw list always retains the other inputs.
+/// A socket may expose only core readings while another has a working
+/// package sensor. Compare the best inputs on each socket, and track any
+/// previously available higher-priority input on that same socket.
+#[derive(Clone, Copy)]
+struct SocketRanks {
+    current: u8,
+    expected: u8,
+}
+
+struct Pick {
+    index: usize,
+    rank: u8,
+    socket: Option<SocketRanks>,
+}
+
+impl Pick {
+    fn selected(&self, global: u8) -> bool {
+        self.rank == self.socket.map_or(global, |s| s.current)
+    }
+
+    fn preferred(&self, global: u8) -> bool {
+        self.rank == self.socket.map_or(global, |s| s.expected)
+    }
+}
+
 #[derive(Default)]
 struct Picks {
     rank: u8,
-    indices: Vec<(usize, u8)>,
+    indices: Vec<Pick>,
 }
 
 impl Picks {
     fn add(&mut self, index: usize, rank: u8) {
         self.rank = self.rank.max(rank);
-        self.indices.push((index, rank));
+        self.indices.push(Pick {
+            index,
+            rank,
+            socket: None,
+        });
     }
 
     fn best<'a>(&self, readings: &'a [SensorReading]) -> Option<&'a SensorReading> {
         self.indices
             .iter()
-            .filter(|(_, rank)| *rank == self.rank)
-            .map(|&(i, _)| &readings[i])
+            .filter(|pick| pick.selected(self.rank))
+            .map(|pick| &readings[pick.index])
+            .max_by(|a, b| a.value.total_cmp(&b.value))
+    }
+
+    fn core_reading<'a>(
+        &self,
+        readings: &'a [SensorReading],
+        expected: &Expected,
+    ) -> Option<&'a SensorReading> {
+        // A zone can first cross its limit on the same poll that a preferred
+        // driver loads. Still surface that trip until the tracked zone cools.
+        // Do not mix in lower-ranked inputs on the same socket (e.g. Tctl).
+        self.indices
+            .iter()
+            .filter(|pick| {
+                let r = &readings[pick.index];
+                pick.selected(self.rank)
+                    || (pick.socket.is_none()
+                        && r.value >= SAFETY_CORE_TEMP_C
+                        && expected.contains_key(&r.id))
+            })
+            .map(|pick| &readings[pick.index])
             .max_by(|a, b| a.value.total_cmp(&b.value))
     }
 
@@ -155,10 +198,10 @@ impl Picks {
             let current = self
                 .indices
                 .iter()
-                .find(|&&(i, rank)| &readings[i].id == id && rank >= *previous);
+                .find(|pick| &readings[pick.index].id == id && pick.rank >= *previous);
             match current {
-                Some(&(_, rank)) if rank == preferred => true,
-                Some(&(i, _)) if readings[i].value < limit => false,
+                Some(pick) if pick.preferred(preferred) => true,
+                Some(pick) if readings[pick.index].value < limit => false,
                 _ => {
                     missing = true;
                     true
@@ -167,9 +210,10 @@ impl Picks {
         });
         // A fallback (e.g. core readings after package loss) can itself
         // trigger the emergency latch. Remember any such trip independently.
-        for &(i, rank) in &self.indices {
-            if rank == self.rank && (rank == preferred || readings[i].value >= limit) {
-                remember(expected, &readings[i], rank);
+        for pick in &self.indices {
+            let r = &readings[pick.index];
+            if pick.selected(self.rank) && (pick.preferred(preferred) || r.value >= limit) {
+                remember(expected, r, pick.rank);
             }
         }
         missing
@@ -182,7 +226,6 @@ struct Scan {
     chips: HashSet<String>,
     hwmon_zones: HashSet<String>,
     cpu: Picks,
-    hot_cpu_inputs: Vec<(usize, u8)>,
     gpu: Picks,
     hotspot: Picks,
     liquid: Picks,
@@ -392,7 +435,7 @@ fn reading(
 }
 
 impl Scan {
-    fn hwmon(&mut self, root: &Path, dir: &Path) {
+    fn hwmon(&mut self, root: &Path, dir: &Path, expected_cpu: &Expected) {
         let device = dir.join("device");
         let Ok(name) = attribute(&dir.join("name")).or_else(|_| attribute(&device.join("name")))
         else {
@@ -492,12 +535,15 @@ impl Scan {
             driver.as_str(),
             "coretemp" | "k10temp" | "k8temp" | "zenpower"
         ) {
-            let chip = &self.cpu.indices[cpu_start..];
-            if let Some(best) = chip.iter().map(|&(_, rank)| rank).max() {
-                for &(i, rank) in chip {
-                    if rank == best && self.readings[i].value >= SAFETY_CORE_TEMP_C {
-                        self.hot_cpu_inputs.push((i, rank));
-                    }
+            let chip = &mut self.cpu.indices[cpu_start..];
+            if let Some(current) = chip.iter().map(|pick| pick.rank).max() {
+                let expected = expected_cpu
+                    .iter()
+                    .filter(|(key, _)| key.rsplit_once('/').is_some_and(|(path, _)| path == id))
+                    .map(|(_, &rank)| rank)
+                    .fold(current, u8::max);
+                for pick in chip {
+                    pick.socket = Some(SocketRanks { current, expected });
                 }
             }
         }

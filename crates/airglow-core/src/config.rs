@@ -2105,6 +2105,10 @@ pub struct AppConfig {
     pub fan_curves: BTreeMap<String, Vec<CurvePoint>>,
     #[serde(default)]
     pub fan_channels: BTreeMap<String, FanChannelMode>,
+    /// Only the active server's assignments are eligible for output. Keys
+    /// identify the other servers without retaining their URLs in the file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inactive_fan_channels: BTreeMap<String, BTreeMap<String, FanChannelMode>>,
     pub presets: Vec<Preset>,
     pub zones: Vec<ZoneConfig>,
     /// Physical case and optional desk. LED positions remain on each zone so manual
@@ -2920,6 +2924,7 @@ impl Default for AppConfig {
             active_preset: None,
             fan_curves,
             fan_channels: BTreeMap::new(),
+            inactive_fan_channels: BTreeMap::new(),
             presets,
             zones: crate::geometry::sample_case_zones(),
             pc_layout: None,

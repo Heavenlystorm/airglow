@@ -577,15 +577,37 @@ impl FanTune {
         self.last_temp = inp.fan_temp;
         self.last_power = inp.power_w;
         self.last_load_pct = inp.load_pct;
-        let accept_rpm_samples = !matches!(self.phase, Phase::Sweep { .. })
-            || now.duration_since(self.step_started) >= SWEEP_SAMPLE_DELAY;
+        let elapsed = now.duration_since(self.step_started);
+        let sweeping = matches!(self.phase, Phase::Sweep { .. });
         for (id, rpm) in &inp.rpms {
             if let Some(c) = self.chans.iter_mut().find(|c| &c.res.id == id) {
                 c.last_rpm = *rpm;
-                if accept_rpm_samples
+                let parked = sweeping && c.state == ChanState::Parked;
+                if (!sweeping || parked || elapsed >= SWEEP_SAMPLE_DELAY)
                     && let Some(r) = rpm
                 {
+                    if c.readings.len() == RPM_SETTLE_READINGS {
+                        c.readings.remove(0);
+                    }
                     c.readings.push(*r);
+                }
+                // A pause leaves the thermal duty in effect. A parked fan
+                // also keeps its duty while another fan changes steps.
+                let held_duty = match self.phase {
+                    Phase::Sweep { .. } if parked => Some(c.duty),
+                    Phase::Thermal { idx } | Phase::Paused { idx, .. }
+                        if elapsed >= SWEEP_MAX_SETTLE => self.thermal_steps.get(idx).copied(),
+                    _ => None,
+                };
+                if let Some(duty) = held_duty
+                    && c.readings == [0; RPM_SETTLE_READINGS]
+                {
+                    let msg = format!(
+                        "{} stopped spinning at {duty} %. Check that the fan has restarted.",
+                        c.res.name
+                    );
+                    self.stop(msg);
+                    return true;
                 }
             }
         }
@@ -670,6 +692,10 @@ impl FanTune {
         }
         let next_sweep = self.sweep_steps.get(idx + 1).copied();
         for c in &mut self.chans {
+            if c.state == ChanState::Parked {
+                // Keep its stall history across the other channels' steps.
+                continue;
+            }
             let n = c.readings.len();
             let last = &c.readings[n.saturating_sub(RPM_SETTLE_READINGS)..];
             let rpm = if last.is_empty() {
@@ -701,7 +727,9 @@ impl FanTune {
                     if rpm.is_some_and(|r| r > 0) {
                         c.res.restart_duty = Some(d);
                         c.state = ChanState::Parked;
-                        c.duty = PARK_DUTY;
+                        // Other channels can still be sweeping. Keep this fan
+                        // at least at the duty that actually restarted it.
+                        c.duty = PARK_DUTY.max(d);
                     } else if d >= 100 {
                         self.error = Some(format!(
                             "{} did not start again even at 100 %. Check the fan.",
@@ -877,25 +905,6 @@ impl FanTune {
             }
         } else {
             self.load_edge = None;
-        }
-        // A tested fan must keep spinning at every thermal step (all are at or above the floor).
-        for c in &mut self.chans {
-            let n = c.readings.len();
-            if n >= RPM_SETTLE_READINGS
-                && c.readings[n - RPM_SETTLE_READINGS..].iter().all(|&r| r == 0)
-                && now.duration_since(self.step_started) >= SWEEP_MAX_SETTLE
-            {
-                let msg = format!(
-                    "{} stopped spinning at {} %. Check that the fan has restarted.",
-                    c.res.name,
-                    self.thermal_steps.get(idx).copied().unwrap_or(0)
-                );
-                self.stop(msg);
-                return;
-            }
-            if n > 16 {
-                c.readings.drain(..n - 16);
-            }
         }
         if let Some(t) = inp.fan_temp {
             self.window.push((now, t, inp.power_w));
@@ -1401,6 +1410,45 @@ mod tests {
     }
 
     #[test]
+    fn parked_fan_holds_its_restart_duty_while_another_channel_sweeps() {
+        let start = Instant::now();
+        let mut channels = chan();
+        channels.push(TuneChannelSpec { id: "hub".into(), name: "Hub fans".into() });
+        let mut tune = FanTune::start(channels, 0, start);
+        let mut fan = Rig { stall: 65, restart: 70, ..rig() };
+        let mut hub = rig();
+        let mut parked = false;
+        for second in 0..120 {
+            let duty = tune.duty_for("fan").unwrap_or(100);
+            let hub_duty = tune.duty_for("hub").unwrap_or(100);
+            let rpm = fan.rpm(duty);
+            if tune.chans[0].res.restart_duty.is_some() && tune.stage() == FanTuneStage::Sweep {
+                parked = true;
+                assert_eq!(duty, 70);
+                assert!(rpm > 0);
+            }
+            let input = TuneInputs {
+                fresh: true,
+                sensors_ok: true,
+                fan_temp: Some(40.0),
+                hottest: Some(40.0),
+                power_w: Some(60.0),
+                load_pct: None,
+                rpms: vec![("fan".into(), Some(rpm)), ("hub".into(), Some(hub.rpm(hub_duty)))],
+            };
+            tune.tick(&input, start + Duration::from_secs(second));
+            if tune.stage() == FanTuneStage::WaitLoad {
+                break;
+            }
+        }
+        assert!(parked);
+        assert_eq!(tune.stage(), FanTuneStage::WaitLoad);
+        assert_eq!(tune.chans[0].res.stall_duty, Some(60));
+        assert_eq!(tune.chans[0].res.restart_duty, Some(70));
+        assert_eq!(tune.chans[1].res.restart_duty, Some(40));
+    }
+
+    #[test]
     fn stops_at_the_temperature_limit_and_keeps_a_partial_result() {
         let mut r = rig();
         r.base_load_temp = 83.0;
@@ -1469,6 +1517,64 @@ mod tests {
         assert_eq!(tune2.stage(), FanTuneStage::Stopped);
         assert!(tune2.status().error.unwrap().contains("5 minutes"));
         assert_eq!(tune.stage(), FanTuneStage::Stopped);
+    }
+
+    #[test]
+    fn paused_thermal_step_still_stops_on_a_stalled_fan() {
+        let start = Instant::now();
+        let mut tune = FanTune::start(chan(), 0, start);
+        tune.idle_level = Some(50.0);
+        tune.ref_level = Some(250.0);
+        tune.thermal_steps = vec![65];
+        tune.enter_thermal(start);
+        let input = TuneInputs {
+            fresh: true,
+            sensors_ok: true,
+            fan_temp: Some(44.0),
+            power_w: Some(50.0),
+            rpms: vec![("fan".into(), Some(0))],
+            ..Default::default()
+        };
+        // Load vanishes before the step's initial spin-up allowance expires.
+        for second in [0, 5, 10] {
+            tune.tick(&input, start + Duration::from_secs(second));
+        }
+        assert_eq!(tune.stage(), FanTuneStage::Paused);
+        assert_eq!(tune.duty_for("fan"), Some(65));
+        tune.tick(&input, start + SWEEP_MAX_SETTLE);
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert_eq!(tune.duties(), TuneDuties::default());
+        assert!(tune.status().error.unwrap().contains("Fan #2 stopped spinning at 65"));
+    }
+
+    #[test]
+    fn parked_fan_stall_is_detected_across_another_channels_step_change() {
+        let start = Instant::now();
+        let mut channels = chan();
+        channels.push(TuneChannelSpec { id: "hub".into(), name: "Hub fans".into() });
+        let mut tune = FanTune::start(channels, 0, start);
+        tune.phase = Phase::Sweep { idx: 3 };
+        tune.chans[0].state = ChanState::Parked;
+        tune.chans[0].duty = 70;
+        tune.chans[1].duty = 50;
+        let mut input = TuneInputs {
+            fresh: true,
+            sensors_ok: true,
+            fan_temp: Some(44.0),
+            rpms: vec![("fan".into(), Some(900)), ("hub".into(), Some(800))],
+            ..Default::default()
+        };
+        tune.tick(&input, start + Duration::from_secs(2));
+        input.rpms[0].1 = Some(0);
+        for second in [4, 6] {
+            tune.tick(&input, start + Duration::from_secs(second));
+        }
+        assert_eq!(tune.duty_for("hub"), Some(40));
+        assert_eq!(tune.duty_for("fan"), Some(70));
+        tune.tick(&input, start + Duration::from_secs(8));
+        assert_eq!(tune.stage(), FanTuneStage::Stopped);
+        assert_eq!(tune.duties(), TuneDuties::default());
+        assert!(tune.status().error.unwrap().contains("Fan #2 stopped spinning at 70"));
     }
 
     #[test]
