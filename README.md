@@ -6,7 +6,7 @@
 
 <p><strong>Your lights, your fans, your kind of setup — rebuilt from the ground up in native Rust.</strong></p>
 
-<p>Open-source RGB lighting, fan curve control, and hardware telemetry for Windows, powered by <strong>Iced 0.14</strong> (<code>wgpu</code>) and Tauri's standalone OS tray crates (<code>tray-icon</code> + <code>muda</code>) — zero WebView2, zero Electron.</p>
+<p>Open-source lighting, fan curves and hardware monitoring for Windows and Linux. Choose one installer, then arrange your PC and desk in a native Rust desktop app.</p>
 
 <p>
   <a href="https://github.com/Heavenlystorm/airglow/releases/latest">
@@ -26,13 +26,17 @@
 </p>
 
 <p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest"><strong>Download Latest</strong></a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe"><strong>Windows stable</strong></a>
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v3.3.0.md">Release Notes</a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/v3.4.0-beta.1">Windows beta</a>
   &nbsp;·&nbsp;
-  <a href="docs/FULL_INSTALL.md">Full Install</a>
+  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0-beta.1">Linux beta</a>
+  &nbsp;·&nbsp;
+  <a href="docs/FULL_INSTALL.md">Windows setup</a>
+  &nbsp;·&nbsp;
+  <a href="docs/LINUX.md">Linux setup</a>
   &nbsp;·&nbsp;
   <a href="#keyboard-shortcuts">Shortcuts</a>
   &nbsp;·&nbsp;
@@ -59,7 +63,21 @@
 
 <br />
 
-Airglow is a Windows app for RGB lighting and fan control. It runs from the tray and drives NZXT and ASUS Aura controllers directly over USB. Other devices, like my GPU and keyboard, go through OpenRGB, and temperatures and fan control come from LibreHardwareMonitor. Since 3.0.0 the full installer sets those up for you, though you can still run them yourself. It's free, MIT licensed and doesn't need an account.
+Airglow controls supported NZXT and ASUS Aura devices over USB and discovers other lights through the included OpenRGB service. Windows uses the bundled LibreHardwareMonitor tools. Linux reads sensors exposed by the kernel. Airglow is free, MIT licensed and works without an account.
+
+## Try the 3.4.0 beta
+
+Choose **one full installer** and open it to start setup. No separate runtime, driver or RGB download is needed. The [stable Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) remains on 3.3.0.
+
+| Your computer | Open this file |
+| --- | --- |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-windows-x64.exe) |
+| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Download the Debian package (.deb)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.deb) |
+| [Fedora x86-64](docs/LINUX.md) | [Download the Fedora package (.rpm)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.rpm) |
+
+Windows and Linux have separate release pages, checksums and in-app updates. Windows users on Stable stay on stable Windows builds. Linux updates match the installed package type. These betas are unsigned. See the [Windows notes](docs/RELEASE_NOTES_v3.4.0-beta.1.md) or [Linux notes](docs/RELEASE_NOTES_linux-v3.4.0-beta.1.md) for verification and hardware limits.
+
+Open **Airglow Preview** to try 17 layouts without changing your hardware. Choose a tower, compact case, laptop, handheld, keyboard or desk. Assign individual zones to mounts, rotate or nudge them, and cancel an arrangement without losing your earlier positions.
 
 ---
 
@@ -207,7 +225,7 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 ### Hardware
 
 - NZXT HUE 2 and Control Hub, and ASUS Aura, over USB HID without extra drivers. *(Note: NZXT RGB & Fan Controller revisions `0x2011`, `0x2019`, and `0x201F` support USB fan control only — their lighting uses a newer protocol outside HUE 2.)*
-- Anything OpenRGB supports, through the OpenRGB SDK server — bundled and started at sign-in by the full installer.
+- Compatible devices exposed by an OpenRGB SDK server. Both desktop installers include one. An existing local server can stay in use.
 - A check for other RGB software that would conflict.
 
 ### Everything else
@@ -245,15 +263,14 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 
 ---
 
-## Getting started
+## Getting started on Windows
 
 Choose a [Windows download](https://airglowrgb.com/download/) and verify its SHA-256 against `SHA256SUMS.txt` from the same [GitHub release](https://github.com/Heavenlystorm/airglow/releases/latest). Published builds also have GitHub Actions provenance. Airglow is unsigned. If the hash differs or you cannot verify the source, stop before running it.
 
 | What you want | Where to start |
 | --- | --- |
 | Lighting, sensors and fan control | Run `Airglow-Setup-windows-x64.exe`. Full hardware setup needs an administrator account. It installs PawnIO, LibreHardwareMonitor, OpenRGB and any required Visual C++ runtime. |
-| Direct USB lighting or your own sensor and RGB services | Run `Airglow.exe` or extract the portable zip. You can add the managed tools later in **Settings → Sensors and devices**. |
-| Package management | Use the [Scoop bucket](https://github.com/Heavenlystorm/scoop-airglow) for the portable app. |
+| Direct USB lighting or your own sensor and RGB services | Use the same installer. Clear hardware setup if you want to keep all services under your own management. |
 
 ### Your first session
 
@@ -382,7 +399,7 @@ pwsh -NoProfile -File installer/test-ready.ps1
 cargo build --locked --release -p airglow-ui -p airglow-setup
 
 # After a full installer build, verify the versions, checksums and archive contents
-pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.3.0
+pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.0-beta.1
 ```
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.

@@ -156,15 +156,21 @@ pub fn curve_duty(points: &[CurvePoint], temp: f32) -> f32 {
 }
 
 pub fn source_temp(sensors: &SensorSnapshot, source: TempSource) -> Option<f32> {
+    let missing = sensors.native.unwrap_or_default();
     match source {
-        TempSource::Cpu => sensors.cpu_temp,
-        TempSource::Gpu => sensors.gpu_temp,
-        TempSource::Liquid => sensors.liquid_temp,
+        TempSource::Cpu => sensors.cpu_temp.filter(|_| !missing.cpu_missing),
+        TempSource::Gpu => sensors.gpu_temp.filter(|_| !missing.gpu_missing),
+        TempSource::Liquid => sensors.liquid_temp.filter(|_| !missing.liquid_missing),
         TempSource::Max => max_known(sensors),
     }
 }
 
 fn max_known(s: &SensorSnapshot) -> Option<f32> {
+    // A CPU-only machine is fine. A GPU disappearing after a valid reading
+    // must not let a cooler CPU lower the curve, or vice versa.
+    if s.native_core_missing() {
+        return None;
+    }
     [s.cpu_temp, s.gpu_temp]
         .into_iter()
         .flatten()
@@ -173,13 +179,23 @@ fn max_known(s: &SensorSnapshot) -> Option<f32> {
 
 /// Preserve the distinction between a cool reading and an unavailable sensor.
 pub(crate) fn thermal_checks(s: &SensorSnapshot) -> [(&'static str, Option<bool>); 4] {
-    [
-        ("CPU", s.cpu_temp, SAFETY_CORE_TEMP_C),
-        ("GPU", s.gpu_temp, SAFETY_CORE_TEMP_C),
-        ("GPU hotspot", s.gpu_hotspot, SAFETY_HOTSPOT_TEMP_C),
-        ("Coolant", s.liquid_temp, SAFETY_LIQUID_TEMP_C),
+    let missing = s.native.unwrap_or_default();
+    let mut checks = [
+        ("CPU", s.cpu_temp, SAFETY_CORE_TEMP_C, missing.cpu_missing),
+        ("GPU", s.gpu_temp, SAFETY_CORE_TEMP_C, missing.gpu_missing),
+        ("GPU hotspot", s.gpu_hotspot, SAFETY_HOTSPOT_TEMP_C, missing.hotspot_missing),
+        ("Coolant", s.liquid_temp, SAFETY_LIQUID_TEMP_C, missing.liquid_missing),
     ]
-    .map(|(name, reading, limit)| (name, reading.filter(|v| v.is_finite()).map(|v| v >= limit)))
+    .map(|(name, reading, limit, incomplete)| {
+        // A hot remaining peer can still trip the emergency override. A cool
+        // peer cannot establish that the missing sensor has recovered.
+        let hot = reading.filter(|v| v.is_finite()).map(|v| v >= limit);
+        (name, hot.filter(|&over_limit| over_limit || !incomplete))
+    });
+    if s.has_native_sensors() && missing.cpu_peer_hot {
+        checks[0].1 = Some(true);
+    }
+    checks
 }
 
 /// Returns the overheating component label if any thermal emergency threshold is reached.
@@ -496,6 +512,37 @@ mod tests {
         assert_eq!(hold_when_blind(30.0, None, None), 30.0);
         // A known temperature is left to the curve.
         assert_eq!(hold_when_blind(35.0, Some(40.0), Some(80)), 35.0);
+    }
+
+    #[test]
+    fn incomplete_native_readings_can_trip_but_cannot_clear_a_thermal_guard() {
+        use crate::sensors::NativeSensorStatus;
+
+        let mut sample = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            cpu_temp: Some(50.0),
+            ..Default::default()
+        };
+        assert_eq!(source_temp(&sample, TempSource::Max), Some(50.0));
+        sample.native = Some(NativeSensorStatus {
+            gpu_missing: true,
+            hotspot_missing: true,
+            liquid_missing: true,
+            ..Default::default()
+        });
+        sample.gpu_temp = Some(42.0);
+        sample.gpu_hotspot = Some(50.0);
+        sample.liquid_temp = Some(30.0);
+        assert_eq!(source_temp(&sample, TempSource::Max), None);
+        assert_eq!(source_temp(&sample, TempSource::Cpu), Some(50.0));
+        assert_eq!(source_temp(&sample, TempSource::Gpu), None);
+        assert_eq!(source_temp(&sample, TempSource::Liquid), None);
+        assert_eq!(thermal_checks(&sample).map(|p| p.1), [Some(false), None, None, None]);
+        sample.gpu_temp = Some(SAFETY_CORE_TEMP_C);
+        sample.gpu_hotspot = Some(SAFETY_HOTSPOT_TEMP_C);
+        sample.liquid_temp = Some(SAFETY_LIQUID_TEMP_C);
+        assert_eq!(thermal_checks(&sample).map(|p| p.1), [Some(false), Some(true), Some(true), Some(true)]);
     }
 
     #[test]

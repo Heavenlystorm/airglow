@@ -80,6 +80,7 @@ pub const MIN_WINDOW_LOGICAL_H: f32 = 370.0;
 const FRAME_MARGIN_LOGICAL_W: f32 = 28.0;
 const FRAME_MARGIN_LOGICAL_H: f32 = 56.0;
 
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MutexAcquireOutcome {
     Primary,
@@ -87,12 +88,15 @@ pub(crate) enum MutexAcquireOutcome {
     FailedAllowPrimary,
 }
 
+#[cfg(any(windows, test))]
 pub(crate) const WIN_ERROR_ACCESS_DENIED: u32 = 5;
+#[cfg(any(windows, test))]
 pub(crate) const WIN_ERROR_ALREADY_EXISTS: u32 = 183;
 
 /// Pure classifier for `CreateMutexW` results: treats `ERROR_ACCESS_DENIED` (e.g. existing
 /// elevated/Admin instance owns the named mutex) as `AlreadyRunning` instead of spawning a
 /// duplicate unelevated instance.
+#[cfg(any(windows, test))]
 pub(crate) fn classify_mutex_acquire(mutex_handle: isize, last_error: u32) -> MutexAcquireOutcome {
     if mutex_handle == 0 {
         if last_error == WIN_ERROR_ACCESS_DENIED {
@@ -217,12 +221,16 @@ pub fn monitor_for_window_pos(
     Some(primary)
 }
 
+#[cfg(any(windows, test))]
 const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
+#[cfg(any(windows, test))]
 const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+#[cfg(any(windows, test))]
 const DXGI_VENDOR_MICROSOFT: u32 = 0x1414;
 
 /// Returns `true` only for real hardware GPU adapters (rejecting remote, software, and Microsoft
 /// WARP adapters even if a driver omits `DXGI_ADAPTER_FLAG_SOFTWARE`).
+#[cfg(any(windows, test))]
 fn is_hardware_adapter_desc(vendor_id: u32, flags: u32) -> bool {
     (flags & (DXGI_ADAPTER_FLAG_REMOTE | DXGI_ADAPTER_FLAG_SOFTWARE)) == 0
         && vendor_id != DXGI_VENDOR_MICROSOFT
@@ -2004,10 +2012,11 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
-    use super::{
-        GlobalHotkeyAction, MainWindowWin32State, MonitorWorkArea, PowerSessionEvent,
-        SingleInstanceResult,
-    };
+    use super::{GlobalHotkeyAction, MainWindowWin32State, MonitorWorkArea};
+    #[cfg(not(target_os = "linux"))]
+    use super::{PowerSessionEvent, SingleInstanceResult};
+    #[cfg(target_os = "linux")]
+    pub use crate::platform_linux::{SingleInstanceGuard, PowerSessionMonitor};
     use std::sync::Arc;
 
     pub fn invalidate_cached_main_window() {}
@@ -2029,6 +2038,9 @@ mod imp {
     }
 
     pub fn query_monitors() -> Vec<MonitorWorkArea> {
+        #[cfg(target_os = "linux")]
+        { crate::linux_monitors::query_monitors() }
+        #[cfg(not(target_os = "linux"))]
         Vec::new()
     }
 
@@ -2036,10 +2048,14 @@ mod imp {
         true
     }
 
-    pub fn show_fatal_error_dialog(_title: &str, _body: &str) {}
+    pub fn show_fatal_error_dialog(title: &str, body: &str) {
+        eprintln!("{title}\n{body}");
+    }
 
+    #[cfg(not(target_os = "linux"))]
     pub struct SingleInstanceGuard;
 
+    #[cfg(not(target_os = "linux"))]
     impl SingleInstanceGuard {
         pub fn acquire(_signal_existing_to_show: bool) -> SingleInstanceResult {
             SingleInstanceResult::Primary(Self)
@@ -2069,8 +2085,10 @@ mod imp {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub struct PowerSessionMonitor;
 
+    #[cfg(not(target_os = "linux"))]
     impl PowerSessionMonitor {
         pub fn start_with_wakeup(_on_event: Arc<dyn Fn() + Send + Sync>) -> Self {
             Self
@@ -2084,7 +2102,18 @@ mod imp {
     }
 
     pub fn pick_json_backup_file() -> Option<String> {
-        None
+        #[cfg(target_os = "linux")]
+        {
+            rfd::FileDialog::new()
+                .set_title("Choose an Airglow backup")
+                .add_filter("Airglow backup", &["json"])
+                .pick_file()?
+                .into_os_string()
+                .into_string()
+                .ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        { None }
     }
 
     pub fn primary_dxgi_adapter_is_hardware_with_output() -> bool {

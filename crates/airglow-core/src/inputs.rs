@@ -1,6 +1,6 @@
-//! Zero-dependency (Win32 FFI + `std`) real-time lighting input analyzers:
-//! - [`ScreenSampler`]: captures a downsampled 48x27 RGB desktop frame via Win32 GDI.
-//! - [`AudioAnalyzer`]: captures system audio via Windows WASAPI loopback COM + pure-Rust
+//! Real-time lighting input analyzers:
+//! - [`ScreenSampler`]: captures a 48x27 RGB grid via Win32 GDI or local X11 Render.
+//! - [`AudioAnalyzer`]: captures playback via WASAPI loopback or a PulseAudio monitor and runs a
 //!   radix-2 FFT into 24 log-spaced spectrum bands and bass/beat energy, plus a 120 BPM
 //!   synthetic `test_beat` mode for Studio previewing.
 //! - [`InputContext`]: lightweight per-frame snapshot passed into `effects::render_zone`.
@@ -25,18 +25,23 @@ const SCREEN_MAX_ERROR_BACKOFF: Duration = Duration::from_millis(2000);
 const SCREEN_SMOOTH: f32 = 0.45;
 const AUDIO_SILENCE_DECAY_AFTER: Duration = Duration::from_millis(80);
 const AUDIO_STOP_JOIN_TIMEOUT: Duration = Duration::from_millis(80);
+#[cfg(any(windows, target_os = "linux", test))]
 const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 
+#[cfg(any(windows, test))]
 const MAX_EVENT_MODE_FALLBACK_IDS: usize = 32;
+#[cfg(any(windows, test))]
 const AUDCLNT_E_DEVICE_INVALIDATED_CODE: i32 = 0x8889_0004u32 as i32;
 
 /// Bounded per-endpoint cache of audio devices that rejected event-driven loopback.
 /// Transient errors such as `AUDCLNT_E_DEVICE_INVALIDATED` are never cached.
+#[cfg(any(windows, test))]
 #[derive(Default)]
 struct EventModeFallbackCache {
     failed_ids: std::collections::VecDeque<String>,
 }
 
+#[cfg(any(windows, test))]
 impl EventModeFallbackCache {
     fn is_failed(&self, device_id: Option<&str>) -> bool {
         device_id
@@ -173,6 +178,8 @@ pub fn boost_saturation(rgb: [f32; 3], saturation: u8) -> [f32; 3] {
 struct ScreenWorkerState {
     active: bool,
     display: u8,
+    /// Discard work started before a screen or scene switch, even when reselecting a display.
+    generation: u64,
     stop: bool,
     /// Bumped for every finished capture, so the engine takes each grid once.
     seq: u64,
@@ -190,7 +197,7 @@ struct ScreenWorkerShared {
     wake: Condvar,
 }
 
-/// Background thread that runs the GDI desktop capture. A capture scales the whole desktop down
+/// Background thread that runs desktop capture. A GDI capture scales the whole desktop down
 /// with `HALFTONE` and takes ~25–45 ms, longer than an engine frame, so it must not run on the
 /// engine thread that also drives LEDs and fans. The thread is started on first use, sleeps
 /// while Screen ambience is off, and stops when the sampler is dropped.
@@ -232,9 +239,11 @@ impl ScreenWorker {
         let mut st = self.lock();
         if st.active != active || st.display != display {
             st.active = active;
-            if st.display != display {
-                st.display = display;
-                st.latest = None;
+            st.display = display;
+            st.generation = st.generation.wrapping_add(1);
+            st.latest = None;
+            if st.last_error.take().is_some() {
+                st.error_seq = st.error_seq.wrapping_add(1);
             }
             self.shared.wake.notify_all();
         }
@@ -246,6 +255,18 @@ impl Drop for ScreenWorker {
         self.lock().stop = true;
         self.shared.wake.notify_all();
         if let Some(handle) = self.handle.take() {
+            #[cfg(target_os = "linux")]
+            {
+                // An unresponsive X server must not stall the engine during a display change.
+                // A detached worker owns only its stale state and stops after the blocked call.
+                let deadline = Instant::now() + Duration::from_millis(80);
+                while !handle.is_finished() {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
             let _ = handle.join();
         }
     }
@@ -255,7 +276,7 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
     let mut session = ScreenCaptureSession::new();
     let mut next_due = Instant::now();
     let mut consecutive_errors: u32 = 0;
-    let mut last_display: u8 = u8::MAX;
+    let mut last_generation = u64::MAX;
     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     loop {
         if st.stop {
@@ -263,12 +284,14 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
         }
         if !st.active {
             consecutive_errors = 0;
+            #[cfg(target_os = "linux")]
+            session.close();
             st = shared.wake.wait(st).unwrap_or_else(PoisonError::into_inner);
             next_due = Instant::now();
             continue;
         }
-        if st.display != last_display {
-            last_display = st.display;
+        if st.generation != last_generation {
+            last_generation = st.generation;
             consecutive_errors = 0;
             next_due = Instant::now();
         }
@@ -288,7 +311,11 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
             .unwrap_or_else(|| Vec::with_capacity(SCREEN_W * SCREEN_H));
         drop(st);
         let started = Instant::now();
-        let result = session.capture_into(display, SCREEN_W, SCREEN_H, &mut buf);
+        let result = if cfg!(test) || crate::engine::hardware_output_disabled() {
+            Err("Live screen capture is disabled in this session.".to_string())
+        } else {
+            session.capture_into(display, SCREEN_W, SCREEN_H, &mut buf)
+        };
         match &result {
             Ok(()) => {
                 consecutive_errors = 0;
@@ -302,6 +329,9 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
             }
         }
         st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.stop || !st.active || st.generation != last_generation {
+            continue;
+        }
         match result {
             Ok(()) => {
                 st.seq = st.seq.wrapping_add(1);
@@ -316,6 +346,7 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
                 }
             }
             Err(err) => {
+                st.latest = None;
                 if st.recycled.is_none() {
                     st.recycled = Some(buf);
                 }
@@ -328,12 +359,11 @@ fn run_screen_worker(shared: &ScreenWorkerShared) {
     }
 }
 
-/// Captures a smoothed 48x27 RGB desktop grid on Windows via Win32 GDI (`StretchBlt` into a
-/// persistent `CreateDIBSection`), with a safe empty fallback on non-Windows platforms.
+/// Captures a smoothed 48x27 RGB desktop grid on Windows or Linux X11.
 ///
 /// Only captures while [`ScreenSampler::is_active`] is `true` and at most ~20 times per second.
 /// The capture runs on a background thread; [`ScreenSampler::refresh_if_due`] only picks up the
-/// newest grid, so the caller never waits for GDI.
+/// newest grid, so the caller never waits for a screen read.
 #[derive(Debug)]
 pub struct ScreenSampler {
     active: bool,
@@ -400,6 +430,7 @@ impl ScreenSampler {
             self.frame = None;
             self.smooth_buf.clear();
             self.last_capture = None;
+            self.last_error = None;
         }
     }
 
@@ -415,6 +446,7 @@ impl ScreenSampler {
             self.frame = None;
             self.smooth_buf.clear();
             self.last_capture = None;
+            self.last_error = None;
             if let Some(worker) = &self.worker {
                 worker.configure(self.active, display);
             }
@@ -486,9 +518,23 @@ impl ScreenSampler {
         };
         if let Some(err) = error_update {
             self.last_error = err;
+            if self.last_error.is_some() {
+                self.frame = None;
+                self.smooth_buf.clear();
+                self.last_capture = None;
+            }
+        }
+        if grid.is_none()
+            && self.last_capture.is_some_and(|last| last.elapsed() > SCREEN_MAX_ERROR_BACKOFF)
+        {
+            self.frame = None;
+            self.smooth_buf.clear();
+            self.last_capture = None;
+            self.last_error = Some("The display stopped delivering frames.".to_string());
         }
         match grid {
             Some(raw) => {
+                self.last_error = None;
                 self.last_capture = Some(Instant::now());
                 self.ingest_raw_grid(SCREEN_W, SCREEN_H, &raw);
                 if let Some(worker) = &self.worker {
@@ -995,7 +1041,7 @@ pub fn synthetic_test_beat(t: f32) -> AudioFrame {
     }
 }
 
-/// Real-time system audio analyzer backed by Windows WASAPI loopback capture on a lazy worker
+/// Real-time playback audio analyzer backed by OS loopback capture on a lazy worker
 /// thread, plus a deterministic 120 BPM `test_beat` preview mode.
 pub struct AudioAnalyzer {
     active: bool,
@@ -1047,7 +1093,7 @@ impl AudioAnalyzer {
     }
 
     /// Enable or disable live OS audio capture. When `active` is `true` and `test_beat` is `false`,
-    /// the background WASAPI loopback thread is started lazily.
+    /// the background loopback thread is started lazily.
     pub fn set_active(&mut self, active: bool) {
         if self.active == active {
             return;
@@ -1098,7 +1144,7 @@ impl AudioAnalyzer {
                 && (state.frame.level > 0.0 || state.frame.bass > 0.0 || state.frame.beat)
                 && last.elapsed() > AUDIO_SILENCE_DECAY_AFTER
             {
-                // Decay gracefully when WASAPI loopback delivers no packets (silence/paused).
+                // Decay gracefully when loopback delivers no packets (silence/paused).
                 for b in &mut state.frame.bands {
                     *b *= 0.85;
                     if *b < 1e-4 {
@@ -1125,7 +1171,7 @@ impl AudioAnalyzer {
     }
 
     /// Stop the background capture thread if running and clear live state.
-    /// Bounds waiting on the OS WASAPI thread to `AUDIO_STOP_JOIN_TIMEOUT` so a hung Bluetooth
+    /// Bounds waiting on the OS loopback thread to `AUDIO_STOP_JOIN_TIMEOUT` so a hung Bluetooth
     /// or USB audio driver can never freeze the lighting/fan engine thread.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
@@ -1164,12 +1210,19 @@ impl AudioAnalyzer {
             state.frame = AudioFrame::default();
             state.last_packet = None;
             state.capturing = false;
+            state.error = None;
         }
     }
 
     fn sync_worker(&mut self) {
         let want_live = self.active && !self.test_beat;
         if want_live {
+            if cfg!(test) || crate::engine::hardware_output_disabled() {
+                if let Ok(mut state) = self.shared.lock() {
+                    state.error = Some("Live playback capture is disabled in this session.".into());
+                }
+                return;
+            }
             if self.worker.as_ref().is_some_and(|h| !h.is_finished()) {
                 return;
             }
@@ -1735,16 +1788,21 @@ unsafe fn fft_stages_ge16_avx2(re: &mut [f32], im: &mut [f32], tw_re: &[f32], tw
 }
 
 // -----------------------------------------------------------------------------
-// Platform backends: Win32 GDI screen capture & WASAPI loopback audio capture
+// Platform backends for screen and playback capture.
 // -----------------------------------------------------------------------------
 
 #[cfg(windows)]
 type ScreenCaptureSession = win_screen::GdiCaptureSession;
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", test))]
+mod linux_ambient;
+#[cfg(target_os = "linux")]
+use linux_ambient::{ScreenCaptureSession, run_audio_worker};
+
+#[cfg(not(any(windows, target_os = "linux")))]
 struct ScreenCaptureSession;
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 impl ScreenCaptureSession {
     fn new() -> Self {
         Self
@@ -1757,7 +1815,7 @@ impl ScreenCaptureSession {
         _height: usize,
         _out: &mut Vec<[f32; 3]>,
     ) -> Result<(), String> {
-        Err("screen capture is only supported on Windows".to_string())
+        Err("Screen capture requires Windows or Linux X11.".to_string())
     }
 }
 
@@ -1772,7 +1830,7 @@ fn run_audio_worker(
     win_audio::run_loopback_worker(stop, my_gen, worker_gen, shared, started);
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn run_audio_worker(
     _stop: Arc<AtomicBool>,
     my_gen: u64,
@@ -1784,7 +1842,7 @@ fn run_audio_worker(
         && let Ok(mut state) = shared.lock()
     {
         state.capturing = false;
-        state.error = Some("system audio loopback is only supported on Windows".to_string());
+        state.error = Some("Playback loopback requires Windows or Linux.".to_string());
     }
 }
 

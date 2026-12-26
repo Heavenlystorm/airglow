@@ -1,0 +1,65 @@
+name: Linux desktop
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  packages:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
+
+      - name: Test release routing and publication safeguards offline
+        run: python3 -BI installer/test_release.py
+      - name: Prepare Ubuntu 22.04 build environment
+        run: |
+          set -eo pipefail
+          git archive --format=tar HEAD | docker build -f installer/linux/Containerfile -t airglow-builder -
+      - name: Test the app, layout editor and ambient inputs and build installers
+        run: |
+          set -eo pipefail
+          docker run --name airglow-build --env CI=true --tmpfs /sys:ro airglow-builder
+          mkdir -p dist/linux
+          docker cp airglow-build:/home/builder/app/dist/linux/. dist/linux
+      - name: Recover verification images
+        if: always()
+        run: |
+          mkdir -p target/layout-smoke
+          docker cp airglow-build:/home/builder/app/target/layout-smoke/. target/layout-smoke || true
+          docker rm -f airglow-build || true
+      - name: Validate every packaged USB rule without applying it
+        run: python3 -I installer/linux/test_usb.py
+      - name: Exercise offline install, repair, X11, Wayland and removal
+        run: bash installer/linux/ci-smoke.sh
+      - name: Save desktop checks
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop-checks
+          path: target/layout-smoke/*.png
+          retention-days: 7
+          if-no-files-found: warn
+      - name: Keep the verified packages and source archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/linux/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// A GUI caller can close a redirected pipe at any point. Console output is
+// informational. The result file and the operation's exit code take priority.
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use airglow_setup::args::{Args, Components, Mode};
@@ -32,25 +35,27 @@ fn run() -> i32 {
     let mut args = match Args::parse(raw_args) {
         Ok(args) => args,
         Err(e) => {
-            eprintln!("AirglowSetup: {e}\n\n{}", Args::help_text());
+            let _ = writeln!(io::stderr(), "AirglowSetup: {e}\n\n{}", Args::help_text());
             return 2;
         }
     };
     match prepare_dry_run_outputs(&mut args) {
-        Ok(Some(root)) => println!("Dry-run output folder: {}", root.display()),
+        Ok(Some(root)) => {
+            let _ = writeln!(io::stdout(), "Dry-run output folder: {}", root.display());
+        }
         Ok(None) => {}
         Err(e) => {
-            eprintln!("AirglowSetup: could not prepare dry run: {e:#}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: could not prepare dry run: {e:#}");
             return 1;
         }
     }
     match args.mode {
         Mode::Help => {
-            print!("{}", Args::help_text());
+            let _ = write!(io::stdout(), "{}", Args::help_text());
             0
         }
         Mode::Version => {
-            println!("AirglowSetup {VERSION}");
+            let _ = writeln!(io::stdout(), "AirglowSetup {VERSION}");
             0
         }
         Mode::Status => run_status(&args),
@@ -187,7 +192,8 @@ fn build_child_args(args: &Args, uninstall: bool, target: &ChildTarget<'_>) -> V
 
 fn write_result(result: &SetupResult, path: &Path) {
     if let Err(e) = result.save(path) {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "AirglowSetup: could not write result file {}: {e}",
             path.display()
         );
@@ -198,7 +204,8 @@ fn write_summary(summary_file: Option<&Path>, result: &SetupResult) {
     if let Some(summary) = summary_file
         && let Err(e) = result.save_summary(summary)
     {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "AirglowSetup: could not write summary file {}: {e}",
             summary.display()
         );
@@ -276,12 +283,12 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
         if let Some(summary) = summary_file.as_deref()
             && let Err(e) = validate_elevated_output_file(summary)
         {
-            eprintln!("AirglowSetup: skipping unsafe summary file path: {e}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: skipping unsafe summary file path: {e}");
             summary_file = None;
         }
         if let Err(e) = validate_elevated_output_file(&log_file) {
             let message = format!("{e}");
-            eprintln!("AirglowSetup: {message}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: {message}");
             let result = SetupResult::error(message, 1).with_backend_dir(&backend_dir);
             if validate_elevated_output_file(&result_file).is_ok() {
                 write_result(&result, &result_file);
@@ -293,7 +300,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             let message = format!("{e}");
             let log = Log::new(log_file.clone());
             log.error(&message);
-            eprintln!("AirglowSetup: {message}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: {message}");
             let result = SetupResult::error(message, 1)
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
@@ -313,7 +320,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
             .with_backend_dir(&backend_dir)
             .with_log_file(&log_file);
         write_outputs(summary_file.as_deref(), &result, &result_file);
-        eprintln!("AirglowSetup: {}", result.message);
+        let _ = writeln!(io::stderr(), "AirglowSetup: {}", result.message);
         return 1;
     }
 
@@ -347,7 +354,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 write_result(&result, &result_file);
             }
             write_summary(summary_file.as_deref(), &result);
-            println!("{}", result.message);
+            let _ = writeln!(io::stdout(), "{}", result.message);
             return 0;
         }
         // Clear any stale result from an earlier run before spawning the elevated child.
@@ -358,7 +365,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
             write_summary(summary_file.as_deref(), &result);
-            eprintln!("AirglowSetup: {message}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: {message}");
             return 1;
         }
         let target = ChildTarget {
@@ -495,7 +502,7 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 log.warn(warning);
             }
             write_outputs(summary_file.as_deref(), &result, &result_file);
-            println!("{}", result.message);
+            let _ = writeln!(io::stdout(), "{}", result.message);
             result.exit_code
         }
         Err(message) => {
@@ -504,7 +511,8 @@ fn run_install_or_uninstall(args: &Args, uninstall: bool) -> i32 {
                 .with_backend_dir(&backend_dir)
                 .with_log_file(&log_file);
             write_outputs(summary_file.as_deref(), &result, &result_file);
-            eprintln!(
+            let _ = writeln!(
+                io::stderr(),
                 "AirglowSetup: {result_message}",
                 result_message = result.message
             );
@@ -517,14 +525,14 @@ fn run_stop_app(args: &Args) -> i32 {
     let log = Log::new(log_path(args));
     let app_dir = args.app_dir.clone().or_else(current_exe_dir);
     let Some(app_dir) = app_dir else {
-        eprintln!("AirglowSetup: could not determine the Airglow program folder.");
+        let _ = writeln!(io::stderr(), "AirglowSetup: could not determine the Airglow program folder.");
         return 1;
     };
     let result = stop_app(&app_dir, &log);
     if let Some(path) = &args.result_file {
         write_result(&result, path);
     }
-    println!("{}", result.message);
+    let _ = writeln!(io::stdout(), "{}", result.message);
     result.exit_code
 }
 
@@ -535,7 +543,7 @@ fn run_status(args: &Args) -> i32 {
     let json = match serde_json::to_string_pretty(&status) {
         Ok(json) => format!("{json}\n"),
         Err(e) => {
-            eprintln!("AirglowSetup: could not serialize status: {e}");
+            let _ = writeln!(io::stderr(), "AirglowSetup: could not serialize status: {e}");
             return 1;
         }
     };
@@ -544,12 +552,13 @@ fn run_status(args: &Args) -> i32 {
         .clone()
         .unwrap_or_else(|| user_airglow_dir().join("status.json"));
     if let Err(e) = write_atomic_no_reparse(&status_path, json.as_bytes()) {
-        eprintln!(
+        let _ = writeln!(
+            io::stderr(),
             "AirglowSetup: could not write status file {}: {e}",
             status_path.display()
         );
     }
-    print!("{json}");
+    let _ = write!(io::stdout(), "{json}");
     0
 }
 

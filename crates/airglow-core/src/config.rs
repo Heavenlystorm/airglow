@@ -1005,7 +1005,7 @@ impl MotionPref {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "Match Windows",
+            Self::System => if cfg!(windows) { "Match Windows" } else { "Default" },
             Self::Full => "Full",
             Self::Reduced => "Reduced",
             Self::Off => "Off",
@@ -1245,17 +1245,26 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     #[serde(default = "default_true")]
     pub minimize_to_tray_on_close: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_global_hotkeys")]
     pub global_hotkeys_enabled: bool,
     #[serde(default = "default_true")]
     pub ipc_enabled: bool,
+}
+
+fn default_global_hotkeys() -> bool {
+    cfg!(windows)
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             design: DesignId::Aurora,
-            lhm_url: "http://127.0.0.1:8085".to_string(),
+            // Linux reads hwmon directly unless the user supplies a remote sensor endpoint.
+            lhm_url: if cfg!(target_os = "linux") {
+                String::new()
+            } else {
+                "http://127.0.0.1:8085".to_string()
+            },
             openrgb_enabled: true,
             openrgb_host: "127.0.0.1".to_string(),
             openrgb_port: 6742,
@@ -1272,7 +1281,7 @@ impl Default for AppSettings {
             lights_off_on_lock: false,
             start_with_windows: false,
             minimize_to_tray_on_close: true,
-            global_hotkeys_enabled: true,
+            global_hotkeys_enabled: default_global_hotkeys(),
             ipc_enabled: true,
         }
     }
@@ -1445,7 +1454,7 @@ impl OverviewTileKind {
             Self::Lighting => "Live rig stage with quick brightness, power, and expand controls.",
             Self::Profiles => "One-click lighting and cooling profiles with live trial preview.",
             Self::Fans => "Live cooling curve selector, fan RPM telemetry, and duty readout.",
-            Self::Hardware => "USB HID controllers, OpenRGB bridge, and LHM sensor status.",
+            Self::Hardware => "USB controllers, OpenRGB and hardware sensor status.",
             Self::DeskDisplay => "Ambient desk clock, focus timer, and compact mini-mode launcher.",
             Self::Lookbook => "Curated lighting harmonies and favorite effects at a glance.",
             Self::CpuTemp => "Processor package temperature and recent thermal trend.",
@@ -2098,6 +2107,16 @@ pub struct AppConfig {
     pub fan_channels: BTreeMap<String, FanChannelMode>,
     pub presets: Vec<Preset>,
     pub zones: Vec<ZoneConfig>,
+    /// Physical case and optional desk. LED positions remain on each zone so manual
+    /// adjustments survive a restart and older files keep their original stage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pc_layout: Option<crate::geometry::PcLayout>,
+    /// Optional physical locations for headers whose names don't identify their mounts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_mounts: BTreeMap<String, crate::geometry::ZoneMount>,
+    /// Optional physical hints supplied by OpenRGB for ambiguous model names.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_hints: BTreeMap<String, crate::geometry::ZoneMount>,
     /// Hardware zone IDs explicitly removed by the user so automatic background discovery
     /// never respawns them across restarts (cleared on explicit `RediscoverZones`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2175,7 +2194,7 @@ impl AppConfig {
         if let Trigger::AppRunning { exe } = &mut rule.trigger {
             *exe = crate::automations::normalize_exe_name(exe);
             if exe.is_empty() {
-                return Err("Enter a process name, such as game.exe.");
+                return Err("Enter the process name for the app you want to detect.");
             }
         }
         // The UI's tick and sequence counters both restart with the app.
@@ -2402,6 +2421,8 @@ impl AppConfig {
         }
 
         self.zones.truncate(MAX_CONFIG_ZONES);
+        self.zone_mounts.retain(|id, _| self.zones.iter().any(|z| &z.id == id));
+        self.zone_hints.retain(|id, _| self.zones.iter().any(|z| &z.id == id));
         self.presets.truncate(MAX_CONFIG_PRESETS);
         self.automations.truncate(MAX_CONFIG_AUTOMATIONS);
         self.studio_effects.truncate(MAX_CONFIG_STUDIO_EFFECTS);
@@ -2901,6 +2922,9 @@ impl Default for AppConfig {
             fan_channels: BTreeMap::new(),
             presets,
             zones: crate::geometry::sample_case_zones(),
+            pc_layout: None,
+            zone_mounts: BTreeMap::new(),
+            zone_hints: BTreeMap::new(),
             dismissed_zone_ids: Vec::new(),
             automations: default_rules(),
             automations_paused: false,
@@ -2916,6 +2940,40 @@ impl Default for AppConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn xdg_home(override_path: Option<PathBuf>, home: Option<PathBuf>, fallback: &str) -> PathBuf {
+    override_path
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.filter(|p| p.is_absolute()).map(|p| p.join(fallback)))
+        // Without a home, fail to persist rather than writing profiles to the working
+        // directory or a shared, predictable temporary location.
+        .unwrap_or_else(|| PathBuf::from("/dev/null"))
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_config_home() -> PathBuf {
+    xdg_home(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        ".config",
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_cache_dir() -> PathBuf {
+    xdg_home(
+        std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        ".cache",
+    ).join("airglow")
+}
+
+#[cfg(target_os = "linux")]
+pub fn default_data_dir() -> PathBuf {
+    linux_config_home().join("airglow")
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn default_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -2923,6 +2981,7 @@ pub fn default_data_dir() -> PathBuf {
         .join("Airglow-rs")
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn python_airglow_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .map(PathBuf::from)
@@ -3657,6 +3716,21 @@ impl ConfigStore {
     }
 
     fn save_with_buf(&self, cfg: &AppConfig, buf: &mut Vec<u8>) -> Result<()> {
+        // Matrix maps can carry thousands of integers per zone. Drop whitespace
+        // before rejecting a large profile, and check the same limit as the
+        // reader before moving an unreadable original or replacing any file.
+        buf.clear();
+        serde_json::to_writer_pretty(&mut *buf, cfg)?;
+        if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            buf.clear();
+            serde_json::to_writer(&mut *buf, cfg)?;
+            if buf.len() as u64 > MAX_CONFIG_FILE_BYTES {
+                bail!(
+                    "Cannot save config.json. Compact data exceeds the 4 MiB safety limit ({} bytes).",
+                    buf.len()
+                );
+            }
+        }
         if !self.dir_ensured.load(Ordering::Acquire) {
             if let Some(parent) = self.path.parent() {
                 fs::create_dir_all(parent).context("create config directory")?;
@@ -3682,8 +3756,6 @@ impl ConfigStore {
                 }
             }
         }
-        buf.clear();
-        serde_json::to_writer_pretty(&mut *buf, cfg)?;
         let fp = (fnv1a_64(buf), buf.len());
         if let Ok(guard) = self.last_saved_fingerprint.lock()
             && *guard == Some(fp)
@@ -4620,6 +4692,17 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
 mod tests {
 
     #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_home_requires_an_absolute_path_and_defaults_to_native_sensors() {
+        let home = Some(PathBuf::from("/home/sample"));
+        assert_eq!(xdg_home(Some("relative".into()), home.clone(), ".config"), PathBuf::from("/home/sample/.config"));
+        assert_eq!(xdg_home(Some("/custom".into()), home, ".config"), PathBuf::from("/custom"));
+        assert_eq!(xdg_home(None, None, ".cache"), PathBuf::from("/dev/null"));
+        assert!(AppSettings::default().lhm_url.is_empty());
+        assert!(!AppSettings::default().demo_mode);
+    }
+
+    #[test]
     fn simulated_sensors_are_opt_in_and_explicit_choices_survive_reload() {
         let mut cfg = AppConfig::default();
         assert!(!cfg.settings.demo_mode);
@@ -4717,6 +4800,61 @@ mod tests {
         store.save(&cfg).expect("save");
         let loaded = store.load_or_default();
         assert_eq!(loaded, cfg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_save_compacts_large_matrix_profiles_without_losing_wiring() {
+        let dir = repair_test_dir("compact_matrices");
+        let store = ConfigStore::new(&dir);
+        let cfg = AppConfig {
+            zones: (0..MAX_CONFIG_ZONES)
+                .map(|index| ZoneConfig {
+                    id: format!("openrgb:panel:sn-{index}/z0"),
+                    name: format!("Panel {index}"),
+                    enabled: true,
+                    color_order: ColorOrder::Rgb,
+                    layout: ZoneLayout::Matrix {
+                        leds: 4096,
+                        rows: 64,
+                        cols: 64,
+                        x: 0.8,
+                        y: 0.5,
+                        angle: 0.0,
+                        length: 0.5,
+                        reverse: false,
+                        map: (0..4096).rev().collect(),
+                    },
+                })
+                .collect(),
+            ..AppConfig::default()
+        };
+        assert!(serde_json::to_vec_pretty(&cfg).unwrap().len() as u64 > MAX_CONFIG_FILE_BYTES);
+        store.save(&cfg).expect("save compact matrix profile");
+        assert!(fs::metadata(dir.join("config.json")).unwrap().len() <= MAX_CONFIG_FILE_BYTES);
+        assert_eq!(store.load_or_default().zones, cfg.zones);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_save_refuses_oversized_compact_data_before_touching_existing_file() {
+        let dir = repair_test_dir("oversized_save");
+        let store = ConfigStore::new(&dir);
+        let path = dir.join("config.json");
+        let mut cfg = AppConfig::default();
+        store.save(&cfg).unwrap();
+        let previous = fs::read(&path).unwrap();
+        assert_eq!(previous, serde_json::to_vec_pretty(&cfg).unwrap());
+
+        cfg.settings.openrgb_host = "x".repeat(MAX_CONFIG_FILE_BYTES as usize);
+        for pending_backup in [false, true] {
+            store.unsaved_original.store(pending_backup, Ordering::SeqCst);
+            let err = store.save(&cfg).unwrap_err();
+            assert!(err.to_string().contains("4 MiB"));
+            assert_eq!(fs::read(&path).unwrap(), previous);
+            assert!(files_with_prefix(&dir, "config.json.corrupt-").is_empty());
+            assert_eq!(store.unsaved_original.load(Ordering::SeqCst), pending_backup);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -5308,7 +5446,7 @@ mod tests {
     #[test]
     fn window_state_and_global_hotkeys_defaults_normalization_and_roundtrip() {
         let def = AppConfig::default();
-        assert!(def.settings.global_hotkeys_enabled);
+        assert_eq!(def.settings.global_hotkeys_enabled, cfg!(windows));
         assert_eq!(def.window_state, WindowState::default());
 
         // Legacy JSON missing global_hotkeys_enabled & window_state deserializes cleanly
@@ -5319,7 +5457,7 @@ mod tests {
             .remove("global_hotkeys_enabled");
         legacy.as_object_mut().unwrap().remove("window_state");
         let parsed: AppConfig = serde_json::from_value(legacy).unwrap();
-        assert!(parsed.settings.global_hotkeys_enabled);
+        assert_eq!(parsed.settings.global_hotkeys_enabled, cfg!(windows));
         assert_eq!(parsed.window_state, WindowState::default());
 
         // Normalization clamps geometry and drops invalid off-screen coordinates
@@ -6183,7 +6321,8 @@ mod tests {
         cfg.add_automation(rule.clone()).unwrap();
         let last = cfg.automations.last().unwrap();
         assert_ne!(last.id, rule.id);
-        assert!(matches!(&last.trigger, Trigger::AppRunning { exe } if exe == "game.exe"));
+        let expected = if cfg!(windows) { "game.exe" } else { "game" };
+        assert!(matches!(&last.trigger, Trigger::AppRunning { exe } if exe == expected));
         while cfg.automations.len() < MAX_CONFIG_AUTOMATIONS {
             rule.id = format!("custom-{}", cfg.automations.len());
             cfg.add_automation(rule.clone()).unwrap();

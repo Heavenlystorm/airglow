@@ -108,6 +108,9 @@ pub struct BackendManifest {
     pub helper_version: String,
     #[serde(default)]
     pub installed_at_unix: u64,
+    /// Staged files still need an approved setup pass after restarting Windows.
+    #[serde(default)]
+    pub resume_after_restart: bool,
     #[serde(default)]
     pub backend_dir: String,
     #[serde(default)]
@@ -136,6 +139,7 @@ impl Default for BackendManifest {
             app_version: String::new(),
             helper_version: String::new(),
             installed_at_unix: 0,
+            resume_after_restart: false,
             backend_dir: String::new(),
             user: String::new(),
             app_dir: None,
@@ -192,6 +196,7 @@ mod tests {
         let mut m = BackendManifest {
             app_version: "3.0.0".to_string(),
             helper_version: "3.0.0".to_string(),
+            resume_after_restart: true,
             ..BackendManifest::default()
         };
         m.components.lhm = Some(InstalledComponent {
@@ -222,6 +227,8 @@ mod tests {
         let json = r#"{"schema":1,"app_version":"3.0.0","backend_dir":"C:\\Program Files\\Airglow\\Backend"}"#;
         let m: BackendManifest = serde_json::from_str(json).unwrap();
         assert_eq!(m.app_version, "3.0.0");
+        assert!(!m.resume_after_restart);
+        assert!(!BackendManifest::default().resume_after_restart);
         assert!(m.disabled_autostarts.is_empty());
     }
 

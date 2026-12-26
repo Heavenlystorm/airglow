@@ -514,13 +514,13 @@ mod tests {
 
     #[test]
     fn manifest_path_is_inside_backend() {
-        let p = backend_manifest_path(Path::new(r"C:\Program Files\Airglow\Backend"));
-        assert_eq!(
-            p,
-            Path::new(r"C:\Program Files\Airglow\Backend\backend.json")
-        );
+        let backend = std::env::temp_dir().join("Airglow").join("Backend");
+        let path = backend_manifest_path(&backend);
+        assert_eq!(path.parent(), Some(backend.as_path()));
+        assert_eq!(path.file_name().unwrap(), "backend.json");
     }
 
+    #[cfg(windows)]
     #[test]
     fn default_user_has_domain_separator_when_available() {
         let user = default_user();
@@ -533,8 +533,11 @@ mod tests {
 
     #[test]
     fn elevated_backend_dir_containment_rejects_escape_and_user_dirs() {
-        let valid = canonical_default_backend_dir();
-        assert!(validate_elevated_backend_dir(&valid).is_ok());
+        // Only a Windows host can resolve an authoritative Program Files path.
+        #[cfg(windows)]
+        assert!(validate_elevated_backend_dir(&canonical_default_backend_dir()).is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_elevated_backend_dir(&std::env::temp_dir().join("Backend")).is_err());
 
         // Reject user-writable paths, parent folder itself, traversal, and relative paths.
         assert!(validate_elevated_backend_dir(&program_files_airglow_dir()).is_err());
@@ -548,7 +551,10 @@ mod tests {
 
     #[test]
     fn elevated_output_file_rejects_system_roots_and_traversal() {
+        #[cfg(windows)]
         assert!(validate_elevated_output_file(&default_log_file()).is_ok());
+        #[cfg(not(windows))]
+        assert!(validate_elevated_output_file(&std::env::temp_dir().join("..").join("evil.log")).is_err());
         assert!(validate_elevated_output_file(&windows_directory().join("System32\\evil.log")).is_err());
         assert!(validate_elevated_output_file(&program_files_dir().join("evil.json")).is_err());
         assert!(validate_elevated_output_file(Path::new("relative.log")).is_err());

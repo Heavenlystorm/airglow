@@ -1,0 +1,2 @@
+installer/linux/** text eol=lf
+.github/workflows/linux.yml text eol=lf

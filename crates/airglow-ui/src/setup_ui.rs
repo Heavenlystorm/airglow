@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use airglow_core::config::AppSettings;
-use airglow_core::setup::{self, BackendSetupResult as SetupResult, BackendState};
+use airglow_core::setup::{
+    self, BackendSetupResult as SetupResult, BackendState, OpenRgbService, SetupContinuation,
+};
 
 /// Approximate size of the portable helper pack, used in user-facing copy.
 pub const HELPER_PACK_SIZE_HINT: &str = "~51 MB";
@@ -62,6 +64,7 @@ impl EndpointDrafts {
 
     pub fn is_local_default(&self, endpoint: Endpoint) -> bool {
         match endpoint {
+            Endpoint::Sensors if cfg!(target_os = "linux") => self.lhm_url.trim().is_empty(),
             Endpoint::Sensors => is_default_lhm_url(&self.lhm_url),
             Endpoint::OpenRgb => self
                 .openrgb_port
@@ -102,6 +105,7 @@ impl EndpointDrafts {
             Endpoint::Sensors if tuning => {
                 Err("Finish Auto-tune or cancel it in Fans before changing the sensor address.")
             }
+            Endpoint::Sensors if cfg!(target_os = "linux") && self.lhm_url.trim().is_empty() => Ok(()),
             Endpoint::Sensors => airglow_core::sensors::validate_lhm_url_syntax(&self.lhm_url),
             Endpoint::OpenRgb => self.openrgb_address().map(|_| ()),
         }
@@ -163,9 +167,35 @@ pub struct SetupSummary {
 pub struct SetupConnections {
     pub lhm_connected: bool,
     pub lhm_cached: bool,
-    pub openrgb_connected: bool,
-    pub openrgb_enabled: bool,
+    pub openrgb: SetupOpenRgb,
     pub custom_endpoints: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SetupOpenRgb {
+    pub enabled: bool,
+    pub starting: bool,
+    /// A valid SDK response can have zero controllers and no output stream.
+    pub live_count: Option<u32>,
+    pub service: OpenRgbService,
+}
+
+impl SetupOpenRgb {
+    fn reported_count(self) -> Option<u32> {
+        if !self.enabled {
+            return None;
+        }
+        // A setup check can fill in while the SDK starts. Once startup finishes
+        // even a failed live connection supersedes that earlier check.
+        if self.starting && self.live_count.is_none() {
+            return self.service.controller_count;
+        }
+        self.live_count
+    }
+
+    pub fn ready(self) -> bool {
+        self.reported_count().is_some()
+    }
 }
 
 pub struct SetupAdvice {
@@ -243,6 +273,18 @@ impl SetupUiState {
             && self.backend.is_some()
             && !self.busy
             && !self.confirming_removal
+    }
+
+    pub fn continuation(&self) -> SetupContinuation {
+        self.backend
+            .as_ref()
+            .map(|state| state.continuation)
+            .unwrap_or_default()
+    }
+
+    /// Removal is still available while the previous driver is being removed.
+    pub fn can_install(&self) -> bool {
+        self.can_run() && self.continuation() != SetupContinuation::Restart
     }
 
     pub fn toggle_details(&mut self) {
@@ -523,6 +565,7 @@ impl SetupUiState {
             };
         }
         match self.result.as_ref() {
+            Some(result) if result.resume_after_restart => "Hardware setup paused",
             Some(result) if result.ok => {
                 if self.result_fresh {
                     match self.op {
@@ -577,6 +620,9 @@ impl SetupUiState {
     }
 
     pub fn reboot_pending(&self) -> bool {
+        if self.continuation() == SetupContinuation::Restart {
+            return true;
+        }
         if self
             .result
             .as_ref()
@@ -595,7 +641,8 @@ impl SetupUiState {
     /// note from a previous session is hidden once LibreHardwareMonitor is online
     /// again (so rebooting does not leave a permanent "restart" instruction).
     pub fn reboot_note_visible(&self, lhm_connected: bool) -> bool {
-        self.reboot_pending() && (self.result_fresh || !lhm_connected)
+        self.continuation() == SetupContinuation::Restart
+            || (self.reboot_pending() && (self.result_fresh || !lhm_connected))
     }
 
     pub fn pawnio_reboot_pending(&self) -> bool {
@@ -628,7 +675,7 @@ impl SetupUiState {
         if !self.reboot_pending() {
             return false;
         }
-        if self.result_fresh {
+        if self.result_fresh || self.continuation() == SetupContinuation::Restart {
             return true;
         }
         // A single run may need to finish both components. The first one back
@@ -639,6 +686,11 @@ impl SetupUiState {
     }
 
     pub fn reboot_detail_text(&self) -> &'static str {
+        if self.continuation() == SetupContinuation::Restart
+            || self.result.as_ref().is_some_and(|r| r.resume_after_restart)
+        {
+            return "After the restart, open Airglow and choose Finish setup.";
+        }
         if self.result.as_ref().is_some_and(|result| {
             result.reboot_required && result.message.contains("removing the previous PawnIO")
         }) {
@@ -724,6 +776,8 @@ pub fn primary_label(state: Option<&BackendState>, busy: bool, op: SetupOp) -> &
         };
     }
     match state {
+        Some(state) if state.continuation == SetupContinuation::Ready => "Finish setup",
+        Some(state) if state.continuation == SetupContinuation::Restart => "Restart pending",
         Some(state) if state.installed && state.needs_update => "Update backend",
         Some(state) if state.installed => "Repair full install",
         _ => "Install everything",
@@ -749,6 +803,9 @@ pub fn fans_setup_label(
             SetupOp::Uninstall => "Removing…",
         };
     }
+    if state.is_some_and(|s| s.continuation != SetupContinuation::None) {
+        return primary_label(state, busy, op);
+    }
     if reboot_pending {
         return "Run setup again";
     }
@@ -760,10 +817,15 @@ pub fn fans_setup_label(
 }
 
 fn backend_complete(state: &BackendState) -> bool {
+    let external_with_sensors = state.openrgb_service.external()
+        && state
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.tasks.sensors.is_some());
     state.lhm_installed
         && state.openrgb_installed
         && state.pawnio_installed
-        && state.tasks_installed
+        && (state.tasks_installed || external_with_sensors)
 }
 
 /// Headline status next to the card title.
@@ -791,6 +853,18 @@ pub fn summarize(
             tone: SetupTone::Info,
         };
     };
+    if state.continuation == SetupContinuation::Ready {
+        return SetupSummary {
+            headline: "Ready to finish setup",
+            tone: SetupTone::Info,
+        };
+    }
+    if state.continuation == SetupContinuation::Restart {
+        return SetupSummary {
+            headline: "Restart required",
+            tone: SetupTone::Warm,
+        };
+    }
     if reboot_pending {
         return SetupSummary {
             headline: "Restart Windows to finish",
@@ -844,7 +918,7 @@ fn card_intro_from(
     } else if installed {
         "Repair reinstalls the managed tools and restarts their sign-in tasks. "
     } else {
-        "Setup adds the PawnIO driver and the Visual C++ runtime as needed. LibreHardwareMonitor and OpenRGB start at sign-in. "
+        "Setup adds the PawnIO driver and the Visual C++ runtime as needed. LibreHardwareMonitor and OpenRGB start at sign-in unless you already run an OpenRGB server. "
     });
     text.push_str("Windows asks for administrator approval.");
     match source {
@@ -882,14 +956,17 @@ impl SetupUiState {
     pub fn card_advice(&self, links: SetupConnections, reboot: bool) -> SetupAdvice {
         let state = self.backend.as_ref();
         let lhm_live = links.lhm_connected && !links.lhm_cached;
-        let rgb_live = links.openrgb_enabled && links.openrgb_connected;
+        let sdk = links.openrgb;
+        let service = sdk.service;
+        let rgb_ready = sdk.ready();
+        let no_devices = sdk.reported_count() == Some(0);
         let mut summary = summarize(
             state,
             self.busy,
             self.op,
             lhm_live,
-            rgb_live,
-            links.openrgb_enabled,
+            rgb_ready,
+            sdk.enabled,
             reboot,
         );
         let mut emphasize_install = false;
@@ -911,6 +988,11 @@ impl SetupUiState {
             } else {
                 "Airglow couldn’t read the current installation. Check again to retry.".into()
             }
+        } else if self.continuation() == SetupContinuation::Restart {
+            "Restart Windows, then open Airglow and choose Finish setup. Your hardware files are already included.".into()
+        } else if self.continuation() == SetupContinuation::Ready {
+            emphasize_install = true;
+            "Finish hardware setup with the included files. Approve the Windows administrator prompt to continue.".into()
         } else if reboot {
             "Restart Windows before running setup again. After signing in, check the connections below.".into()
         } else if links.lhm_cached {
@@ -919,18 +1001,45 @@ impl SetupUiState {
                 tone: SetupTone::Warm,
             };
             "Airglow is showing the last sensor readings while it reconnects to LibreHardwareMonitor.".into()
-        } else if !state.is_some_and(|s| s.installed) && (lhm_live || rgb_live) {
+        } else if sdk.enabled && !rgb_ready && service.port_conflict {
+            summary = SetupSummary {
+                headline: "OpenRGB port busy",
+                tone: SetupTone::Warm,
+            };
+            port_conflict_detail().into()
+        } else if sdk.enabled
+            && sdk.starting
+            && !rgb_ready
+            && lhm_live
+            && state.is_some_and(|s| s.installed && !s.needs_update && backend_complete(s))
+        {
+            summary = SetupSummary {
+                headline: "Checking OpenRGB…",
+                tone: SetupTone::Info,
+            };
+            "Airglow is checking the OpenRGB connection.".into()
+        } else if !state.is_some_and(|s| s.installed) && (lhm_live || rgb_ready) {
             summary = SetupSummary {
                 headline: "Using your own tools",
                 tone: SetupTone::Info,
             };
-            "You can keep your own tools. With administrator approval, setup stops other copies of LibreHardwareMonitor and OpenRGB and turns off their startup entries.".into()
+            "Setup keeps an active OpenRGB server and its startup settings. With administrator approval, it stops other copies of LibreHardwareMonitor and disables their startup entries.".into()
         } else if links.custom_endpoints && summary.tone == SetupTone::Ok {
             summary = SetupSummary {
                 headline: "Custom connections",
                 tone: SetupTone::Info,
             };
             "Airglow is using your saved addresses. A repair keeps these addresses.".into()
+        } else if summary.tone == SetupTone::Ok && no_devices {
+            summary.headline = "OpenRGB ready · no controllers";
+            if service.external() {
+                "Your OpenRGB server reported no controllers at the last check. Airglow leaves its startup settings in place. Rescan after connecting a device.".into()
+            } else {
+                "The local OpenRGB server reported no controllers at the last check. Rescan after connecting a device.".into()
+            }
+        } else if summary.tone == SetupTone::Ok && rgb_ready && service.external() {
+            summary.headline = "Using your OpenRGB server";
+            "Airglow keeps your OpenRGB server and its startup settings. To switch to the bundled server, close the other server and repair the full install.".into()
         } else if state.is_some_and(backend_complete) && summary.tone == SetupTone::Warm {
             "Check again once the tools have started. If a connection stays offline, review its address below before repairing.".into()
         } else {
@@ -1097,17 +1206,77 @@ pub fn openrgb_row_from(facts: OpenRgbFacts<'_>) -> SetupRow {
     }
 }
 
-pub fn openrgb_row(state: &BackendState, connected: bool, enabled: bool) -> SetupRow {
-    openrgb_row_from(OpenRgbFacts {
+fn port_conflict_detail() -> &'static str {
+    "Port 6742 did not answer as OpenRGB. Check again after startup. If another app uses that port, free it and run setup again."
+}
+
+fn apply_service_status(row: &mut SetupRow, sdk: SetupOpenRgb) {
+    if !sdk.enabled {
+        return;
+    }
+    let service = sdk.service;
+    if let Some(count) = sdk.live_count {
+        if count == 0 {
+            row.status = "No controllers";
+            row.tone = SetupTone::Info;
+            row.detail = "OpenRGB is connected. Let detection finish, then rescan.".into();
+        }
+        if service.external() {
+            row.detail = format!("Your OpenRGB server · {}", row.detail);
+        }
+        return;
+    }
+    if service.port_conflict {
+        row.status = "Port busy";
+        row.tone = SetupTone::Warm;
+        row.detail = port_conflict_detail().into();
+    } else if let Some(count) = sdk.reported_count() {
+        let server = if service.external() {
+            "Your OpenRGB server"
+        } else {
+            "The local OpenRGB server"
+        };
+        row.tone = SetupTone::Info;
+        if count == 0 {
+            row.status = "No controllers";
+            row.detail = format!(
+                "{server} reported no controllers at the last check. Connect a device and rescan."
+            );
+        } else {
+            row.status = "Reconnecting";
+            let noun = if count == 1 {
+                "controller"
+            } else {
+                "controllers"
+            };
+            row.detail = format!(
+                "{server} reported {count} {noun} at the last check. Rescan to retry the connection."
+            );
+        }
+    } else if sdk.starting {
+        row.status = "Starting";
+        row.tone = SetupTone::Info;
+        row.detail = "Airglow is checking the OpenRGB connection.".into();
+    }
+}
+
+pub fn openrgb_row(state: &BackendState, sdk: SetupOpenRgb) -> SetupRow {
+    let mut row = openrgb_row_from(OpenRgbFacts {
         installed: state.openrgb_installed,
         version: state
             .manifest
             .as_ref()
             .and_then(|manifest| manifest.components.openrgb.as_ref())
             .map(|component| component.version.as_str()),
-        connected,
-        enabled,
-    })
+        connected: sdk.live_count.is_some(),
+        enabled: sdk.enabled,
+    });
+    if sdk.enabled && sdk.live_count.is_some_and(|n| n > 0) && sdk.service.external() {
+        row.detail = "Your OpenRGB server · the bundled copy stays off".into();
+    } else {
+        apply_service_status(&mut row, sdk);
+    }
+    row
 }
 
 pub fn sensor_connection(connected: bool, cached: bool, demo: bool, count: usize) -> SetupRow {
@@ -1134,7 +1303,7 @@ pub fn sensor_connection(connected: bool, cached: bool, demo: bool, count: usize
         )
     } else {
         ("Offline", SetupTone::Warm,
-            "Use Full install above or start LibreHardwareMonitor as administrator and turn on Options → Remote Web Server → Run.".into())
+            "Use Full install above to set up or repair the included sensors. If you use your own server, check its address.".into())
     };
     SetupRow {
         title: "LibreHardwareMonitor",
@@ -1151,9 +1320,9 @@ pub fn openrgb_connection(enabled: bool, connected: bool, count: u32) -> SetupRo
         (false, _, _) => ("Disabled", SetupTone::Neutral,
             "Enable the bridge to control supported devices through OpenRGB. Direct USB lighting works independently.".into()),
         (true, false, _) => ("Offline", SetupTone::Warm,
-            "Check the SDK server’s host and port in OpenRGB, then rescan.".into()),
+            "Use Full install to check the included service. If you use your own server, check its address and rescan.".into()),
         (true, true, 0) => ("No controllers", SetupTone::Warm,
-            "OpenRGB is connected. Let it finish detecting devices, then rescan. If the list stays empty, check device detection in OpenRGB.".into()),
+            "OpenRGB is connected. Let detection finish, then rescan. If a device is missing, close other lighting apps and reconnect it.".into()),
         (true, true, 1) => ("Online", SetupTone::Ok, "OpenRGB reports one controller. Open Devices to see it.".into()),
         (true, true, count) => ("Online", SetupTone::Ok, format!("OpenRGB reports {count} controllers. Open Devices to see them.")),
     };
@@ -1163,6 +1332,16 @@ pub fn openrgb_connection(enabled: bool, connected: bool, count: u32) -> SetupRo
         status,
         tone,
     }
+}
+
+pub fn checked_openrgb_connection(sdk: SetupOpenRgb) -> SetupRow {
+    let mut row = openrgb_connection(
+        sdk.enabled,
+        sdk.live_count.is_some(),
+        sdk.live_count.unwrap_or_default(),
+    );
+    apply_service_status(&mut row, sdk);
+    row
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1200,7 +1379,7 @@ pub fn tasks_row_from(facts: TasksFacts<'_>) -> SetupRow {
 }
 
 pub fn tasks_row(state: &BackendState) -> SetupRow {
-    tasks_row_from(TasksFacts {
+    let facts = TasksFacts {
         sensors_task: state
             .manifest
             .as_ref()
@@ -1209,7 +1388,30 @@ pub fn tasks_row(state: &BackendState) -> SetupRow {
             .manifest
             .as_ref()
             .and_then(|manifest| manifest.tasks.openrgb.as_deref()),
-    })
+    };
+    if let (Some(sensors), None) = (facts.sensors_task, facts.openrgb_task) {
+        if state.openrgb_service.external() {
+            return SetupRow {
+                title: "Sign-in tasks",
+                detail: format!(
+                    "{sensors} starts at sign-in · your OpenRGB startup settings stay in place"
+                ),
+                status: "Installed",
+                tone: SetupTone::Ok,
+            };
+        }
+        if state.openrgb_service.port_conflict {
+            return SetupRow {
+                title: "Sign-in tasks",
+                detail: format!(
+                    "{sensors} starts at sign-in · free port 6742 and repair to add OpenRGB"
+                ),
+                status: "Port busy",
+                tone: SetupTone::Warm,
+            };
+        }
+    }
+    tasks_row_from(facts)
 }
 
 pub fn helper_row_from(
@@ -1306,6 +1508,22 @@ pub fn is_default_lhm_url(url: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 
+pub fn check_local_openrgb(settings: &AppSettings) -> bool {
+    !settings.demo_mode
+        && settings.openrgb_enabled
+        && is_default_openrgb_endpoint(&settings.openrgb_host, settings.openrgb_port)
+}
+
+pub fn local_openrgb_service(
+    state: Option<&BackendState>,
+    settings: &AppSettings,
+) -> OpenRgbService {
+    state
+        .filter(|_| check_local_openrgb(settings))
+        .map(|state| state.openrgb_service)
+        .unwrap_or_default()
+}
+
 /// True when `host` and `port` point at Airglow's default local managed OpenRGB SDK bridge.
 pub fn is_default_openrgb_endpoint(host: &str, port: u16) -> bool {
     let host = host.trim();
@@ -1360,6 +1578,7 @@ mod tests {
 
     fn base_state() -> BackendState {
         BackendState {
+            continuation: SetupContinuation::None,
             backend_dir: PathBuf::from(r"C:\Program Files\Airglow\Backend"),
             manifest: None,
             helper: None,
@@ -1372,6 +1591,7 @@ mod tests {
             installed: false,
             lhm_installed: false,
             openrgb_installed: false,
+            openrgb_service: OpenRgbService::default(),
             pawnio_installed: false,
             tasks_installed: false,
             needs_update: false,
@@ -1407,6 +1627,48 @@ mod tests {
         let mut ui = SetupUiState::default();
         ui.apply_loaded_backend(installed_state());
         ui
+    }
+
+    #[test]
+    fn hardware_continuation_waits_for_restart_even_with_both_services_online() {
+        let mut ui = ready_ui();
+        let mut state = installed_state();
+        let mut pending = SetupResult::ok("Hardware setup paused.", 3010);
+        pending.reboot_required = true;
+        pending.resume_after_restart = true;
+        state.last_result = Some(pending);
+        state.continuation = SetupContinuation::Restart;
+        ui.apply_refreshed_backend(state.clone());
+        assert!(!ui.can_install());
+        assert!(ui.can_run());
+        assert_eq!(ui.result_title(), "Hardware setup paused");
+        assert!(ui.reboot_note_visible_for(true, true, true));
+        assert_eq!(
+            primary_label(ui.backend.as_ref(), false, SetupOp::Install),
+            "Restart pending"
+        );
+        assert!(ui.reboot_detail_text().contains("Finish setup"));
+        state.continuation = SetupContinuation::Ready;
+        state.last_result = None;
+        ui.apply_refreshed_backend(state.clone());
+        assert!(ui.can_install());
+        assert!(!ui.reboot_note_visible_for(false, false, true));
+        assert!(ui.card_advice(SetupConnections::default(), false).emphasize_install);
+        assert_eq!(
+            fans_setup_label(ui.backend.as_ref(), false, SetupOp::Install, false),
+            "Finish setup"
+        );
+        ui.begin_run("Preparing…");
+        assert!(!ui.can_install());
+        ui.finish(Err("Administrator permission was declined.".into()));
+        ui.apply_loaded_backend(state);
+        assert!(ui.can_install());
+        assert_eq!(ui.continuation(), SetupContinuation::Ready);
+        ui.begin_run("Preparing…");
+        ui.finish(Ok(SetupResult::ok("Done", 0)));
+        ui.apply_loaded_backend(installed_state());
+        assert_eq!(ui.continuation(), SetupContinuation::None);
+        assert_eq!(ui.result_title(), "Setup complete");
     }
 
     #[test]
@@ -1520,8 +1782,11 @@ mod tests {
     fn live() -> SetupConnections {
         SetupConnections {
             lhm_connected: true,
-            openrgb_enabled: true,
-            openrgb_connected: true,
+            openrgb: SetupOpenRgb {
+                enabled: true,
+                live_count: Some(2),
+                ..Default::default()
+            },
             ..SetupConnections::default()
         }
     }
@@ -1678,7 +1943,10 @@ mod tests {
                 ..live()
             },
             SetupConnections {
-                openrgb_connected: false,
+                openrgb: SetupOpenRgb {
+                    live_count: None,
+                    ..live().openrgb
+                },
                 ..live()
             },
             SetupConnections {
@@ -1697,6 +1965,215 @@ mod tests {
         assert!(
             ui.card_advice(SetupConnections::default(), false)
                 .emphasize_install
+        );
+    }
+
+    fn setup_with_service(local_service: OpenRgbService) -> (SetupUiState, SetupConnections) {
+        let mut state = installed_state();
+        let mut manifest = setup::InstalledBackendManifest::default();
+        manifest.tasks.sensors = Some("Airglow Sensors".into());
+        if local_service.managed_running {
+            manifest.tasks.openrgb = Some("Airglow OpenRGB".into());
+        } else {
+            state.tasks_installed = false;
+        }
+        state.manifest = Some(manifest);
+        state.openrgb_service = local_service;
+        let mut ui = SetupUiState::default();
+        ui.apply_loaded_backend(state);
+        let links = SetupConnections {
+            openrgb: SetupOpenRgb {
+                enabled: true,
+                live_count: local_service.controller_count,
+                starting: false,
+                service: local_service,
+            },
+            ..live()
+        };
+        (ui, links)
+    }
+
+    #[test]
+    fn local_setup_checks_respect_saved_endpoints_demo_and_disabled_lighting() {
+        let mut state = installed_state();
+        state.openrgb_service.controller_count = Some(5);
+        let defaults = AppSettings::default();
+        assert_eq!(
+            local_openrgb_service(Some(&state), &defaults).controller_count,
+            Some(5)
+        );
+        for settings in [
+            AppSettings {
+                openrgb_enabled: false,
+                ..defaults.clone()
+            },
+            AppSettings {
+                demo_mode: true,
+                ..defaults.clone()
+            },
+            AppSettings {
+                openrgb_host: "rgb.lan".into(),
+                ..defaults.clone()
+            },
+            AppSettings {
+                openrgb_port: 6743,
+                ..defaults
+            },
+        ] {
+            assert!(!check_local_openrgb(&settings));
+            assert_eq!(
+                local_openrgb_service(Some(&state), &settings),
+                OpenRgbService::default()
+            );
+        }
+    }
+
+    #[test]
+    fn external_server_satisfies_setup_without_a_duplicate_lighting_task() {
+        let service = OpenRgbService {
+            controller_count: Some(3),
+            ..Default::default()
+        };
+        let (ui, links) = setup_with_service(service);
+        let state = ui.backend.as_ref().unwrap();
+        let advice = ui.card_advice(links, false);
+        assert_eq!(advice.summary.tone, SetupTone::Ok);
+        assert!(advice.summary.headline.contains("your OpenRGB"));
+        assert!(!advice.emphasize_install);
+        assert_eq!(tasks_row(state).tone, SetupTone::Ok);
+        assert!(tasks_row(state).detail.contains("startup settings"));
+        assert!(
+            openrgb_row(state, links.openrgb)
+                .detail
+                .contains("bundled copy stays off")
+        );
+        let mut missing_sensors = state.clone();
+        missing_sensors.manifest.as_mut().unwrap().tasks.sensors = None;
+        assert!(!backend_complete(&missing_sensors));
+    }
+
+    #[test]
+    fn no_controllers_is_a_working_setup_for_both_managed_and_external_servers() {
+        for managed_running in [false, true] {
+            let service = OpenRgbService {
+                managed_running,
+                controller_count: Some(0),
+                port_conflict: false,
+            };
+            let (ui, links) = setup_with_service(service);
+            let advice = ui.card_advice(links, false);
+            assert_eq!(advice.summary.tone, SetupTone::Ok);
+            assert!(advice.summary.headline.contains("no controllers"));
+            assert!(!advice.emphasize_install);
+            let row = checked_openrgb_connection(links.openrgb);
+            assert_eq!(row.status, "No controllers");
+            assert!(row.detail.contains("rescan"));
+            assert_eq!(row.tone, SetupTone::Info);
+            let live_row = checked_openrgb_connection(SetupOpenRgb {
+                live_count: Some(4),
+                ..links.openrgb
+            });
+            assert_eq!(live_row.status, "Online");
+            assert!(live_row.detail.contains("4 controllers"));
+        }
+    }
+
+    #[test]
+    fn setup_check_only_supplies_readiness_during_startup() {
+        for managed_running in [false, true] {
+            for count in [0, 3] {
+                let (ui, mut links) = setup_with_service(OpenRgbService {
+                    managed_running,
+                    controller_count: Some(count),
+                    port_conflict: false,
+                });
+                let state = ui.backend.as_ref().unwrap();
+                links.openrgb.live_count = None;
+                links.openrgb.starting = true;
+                assert!(links.openrgb.ready());
+                assert_eq!(ui.card_advice(links, false).summary.tone, SetupTone::Ok);
+                let pending = checked_openrgb_connection(links.openrgb);
+                assert!(pending.detail.contains("last check"));
+                assert_eq!(openrgb_row(state, links.openrgb).status, pending.status);
+
+                links.openrgb.starting = false;
+                assert!(!links.openrgb.ready());
+                let advice = ui.card_advice(links, false);
+                assert_eq!(advice.summary.headline, "Installed — OpenRGB offline");
+                assert!(!advice.emphasize_install);
+                assert_eq!(checked_openrgb_connection(links.openrgb).status, "Offline");
+                assert_eq!(openrgb_row(state, links.openrgb).status, "Offline");
+
+                for current in [0, 1, 5] {
+                    links.openrgb.live_count = Some(current);
+                    assert!(links.openrgb.ready());
+                    let advice = ui.card_advice(links, false);
+                    assert_eq!(advice.summary.tone, SetupTone::Ok);
+                    assert_eq!(
+                        advice.summary.headline.contains("no controllers"),
+                        current == 0
+                    );
+                    assert!(!advice.emphasize_install);
+                    let row = checked_openrgb_connection(links.openrgb);
+                    assert_eq!(
+                        row.status,
+                        if current == 0 {
+                            "No controllers"
+                        } else {
+                            "Online"
+                        }
+                    );
+                    assert_eq!(openrgb_row(state, links.openrgb).status, row.status);
+                    assert!(!row.detail.contains("last check"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn starting_without_a_setup_check_preserves_pending_status() {
+        let ui = ready_ui();
+        let mut links = live();
+        links.openrgb.live_count = None;
+        links.openrgb.starting = true;
+        assert!(!links.openrgb.ready());
+        assert_eq!(checked_openrgb_connection(links.openrgb).status, "Starting");
+        let advice = ui.card_advice(links, false);
+        assert_eq!(advice.summary.headline, "Checking OpenRGB…");
+        assert!(!advice.emphasize_install);
+    }
+
+    #[test]
+    fn a_port_conflict_is_actionable_and_a_new_live_connection_overrides_it() {
+        let service = OpenRgbService {
+            port_conflict: true,
+            ..Default::default()
+        };
+        let (ui, links) = setup_with_service(service);
+        let advice = ui.card_advice(links, false);
+        assert_eq!(advice.summary.headline, "OpenRGB port busy");
+        assert!(advice.intro.contains("6742"));
+        assert!(!advice.emphasize_install);
+        assert_eq!(tasks_row(ui.backend.as_ref().unwrap()).status, "Port busy");
+        assert_eq!(
+            checked_openrgb_connection(links.openrgb).status,
+            "Port busy"
+        );
+        assert_eq!(
+            checked_openrgb_connection(SetupOpenRgb {
+                live_count: Some(2),
+                ..links.openrgb
+            })
+            .status,
+            "Online"
+        );
+        assert_eq!(
+            checked_openrgb_connection(SetupOpenRgb {
+                enabled: false,
+                ..links.openrgb
+            })
+            .status,
+            "Disabled"
         );
     }
 
@@ -2574,6 +3051,18 @@ mod tests {
         assert!(vc_state.reboot_note_visible_for(true, false, true));
         assert!(!vc_state.reboot_note_visible_for(true, true, true));
         assert!(!vc_state.reboot_note_visible_for(true, false, false));
+
+        let (_, links) = setup_with_service(OpenRgbService {
+            controller_count: Some(0),
+            ..Default::default()
+        });
+        let mut sdk = links.openrgb;
+        assert!(!vc_state.reboot_note_visible_for(true, sdk.ready(), sdk.enabled));
+        sdk.live_count = None;
+        sdk.starting = true;
+        assert!(!vc_state.reboot_note_visible_for(true, sdk.ready(), sdk.enabled));
+        sdk.starting = false;
+        assert!(vc_state.reboot_note_visible_for(true, sdk.ready(), sdk.enabled));
 
         // PawnIO restart stays keyed on LHM connectivity and keeps PawnIO messaging.
         let mut pawnio_result = SetupResult::ok(

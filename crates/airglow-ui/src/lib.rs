@@ -20,7 +20,13 @@ pub mod setup_ui;
 pub mod shell;
 pub mod stage_smooth;
 pub mod theme;
+#[cfg_attr(target_os = "linux", path = "tray_linux.rs")]
 pub mod tray;
+#[cfg(target_os = "linux")]
+mod platform_linux;
+#[cfg(target_os = "linux")]
+mod linux_monitors;
+mod tray_types;
 pub mod views;
 pub mod views_lighting;
 pub mod views_palette;
@@ -518,6 +524,8 @@ pub enum AddTileTab {
 #[derive(Debug, Clone)]
 pub struct PollBackgroundData {
     show_requested: bool,
+    #[cfg(target_os = "linux")]
+    activation: Option<platform_linux::Activation>,
     hk_actions: Vec<GlobalHotkeyAction>,
     tray_events: RawTrayEvents,
     power_events: Vec<PowerSessionEvent>,
@@ -694,6 +702,7 @@ pub enum Message {
     ConfirmZoneReset(bool),
     ClearAllZoneOverrides,
     SelectWholeRig,
+    OpenPcLayout,
     ToggleArrange,
     Stage(StageMessage),
     IdentifyZone(String),
@@ -929,6 +938,15 @@ fn background_poll_stream(
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            #[cfg(target_os = "linux")]
+            let activation = handles
+                .single_instance
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref()?.poll_activation());
+            #[cfg(target_os = "linux")]
+            let show_requested = activation.is_some();
+            #[cfg(not(target_os = "linux"))]
             let show_requested = handles
                 .single_instance
                 .lock()
@@ -956,6 +974,8 @@ fn background_poll_stream(
                 if tx
                     .send(Message::PollBackground(PollBackgroundData {
                         show_requested,
+                        #[cfg(target_os = "linux")]
+                        activation,
                         hk_actions,
                         tray_events,
                         power_events,
@@ -1004,6 +1024,7 @@ pub struct AirglowApp {
     pub engine: EngineHandle,
     pub snapshot: EngineSnapshot,
     pub engine_dead: bool,
+    shutting_down: bool,
     pub engine_error: Option<String>,
     pub corrupt_config_banner_dismissed: bool,
     pub dismissed_update_banner_key: Option<String>,
@@ -1097,6 +1118,7 @@ pub struct AirglowApp {
     // Lighting & Devices selection
     pub selected_zone: Option<String>,
     pub arrange_mode: bool,
+    layout_start: Option<(airglow_core::geometry::LayoutSnapshot, Option<String>)>,
     pub preset_name_draft: String,
     pub pending_profile_delete: Option<String>,
     pub confirm_zone_reset: bool,
@@ -1157,6 +1179,12 @@ pub fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8; 3]>) -
 }
 
 pub fn run() -> iced::Result {
+    // Keep saved configuration, diagnostics and the private bridge profile user-only.
+    #[cfg(target_os = "linux")]
+    // SAFETY: set once at process startup, before any worker threads exist.
+    unsafe {
+        libc::umask(0o077);
+    }
     install_panic_hook();
 
     // Acquire the single-instance guard BEFORE probing DXGI/D3D12 so a second launch wakes the
@@ -1170,7 +1198,11 @@ pub fn run() -> iced::Result {
             std::env::set_var("AIRGLOW_INSTANCE_TAG", "interactive-preview");
         }
     }
-    match SingleInstanceGuard::acquire(!launch.background) {
+    #[cfg(target_os = "linux")]
+    let instance = SingleInstanceGuard::acquire_for_launch(launch);
+    #[cfg(not(target_os = "linux"))]
+    let instance = SingleInstanceGuard::acquire(!launch.background);
+    match instance {
         SingleInstanceResult::Primary(guard) => {
             if let Ok(mut slot) = SINGLE_INSTANCE.lock() {
                 *slot = Some(guard);
@@ -1333,13 +1365,23 @@ fn resolve_studio_selection_and_hex(
     (sel, hex)
 }
 
-fn probe_setup_backend() -> Task<Message> {
+fn probe_setup_backend(settings: &airglow_core::config::AppSettings) -> Task<Message> {
+    if !cfg!(windows) {
+        return Task::none();
+    }
+    let check_service = !cfg!(test) && setup_ui::check_local_openrgb(settings);
     Task::perform(
-        async {
-            tokio::task::spawn_blocking(setup::backend_state)
-                .await
-                .ok()
-                .map(Box::new)
+        async move {
+            tokio::task::spawn_blocking(move || {
+                if check_service {
+                    setup::backend_state_with_openrgb()
+                } else {
+                    setup::backend_state()
+                }
+            })
+            .await
+            .ok()
+            .map(Box::new)
         },
         Message::SetupStateLoaded,
     )
@@ -1371,8 +1413,13 @@ fn setup_finished_toast(
         }
     } else {
         match outcome {
+            Ok(result) if result.ok && result.resume_after_restart => (
+                "Restart Windows, then choose Finish setup in Airglow",
+                warm_col,
+                false,
+            ),
             Ok(result) if result.ok && result.reboot_required => (
-                "Full install finished — restart Windows to finish",
+                "Restart Windows to activate hardware support",
                 warm_col,
                 true,
             ),
@@ -1539,6 +1586,12 @@ impl AirglowApp {
         let fresh =
             !airglow_core::config::ConfigStore::new(airglow_core::engine::active_profile_dir())
                 .exists();
+        // On Linux the engine can start driving fans while background launch
+        // is still waiting for the tray. Arm termination handling first.
+        #[cfg(target_os = "linux")]
+        let power_session = Some(PowerSessionMonitor::start_with_wakeup(make_wakeup_cb(
+            &wakeup,
+        )));
         let engine = EngineHandle::start();
         let snapshot = engine.rx.borrow().clone();
         let launch = launch_flags();
@@ -1552,7 +1605,7 @@ impl AirglowApp {
         // exists before suppressing the main window. On interactive launches, defer
         // `Shell_NotifyIconW` / `muda::Menu` construction until after `open_main_window` so
         // window + GPU init begin without blocking on explorer.exe RPC.
-        let (tray, tray_retry_at) = if launch.background {
+        let (tray, tray_retry_at) = if launch.background && !launch.preview {
             let presets: Vec<(String, String)> = snapshot
                 .config
                 .presets
@@ -1573,17 +1626,16 @@ impl AirglowApp {
             };
             let mut tray = TrayController::new(&presets, &tray_state);
             if !tray.as_ref().is_some_and(TrayController::is_verified_in_shell) {
-                let mut verified = false;
+                #[cfg(windows)]
                 for _ in 0..4 {
                     drop(tray.take());
                     std::thread::sleep(Duration::from_millis(25));
                     tray = TrayController::new(&presets, &tray_state);
                     if tray.as_ref().is_some_and(TrayController::is_verified_in_shell) {
-                        verified = true;
                         break;
                     }
                 }
-                if !verified {
+                if !tray.as_ref().is_some_and(TrayController::is_verified_in_shell) {
                     log_app_event(
                         "WARN",
                         "System tray icon was not visible in shell during --background startup; opening window instead",
@@ -1591,7 +1643,7 @@ impl AirglowApp {
                     tray = None;
                 }
             }
-            let retry = if tray.is_some() {
+            let retry = if tray.is_some() || !cfg!(windows) {
                 None
             } else {
                 Some(Instant::now())
@@ -1600,13 +1652,14 @@ impl AirglowApp {
         } else {
             (None, None)
         };
-        let hotkeys = if snapshot.config.settings.global_hotkeys_enabled {
+        let hotkeys = if cfg!(windows) && snapshot.config.settings.global_hotkeys_enabled {
             Some(GlobalHotkeyManager::start_with_wakeup(make_wakeup_cb(
                 &wakeup,
             )))
         } else {
             None
         };
+        #[cfg(not(target_os = "linux"))]
         let power_session = Some(PowerSessionMonitor::start_with_wakeup(make_wakeup_cb(
             &wakeup,
         )));
@@ -1786,6 +1839,7 @@ impl AirglowApp {
             engine,
             snapshot,
             engine_dead,
+            shutting_down: false,
             engine_error,
             corrupt_config_banner_dismissed: false,
             dismissed_update_banner_key: None,
@@ -1859,6 +1913,7 @@ impl AirglowApp {
             toast: None,
             selected_zone: None,
             arrange_mode: false,
+            layout_start: None,
             preset_name_draft: String::new(),
             pending_profile_delete: None,
             confirm_zone_reset: false,
@@ -1879,7 +1934,7 @@ impl AirglowApp {
             auto_start_draft: "23:00".to_string(),
             auto_end_draft: "07:00".to_string(),
             auto_days_mask: ALL_DAYS_MASK,
-            auto_exe_draft: "Cyberpunk2077.exe".to_string(),
+            auto_exe_draft: airglow_core::automations::EXAMPLE_GAME.to_string(),
             auto_idle_draft: "10".to_string(),
             auto_temp_source: TempSource::Max,
             auto_temp_draft,
@@ -1904,7 +1959,10 @@ impl AirglowApp {
 
         // Load managed-backend state asynchronously off the UI boot thread so cold startup never
         // blocks on registry/SCM/filesystem probes.
-        let load_setup_task = probe_setup_backend();
+        let mut load_setup_task = probe_setup_backend(&app.snapshot.config.settings);
+        if launch.arrange && app.tab == Tab::Lighting {
+            load_setup_task = Task::batch([load_setup_task, app.update(Message::ToggleArrange)]);
+        }
         let startup_task = if start_in_background {
             app.sync_ui_live_preview();
             load_setup_task
@@ -2028,6 +2086,7 @@ impl AirglowApp {
             engine,
             snapshot,
             engine_dead,
+            shutting_down: false,
             engine_error,
             corrupt_config_banner_dismissed: false,
             dismissed_update_banner_key: None,
@@ -2101,6 +2160,7 @@ impl AirglowApp {
             toast: None,
             selected_zone: None,
             arrange_mode: false,
+            layout_start: None,
             preset_name_draft: String::new(),
             pending_profile_delete: None,
             confirm_zone_reset: false,
@@ -2121,7 +2181,7 @@ impl AirglowApp {
             auto_start_draft: "23:00".to_string(),
             auto_end_draft: "07:00".to_string(),
             auto_days_mask: ALL_DAYS_MASK,
-            auto_exe_draft: "Cyberpunk2077.exe".to_string(),
+            auto_exe_draft: airglow_core::automations::EXAMPLE_GAME.to_string(),
             auto_idle_draft: "10".to_string(),
             auto_temp_source: TempSource::Max,
             auto_temp_draft,
@@ -2685,6 +2745,9 @@ impl AirglowApp {
     /// Exits compact mini-window and fullscreen Theater Rig overlay when navigating to a full
     /// dashboard tab, settings section, or overview editor (e.g. via Command Palette).
     fn exit_overlay_modes_for_nav(&mut self) -> Task<Message> {
+        if self.arrange_mode && self.tab != Tab::Lighting {
+            self.finish_arranging(false);
+        }
         self.theater_rig = false;
         let tasks = self.exit_compact_to_full_window(self.main_window, self.is_fullscreen);
         if tasks.is_empty() {
@@ -2706,6 +2769,21 @@ impl AirglowApp {
             }
         }
         self.studio_redo.clear();
+    }
+
+    fn finish_arranging(&mut self, cancel: bool) {
+        self.arrange_mode = false;
+        if let Some((start, previous_selection)) = self.layout_start.take() {
+            if cancel {
+                self.send_engine(EngineCommand::EditLayout(
+                    airglow_core::geometry::LayoutEdit::Restore(start),
+                ));
+            }
+            self.selected_zone = previous_selection.filter(|id| {
+                self.snapshot.config.zones.iter().any(|z| &z.id == id && z.enabled)
+            });
+            self.lighting_hex_draft = format_hex_rgb(self.lighting_primary());
+        }
     }
 
     pub fn selected_zone_cfg(&self) -> Option<&ZoneConfig> {
@@ -2769,7 +2847,7 @@ impl AirglowApp {
             self.tray_retry_at = None;
             self.sync_tray_from_snapshot();
         } else {
-            self.tray_retry_at = Some(Instant::now());
+            self.tray_retry_at = cfg!(windows).then(Instant::now);
         }
     }
 
@@ -2905,18 +2983,21 @@ impl AirglowApp {
     }
 
     fn shutdown_and_exit(&mut self) -> Task<Message> {
+        self.shutting_down = true;
         self.flush_window_state();
         self.tray = None;
         if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
             *hk = None;
         }
+        // A fast relaunch must wait for the last config write and device
+        // handover. Keep both the instance guard and sleep inhibitor until then.
+        self.engine.shutdown();
         if let Ok(mut ps) = self.bg_handles.power_session.lock() {
             *ps = None;
         }
         if let Ok(mut si) = self.bg_handles.single_instance.lock() {
             *si = None;
         }
-        self.engine.shutdown();
         iced::exit()
     }
 
@@ -3094,7 +3175,9 @@ impl AirglowApp {
                 m.feed("gpu_temp", v, 0.4, glide, now);
             }
             m.feed("cpu_load", s.cpu_load, 0.5, glide, now);
-            m.feed("gpu_load", s.gpu_load, 0.5, glide, now);
+            if let Some(load) = views::gpu_load_reading(&s) {
+                m.feed("gpu_load", load, 0.5, glide, now);
+            }
             m.feed("ram_load", s.ram_load, 0.5, glide, now);
             if let Some(v) = s.total_power_w {
                 m.feed("total_power", v, 0.5, glide, now);
@@ -3161,7 +3244,7 @@ impl AirglowApp {
                 .config
                 .zones
                 .iter()
-                .any(|z| z.id == zid && z.enabled)
+                .any(|z| z.id == zid && (z.enabled || self.arrange_mode))
         {
             self.selected_zone = None;
         }
@@ -3210,6 +3293,19 @@ impl AirglowApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // The engine closes its snapshot sender on an orderly shutdown too.
+        // Queued ticks must not turn a normal exit into a crash report.
+        if self.shutting_down {
+            return Task::none();
+        }
+        if !cfg!(windows)
+            && matches!(message, Message::RunFullSetup | Message::RequestBackendRemoval
+                | Message::UninstallBackend | Message::ImportPythonSettings
+                | Message::ToggleGlobalHotkeys(_) | Message::DownloadAndStageUpdate
+                | Message::ApplyStagedUpdateAndRestart)
+        {
+            return Task::none();
+        }
         let now = Instant::now();
         self.last_frame_now = now;
         self.motion.stamp(now);
@@ -3518,8 +3614,11 @@ impl AirglowApp {
                 for ev in bg.power_events {
                     match ev {
                         PowerSessionEvent::Suspend => {
-                            let _ = self.engine.suspend_sync(Duration::from_millis(250));
-                            if let Ok(ps) = self.bg_handles.power_session.lock()
+                            let handled = self.engine.suspend_sync(Duration::from_millis(250));
+                            // If a sensor request is still in flight, let the
+                            // bounded logind delay expire on its own thread.
+                            if (handled || !cfg!(target_os = "linux"))
+                                && let Ok(ps) = self.bg_handles.power_session.lock()
                                 && let Some(mon) = ps.as_ref()
                             {
                                 mon.notify_handled();
@@ -3529,16 +3628,17 @@ impl AirglowApp {
                             self.send_engine(EngineCommand::SystemResume);
                         }
                         PowerSessionEvent::Shutdown => {
+                            self.shutting_down = true;
                             self.flush_window_state();
                             let _ = self.engine.send(EngineCommand::SystemShutdown);
                             self.tray = None;
                             if let Ok(mut hk) = self.bg_handles.hotkeys.lock() {
                                 *hk = None;
                             }
+                            self.engine.shutdown();
                             if let Ok(mut si) = self.bg_handles.single_instance.lock() {
                                 *si = None;
                             }
-                            self.engine.shutdown();
                             if let Ok(ps) = self.bg_handles.power_session.lock()
                                 && let Some(mon) = ps.as_ref()
                             {
@@ -3636,6 +3736,13 @@ impl AirglowApp {
                             return self.shutdown_and_exit();
                         }
                     }
+                }
+                #[cfg(target_os = "linux")]
+                if let Some(nav) = bg.activation.and_then(platform_linux::Activation::navigation) {
+                    self.palette_open = false;
+                    self.show_shortcuts = false;
+                    self.customize_open = false;
+                    tasks.push(self.update(nav));
                 }
                 if open_requested && !compact_opened_window {
                     tasks.push(self.open_or_restore_main_window());
@@ -5104,8 +5211,32 @@ impl AirglowApp {
                 self.lighting_hex_draft = format_hex_rgb(self.lighting_primary());
                 Task::none()
             }
+            Message::OpenPcLayout => {
+                let nav = self.update(Message::SelectTab(Tab::Lighting));
+                if self.arrange_mode {
+                    nav
+                } else {
+                    Task::batch([nav, self.update(Message::ToggleArrange)])
+                }
+            }
             Message::ToggleArrange => {
-                self.arrange_mode = !self.arrange_mode;
+                if self.arrange_mode {
+                    self.finish_arranging(false);
+                } else {
+                    self.arrange_mode = true;
+                    self.layout_start = Some((
+                        self.snapshot.config.layout_snapshot(),
+                        self.selected_zone.clone(),
+                    ));
+                    if self.selected_zone.is_none() {
+                        self.selected_zone = self.snapshot.config.zones.iter()
+                            .find(|z| z.enabled)
+                            .or_else(|| self.snapshot.config.zones.first())
+                            .map(|z| z.id.clone());
+                    }
+                }
+                self.confirm_zone_reset = false;
+                self.lighting_hex_draft = format_hex_rgb(self.lighting_primary());
                 Task::none()
             }
             Message::Stage(msg) => {
@@ -5118,7 +5249,17 @@ impl AirglowApp {
                         }
                     }
                     StageMessage::MoveZone { zone_id, x, y } => {
-                        self.send_engine(EngineCommand::UpdateZoneLayout { zone_id, x, y });
+                        if self.arrange_mode {
+                            self.send_engine(EngineCommand::UpdateZoneLayout { zone_id, x, y });
+                        }
+                    }
+                    StageMessage::EditLayout(edit) => {
+                        if self.arrange_mode {
+                            self.send_engine(EngineCommand::EditLayout(edit));
+                        }
+                    }
+                    StageMessage::CancelLayout => {
+                        self.finish_arranging(true);
                     }
                 }
                 Task::none()
@@ -5778,7 +5919,7 @@ impl AirglowApp {
                         let exe = self.auto_exe_draft.trim();
                         if exe.is_empty() {
                             self.show_toast(
-                                "Enter a process name (e.g. Cyberpunk2077.exe)",
+                                "Enter the process name for the app you want to detect.",
                                 warm,
                             );
                             return Task::none();
@@ -5857,7 +5998,7 @@ impl AirglowApp {
                     StarterIdea::GamingBoost => (
                         "gaming-boost",
                         Trigger::AppRunning {
-                            exe: "Cyberpunk2077.exe".to_owned(),
+                            exe: airglow_core::automations::EXAMPLE_GAME.to_owned(),
                         },
                     ),
                     StarterIdea::QuietWhenIdle => ("idle-quiet", Trigger::Idle { minutes: 15 }),
@@ -5991,9 +6132,10 @@ impl AirglowApp {
 
             // Full install (sensors, fan control and OpenRGB backend)
             Message::RunFullSetup => {
-                if !self.setup.can_run() {
+                if !self.setup.can_install() {
                     return Task::none();
                 }
+                let resume = self.setup.continuation() == setup::SetupContinuation::Ready;
                 let require_current = self
                     .setup
                     .backend
@@ -6011,7 +6153,7 @@ impl AirglowApp {
                     .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf));
                 self.setup.begin_run("Preparing the full install…");
                 let phase = Arc::clone(&self.setup.phase);
-                Task::perform(
+                let run = Task::perform(
                     async move {
                         // `ensure_helper_available_for_mode`'s streaming SHA-256 hasher holds raw
                         // CNG handles, so that future is not `Send` and cannot sit inside
@@ -6024,16 +6166,19 @@ impl AirglowApp {
                             .spawn(move || {
                                 let outcome = runtime.block_on(async move {
                                     let progress_phase = Arc::clone(&phase);
-                                    let helper = setup::ensure_helper_available_for_mode(
-                                        require_current,
-                                        move |text, pct| {
-                                            if let Ok(mut shared) = progress_phase.lock() {
-                                                *shared =
-                                                    setup_ui::format_phase(text, pct);
-                                            }
-                                        },
-                                    )
-                                    .await?;
+                                    let helper = if resume {
+                                        setup::bundled_resume_helper()?
+                                    } else {
+                                        setup::ensure_helper_available_for_mode(
+                                            require_current,
+                                            move |text, pct| {
+                                                if let Ok(mut shared) = progress_phase.lock() {
+                                                    *shared = setup_ui::format_phase(text, pct);
+                                                }
+                                            },
+                                        )
+                                        .await?
+                                    };
                                     if let Ok(mut shared) = phase.lock() {
                                         *shared = "Installing the backend…".to_string();
                                     }
@@ -6070,7 +6215,15 @@ impl AirglowApp {
                             .map_err(|_| "The setup worker stopped unexpectedly.".to_string())?
                     },
                     Message::SetupFinished,
-                )
+                );
+                if resume {
+                    Task::batch([
+                        self.update(Message::JumpSettingsSection(SettingsSection::SensorsDevices)),
+                        run,
+                    ])
+                } else {
+                    run
+                }
             }
             Message::ToggleSetupDetails => {
                 self.setup.toggle_details();
@@ -6167,11 +6320,14 @@ impl AirglowApp {
                 Task::none()
             }
             Message::RefreshSetupState => {
+                if !cfg!(windows) {
+                    return self.update(Message::RescanHardware);
+                }
                 if !self.setup.begin_refresh() {
                     return Task::none();
                 }
                 let _ = self.send_engine(EngineCommand::RescanHardware);
-                probe_setup_backend()
+                probe_setup_backend(&self.snapshot.config.settings)
             }
             Message::SetupFinished(outcome) => {
                 let palette = self.tokens().p;
@@ -6208,7 +6364,7 @@ impl AirglowApp {
                     // picks up the fresh endpoints / removal state immediately.
                     let _ = self.send_engine(EngineCommand::RescanHardware);
                 }
-                probe_setup_backend()
+                probe_setup_backend(&self.snapshot.config.settings)
             }
 
             // Settings
@@ -6224,6 +6380,10 @@ impl AirglowApp {
                 ])
             }
             Message::CheckForUpdates => {
+                if self.snapshot.config.settings.demo_mode || airglow_core::engine::hardware_output_disabled() {
+                    self.show_toast("Turn off demo mode to check for updates.", self.tokens().p.warm);
+                    return Task::none();
+                }
                 if !self.snapshot.update_status.can_check_or_change_channel() {
                     // A command-palette request can still show progress or the restart action.
                     return self.update(Message::JumpSettingsSection(SettingsSection::Updates));
@@ -6753,6 +6913,38 @@ impl AirglowApp {
         if let Some(safety_banner) = views::view_safety_override_banner(self, t, font) {
             has_banners = true;
             banner_col = banner_col.push(safety_banner);
+        }
+
+        // Never elevate automatically at sign-in. This one action is only
+        // offered after a reboot in the account that started hardware setup.
+        if cfg!(windows)
+            && !launch_flags().preview
+            && !self.snapshot.config.settings.demo_mode
+            && !airglow_core::engine::hardware_output_disabled()
+            && !(self.tab == Tab::Settings
+                && self.settings_section == SettingsSection::SensorsDevices)
+            && self.setup.continuation() == setup::SetupContinuation::Ready
+            && self.setup.can_install()
+        {
+            has_banners = true;
+            banner_col = banner_col.push(
+                container(
+                    row![
+                        text("Finish hardware setup with the included files. Windows will ask for administrator approval.")
+                            .size(13)
+                            .font(font)
+                            .width(Length::Fill),
+                        button(text("Finish setup").size(12).font(theme::ui_semibold(design)))
+                            .padding([7, 14])
+                            .style(theme::btn_primary(t))
+                            .on_press(Message::RunFullSetup),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .style(theme::banner_style(t, t.data_primary)),
+            );
         }
 
         // Update check / download error banner
@@ -7609,6 +7801,7 @@ fn preview_blocks(message: &Message) -> bool {
 struct LaunchFlags {
     tab: Tab,
     tab_explicit: bool,
+    arrange: bool,
     setup_guide: bool,
     preview: bool,
     palette_open: bool,
@@ -7648,6 +7841,7 @@ impl LaunchFlags {
 
 fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFlags {
     let mut flags = LaunchFlags {
+        arrange: false,
         tab: Tab::Overview,
         tab_explicit: false,
         setup_guide: false,
@@ -7699,6 +7893,10 @@ fn parse_launch_flags_from<I: IntoIterator<Item = String>>(iter: I) -> LaunchFla
             flags.tab = Tab::Settings;
             flags.tab_explicit = true;
             flags.settings_section = sec;
+        } else if arg == "--arrange" {
+            flags.arrange = true;
+            flags.tab = Tab::Lighting;
+            flags.tab_explicit = true;
         } else if arg == "--setup-guide" {
             flags.setup_guide = true;
         } else if arg == "--palette" {
@@ -7878,13 +8076,18 @@ fn read_local_system_time() -> SystemTimeWin {
     st
 }
 
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+fn read_local_system_time() -> airglow_core::automations::LocalTime {
+    airglow_core::automations::local_time().unwrap_or_default()
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 fn local_clock_key() -> (u16, u16, u16, u16) {
     let st = read_local_system_time();
     (st.year, st.month, st.day, st.hour * 60 + st.minute)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn local_clock_strings_with_key() -> ((u16, u16, u16, u16), String, String) {
     let st = read_local_system_time();
     let dow = match st.day_of_week {
@@ -7917,7 +8120,7 @@ fn local_clock_strings_with_key() -> ((u16, u16, u16, u16), String, String) {
     )
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn local_clock_key() -> (u16, u16, u16, u16) {
     let mins = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7928,7 +8131,7 @@ fn local_clock_key() -> (u16, u16, u16, u16) {
     (0, 0, day, m)
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn local_clock_strings_with_key() -> ((u16, u16, u16, u16), String, String) {
     let key = local_clock_key();
     let h = key.3 / 60;
@@ -8113,6 +8316,7 @@ mod tests {
             assert!(preview_blocks(&action));
         }
         assert!(!preview_blocks(&Message::SelectTab(Tab::Lighting)));
+        assert!(!preview_blocks(&Message::OpenPcLayout));
         assert!(!preview_blocks(&Message::SetOpenRgbHost(
             "localhost".into()
         )));
@@ -8632,6 +8836,8 @@ mod tests {
                     "tests::compact_and_theater_cancel_dashboard_confirmations",
                 ])
                 .env(CHILD, &root)
+                .env("XDG_CONFIG_HOME", root.join("Config"))
+                .env("XDG_CACHE_HOME", root.join("Cache"))
                 .env("APPDATA", root.join("Roaming"))
                 .env("LOCALAPPDATA", root.join("Local"))
                 .env("AIRGLOW_PREVIEW", "1")
@@ -8651,7 +8857,11 @@ mod tests {
         assert!(airglow_core::engine::hardware_output_disabled());
         assert_eq!(
             airglow_core::engine::active_profile_dir(),
-            root.join("Roaming/Airglow-rs/Preview")
+            root.join(if cfg!(target_os = "linux") {
+                "Config/airglow/Preview"
+            } else {
+                "Roaming/Airglow-rs/Preview"
+            })
         );
         let mut app = AirglowApp::new_headless(EngineHandle::start());
         Arc::make_mut(&mut app.snapshot.config)
@@ -8688,6 +8898,26 @@ mod tests {
             drop(app.update(Message::ConfirmReview));
             assert!(app.snapshot.config.active_workspace().tiles.is_empty());
         }
+        // The layout editor can be reached from both the first-run guide and
+        // the command palette. Hidden editors must not retain a stale session.
+        drop(app.update(Message::OpenSetupGuide(super::SetupGoal::Lighting)));
+        assert!(app.setup_guide.is_some());
+        app.selected_zone = None;
+        drop(app.update(Message::OpenPcLayout));
+        assert!(app.setup_guide.is_none() && app.arrange_mode);
+        assert_eq!(app.tab, Tab::Lighting);
+        assert!(app.layout_start.is_some() && app.selected_zone.is_some());
+        drop(app.update(Message::OpenPcLayout));
+        assert!(app.arrange_mode);
+        drop(app.update(Message::Stage(super::StageMessage::CancelLayout)));
+        assert!(!app.arrange_mode && app.layout_start.is_none() && app.selected_zone.is_none());
+        drop(app.update(Message::ToggleCommandPalette));
+        drop(app.update(Message::PaletteQueryChanged("pc layout".into())));
+        drop(app.update(Message::PaletteExecuteSelected));
+        assert!(app.arrange_mode && !app.palette_open);
+        drop(app.update(Message::OpenAddTileFromPalette));
+        assert_eq!(app.tab, Tab::Overview);
+        assert!(!app.arrange_mode && app.layout_start.is_none() && app.selected_zone.is_none());
         app.engine.shutdown();
     }
 
@@ -8899,6 +9129,19 @@ mod tests {
         let (sel_fallback, hex_fallback) = resolve_studio_selection_and_hex(Some(99), &stack);
         assert_eq!(sel_fallback, Some(1));
         assert_eq!(hex_fallback.as_deref(), Some("#123456"));
+    }
+
+    #[test]
+    fn interrupted_hardware_setup_never_announces_success_or_rescans_early() {
+        let mut pending = super::setup::BackendSetupResult::ok("Hardware setup paused.", 3010);
+        pending.reboot_required = true;
+        pending.resume_after_restart = true;
+        let (notice, color, ready) = super::setup_finished_toast(
+            &Ok(pending), super::setup_ui::SetupOp::Install, 11, 22,
+        );
+        assert!(notice.contains("Finish setup"));
+        assert_eq!(color, 22);
+        assert!(!ready);
     }
 
     #[test]

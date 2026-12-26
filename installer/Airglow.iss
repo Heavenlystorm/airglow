@@ -5,11 +5,11 @@
 ; to install PawnIO, unpack the managed tools and register their sign-in tasks.
 
 #ifndef AppVersion
-  #define AppVersion "3.3.0"
+  #define AppVersion "3.4.0-beta.1"
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.3.0.0"
+  #define NumericVersion "3.4.0.0"
 #endif
 
 #ifndef StageDir
@@ -99,6 +99,7 @@ Filename: "{sys}\reg.exe"; Parameters: "delete ""HKCU\Software\Microsoft\Windows
 [Code]
 var
   BackendOutcome: String;
+  BackendResume: Boolean;
   BackendExitCode: Integer;
   BackendNotes: String;
   UninstallRebootRequired: Boolean;
@@ -147,12 +148,42 @@ begin
     Result := UserName;
 end;
 
+// Check the compressed installer's actual contents in Inno's own temporary
+// directory. Never execute a payload, open the wizard or accept a destination.
+procedure LogEmbeddedHash(const RelativeName: String);
+var
+  Extracted: String;
+begin
+  Extracted := ExpandConstant('{tmp}\') + '{app}\' + RelativeName;
+  Log('AIRGLOW-SHA256 ' + Lowercase(GetSHA256OfFile(Extracted)) + '  ' + RelativeName);
+end;
+
+procedure VerifyEmbeddedBundle;
+begin
+  try
+    if ExtractTemporaryFiles('{app}\Airglow*.exe') <> 2 then
+      RaiseException('Expected Airglow and its setup helper.');
+    if ExtractTemporaryFiles('{app}\backend\payload\*') <> 5 then
+      RaiseException('Expected four hardware payloads and their version lock.');
+    LogEmbeddedHash('Airglow.exe');
+    LogEmbeddedHash('AirglowSetup.exe');
+    LogEmbeddedHash('backend\payload\payload.lock.json');
+    LogEmbeddedHash('backend\payload\LibreHardwareMonitor.zip');
+    LogEmbeddedHash('backend\payload\OpenRGB.zip');
+    LogEmbeddedHash('backend\payload\PawnIO_setup.exe');
+    LogEmbeddedHash('backend\payload\vc_redist.x64.exe');
+    Log('AIRGLOW-BUNDLE-COMPLETE');
+  except
+    Log('AIRGLOW-BUNDLE-ERROR ' + GetExceptionMessage);
+  end;
+end;
+
 // Inno ignores unknown options. A misplaced helper flag must never start a live operation.
 function AllowLiveOperation(Silent: Boolean): Boolean;
 var
   Msg: String;
 begin
-  Result := not (HasCmdSwitch('DRY-RUN') or HasCmdSwitch('DRYRUN'));
+  Result := not (HasCmdSwitch('DRY-RUN') or HasCmdSwitch('DRYRUN') or HasCmdSwitch('VERIFYBUNDLE'));
   if not Result then
   begin
     Msg := 'Dry runs are available only in the Airglow helper pack. ' +
@@ -165,6 +196,12 @@ end;
 
 function InitializeSetup: Boolean;
 begin
+  if HasCmdSwitch('VERIFYBUNDLE') then
+  begin
+    Result := False;
+    VerifyEmbeddedBundle;
+    Exit;
+  end;
   Result := AllowLiveOperation(WizardSilent);
 end;
 
@@ -315,10 +352,10 @@ begin
     ExpandConstant('{app}') + NewLine + NewLine;
   if HardwareOptionAvailable then
     Result := Result +
-      'Hardware setup requires a Windows administrator account. If selected, ' +
-      'it installs PawnIO, LibreHardwareMonitor and OpenRGB, stops other copies ' +
-      'and replaces their startup entries.' + NewLine + NewLine +
-      'Leave the first option unchecked to keep using your own tools.'
+      'Everything is included. Approve Windows administrator access for hardware setup. ' +
+      'Airglow keeps your OpenRGB server and startup settings. It may stop other ' +
+      'copies of LibreHardwareMonitor and turn off their startup entries.' + NewLine + NewLine +
+      'Clear the first option to use your own tools.'
   else
     Result := Result +
       'You can set up sensors, fan control and OpenRGB later in Settings > Sensors and devices.';
@@ -380,7 +417,7 @@ begin
     GetPreviousData('ManagedHardware', '1') <> '0');
   StartupChoice := ReadyChoice('Start Airglow in the &tray when I sign in', True);
   DesktopChoice := ReadyChoice('Create a &desktop shortcut', False);
-  // Notes from the backend helper (for example, which other LibreHardwareMonitor/OpenRGB
+  // Notes from the backend helper (for example, which other LibreHardwareMonitor
   // autostarts were turned off) are shown here on the finish page.
   NotesMemo := TNewMemo.Create(WizardForm);
   NotesMemo.Parent := WizardForm.FinishedPage;
@@ -399,6 +436,14 @@ begin
     SetPreviousData(PreviousDataKey, 'ManagedHardware', '0');
 end;
 
+function RestartInstructions(Resume: Boolean): String;
+begin
+  if Resume then
+    Result := 'Restart Windows, then open Airglow and choose Finish setup. All required files are already installed.'
+  else
+    Result := 'Restart Windows, then open Airglow to check your sensors, fans and lighting.';
+end;
+
 // Reads the helper's summary file: line 1 status, line 2 message, then one note per line.
 function ReadBackendNotes(const FileName: String): String;
 var
@@ -406,8 +451,11 @@ var
   I, StartAt: Integer;
 begin
   Result := '';
+  BackendResume := False;
   if not LoadStringsFromFile(FileName, Lines) then
     Exit;
+  if (GetArrayLength(Lines) > 0) and (BackendOutcome = 'reboot') then
+    BackendResume := Trim(Lines[0]) = 'resume';
   // After a failure the message line says what went wrong, so show it too.
   StartAt := 2;
   if (GetArrayLength(Lines) > 1) and (Pos('failed', Lines[0]) > 0) then
@@ -625,13 +673,12 @@ begin
   begin
     if (BackendOutcome = 'ok') and (BackendNotes = '') then
       WizardForm.FinishedLabel.Caption :=
-        'Airglow is installed. Sensors, fan control and OpenRGB are installed and running.'
+        'Airglow is installed. Open it to see which lights, sensors and fans are available.'
     else if BackendOutcome = 'ok' then
       WizardForm.FinishedLabel.Caption :=
         'Airglow is installed. Setup finished with these notes:'
     else if BackendOutcome = 'reboot' then
-      WizardForm.FinishedLabel.Caption :=
-        'Airglow is installed. Restart Windows to finish setting up sensors, fan control and lighting.'
+      WizardForm.FinishedLabel.Caption := RestartInstructions(BackendResume)
     else if BackendOutcome = 'cancelled' then
       WizardForm.FinishedLabel.Caption :=
         'Airglow is installed, but the sensor and fan backend was not set up because administrator permission was declined.' + #13#10 +

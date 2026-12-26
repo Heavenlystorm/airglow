@@ -1,5 +1,5 @@
-//! Native Rust GitHub auto-updater: release checking with ETag caching, chunked HTTPS download
-//! with progress, streaming hardware-accelerated SHA-256 verification, and detached self-swap restart.
+//! GitHub release checks with ETag caching. Windows can verify and stage its
+//! own executable. Linux updates stay with the installed package manager.
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -15,10 +15,19 @@ use std::time::Duration;
 use crate::automations::local_time_hm_wday;
 use crate::config::UpdateChannel;
 
-pub const GITHUB_RELEASES_API: &str =
-    "https://api.github.com/repos/Heavenlystorm/airglow/releases";
+pub const GITHUB_RELEASES_API: &str = "https://api.github.com/repos/Heavenlystorm/airglow/releases";
 pub const GITHUB_RELEASES_WEB: &str = "https://github.com/Heavenlystorm/airglow/releases";
-pub const BETA_RELEASES_PER_PAGE: usize = 15;
+// Paired releases share one GitHub list. Keep room for 15 versions of each OS.
+pub const BETA_RELEASES_PER_PAGE: usize = 30;
+
+pub fn platform_release_page(version: &str) -> String {
+    let prefix = if cfg!(target_os = "linux") {
+        "linux-v"
+    } else {
+        "v"
+    };
+    format!("{GITHUB_RELEASES_WEB}/tag/{prefix}{version}")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum UpdateStatus {
@@ -124,21 +133,23 @@ impl Ord for ParsedSemver {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
-            .then_with(|| match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
-                (true, true) => Ordering::Equal,
-                // Stable release has higher precedence than a pre-release of the same core version.
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => {
-                    for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
-                        let ord = a.cmp(b);
-                        if ord != Ordering::Equal {
-                            return ord;
+            .then_with(
+                || match (self.prerelease.is_empty(), other.prerelease.is_empty()) {
+                    (true, true) => Ordering::Equal,
+                    // Stable release has higher precedence than a pre-release of the same core version.
+                    (true, false) => Ordering::Greater,
+                    (false, true) => Ordering::Less,
+                    (false, false) => {
+                        for (a, b) in self.prerelease.iter().zip(other.prerelease.iter()) {
+                            let ord = a.cmp(b);
+                            if ord != Ordering::Equal {
+                                return ord;
+                            }
                         }
+                        self.prerelease.len().cmp(&other.prerelease.len())
                     }
-                    self.prerelease.len().cmp(&other.prerelease.len())
-                }
-            })
+                },
+            )
     }
 }
 
@@ -227,100 +238,121 @@ fn now_checked_label() -> String {
     format!("{h:02}:{m:02}")
 }
 
-fn contains_ascii_icase(haystack: &str, needle_lower: &[u8]) -> bool {
-    let h = haystack.as_bytes();
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if h.len() < needle_lower.len() {
-        return false;
-    }
-    h.windows(needle_lower.len())
-        .any(|w| w.iter().zip(needle_lower).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+// Assets are scoped to one repository and one tag. A setup executable, a
+// lookalike filename or a link into the other platform's release cannot
+// substitute for the executable used by the Windows swapper.
+fn release_asset_url(tag: &str, name: &str) -> String {
+    format!("{GITHUB_RELEASES_WEB}/download/{tag}/{name}")
 }
 
-fn ends_with_ascii_icase(s: &str, suffix_lower: &[u8]) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < suffix_lower.len() {
-        return false;
-    }
-    bytes[bytes.len() - suffix_lower.len()..]
+fn has_release_asset(release: &GitHubRelease, name: &str) -> bool {
+    let url = release_asset_url(&release.tag_name, name);
+    release
+        .assets
         .iter()
-        .zip(suffix_lower)
-        .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        .any(|asset| asset.name == name && asset.browser_download_url == url)
 }
 
+fn windows_update_urls(version: &str) -> (String, String) {
+    let tag = format!("v{version}");
+    (
+        release_asset_url(&tag, "Airglow.exe"),
+        release_asset_url(&tag, "SHA256SUMS.txt"),
+    )
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
 fn select_release_for_channel(
     releases: &[GitHubRelease],
     current: &str,
     channel: UpdateChannel,
     checked_at: String,
 ) -> UpdateStatus {
-    let mut best: Option<(&GitHubRelease, ParsedSemver)> = None;
-    for rel in releases {
-        if rel.draft {
-            continue;
-        }
-        let Some(ver) = parse_semver(&rel.tag_name) else {
-            continue;
-        };
-        let is_pre = rel.prerelease || !ver.prerelease.is_empty();
-        if channel == UpdateChannel::Stable && is_pre {
-            continue;
-        }
-        let replace = match &best {
-            None => true,
-            Some((_, best_ver)) => ver > *best_ver,
-        };
-        if replace {
-            best = Some((rel, ver));
-        }
+    select_platform_release(releases, current, channel, checked_at, None)
+}
+
+// Each installer records its format. Both package managers can be present on
+// the same computer, so their presence does not identify the installed build.
+#[cfg(any(target_os = "linux", test))]
+fn linux_package_extension(arch: &str, marker: &str) -> Option<&'static str> {
+    match (arch, marker.trim()) {
+        ("x86_64", "deb") => Some("deb"),
+        ("x86_64", "rpm") => Some("rpm"),
+        _ => None,
     }
+}
 
-    let Some((rel, ver)) = best else {
-        return UpdateStatus::UpToDate {
-            current: clean_version_label(current),
-            checked_at,
-        };
-    };
-
-    if !is_newer_version(current, &rel.tag_name) {
-        return UpdateStatus::UpToDate {
-            current: clean_version_label(current),
-            checked_at,
-        };
+#[cfg(target_os = "linux")]
+pub(crate) fn installed_package_extension() -> Option<&'static str> {
+    let path = Path::new("/opt/airglow/package-format");
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 16 {
+        return None;
     }
+    linux_package_extension(std::env::consts::ARCH, &fs::read_to_string(path).ok()?)
+}
 
-    let exe_url = rel
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("airglow.exe"))
-        .or_else(|| {
-            rel.assets.iter().find(|a| {
-                ends_with_ascii_icase(&a.name, b".exe")
-                    && contains_ascii_icase(&a.name, b"airglow")
-                    && !contains_ascii_icase(&a.name, b"setup")
-                    && !contains_ascii_icase(&a.name, b"installer")
-            })
-        })
-        .map(|a| a.browser_download_url.clone());
-
-    let sha256_url = rel
-        .assets
-        .iter()
-        .find(|a| a.name.eq_ignore_ascii_case("sha256sums.txt"))
-        .or_else(|| {
-            rel.assets.iter().find(|a| {
-                contains_ascii_icase(&a.name, b"sha256")
-                    && ends_with_ascii_icase(&a.name, b".txt")
-            })
-        })
-        .map(|a| a.browser_download_url.clone());
-
-    let html_url = if rel.html_url.trim().is_empty() {
-        GITHUB_RELEASES_WEB.to_string()
+// Keep the Windows "v" namespace intact for installed 2.x and 3.x clients.
+// They skip "linux-v..." during SemVer parsing, even on the beta channel.
+fn compatible_version<'a>(
+    release: &'a GitHubRelease,
+    linux_extension: Option<&str>,
+) -> Option<&'a str> {
+    let prefix = if linux_extension.is_some() {
+        "linux-v"
     } else {
-        rel.html_url.clone()
+        "v"
+    };
+    let version = release.tag_name.strip_prefix(prefix)?;
+    if !version.starts_with(|c: char| c.is_ascii_digit())
+        || !version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return None;
+    }
+    let matches = match linux_extension {
+        Some(ext @ ("deb" | "rpm")) => {
+            let name = format!("Airglow-Setup-{version}-linux-x86_64.{ext}");
+            has_release_asset(release, &name)
+        }
+        Some(_) => false,
+        None => {
+            has_release_asset(release, "Airglow.exe")
+                && has_release_asset(release, "SHA256SUMS.txt")
+        }
+    };
+    matches.then_some(version)
+}
+
+fn select_platform_release(
+    releases: &[GitHubRelease],
+    current: &str,
+    channel: UpdateChannel,
+    checked_at: String,
+    linux_extension: Option<&str>,
+) -> UpdateStatus {
+    let best = releases
+        .iter()
+        .filter(|rel| !rel.draft)
+        .filter_map(|rel| {
+            let version = compatible_version(rel, linux_extension)?;
+            let parsed = parse_semver(version)?;
+            let is_pre = rel.prerelease || !parsed.prerelease.is_empty();
+            if channel == UpdateChannel::Stable && is_pre {
+                return None;
+            }
+            Some((rel, version, parsed, is_pre))
+        })
+        .max_by(|a, b| a.2.cmp(&b.2));
+
+    let Some((rel, version, _, is_prerelease)) =
+        best.filter(|(_, version, _, _)| is_newer_version(current, version))
+    else {
+        return UpdateStatus::UpToDate {
+            current: clean_version_label(current),
+            checked_at,
+        };
     };
 
     let notes = rel
@@ -331,15 +363,25 @@ fn select_release_for_channel(
         .chars()
         .take(2000)
         .collect::<String>();
-
+    let (html_url, exe_url, sha256_url) = if let Some(ext) = linux_extension {
+        let package = format!("Airglow-Setup-{version}-linux-x86_64.{ext}");
+        (release_asset_url(&rel.tag_name, &package), None, None)
+    } else {
+        let (exe, sums) = windows_update_urls(version);
+        (
+            format!("{GITHUB_RELEASES_WEB}/tag/{}", rel.tag_name),
+            Some(exe),
+            Some(sums),
+        )
+    };
     UpdateStatus::Available {
         current: clean_version_label(current),
-        latest: clean_version_label(&rel.tag_name),
+        latest: version.into(),
         notes,
         html_url,
         exe_url,
         sha256_url,
-        is_prerelease: rel.prerelease || !ver.prerelease.is_empty(),
+        is_prerelease,
     }
 }
 
@@ -376,12 +418,21 @@ struct PersistedEtagCacheFile {
 
 const MAX_ETAG_CACHE_BYTES: u64 = 1024 * 1024;
 
+#[cfg(target_os = "linux")]
+pub fn update_etag_cache_path() -> PathBuf {
+    crate::config::linux_cache_dir().join("update-etag-cache.json")
+}
+
 /// Resolves the persistent GitHub ETag + release cache path
 /// (`%LOCALAPPDATA%\Airglow\update-etag-cache.json`, falling back to temp).
+#[cfg(not(target_os = "linux"))]
 pub fn update_etag_cache_path() -> PathBuf {
-    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    if let Some(local_app_data) =
+        resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
     {
-        return local_app_data.join("Airglow").join("update-etag-cache.json");
+        return local_app_data
+            .join("Airglow")
+            .join("update-etag-cache.json");
     }
     std::env::temp_dir().join("airglow-update-etag-cache.json")
 }
@@ -465,15 +516,43 @@ fn etag_cache() -> &'static Mutex<HashMap<UpdateChannel, CachedReleaseCheck>> {
 
 /// Checks GitHub Releases for a newer Airglow build on the chosen `channel`.
 pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus {
+    if cfg!(test) || crate::engine::hardware_output_disabled() {
+        return UpdateStatus::Idle;
+    }
+    #[cfg(target_os = "linux")]
+    let Some(extension) = installed_package_extension() else {
+        return UpdateStatus::Error(
+            "Could not identify the installed Linux package. Check GitHub Releases manually."
+                .into(),
+        );
+    };
+    let select = |releases: &[GitHubRelease]| {
+        #[cfg(target_os = "linux")]
+        {
+            select_platform_release(
+                releases,
+                current_version(),
+                channel,
+                now_checked_label(),
+                Some(extension),
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            select_release_for_channel(releases, current_version(), channel, now_checked_label())
+        }
+    };
     let client = match shared_http_client() {
         Ok(c) => c,
         Err(e) => return UpdateStatus::Error(format!("Update client error: {e}")),
     };
-    let url = match channel {
-        UpdateChannel::Stable => format!("{GITHUB_RELEASES_API}/latest"),
-        UpdateChannel::Beta => {
-            format!("{GITHUB_RELEASES_API}?per_page={BETA_RELEASES_PER_PAGE}")
-        }
+    // The highest Windows version can ship before its Linux packages. Check
+    // the recent list for Linux stable too, then filter by channel and format.
+    let latest_only = channel == UpdateChannel::Stable && !cfg!(target_os = "linux");
+    let url = if latest_only {
+        format!("{GITHUB_RELEASES_API}/latest")
+    } else {
+        format!("{GITHUB_RELEASES_API}?per_page={BETA_RELEASES_PER_PAGE}")
     };
     let cached_etag = etag_cache()
         .lock()
@@ -498,12 +577,7 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         && let Ok(map) = etag_cache().lock()
         && let Some(entry) = map.get(&channel)
     {
-        return select_release_for_channel(
-            &entry.releases,
-            current_version(),
-            channel,
-            now_checked_label(),
-        );
+        return select(&entry.releases);
     }
     if status.as_u16() == 403 || status.as_u16() == 429 {
         return UpdateStatus::Error(
@@ -533,18 +607,16 @@ pub async fn check_github_updates_async(channel: UpdateChannel) -> UpdateStatus 
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let releases = match channel {
-        UpdateChannel::Stable => match resp.json::<GitHubRelease>().await {
-            Ok(rel) => vec![rel],
-            Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
-        },
-        UpdateChannel::Beta => match resp.json::<Vec<GitHubRelease>>().await {
-            Ok(list) => list,
-            Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
-        },
+    let releases = if latest_only {
+        resp.json::<GitHubRelease>().await.map(|rel| vec![rel])
+    } else {
+        resp.json::<Vec<GitHubRelease>>().await
     };
-    let outcome =
-        select_release_for_channel(&releases, current_version(), channel, now_checked_label());
+    let releases = match releases {
+        Ok(list) => list,
+        Err(e) => return UpdateStatus::Error(format!("Invalid GitHub release data: {e}")),
+    };
+    let outcome = select(&releases);
 
     if let Some(etag) = new_etag
         && let Ok(mut map) = etag_cache().lock()
@@ -569,7 +641,8 @@ fn resolve_local_app_data(raw: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
 /// Resolves the user-writable staging path used when the installed executable folder is
 /// write-protected (e.g. `C:\Program Files\Airglow`): `%LOCALAPPDATA%\Airglow\updates\Airglow.new.exe`.
 pub fn elevated_staged_update_path() -> PathBuf {
-    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    if let Some(local_app_data) =
+        resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
     {
         return local_app_data
             .join("Airglow")
@@ -593,7 +666,8 @@ fn resolve_staging_dest_for_exe(exe_path: Option<&Path>) -> PathBuf {
 /// Resolves the staging path for a downloaded update (`%LOCALAPPDATA%\Airglow\Airglow.new.exe`,
 /// falling back alongside the current executable).
 pub fn staged_update_path() -> PathBuf {
-    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    if let Some(local_app_data) =
+        resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
     {
         let dir = local_app_data.join("Airglow");
         return dir.join("Airglow.new.exe");
@@ -609,7 +683,8 @@ pub fn staged_update_path() -> PathBuf {
 /// Resolves the always-writable log path for detached update-swapper errors
 /// (`%LOCALAPPDATA%\Airglow\update-last-error.log`, falling back to the temp directory).
 pub fn update_error_log_path() -> PathBuf {
-    if let Some(local_app_data) = resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
+    if let Some(local_app_data) =
+        resolve_local_app_data(std::env::var_os("LOCALAPPDATA").as_deref())
     {
         return local_app_data.join("Airglow").join("update-last-error.log");
     }
@@ -619,6 +694,9 @@ pub fn update_error_log_path() -> PathBuf {
 /// Reads and removes any error written by the detached update swapper on the previous restart
 /// attempt. Returns `None` when no log exists or it is blank.
 pub fn take_last_update_error() -> Option<String> {
+    if !cfg!(windows) || cfg!(test) || crate::engine::hardware_output_disabled() {
+        return None;
+    }
     take_last_update_error_from(&update_error_log_path())
 }
 
@@ -842,7 +920,10 @@ mod sha256_impl {
                 )
             };
             if st < 0 || alg.is_null() {
-                bail!("CNG BCryptOpenAlgorithmProvider(SHA256) failed: 0x{:08x}", st as u32);
+                bail!(
+                    "CNG BCryptOpenAlgorithmProvider(SHA256) failed: 0x{:08x}",
+                    st as u32
+                );
             }
             let mut hash: BcryptHashHandle = std::ptr::null_mut();
             let st = unsafe {
@@ -867,9 +948,8 @@ mod sha256_impl {
 
         pub fn update(&mut self, data: &[u8]) -> Result<()> {
             for chunk in data.chunks(1 << 30) {
-                let st = unsafe {
-                    BCryptHashData(self.hash, chunk.as_ptr(), chunk.len() as u32, 0)
-                };
+                let st =
+                    unsafe { BCryptHashData(self.hash, chunk.as_ptr(), chunk.len() as u32, 0) };
                 if st < 0 {
                     bail!("CNG BCryptHashData failed: 0x{:08x}", st as u32);
                 }
@@ -879,9 +959,8 @@ mod sha256_impl {
 
         pub fn finish(self) -> Result<[u8; 32]> {
             let mut digest = [0u8; 32];
-            let st = unsafe {
-                BCryptFinishHash(self.hash, digest.as_mut_ptr(), digest.len() as u32, 0)
-            };
+            let st =
+                unsafe { BCryptFinishHash(self.hash, digest.as_mut_ptr(), digest.len() as u32, 0) };
             if st < 0 {
                 bail!("CNG BCryptFinishHash failed: 0x{:08x}", st as u32);
             }
@@ -1042,6 +1121,30 @@ mod sha256_impl {
 
 pub(crate) use sha256_impl::StreamingSha256;
 
+// A digest protects the bytes in transit. Check the target as well, so even
+// a mistakenly renamed Linux payload with a matching digest cannot be staged.
+fn verify_windows_image(mut image: impl std::io::Read + std::io::Seek) -> Result<()> {
+    let mut dos = [0; 64];
+    image.read_exact(&mut dos)?;
+    if !dos.starts_with(b"MZ") {
+        bail!("Missing Windows executable header.");
+    }
+    let offset = u32::from_le_bytes(dos[60..64].try_into().unwrap());
+    if !(64..=1_048_576).contains(&offset) {
+        bail!("Invalid Windows executable header offset.");
+    }
+    image.seek(std::io::SeekFrom::Start(u64::from(offset)))?;
+    let mut pe = [0; 26];
+    image.read_exact(&mut pe)?;
+    // IMAGE_FILE_MACHINE_AMD64, executable image, no DLL, PE32+.
+    let flags = u16::from_le_bytes([pe[22], pe[23]]);
+    if !pe.starts_with(b"PE\0\0\x64\x86") || flags & 0x2002 != 0x0002 || pe[24..26] != [0x0b, 0x02]
+    {
+        bail!("Expected a Windows x64 application.");
+    }
+    Ok(())
+}
+
 /// Downloads `exe_url` to `%LOCALAPPDATA%\Airglow\Airglow.new.exe`, requires and verifies
 /// SHA-256 via `sha256_url`, and returns `UpdateStatus::ReadyToRestart` or `UpdateStatus::Error`.
 pub async fn download_update_async(
@@ -1141,7 +1244,10 @@ fn verify_staged_update_sha256(staged: &Path) -> Result<()> {
         .with_context(|| format!("read staged update checksum {}", sidecar.display()))?;
     let expected = expected.trim().to_ascii_lowercase();
     if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("Staged update checksum file {} is invalid", sidecar.display());
+        bail!(
+            "Staged update checksum file {} is invalid",
+            sidecar.display()
+        );
     }
     let actual = sha256_file_hex(staged)?;
     if actual != expected {
@@ -1150,7 +1256,9 @@ fn verify_staged_update_sha256(staged: &Path) -> Result<()> {
     Ok(())
 }
 
-async fn read_sha256_sums_bounded(mut resp: reqwest::Response) -> std::result::Result<String, String> {
+async fn read_sha256_sums_bounded(
+    mut resp: reqwest::Response,
+) -> std::result::Result<String, String> {
     if resp
         .content_length()
         .is_some_and(|len| len > MAX_SHA256_SUMS_BYTES as u64)
@@ -1214,6 +1322,27 @@ where
     if !s_url.starts_with("https://") {
         return UpdateStatus::Error("Checksum URL must use HTTPS.".to_string());
     }
+    if !cfg!(windows) {
+        return UpdateStatus::Error(
+            "Use the package for your system from GitHub Releases.".to_string(),
+        );
+    }
+    let (exe, sums) = windows_update_urls(&latest);
+    if !is_newer_version(current_version(), &latest)
+        || !latest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || exe_url != exe
+        || *s_url != sums
+    {
+        return UpdateStatus::Error(
+            "The Windows application and checksum must belong to the same newer Windows release."
+                .into(),
+        );
+    }
+    if cfg!(test) || crate::engine::hardware_output_disabled() {
+        return UpdateStatus::Idle;
+    }
 
     let client = match shared_http_client() {
         Ok(c) => c,
@@ -1223,14 +1352,6 @@ where
     on_progress(0);
 
     const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
-    let exe_asset_name = exe_url
-        .split('?')
-        .next()
-        .unwrap_or(&exe_url)
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Airglow.exe");
 
     // Fetch mandatory SHA256SUMS.txt before downloading the binary.
     let expected_sha256 = match client
@@ -1240,14 +1361,12 @@ where
         .await
     {
         Ok(resp) if resp.status().is_success() => match read_sha256_sums_bounded(resp).await {
-            Ok(text) => match parse_sha256_sums(&text, exe_asset_name)
-                .or_else(|| parse_sha256_sums(&text, "Airglow.exe"))
-            {
+            Ok(text) => match parse_sha256_sums(&text, "Airglow.exe") {
                 Some(hash) => hash,
                 None => {
-                    return UpdateStatus::Error(format!(
-                        "SHA256SUMS.txt did not contain a valid {exe_asset_name} hash."
-                    ));
+                    return UpdateStatus::Error(
+                        "SHA256SUMS.txt did not contain a valid Airglow.exe hash.".into(),
+                    );
                 }
             },
             Err(e) => {
@@ -1275,15 +1394,14 @@ where
         Err(e) => return UpdateStatus::Error(format!("Download failed: {e}")),
     };
     if !resp.status().is_success() {
-        return UpdateStatus::Error(format!(
-            "Download returned HTTP {}",
-            resp.status().as_u16()
-        ));
+        return UpdateStatus::Error(format!("Download returned HTTP {}", resp.status().as_u16()));
     }
 
     let total_bytes = resp.content_length();
     if total_bytes.is_some_and(|n| n > MAX_UPDATE_DOWNLOAD_BYTES) {
-        return UpdateStatus::Error("Update download exceeded the 256 MB safety limit.".to_string());
+        return UpdateStatus::Error(
+            "Update download exceeded the 256 MB safety limit.".to_string(),
+        );
     }
     let dest = resolve_staging_dest_for_exe(std::env::current_exe().ok().as_deref());
     if let Some(parent) = dest.parent()
@@ -1380,6 +1498,14 @@ where
         return UpdateStatus::Error(format!(
             "SHA-256 mismatch (expected {expected}, got {actual_digest})"
         ));
+    }
+
+    if let Err(error) = fs::File::open(&part_path)
+        .map_err(anyhow::Error::from)
+        .and_then(verify_windows_image)
+    {
+        let _ = fs::remove_file(&part_path);
+        return UpdateStatus::Error(format!("Invalid Windows update: {error}"));
     }
 
     let mut rename_err = None;
@@ -1648,7 +1774,10 @@ fn spawn_swap_powershell_elevated(powershell_exe: &Path, script_path: &Path) -> 
         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
         script_path.display()
     );
-    let params_wide: Vec<u16> = params_str.encode_utf16().chain(std::iter::once(0)).collect();
+    let params_wide: Vec<u16> = params_str
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let mut info = ShellExecuteInfoW {
         cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
@@ -1686,12 +1815,19 @@ fn spawn_swap_powershell_elevated(powershell_exe: &Path, script_path: &Path) -> 
 /// current Airglow process exits, requesting UAC elevation (`ShellExecuteExW` `"runas"`) ONLY when
 /// `target`'s install folder is not user-writable (e.g. `C:\Program Files\Airglow`).
 pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
+    if !cfg!(windows) || cfg!(test) || crate::engine::hardware_output_disabled() {
+        bail!("In-place updates are unavailable in this session.");
+    }
     if !staged.is_file() {
         bail!("Staged update binary not found at {}", staged.display());
     }
     verify_staged_update_sha256(staged)?;
+    verify_windows_image(fs::File::open(staged)?)?;
     let Some(target_dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        bail!("Cannot determine target install folder for {}", target.display());
+        bail!(
+            "Cannot determine target install folder for {}",
+            target.display()
+        );
     };
     if !target_dir.is_dir() {
         bail!(
@@ -1756,6 +1892,9 @@ pub fn launch_staged_update(staged: &Path, target: &Path) -> Result<()> {
 /// Spawns a detached PowerShell swap script that waits for the current Airglow process to exit,
 /// replaces `current_exe()` with `staged_exe`, and relaunches Airglow cleanly.
 pub fn apply_staged_update_and_restart(staged_exe: &str) -> Result<()> {
+    if !cfg!(windows) || cfg!(test) || crate::engine::hardware_output_disabled() {
+        bail!("In-place updates are unavailable in this session.");
+    }
     let staged = PathBuf::from(staged_exe);
     let current = std::env::current_exe().context("resolve current executable path")?;
     launch_staged_update(&staged, &current)
@@ -1793,119 +1932,222 @@ mod tests {
         assert!(!is_newer_version("invalid", "2.1.0"));
     }
 
+    fn fixture_release(tag: &str, names: &[&str]) -> GitHubRelease {
+        GitHubRelease {
+            tag_name: tag.into(),
+            body: Some("Release notes".into()),
+            html_url: "https://example.invalid/untrusted".into(),
+            draft: false,
+            prerelease: false,
+            assets: names
+                .iter()
+                .map(|&name| GitHubAsset {
+                    name: name.into(),
+                    browser_download_url: format!("{GITHUB_RELEASES_WEB}/download/{tag}/{name}"),
+                })
+                .collect(),
+        }
+    }
+
     #[test]
     fn release_selection_respects_stable_vs_beta_channel_and_extracts_assets() {
-        let releases = vec![
-            GitHubRelease {
-                tag_name: "v2.2.0-beta.1".to_string(),
-                body: Some("Beta notes".to_string()),
-                html_url: "https://github.com/Heavenlystorm/airglow/releases/tag/v2.2.0-beta.1"
-                    .to_string(),
-                draft: false,
-                prerelease: true,
-                assets: vec![
-                    GitHubAsset {
-                        name: "Airglow.exe".to_string(),
-                        browser_download_url: "https://example.com/Airglow-beta.exe".to_string(),
-                    },
-                    GitHubAsset {
-                        name: "SHA256SUMS.txt".to_string(),
-                        browser_download_url: "https://example.com/SHA256SUMS.txt".to_string(),
-                    },
-                ],
-            },
-            GitHubRelease {
-                tag_name: "v2.1.0".to_string(),
-                body: Some("Stable release notes".to_string()),
-                html_url: "https://github.com/Heavenlystorm/airglow/releases/tag/v2.1.0"
-                    .to_string(),
-                draft: false,
-                prerelease: false,
-                assets: vec![GitHubAsset {
-                    name: "Airglow.exe".to_string(),
-                    browser_download_url: "https://example.com/Airglow.exe".to_string(),
-                }],
-            },
-            GitHubRelease {
-                tag_name: "v9.9.9".to_string(),
-                body: Some("Draft".to_string()),
-                html_url: String::new(),
-                draft: true,
-                prerelease: false,
-                assets: vec![],
-            },
+        let windows = |tag| fixture_release(tag, &["Airglow.exe", "SHA256SUMS.txt"]);
+        let mut draft = windows("v9.9.9");
+        draft.draft = true;
+        let mut flagged_beta = windows("v3.4.0-beta.1");
+        flagged_beta.prerelease = true;
+        let releases = [
+            draft,
+            // Even a mislabeled Linux release with complete Windows assets
+            // must never outrank the real Windows release.
+            windows("linux-v9.0.0"),
+            fixture_release("v8.0.0", &["Airglow-Setup-8.0.0-linux-x86_64.deb"]),
+            fixture_release("v7.0.0", &["Airglow.exe"]),
+            fixture_release("v6.0.0", &["Airglow-linux.exe", "SHA256SUMS.txt"]),
+            flagged_beta,
+            windows("v3.3.0"),
         ];
-
-        // Stable channel skips prereleases and drafts
-        let stable =
-            select_release_for_channel(&releases, "2.0.0", UpdateChannel::Stable, "10:00".into());
-        match stable {
-            UpdateStatus::Available {
-                current,
-                latest,
-                exe_url,
-                sha256_url,
-                is_prerelease,
-                ..
-            } => {
-                assert_eq!(current, "2.0.0");
-                assert_eq!(latest, "2.1.0");
-                assert_eq!(exe_url.as_deref(), Some("https://example.com/Airglow.exe"));
-                assert_eq!(sha256_url, None);
-                assert!(!is_prerelease);
-            }
-            other => panic!("expected Available, got {other:?}"),
+        for (channel, version, is_prerelease) in [
+            (UpdateChannel::Stable, "3.3.0", false),
+            (UpdateChannel::Beta, "3.4.0-beta.1", true),
+        ] {
+            let url = format!("{GITHUB_RELEASES_WEB}/download/v{version}");
+            assert_eq!(
+                select_release_for_channel(&releases, "3.2.0", channel, "10:00".into()),
+                UpdateStatus::Available {
+                    current: "3.2.0".into(),
+                    latest: version.into(),
+                    notes: "Release notes".into(),
+                    html_url: format!("{GITHUB_RELEASES_WEB}/tag/v{version}"),
+                    exe_url: Some(format!("{url}/Airglow.exe")),
+                    sha256_url: Some(format!("{url}/SHA256SUMS.txt")),
+                    is_prerelease,
+                }
+            );
         }
+        assert!(matches!(
+            select_release_for_channel(&releases, "3.3.0", UpdateChannel::Stable, "10:05".into()),
+            UpdateStatus::UpToDate { .. }
+        ));
+    }
 
-        // Beta channel picks 2.2.0-beta.1
-        let beta =
-            select_release_for_channel(&releases, "2.0.0", UpdateChannel::Beta, "10:00".into());
-        match beta {
-            UpdateStatus::Available {
-                latest,
-                exe_url,
-                sha256_url,
-                is_prerelease,
-                ..
-            } => {
-                assert_eq!(latest, "2.2.0-beta.1");
-                assert_eq!(
-                    exe_url.as_deref(),
-                    Some("https://example.com/Airglow-beta.exe")
-                );
-                assert_eq!(
-                    sha256_url.as_deref(),
-                    Some("https://example.com/SHA256SUMS.txt")
-                );
-                assert!(is_prerelease);
-            }
-            other => panic!("expected Available, got {other:?}"),
+    #[test]
+    fn existing_windows_semver_parser_cannot_recognize_linux_tags() {
+        for tag in ["linux-v3.4.0-beta.1", "linux-v99.0.0"] {
+            assert!(parse_semver(tag).is_none());
+            assert!(!is_newer_version("3.3.0", tag));
         }
+    }
 
-        // Already on 2.1.0 on Stable -> UpToDate
-        let up_to_date =
-            select_release_for_channel(&releases, "2.1.0", UpdateChannel::Stable, "10:05".into());
+    #[test]
+    fn windows_rejects_cross_release_links_even_with_correct_asset_names() {
+        let mut win = fixture_release("v3.4.0", &["Airglow.exe", "SHA256SUMS.txt"]);
+        for (idx, wrong) in [
+            (0, release_asset_url("linux-v3.4.0", "Airglow.exe")),
+            (
+                0,
+                release_asset_url("v3.4.0", "Airglow-Setup-3.4.0-linux-x86_64.rpm"),
+            ),
+            (1, release_asset_url("v3.3.0", "SHA256SUMS.txt")),
+            (1, "https://example.invalid/SHA256SUMS.txt".into()),
+        ] {
+            let saved = std::mem::replace(&mut win.assets[idx].browser_download_url, wrong);
+            assert!(compatible_version(&win, None).is_none());
+            win.assets[idx].browser_download_url = saved;
+        }
+    }
+
+    #[test]
+    fn windows_image_guard_rejects_linux_packages_and_wrong_architecture() {
+        use std::io::Cursor;
+        let mut bytes = vec![0; 1024];
+        for magic in [&b"\x7fELF"[..], b"!<arch>\n", b"\xed\xab\xee\xdb"] {
+            bytes[..magic.len()].copy_from_slice(magic);
+            assert!(verify_windows_image(Cursor::new(&bytes)).is_err());
+        }
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&128_u32.to_le_bytes());
+        bytes[128..134].copy_from_slice(b"PE\0\0\x64\x86");
+        bytes[150] = 2;
+        bytes[152..154].copy_from_slice(&[0x0b, 0x02]);
+        verify_windows_image(Cursor::new(&bytes)).unwrap();
+        bytes[151] = 0x20;
+        assert!(verify_windows_image(Cursor::new(&bytes)).is_err());
+        bytes[151] = 0;
+        bytes[132..134].copy_from_slice(&0xaa64_u16.to_le_bytes());
+        assert!(verify_windows_image(Cursor::new(&bytes)).is_err());
+        assert!(verify_windows_image(Cursor::new(&bytes[..125])).is_err());
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        verify_windows_image(fs::File::open(std::env::current_exe().unwrap()).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn linux_installer_marker_matches_only_supported_machine_formats() {
+        assert_eq!(linux_package_extension("x86_64", "deb\n"), Some("deb"));
+        assert_eq!(linux_package_extension("x86_64", "rpm\n"), Some("rpm"));
+        assert_eq!(linux_package_extension("aarch64", "deb"), None);
+        for marker in ["", "deb\nrpm", "exe", "../deb", "linux"] {
+            assert_eq!(linux_package_extension("x86_64", marker), None);
+        }
+    }
+
+    #[test]
+    fn linux_checks_select_the_newest_matching_package_without_exposing_executables() {
+        let release =
+            |version: &str, names: &[&str]| fixture_release(&format!("linux-v{version}"), names);
+        let mut draft = release("8.0.0", &["Airglow-Setup-8.0.0-linux-x86_64.deb"]);
+        draft.draft = true;
+        let releases = [
+            draft,
+            fixture_release("v9.0.0", &["Airglow-Setup-9.0.0-linux-x86_64.deb"]),
+            release("7.0.0", &["Airglow.exe", "SHA256SUMS.txt"]),
+            release(
+                "6.0.0",
+                &[
+                    "Airglow-Setup-6.0.0-linux-aarch64.deb",
+                    "Airglow-Setup-5.0.0-linux-x86_64.deb",
+                    "Airglow-Setup-6.0.0-linux-x86_64.deb.asc",
+                ],
+            ),
+            release(
+                "5.0.0-beta.2",
+                &["Airglow-Setup-5.0.0-beta.2-linux-x86_64.deb"],
+            ),
+            release("4.1.0", &["Airglow-Setup-4.1.0-linux-x86_64.rpm"]),
+            release(
+                "4.0.0",
+                &[
+                    "Airglow-Setup-4.0.0-linux-x86_64.deb",
+                    "Airglow.exe",
+                    "SHA256SUMS.txt",
+                ],
+            ),
+        ];
+        let select = |current: &str, channel, ext| {
+            select_platform_release(&releases, current, channel, "10:00".into(), Some(ext))
+        };
+        for (channel, ext, expected, prerelease) in [
+            (UpdateChannel::Stable, "deb", "4.0.0", false),
+            (UpdateChannel::Stable, "rpm", "4.1.0", false),
+            (UpdateChannel::Beta, "deb", "5.0.0-beta.2", true),
+        ] {
+            assert_eq!(
+                select("3.0.0", channel, ext),
+                UpdateStatus::Available {
+                    current: "3.0.0".into(),
+                    latest: expected.into(),
+                    notes: "Release notes".into(),
+                    html_url: format!(
+                        "{GITHUB_RELEASES_WEB}/download/linux-v{expected}/Airglow-Setup-{expected}-linux-x86_64.{ext}"
+                    ),
+                    exe_url: None,
+                    sha256_url: None,
+                    is_prerelease: prerelease,
+                }
+            );
+        }
+        assert!(matches!(
+            select("4.0.0", UpdateChannel::Stable, "deb"),
+            UpdateStatus::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn isolated_update_checks_never_access_the_network_or_swapper() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         assert_eq!(
-            up_to_date,
-            UpdateStatus::UpToDate {
-                current: "2.1.0".to_string(),
-                checked_at: "10:05".to_string(),
-            }
+            runtime.block_on(check_github_updates_async(UpdateChannel::Stable)),
+            UpdateStatus::Idle
         );
+        let status = runtime.block_on(download_update_with_progress_async(
+            release_asset_url("v999.0.0", "Airglow.exe"),
+            Some(release_asset_url("v999.0.0", "SHA256SUMS.txt")),
+            "999.0.0".into(),
+            |_| panic!("unexpected download"),
+        ));
+        #[cfg(not(windows))]
+        assert!(matches!(status, UpdateStatus::Error(message) if message.contains("package")));
+        #[cfg(windows)]
+        assert_eq!(status, UpdateStatus::Idle);
+        assert!(take_last_update_error().is_none());
+        assert!(apply_staged_update_and_restart("unused").is_err());
     }
 
     #[test]
     fn parses_sha256_sums_for_airglow_exe() {
         let hash_a = "a".repeat(64);
         let hash_b = "b".repeat(64);
-        let manifest = format!(
-            "# checksums\n{hash_a}  other.zip\n{hash_b} *dist/Airglow.exe\n"
-        );
+        let manifest = format!("# checksums\n{hash_a}  other.zip\n{hash_b} *dist/Airglow.exe\n");
         assert_eq!(
             parse_sha256_sums(&manifest, "Airglow.exe"),
             Some(hash_b.clone())
         );
-        assert_eq!(parse_sha256_sums(&hash_a, "Airglow.exe"), Some(hash_a.clone()));
+        assert_eq!(
+            parse_sha256_sums(&hash_a, "Airglow.exe"),
+            Some(hash_a.clone())
+        );
         // Single line naming a DIFFERENT file must NOT match an unrelated target.
         let single_other = format!("{hash_a}  Airglow.exe\n");
         assert_eq!(
@@ -1917,23 +2159,14 @@ mod tests {
 
     #[test]
     fn release_selection_does_not_pick_setup_installer_as_self_update_exe() {
-        let releases = vec![GitHubRelease {
-            tag_name: "v3.1.0".to_string(),
-            body: None,
-            html_url: "https://example.com/v3.1.0".to_string(),
-            draft: false,
-            prerelease: false,
-            assets: vec![GitHubAsset {
-                name: "Airglow-Setup-3.1.0-windows-x64.exe".to_string(),
-                browser_download_url: "https://example.com/Airglow-Setup-3.1.0-windows-x64.exe"
-                    .to_string(),
-            }],
-        }];
-        match select_release_for_channel(&releases, "3.0.0", UpdateChannel::Stable, "12:00".into())
-        {
-            UpdateStatus::Available { exe_url, .. } => assert_eq!(exe_url, None),
-            other => panic!("expected Available, got {other:?}"),
-        }
+        let releases = [fixture_release(
+            "v3.1.0",
+            &["Airglow-Setup-3.1.0-windows-x64.exe", "SHA256SUMS.txt"],
+        )];
+        assert!(matches!(
+            select_release_for_channel(&releases, "3.0.0", UpdateChannel::Stable, "12:00".into()),
+            UpdateStatus::UpToDate { .. }
+        ));
     }
 
     #[test]
@@ -2011,7 +2244,10 @@ mod tests {
             .rfind("try { Start-AirglowProcess $target $targetDir } catch {}")
             .unwrap();
         assert!(relaunch_pos > backup_restore_end);
-        assert!(else_block[backup_restore_end..relaunch_pos].contains("if (Test-Path -LiteralPath $target)"));
+        assert!(
+            else_block[backup_restore_end..relaunch_pos]
+                .contains("if (Test-Path -LiteralPath $target)")
+        );
 
         // Inside `if ($swapped)`, $backup must only be deleted AFTER Start-AirglowProcess succeeds, and
         // catch must log to $errLog and roll back $backup -> $target before relaunch.
@@ -2021,7 +2257,9 @@ mod tests {
         let start_pos = swapped_block
             .find("Start-AirglowProcess $target $targetDir")
             .unwrap();
-        let swapped_backup_rm = swapped_block.find("Remove-Item -LiteralPath $backup").unwrap();
+        let swapped_backup_rm = swapped_block
+            .find("Remove-Item -LiteralPath $backup")
+            .unwrap();
         let catch_pos = swapped_block.find("} catch {").unwrap();
         assert!(
             swapped_backup_rm > start_pos && swapped_backup_rm < catch_pos,
@@ -2062,15 +2300,17 @@ mod tests {
         );
         let bytes = swap_script_bytes(&script);
         assert_eq!(bytes[..3], [0xEF, 0xBB, 0xBF]);
-        assert!(String::from_utf8(bytes[3..].to_vec()).unwrap().contains("Jürgen"));
+        assert!(
+            String::from_utf8(bytes[3..].to_vec())
+                .unwrap()
+                .contains("Jürgen")
+        );
     }
 
     #[test]
     fn install_dir_writability_and_take_last_update_error_work() {
-        let dir = std::env::temp_dir().join(format!(
-            "airglow_upd_check_test_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("airglow_upd_check_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -2081,7 +2321,9 @@ mod tests {
 
         // Missing parent dir fails with an actionable error message.
         let missing = dir.join("nonexistent-subdir").join("Airglow.exe");
-        let err = check_install_dir_writable(&missing).unwrap_err().to_string();
+        let err = check_install_dir_writable(&missing)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("not writable"), "err: {err}");
 
         // take_last_update_error_from strips UTF-8 BOM, returns message once, and deletes log.
@@ -2118,12 +2360,8 @@ mod tests {
 
         // Two-block standard NIST vector
         let mut h_multi = StreamingSha256::new().unwrap();
-        h_multi
-            .update(b"abcdbcdecdefdefgefghfghighijhijk")
-            .unwrap();
-        h_multi
-            .update(b"ijkljklmklmnlmnomnopnopq")
-            .unwrap();
+        h_multi.update(b"abcdbcdecdefdefgefghfghighijhijk").unwrap();
+        h_multi.update(b"ijkljklmklmnlmnomnopnopq").unwrap();
         assert_eq!(
             encode_sha256_hex_lower(&h_multi.finish().unwrap()),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
@@ -2199,7 +2437,7 @@ mod tests {
 
     #[test]
     fn etag_cache_persists_to_disk_unique_parts_and_relaunch_arg_filtering() {
-        assert_eq!(BETA_RELEASES_PER_PAGE, 15);
+        assert_eq!(BETA_RELEASES_PER_PAGE, 2 * 15);
         let dir = std::env::temp_dir().join(format!(
             "airglow_etag_persist_{}_{}",
             std::process::id(),

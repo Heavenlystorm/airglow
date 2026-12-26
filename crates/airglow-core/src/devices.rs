@@ -16,6 +16,9 @@ pub const NZXT_MAX_LEDS: usize = 40;
 pub const ASUS_AURA_MAX_LEDS: usize = 255;
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+// NZXT telemetry and the reader both run once per second. Allow scheduling
+// jitter, but never let three missed reports stand in for live feedback.
+const FAN_RPM_MAX_AGE: Duration = Duration::from_secs(3);
 
 /// NZXT HUE 2 / Control Hub expect each LED as green, red, blue on the wire. A zone's
 /// `color_order` is a correction on top of that (RGB = LEDs behave normally), so the hub
@@ -41,9 +44,82 @@ fn eq_usize_ascii(s: &str, mut n: usize) -> bool {
 /// or `openrgb:`). Legacy hand-authored or sample zone IDs (e.g. `front-intake`, `strip-1`) do not.
 #[inline]
 pub(crate) fn is_hardware_namespaced_zone_id(id: &str) -> bool {
-    id.starts_with("nzxt-hub/")
+    id.starts_with("openrgb:")
+        || id.starts_with("nzxt-hub/")
         || id.starts_with("asus-aura/")
-        || id.starts_with("openrgb:")
+        || native_instance_zone(id, "nzxt-", "ch")
+        || native_instance_zone(id, "asus-", "argb")
+}
+
+fn native_instance_zone(id: &str, family: &str, channel: &str) -> bool {
+    let Some((device, suffix)) = id.strip_prefix(family).and_then(|s| s.split_once('/')) else {
+        return false;
+    };
+    let pid = device.split('-').next().unwrap_or_default();
+    pid.len() == 4 && pid.bytes().all(|b| b.is_ascii_hexdigit()) && suffix.starts_with(channel)
+}
+
+/// One prefix per enumerated HID device, shared by discovery and the RGB writer.
+/// Existing instance bindings win, even when a sibling is unplugged. A pre-existing
+/// family-wide configuration belongs to only one remaining controller.
+pub fn native_zone_prefixes(
+    specs: &[HidControllerSpec],
+    existing: &[String],
+    dismissed: &[String],
+) -> Vec<Option<String>> {
+    let mut prefixes = vec![None; specs.len()];
+    let bound = |prefix: &str| existing.iter().chain(dismissed).any(|s| s.starts_with(prefix));
+    for (nzxt, legacy, channel) in [
+        (true, "nzxt-hub/ch", "ch"),
+        (false, "asus-aura/argb", "argb"),
+    ] {
+        let mut members: Vec<_> = specs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.rgb_channels > 0 && if nzxt { s.is_nzxt } else { s.is_asus_aura }
+            })
+            .collect();
+        members.sort_by_key(|(_, s)| s.id.as_str());
+        let family = if nzxt { "nzxt-" } else { "asus-" };
+        let has_instance = existing.iter().chain(dismissed)
+            .any(|id| native_instance_zone(id, family, channel));
+        let mut legacy_available = (members.len() == 1 && !has_instance) || bound(legacy);
+        for (index, spec) in members {
+            if let Some(alias) = &spec.path_alias {
+                let qualified = format!("{}-", spec.id);
+                if existing.iter().chain(dismissed).any(|id| {
+                    id.strip_prefix(&qualified)
+                        .and_then(|tail| tail.split_once('/'))
+                        .is_some_and(|(path_hash, suffix)| {
+                            path_hash.len() == 8
+                                && path_hash.bytes().all(|b| b.is_ascii_hexdigit())
+                                && suffix.starts_with(channel)
+                        })
+                }) {
+                    // This serial was previously ambiguous. Only this exact
+                    // controller's saved path may supply a channel. A new
+                    // port gets an independent prefix, never a sibling's
+                    // saved mapping or an ambiguous family-wide fallback.
+                    if spec.online {
+                        prefixes[index] = Some(format!("{alias}/{channel}"));
+                    }
+                    continue;
+                }
+            }
+            let instance = format!("{}/{channel}", spec.id);
+            let prefix = if legacy_available && !bound(&instance) {
+                legacy_available = false;
+                legacy.to_string()
+            } else {
+                instance
+            };
+            if spec.online {
+                prefixes[index] = Some(prefix);
+            }
+        }
+    }
+    prefixes
 }
 
 /// Index of the zone that drives hardware channel `ch` (0-based) of a controller family.
@@ -85,7 +161,7 @@ fn resolve_family_channels_with_dismissed(
         }
     }
     let family_dismissed = dismissed_ids.iter().any(|d| d.starts_with(prefix));
-    if !any_family && !family_dismissed {
+    if !any_family && !family_dismissed && matches!(prefix, "nzxt-hub/ch" | "asus-aura/argb") {
         for (ch, slot) in map.iter_mut().take(limit).enumerate() {
             if let Some(id) = zone_ids.get(ch)
                 && !is_hardware_namespaced_zone_id(id)
@@ -317,6 +393,9 @@ pub struct DiscoveredDevice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HidControllerSpec {
     pub id: String,
+    /// Path-qualified ID for a serial that currently appears only once.
+    /// Contains hashes only. It stays out of DiscoveredDevice and exports.
+    pub(crate) path_alias: Option<String>,
     pub name: String,
     pub vid: u16,
     pub pid: u16,
@@ -342,11 +421,27 @@ impl Family {
     }
 }
 
+const ASUS_AURA_PRODUCTS: &[u16] = &[
+    0x19AF, 0x18F3, 0x1939, 0x1AA6, 0x1BED, 0x1872, 0x18A3, 0x18A5, 0x1867, 0x1876,
+];
+
+// Product ID, direct lighting channels and individually reported fan ports.
+const NZXT_PRODUCTS: &[(u16, u8, u8)] = &[
+    (NZXT_CONTROL_HUB_PID, 5, 5),
+    (0x2006, 2, 3), (0x200D, 2, 3), (0x200F, 2, 3),
+    (0x2009, 2, 3), (0x200E, 2, 3), (0x2010, 2, 3),
+    (0x2001, 4, 0), (0x2002, 2, 0), (0x2020, 6, 3),
+    (0x2011, 0, 3), (0x2019, 0, 3), (0x201F, 0, 3),
+];
+
+/// Static catalog for the Linux installer. Reading it never enumerates the host.
+pub fn native_usb_products() -> impl Iterator<Item = (u16, u16)> {
+    ASUS_AURA_PRODUCTS.iter().map(|&pid| (ASUS_VID, pid))
+        .chain(NZXT_PRODUCTS.iter().map(|&(pid, _, _)| (NZXT_VID, pid)))
+}
+
 fn is_asus_aura_pid(pid: u16) -> bool {
-    matches!(
-        pid,
-        0x19AF | 0x18F3 | 0x1939 | 0x1AA6 | 0x1BED | 0x1872 | 0x18A3 | 0x18A5 | 0x1867 | 0x1876
-    )
+    ASUS_AURA_PRODUCTS.contains(&pid)
 }
 
 /// Returns `true` when a USB HID interface matches an ASUS Aura motherboard controller.
@@ -370,32 +465,51 @@ fn is_asus_aura_hid(
     usage_page == 0 && (interface_number == 2 || interface_number == -1)
 }
 
-/// Strips trailing Windows HID collection suffixes (`&col01`, `&col02`) so multiple top-level
-/// collections on the same USB interface group together cleanly during deduplication.
-fn physical_hid_key(path: &str) -> &str {
-    let bytes = path.as_bytes();
-    for i in 0..bytes.len().saturating_sub(4) {
-        if bytes[i] == b'&'
-            && bytes[i + 1].eq_ignore_ascii_case(&b'c')
-            && bytes[i + 2].eq_ignore_ascii_case(&b'o')
-            && bytes[i + 3].eq_ignore_ascii_case(&b'l')
-        {
-            return &path[..i];
-        }
+/// Drop only the Windows collection number. The instance after the second '#'
+/// distinguishes two identical controllers plugged into different ports.
+pub(crate) fn physical_hid_key(path: &str) -> String {
+    if path.starts_with('/') {
+        return path.to_owned();
     }
-    path
+    let mut key = path.to_ascii_lowercase();
+    if let Some(pos) = key.find("&col")
+        && let Some(number) = key.get(pos + 4..pos + 6)
+        && number.bytes().all(|b| b.is_ascii_hexdigit())
+        && (pos + 6 == key.len() || key.as_bytes()[pos + 6] == b'#')
+    {
+        key.replace_range(pos..pos + 6, "");
+    }
+    key
 }
 
-fn fnv1a_16(s: &str) -> u16 {
+/// A hidraw number can be recycled on resume. Resolve the non-privileged
+/// sysfs link to the USB interface for saved identities, while retaining the
+/// actual hidraw path for opening and comparing live handles.
+pub(crate) fn stable_hid_path(path: &str) -> String {
+    #[cfg(all(target_os = "linux", not(test)))]
+    if let Some(number) = path.strip_prefix("/dev/hidraw")
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(node) = std::fs::canonicalize(format!("/sys/class/hidraw/hidraw{number}/device"))
+        && let Some(hid) = node.file_name().and_then(|s| s.to_str())
+        && hid.starts_with("0003:")
+        && let Some(interface) = node.parent().and_then(|p| p.to_str())
+    {
+        return interface.to_string();
+    }
+    physical_hid_key(path)
+}
+
+fn hid_identity_hash(s: &str) -> u32 {
     let mut h: u32 = 0x811C_9DC5;
     for &b in s.as_bytes() {
         h ^= b as u32;
         h = h.wrapping_mul(0x0100_0193);
     }
-    ((h >> 16) ^ (h & 0xFFFF)) as u16
+    h
 }
 
-fn clean_serial_suffix(serial: Option<&str>) -> Option<String> {
+fn normalized_hid_serial(serial: Option<&str>) -> Option<String> {
     let raw = serial?.trim();
     if raw.is_empty() {
         return None;
@@ -405,39 +519,46 @@ fn clean_serial_suffix(serial: Option<&str>) -> Option<String> {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    if cleaned.is_empty() {
+    if crate::openrgb::is_placeholder_serial(&cleaned) {
         return None;
     }
-    let keep = cleaned.len().min(8);
-    Some(cleaned[cleaned.len() - keep..].to_string())
+    Some(cleaned)
 }
 
-/// Assigns stable unique controller IDs across discovered HID entries. A lone controller keeps
-/// its classic `base_id` (`nzxt-2022`, `asus-19af`); duplicate identical controllers receive a
-/// deterministic serial or path-hash suffix so `HashMap` lookups never drop one.
+fn path_qualified_id(base_id: &str, path: &str) -> String {
+    format!("{base_id}-{:08x}", hid_identity_hash(path))
+}
+
+fn lone_serial_alias(
+    id: &str,
+    (base, serial, path): &(String, Option<String>, String),
+) -> Option<String> {
+    (serial.is_some() && id == base).then(|| path_qualified_id(base, path))
+}
+
+/// Resolve the rare case of identical serials or hash collisions. Never assign
+/// the unsuffixed ID to whichever duplicate the OS happened to enumerate first.
 fn assign_unique_controller_ids(items: &[(String, Option<String>, String)]) -> Vec<String> {
     let mut base_counts: HashMap<&str, usize> = HashMap::new();
     for (base_id, _, _) in items {
         *base_counts.entry(base_id.as_str()).or_insert(0) += 1;
     }
-    let mut used: HashMap<String, usize> = HashMap::new();
+    let mut used = std::collections::HashSet::new();
     items
         .iter()
-        .map(|(base_id, serial, path)| {
+        .map(|(base_id, _, path)| {
             let candidate = if base_counts.get(base_id.as_str()).copied().unwrap_or(0) <= 1 {
                 base_id.clone()
-            } else if let Some(ser) = clean_serial_suffix(serial.as_deref()) {
-                format!("{base_id}-{ser}")
             } else {
-                format!("{base_id}-{:04x}", fnv1a_16(path))
+                path_qualified_id(base_id, path)
             };
-            let entry = used.entry(candidate.clone()).or_insert(0);
-            *entry += 1;
-            if *entry == 1 {
-                candidate
-            } else {
-                format!("{candidate}-{:04x}", fnv1a_16(path))
+            let mut id = candidate.clone();
+            let mut suffix = 2;
+            while !used.insert(id.clone()) {
+                id = format!("{candidate}-{suffix}");
+                suffix += 1;
             }
+            id
         })
         .collect()
 }
@@ -470,9 +591,55 @@ fn channel_frame_unchanged(
 
 type LastSentChannel = (Vec<[u8; 3]>, Option<ColorOrder>, Option<Instant>);
 
+#[derive(Default)]
+struct NzxtFanFeedback {
+    ports: [(u16, u8); 8],
+    count: usize,
+    ever_spun_mask: u8,
+    received_at: Option<Instant>,
+}
+
+impl NzxtFanFeedback {
+    fn observe(&mut self, report: &[u8], ports: u8, now: Instant) {
+        let count = usize::from(ports);
+        if !(1..=self.ports.len()).contains(&count)
+            || report.len() < 45.max(40 + count)
+            || !report.starts_with(&[0x67, 0x02])
+        {
+            return;
+        }
+        self.count = nzxt_parse_fans_into(report, count, &mut self.ports);
+        for (port, &(rpm, _)) in self.ports[..self.count].iter().enumerate() {
+            if rpm > 0 {
+                self.ever_spun_mask |= 1u8 << port;
+            }
+        }
+        // A genuinely steady fan still sends new reports at the same RPM.
+        self.received_at = Some(now);
+    }
+
+    fn invalidate(&mut self) {
+        // Preserve port history so a real zero after wake still reports a stall.
+        self.received_at = None;
+    }
+
+    fn readings(&self, now: Instant) -> impl Iterator<Item = (u8, u16)> + '_ {
+        let fresh = self.received_at.is_some_and(|at| {
+            now.saturating_duration_since(at) < FAN_RPM_MAX_AGE
+        });
+        self.ports[..if fresh { self.count } else { 0 }]
+            .iter()
+            .enumerate()
+            .filter_map(move |(port, &(rpm, _))| {
+                (self.ever_spun_mask & (1u8 << port) != 0).then_some((port as u8, rpm))
+            })
+    }
+}
+
 struct OpenHidController {
     id: String,
     path: String,
+    channel_routes: [Option<usize>; 8],
     vid: u16,
     pid: u16,
     name: String,
@@ -481,9 +648,7 @@ struct OpenHidController {
     last_sent: Vec<LastSentChannel>,
     max_leds_written: Vec<usize>,
     active_leds_written: Vec<usize>,
-    last_fan_rpms: [(u16, u8); 8],
-    last_fan_rpm_len: u8,
-    ever_spun_mask: u8,
+    fan_feedback: NzxtFanFeedback,
     consecutive_write_failures: u8,
     consecutive_fan_write_failures: u8,
     consecutive_read_failures: u8,
@@ -521,33 +686,63 @@ fn prepare_channel_colors_with_tail_clear<'a>(
     }
 }
 
-/// Returns a unique human-readable label for 0-based `port_idx` across multiple hubs.
-/// The first hub reporting `port_idx` keeps `"Fan 1"`..`"Fan 8"`; subsequent hubs receive
-/// `"Fan 1 #2"`, `"Fan 1 #3"`, etc. so multi-hub tachometers never collide.
-#[inline]
-fn deduped_fan_port_label(port_idx: usize, occurrence: u8) -> &'static str {
-    const OCC_0: [&str; 8] = [
-        "Fan 1", "Fan 2", "Fan 3", "Fan 4", "Fan 5", "Fan 6", "Fan 7", "Fan 8",
-    ];
-    const OCC_1: [&str; 8] = [
-        "Fan 1 #2", "Fan 2 #2", "Fan 3 #2", "Fan 4 #2", "Fan 5 #2", "Fan 6 #2", "Fan 7 #2",
-        "Fan 8 #2",
-    ];
-    const OCC_2: [&str; 8] = [
-        "Fan 1 #3", "Fan 2 #3", "Fan 3 #3", "Fan 4 #3", "Fan 5 #3", "Fan 6 #3", "Fan 7 #3",
-        "Fan 8 #3",
-    ];
-    const OCC_3: [&str; 8] = [
-        "Fan 1 #4", "Fan 2 #4", "Fan 3 #4", "Fan 4 #4", "Fan 5 #4", "Fan 6 #4", "Fan 7 #4",
-        "Fan 8 #4",
-    ];
-    let p = port_idx.min(7);
-    match occurrence {
-        0 => OCC_0[p],
-        1 => OCC_1[p],
-        2 => OCC_2[p],
-        _ => OCC_3[p],
+/// The first reporting hub keeps "Fan 1", subsequent hubs use "Fan 1 #2", etc.
+fn deduped_fan_port_label(port_idx: usize, occurrence: usize) -> String {
+    if occurrence == 0 {
+        format!("Fan {}", port_idx + 1)
+    } else {
+        format!("Fan {} #{}", port_idx + 1, occurrence + 1)
     }
+}
+
+fn fan_readings(controllers: &[OpenHidController]) -> impl Iterator<Item = (u8, u16)> + '_ {
+    let now = Instant::now();
+    controllers
+        .iter()
+        .filter(|c| {
+            c.last_error.is_none()
+                && matches!(c.family, Family::Nzxt { fan_ports, .. } if fan_ports > 0)
+        })
+        .flat_map(move |ctrl| ctrl.fan_feedback.readings(now))
+}
+
+/// Grow only when a new port is seen. Preserve zero RPM readings and avoid a
+/// fixed global limit on the combined number of fans across multiple hubs.
+fn update_fan_readings(
+    readings: impl IntoIterator<Item = (u8, u16)>,
+    labels: &mut [Vec<String>; 8],
+    out: &mut Vec<(String, u16)>,
+) -> bool {
+    let mut seen = [0usize; 8];
+    let mut count = 0;
+    let mut changed = false;
+    for (port, rpm) in readings {
+        let port = usize::from(port);
+        let Some(names) = labels.get_mut(port) else {
+            continue;
+        };
+        let occurrence = seen[port];
+        seen[port] += 1;
+        if names.len() == occurrence {
+            names.push(deduped_fan_port_label(port, occurrence));
+        }
+        let name = &names[occurrence];
+        if let Some((old_name, old_rpm)) = out.get_mut(count) {
+            if old_name != name {
+                old_name.clone_from(name);
+                changed = true;
+            }
+            changed |= *old_rpm != rpm;
+            *old_rpm = rpm;
+        } else {
+            out.push((name.clone(), rpm));
+            changed = true;
+        }
+        count += 1;
+    }
+    changed |= count != out.len();
+    out.truncate(count);
+    changed
 }
 
 /// Evaluates one frame's per-channel HID write outcome for a controller.
@@ -593,10 +788,68 @@ fn record_fan_write_outcome(
     }
 }
 
+fn write_hub_duty(
+    ports: u8,
+    duty: u8,
+    floor: u8,
+    write: impl FnOnce(&[u8; 64]) -> Result<usize, String>,
+) -> Result<(), String> {
+    let mut duties = [(0u8, 0u8); 8];
+    let count = usize::from(ports).min(duties.len());
+    for (p, slot) in duties[..count].iter_mut().enumerate() {
+        *slot = (p as u8, duty);
+    }
+    let pkt = nzxt_fan_packet_with_floor(&duties[..count], ports, floor);
+    let sent = write(&pkt)?;
+    if sent != pkt.len() {
+        return Err(format!(
+            "Incomplete fan duty report ({sent} of {} bytes)",
+            pkt.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Keep the same set of open handles throughout handover. Routine output
+/// quarantines a handle after two errors, but that cannot count as success
+/// or suppress its final attempt. Wait once between rounds across all hubs.
+fn handover_hubs<T>(
+    mut pending: Vec<T>,
+    delay: Duration,
+    mut write: impl FnMut(&mut T) -> bool,
+) -> bool {
+    for attempt in 0..3 {
+        if attempt != 0 && !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        pending.retain_mut(|hub| !write(hub));
+        if pending.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
+impl OpenHidController {
+    fn send_fan_duty(&mut self, ports: u8, duty: u8, floor: u8) -> bool {
+        let result = write_hub_duty(ports, duty, floor, |pkt| {
+            self.dev.write(pkt).map_err(|e| e.to_string())
+        });
+        record_fan_write_outcome(
+            result.err(),
+            &mut self.consecutive_fan_write_failures,
+            &mut self.last_error,
+        )
+    }
+}
+
 pub struct HidOutputManager {
     api: Option<hidapi::HidApi>,
     controllers: Vec<OpenHidController>,
     last_specs: Vec<HidControllerSpec>,
+    last_zone_ids: Vec<String>,
+    last_dismissed_ids: Vec<String>,
+    fan_labels: [Vec<String>; 8],
     last_duty: Option<u8>,
     last_ack_duty: Option<u8>,
     last_scan_had_offline: bool,
@@ -609,6 +862,9 @@ impl HidOutputManager {
             api: None,
             controllers: Vec::new(),
             last_specs: Vec::new(),
+            last_zone_ids: Vec::new(),
+            last_dismissed_ids: Vec::new(),
+            fan_labels: Default::default(),
             last_duty: None,
             last_ack_duty: None,
             last_scan_had_offline: false,
@@ -637,6 +893,16 @@ impl HidOutputManager {
         &self.last_specs
     }
 
+    /// Exact paths for local OpenRGB HID locations that omit USB IDs, most
+    /// commonly "HID: /dev/hidrawN". No extra device handles or probes.
+    pub fn active_rgb_paths(&self) -> Vec<(String, u16, u16)> {
+        self.controllers
+            .iter()
+            .filter(|c| c.last_error.is_none() && c.family.rgb_channels() > 0)
+            .map(|c| (physical_hid_key(&c.path), c.vid, c.pid))
+            .collect()
+    }
+
     /// Re-sends hardware initialization / Direct-mode enable packets to every surviving open HID
     /// controller and invalidates cached frames/duties. Call after Windows sleep/resume so ASUS
     /// Aura boards and NZXT hubs never remain stuck in hardware rainbow or firmware fan curves.
@@ -646,6 +912,7 @@ impl HidOutputManager {
             if ctrl.last_error.is_some() {
                 continue;
             }
+            ctrl.fan_feedback.invalidate();
             init_controller(&ctrl.dev, ctrl.family);
             for slot in &mut ctrl.last_sent {
                 slot.1 = None;
@@ -657,21 +924,7 @@ impl HidOutputManager {
     /// Returns port-indexed RPMs `(port_index_0based, rpm)` for all active or previously-spinning
     /// NZXT hub fan ports, preserving `0 RPM` readings so fan Auto-Tune can detect hub stalls.
     pub fn fan_port_rpms(&self) -> Vec<(u8, u16)> {
-        let mut out = Vec::new();
-        for ctrl in &self.controllers {
-            if let Family::Nzxt { fan_ports, .. } = ctrl.family
-                && fan_ports > 0
-                && ctrl.last_error.is_none()
-            {
-                let count = (ctrl.last_fan_rpm_len as usize).min(ctrl.last_fan_rpms.len());
-                for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
-                    if rpm > 0 || (ctrl.ever_spun_mask & (1u8 << i)) != 0 {
-                        out.push((i as u8, rpm));
-                    }
-                }
-            }
-        }
-        out
+        fan_readings(&self.controllers).collect()
     }
 
     /// True when at least one active HID controller has controllable/readable fan ports.
@@ -712,6 +965,10 @@ impl HidOutputManager {
     }
 
     pub fn rescan(&mut self) -> Vec<DiscoveredDevice> {
+        self.enumerate_controllers(true)
+    }
+
+    fn enumerate_controllers(&mut self, initialize: bool) -> Vec<DiscoveredDevice> {
         // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
         // fall back to its own curve after sleep/resume or a firmware reset while its handle
         // stays valid, and a single 64-byte write per scan is cheap.
@@ -759,7 +1016,7 @@ impl HidOutputManager {
         }
 
         let mut candidates: Vec<Candidate<'_>> = Vec::new();
-        let mut asus_phys_slot: HashMap<(u16, u16, String), usize> = HashMap::new();
+        let mut physical_slots: HashMap<(u16, u16, String), usize> = HashMap::new();
 
         for info in api.device_list() {
             let vid = info.vendor_id();
@@ -823,26 +1080,30 @@ impl HidOutputManager {
                 priority,
             };
 
-            if matches!(family, Family::AsusAura) {
-                let phys_key = (
-                    vid,
-                    pid,
-                    physical_hid_key(&cand.path).to_ascii_lowercase(),
-                );
-                if let Some(&slot) = asus_phys_slot.get(&phys_key) {
-                    if cand.priority > candidates[slot].priority {
-                        candidates[slot] = cand;
-                    }
-                    continue;
+            let phys_key = (vid, pid, physical_hid_key(&cand.path));
+            if let Some(&slot) = physical_slots.get(&phys_key) {
+                if cand.priority > candidates[slot].priority
+                    || (cand.priority == candidates[slot].priority && cand.path < candidates[slot].path)
+                {
+                    candidates[slot] = cand;
                 }
-                asus_phys_slot.insert(phys_key, candidates.len());
+                continue;
             }
+            physical_slots.insert(phys_key, candidates.len());
             candidates.push(cand);
         }
 
+        candidates.sort_by(|a, b| a.path.cmp(&b.path));
         let id_inputs: Vec<(String, Option<String>, String)> = candidates
             .iter()
-            .map(|c| (c.base_id.clone(), c.serial.clone(), c.path.clone()))
+            .map(|c| {
+                // Include identity even for a lone device. A saved explicit binding
+                // must still match when its siblings disappear on the next boot.
+                let path = stable_hid_path(&c.path);
+                let serial = normalized_hid_serial(c.serial.as_deref());
+                let key = hid_identity_hash(serial.as_deref().unwrap_or(&path));
+                (format!("{}-{key:08x}", c.base_id), serial, path)
+            })
             .collect();
         let assigned_ids = assign_unique_controller_ids(&id_inputs);
 
@@ -850,7 +1111,10 @@ impl HidOutputManager {
         let mut specs = Vec::new();
         let mut any_offline = false;
 
-        for (cand, id) in candidates.into_iter().zip(assigned_ids) {
+        for ((cand, id), identity) in candidates.into_iter().zip(assigned_ids).zip(&id_inputs) {
+            // Keep the old path-qualified prefix available after an unplug
+            // or a cold boot with just one of two same-serial hubs present.
+            let path_alias = lone_serial_alias(&id, identity);
             let (rgb_channels, fan_ports, is_nzxt, is_asus_aura) = match cand.family {
                 Family::Nzxt {
                     channels,
@@ -859,7 +1123,12 @@ impl HidOutputManager {
                 Family::AsusAura => (3, 0, false, true),
             };
 
-            if let Some(mut ctrl) = existing.remove(&cand.path) {
+            if let Some(mut ctrl) = existing.remove(&cand.path)
+                && ctrl.vid == cand.vid
+                && ctrl.pid == cand.pid
+                && ctrl.family == cand.family
+                && ctrl.id == id
+            {
                 ctrl.id = id;
                 let note = controller_online_note(ctrl.family);
                 discovered.push(DiscoveredDevice {
@@ -873,6 +1142,7 @@ impl HidOutputManager {
                 });
                 specs.push(HidControllerSpec {
                     id: ctrl.id.clone(),
+                    path_alias,
                     name: ctrl.name.clone(),
                     vid: ctrl.vid,
                     pid: ctrl.pid,
@@ -892,7 +1162,9 @@ impl HidOutputManager {
             match cand.info.open_device(api) {
                 Ok(dev) => {
                     let _ = dev.set_blocking_mode(false);
-                    init_controller(&dev, cand.family);
+                    if initialize {
+                        init_controller(&dev, cand.family);
+                    }
                     let note = controller_online_note(cand.family);
                     discovered.push(DiscoveredDevice {
                         id: id.clone(),
@@ -905,6 +1177,7 @@ impl HidOutputManager {
                     });
                     specs.push(HidControllerSpec {
                         id: id.clone(),
+                        path_alias,
                         name: cand.label.clone(),
                         vid: cand.vid,
                         pid: cand.pid,
@@ -917,6 +1190,7 @@ impl HidOutputManager {
                     self.controllers.push(OpenHidController {
                         id,
                         path: cand.path,
+                        channel_routes: [None; 8],
                         vid: cand.vid,
                         pid: cand.pid,
                         name: cand.label,
@@ -925,9 +1199,7 @@ impl HidOutputManager {
                         last_sent: vec![(Vec::new(), None, None); channel_slots],
                         max_leds_written: vec![default_clear_leds; channel_slots],
                         active_leds_written: vec![0; channel_slots],
-                        last_fan_rpms: [(0, 0); 8],
-                        last_fan_rpm_len: 0,
-                        ever_spun_mask: 0,
+                        fan_feedback: NzxtFanFeedback::default(),
                         consecutive_write_failures: 0,
                         consecutive_fan_write_failures: 0,
                         consecutive_read_failures: 0,
@@ -947,6 +1219,7 @@ impl HidOutputManager {
                     });
                     specs.push(HidControllerSpec {
                         id,
+                        path_alias,
                         name: cand.label,
                         vid: cand.vid,
                         pid: cand.pid,
@@ -968,6 +1241,11 @@ impl HidOutputManager {
         }
         self.last_scan_had_offline = any_offline;
         self.last_specs = specs;
+        self.last_zone_ids.clear();
+        self.last_dismissed_ids.clear();
+        for controller in &mut self.controllers {
+            controller.channel_routes.fill(None);
+        }
         discovered
     }
 
@@ -982,9 +1260,26 @@ impl HidOutputManager {
             return;
         }
         let now = Instant::now();
-        // One map per channel count: hubs in the same rig can expose 0 to 6 RGB channels.
-        let mut nzxt_maps: [Option<[Option<usize>; 8]>; 9] = [None; 9];
-        let mut aura_map: Option<[Option<usize>; 8]> = None;
+        // Rebuild on discovery or edits only. Matching an entire family every
+        // frame would mirror the same channels to every hub with that PID.
+        if self.last_zone_ids != zone_ids || self.last_dismissed_ids != dismissed_ids {
+            let prefixes = native_zone_prefixes(&self.last_specs, zone_ids, dismissed_ids);
+            for ctrl in &mut self.controllers {
+                let prefix = self.last_specs.iter().position(|s| s.id == ctrl.id)
+                    .and_then(|idx| prefixes[idx].as_deref());
+                ctrl.channel_routes = match prefix {
+                    Some(prefix) => resolve_family_channels_with_dismissed(
+                        zone_ids,
+                        dismissed_ids,
+                        prefix,
+                        ctrl.family.rgb_channels() as usize,
+                    ),
+                    None => [None; 8],
+                };
+            }
+            zone_ids.clone_into(&mut self.last_zone_ids);
+            dismissed_ids.clone_into(&mut self.last_dismissed_ids);
+        }
         let mut nzxt_pad = [[0u8; 3]; NZXT_MAX_LEDS];
         let mut aura_pad = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
 
@@ -998,15 +1293,7 @@ impl HidOutputManager {
 
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
-                    let count = (channels as usize).min(8);
-                    let map = *nzxt_maps[count].get_or_insert_with(|| {
-                        resolve_family_channels_with_dismissed(
-                            zone_ids,
-                            dismissed_ids,
-                            "nzxt-hub/ch",
-                            count,
-                        )
-                    });
+                    let map = ctrl.channel_routes;
                     for ch in 0..channels.min(8) {
                         let ch_idx = ch as usize;
                         let prev_active =
@@ -1073,14 +1360,7 @@ impl HidOutputManager {
                     }
                 }
                 Family::AsusAura => {
-                    let map = *aura_map.get_or_insert_with(|| {
-                        resolve_family_channels_with_dismissed(
-                            zone_ids,
-                            dismissed_ids,
-                            "asus-aura/argb",
-                            3,
-                        )
-                    });
+                    let map = ctrl.channel_routes;
                     for (idx, mapped) in map.iter().enumerate().take(3) {
                         let prev_active = ctrl.active_leds_written.get(idx).copied().unwrap_or(0);
                         let mapped_zi = *mapped;
@@ -1242,18 +1522,7 @@ impl HidOutputManager {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
                 && fan_ports > 0
             {
-                let mut duties = [(0u8, 0u8); 8];
-                let count = (fan_ports as usize).min(duties.len());
-                for (p, slot) in duties[..count].iter_mut().enumerate() {
-                    *slot = (p as u8, duty);
-                }
-                let pkt = nzxt_fan_packet_with_floor(&duties[..count], fan_ports, floor);
-                let err_msg = ctrl.dev.write(&pkt).err().map(|e| e.to_string());
-                if record_fan_write_outcome(
-                    err_msg,
-                    &mut ctrl.consecutive_fan_write_failures,
-                    &mut ctrl.last_error,
-                ) {
+                if ctrl.send_fan_duty(fan_ports, duty, floor) {
                     any_sent = true;
                 } else {
                     any_failed = true;
@@ -1275,6 +1544,34 @@ impl HidOutputManager {
         }
     }
 
+    /// Suspend and exit require a fresh, complete output report on every open
+    /// fan hub, including any still held after an RGB, RPM or duty write error.
+    pub(crate) fn handover_fans(&mut self, duty: u8, delay: Duration) -> bool {
+        let hubs: Vec<_> = self
+            .controllers
+            .iter_mut()
+            .filter_map(|ctrl| match ctrl.family {
+                Family::Nzxt { fan_ports, .. } if fan_ports > 0 => Some((ctrl, fan_ports)),
+                _ => None,
+            })
+            .collect();
+        if hubs.is_empty() {
+            return true;
+        }
+        let duty = duty.clamp(MIN_FAN_DUTY, 100);
+        let mut any_sent = false;
+        let all_sent = handover_hubs(hubs, delay, |(ctrl, ports)| {
+            let sent = ctrl.send_fan_duty(*ports, duty, MIN_FAN_DUTY);
+            any_sent |= sent;
+            sent
+        });
+        self.last_duty = all_sent.then_some(duty);
+        if any_sent {
+            self.last_ack_duty = self.last_ack_duty.max(Some(duty));
+        }
+        all_sent
+    }
+
     /// Reads pending NZXT fan RPM HID reports into `out` and returns `true` only if `out`
     /// changed relative to its previous contents (zero heap allocations when unchanged).
     pub fn poll_fan_rpms_into(&mut self, out: &mut Vec<(String, u16)>) -> bool {
@@ -1286,9 +1583,6 @@ impl HidOutputManager {
             return true;
         }
         let mut buf = [0u8; 64];
-        let mut next = [("", 0u16); 16];
-        let mut next_len = 0usize;
-        let mut port_seen_counts = [0u8; 8];
 
         for ctrl in &mut self.controllers {
             if let Family::Nzxt { fan_ports, .. } = ctrl.family
@@ -1296,77 +1590,30 @@ impl HidOutputManager {
                 && ctrl.last_error.is_none()
             {
                 for _ in 0..8 {
-                    match ctrl.dev.read(&mut buf) {
-                        Ok(n) if n >= 45 && buf[0] == 0x67 && buf[1] == 0x02 => {
-                            ctrl.consecutive_read_failures = 0;
-                            let parsed = nzxt_parse_fans_into(
-                                &buf[..n],
-                                fan_ports as usize,
-                                &mut ctrl.last_fan_rpms,
-                            );
-                            ctrl.last_fan_rpm_len = parsed as u8;
-                            for (i, &(rpm, _)) in ctrl.last_fan_rpms[..parsed].iter().enumerate() {
-                                if rpm > 0 && i < 8 {
-                                    ctrl.ever_spun_mask |= 1u8 << i;
-                                }
-                            }
-                        }
+                    // Bound this read even when the OS declined nonblocking mode.
+                    match ctrl.dev.read_timeout(&mut buf, 0) {
                         Ok(0) => {
                             ctrl.consecutive_read_failures = 0;
                             break;
                         }
-                        Ok(_) => {
+                        Ok(n) => {
                             ctrl.consecutive_read_failures = 0;
+                            ctrl.fan_feedback.observe(&buf[..n], fan_ports, Instant::now());
                         }
                         Err(e) => {
                             ctrl.consecutive_read_failures =
                                 ctrl.consecutive_read_failures.saturating_add(1);
                             if ctrl.consecutive_read_failures >= 2 {
                                 ctrl.last_error = Some(format!("HID read failed: {e}"));
-                                ctrl.last_fan_rpm_len = 0;
+                                ctrl.fan_feedback.invalidate();
                             }
                             break;
                         }
                     }
                 }
-                if ctrl.last_error.is_some() {
-                    continue;
-                }
-                let count = (ctrl.last_fan_rpm_len as usize).min(ctrl.last_fan_rpms.len());
-                for (i, &(rpm, _)) in ctrl.last_fan_rpms[..count].iter().enumerate() {
-                    let known_port = (ctrl.ever_spun_mask & (1u8 << i)) != 0;
-                    if (rpm > 0 || known_port) && next_len < next.len() {
-                        let occ = port_seen_counts[i];
-                        port_seen_counts[i] = port_seen_counts[i].saturating_add(1);
-                        next[next_len] = (deduped_fan_port_label(i, occ), rpm);
-                        next_len += 1;
-                    }
-                }
             }
         }
-
-        let same = out.len() == next_len
-            && out
-                .iter()
-                .zip(next[..next_len].iter())
-                .all(|((cur_name, cur_rpm), &(label, rpm))| cur_name == label && *cur_rpm == rpm);
-        if same {
-            return false;
-        }
-
-        out.truncate(next_len);
-        for (i, &(label, rpm)) in next[..next_len].iter().enumerate() {
-            if let Some(slot) = out.get_mut(i) {
-                if slot.0 != label {
-                    slot.0.clear();
-                    slot.0.push_str(label);
-                }
-                slot.1 = rpm;
-            } else {
-                out.push((label.to_string(), rpm));
-            }
-        }
-        true
+        update_fan_readings(fan_readings(&self.controllers), &mut self.fan_labels, out)
     }
 
     pub fn poll_fan_rpms(&mut self) -> Vec<(String, u16)> {
@@ -1428,14 +1675,21 @@ impl Default for HidOutputManager {
 }
 
 fn nzxt_spec(pid: u16) -> Option<(u8, u8)> {
-    match pid {
-        0x2022 => Some((5, 5)),
-        0x2006 | 0x200D | 0x200F | 0x2009 | 0x200E | 0x2010 => Some((2, 3)),
-        0x2001 => Some((4, 0)),
-        0x2002 => Some((2, 0)),
-        0x2020 => Some((6, 3)),
-        0x2011 | 0x2019 | 0x201F => Some((0, 3)),
-        _ => None,
+    NZXT_PRODUCTS.iter().find_map(|&(id, lights, fans)| (id == pid).then_some((lights, fans)))
+}
+
+#[test]
+fn installer_product_catalog_matches_discovery_without_duplicate_or_wildcard_ids() {
+    let pairs: std::collections::BTreeSet<_> = native_usb_products().collect();
+    assert_eq!(pairs.len(), native_usb_products().count());
+    assert_eq!(pairs.len(), 23);
+    for (vid, pid) in pairs {
+        assert_ne!(pid, 0);
+        match vid {
+            ASUS_VID => assert!(is_asus_aura_hid(vid, pid, ASUS_AURA_USAGE_PAGE, ASUS_AURA_USAGE, 2)),
+            NZXT_VID => assert!(nzxt_spec(pid).is_some()),
+            _ => panic!("missing direct driver"),
+        }
     }
 }
 
@@ -1466,10 +1720,10 @@ fn init_controller(dev: &hidapi::HidDevice, family: Family) {
     }
 }
 
-/// Scans USB HID for supported NZXT and ASUS controllers without failing if none are attached.
+/// Check HID availability without sending initialization, lighting, or fan reports.
 pub fn scan_hid_devices() -> Vec<DiscoveredDevice> {
     let mut mgr = HidOutputManager::new();
-    mgr.rescan()
+    mgr.enumerate_controllers(false)
 }
 
 #[cfg(test)]
@@ -1644,6 +1898,132 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_serial_channels_survive_unplug_cold_start_and_dismissal() {
+        let hubs = |ports: &[&str]| {
+            let identities: Vec<_> = ports
+                .iter()
+                .map(|&port| {
+                    (
+                        "nzxt-2022-aabbccdd".into(),
+                        Some("same".into()),
+                        port.into(),
+                    )
+                })
+                .collect();
+            assign_unique_controller_ids(&identities)
+                .into_iter()
+                .zip(&identities)
+                .map(|(id, identity)| HidControllerSpec {
+                    path_alias: lone_serial_alias(&id, identity),
+                    id,
+                    name: "Hub".into(),
+                    vid: NZXT_VID,
+                    pid: NZXT_CONTROL_HUB_PID,
+                    rgb_channels: 5,
+                    fan_ports: 5,
+                    online: true,
+                    is_nzxt: true,
+                    is_asus_aura: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let pair = hubs(&["usb-a", "usb-b"]);
+        let prefixes = native_zone_prefixes(&pair, &[], &[]);
+        let prefix_a = prefixes[0].as_deref().unwrap();
+        let prefix_b = prefixes[1].as_deref().unwrap();
+        assert_ne!(prefix_a, prefix_b);
+        assert!(!prefix_a.contains("usb-a"));
+        let saved = [format!("{prefix_a}3"), format!("{prefix_b}1")];
+        let remaining = hubs(&["usb-a"]);
+        let prefix = native_zone_prefixes(&remaining, &saved, &[]);
+        assert_eq!(prefix[0].as_deref(), Some(prefix_a));
+        let routes = resolve_family_channels(&saved, prefix[0].as_deref().unwrap(), 5);
+        assert_eq!(&routes[..3], &[None, None, Some(0)]);
+        let dismissed = native_zone_prefixes(&remaining, &[], &saved);
+        assert_eq!(dismissed, prefix);
+        let reversed = native_zone_prefixes(&hubs(&["usb-b", "usb-a"]), &saved, &[]);
+        assert_eq!(reversed, [prefixes[1].clone(), prefixes[0].clone()]);
+
+        // A different physical path cannot inherit the prior channel, even
+        // with another positional or family-wide mapping in the same profile.
+        let stale = [saved[0].clone(), "nzxt-hub/ch1".into(), "front".into()];
+        let moved = native_zone_prefixes(&hubs(&["usb-c"]), &stale, &[]);
+        let moved_prefix = moved[0].as_deref().unwrap();
+        assert_ne!(moved_prefix, prefix_a);
+        assert_eq!(resolve_family_channels(&stale, moved_prefix, 5), [None; 8]);
+
+        // Unique serials with no saved collision keep their normal identity.
+        let unique = [format!("{}/ch2", remaining[0].id)];
+        let normal = native_zone_prefixes(&remaining, &unique, &[]);
+        assert_eq!(normal[0].as_deref(), Some("nzxt-2022-aabbccdd/ch"));
+        let mut offline = remaining;
+        offline[0].online = false;
+        assert_eq!(native_zone_prefixes(&offline, &saved, &[]), [None]);
+    }
+
+    #[test]
+    fn windows_collection_dedup_keeps_the_device_instance_and_linux_paths_are_exact() {
+        let a = r"\\?\hid#vid_0b05&pid_19af&mi_02&col01#7&device_a";
+        let b = r"\\?\HID#VID_0B05&PID_19AF&MI_02&COL02#7&device_a";
+        let other = r"\\?\hid#vid_0b05&pid_19af&mi_02&col01#7&device_b";
+        assert_eq!(physical_hid_key(a), physical_hid_key(b));
+        assert_ne!(physical_hid_key(a), physical_hid_key(other));
+        assert_eq!(physical_hid_key("/dev/hidraw7"), "/dev/hidraw7");
+        assert_eq!(physical_hid_key("collection&color"), "collection&color");
+        assert!(normalized_hid_serial(Some("000000")).is_none());
+        assert!(normalized_hid_serial(Some("N/A")).is_none());
+    }
+
+    #[test]
+    fn native_channels_follow_bound_instances_across_reorder_removal_and_dismissal() {
+        let hub = |id: &str| HidControllerSpec {
+            id: id.into(),
+            path_alias: None,
+            name: "Hub".into(),
+            vid: NZXT_VID,
+            pid: NZXT_CONTROL_HUB_PID,
+            rgb_channels: 5,
+            fan_ports: 5,
+            online: true,
+            is_nzxt: true,
+            is_asus_aura: false,
+        };
+        let first = hub("nzxt-2022-aaa");
+        let second = hub("nzxt-2022-bbb");
+        let mut offline = hub("nzxt-2022-offline");
+        offline.online = false;
+        let mut fan_only = hub("nzxt-2011-fans");
+        fan_only.rgb_channels = 0;
+        let specs = [second.clone(), first.clone(), offline, fan_only];
+        let fresh = native_zone_prefixes(&specs, &[], &[]);
+        assert_eq!(fresh[0].as_deref(), Some("nzxt-2022-bbb/ch"));
+        assert_eq!(fresh[1].as_deref(), Some("nzxt-2022-aaa/ch"));
+        assert!(fresh[2].is_none() && fresh[3].is_none());
+        let ids = vec!["nzxt-2022-bbb/ch2".to_string(), "nzxt-2022-aaa/ch1".to_string()];
+        let reversed = [first.clone(), second.clone()];
+        let routes = native_zone_prefixes(&reversed, &ids, &[]);
+        assert_eq!(routes[0], fresh[1]);
+        assert_eq!(routes[1], fresh[0]);
+        let map_a = resolve_family_channels(&ids, routes[0].as_deref().unwrap(), 5);
+        let map_b = resolve_family_channels(&ids, routes[1].as_deref().unwrap(), 5);
+        assert_eq!(&map_a[..2], &[Some(1), None]);
+        assert_eq!(&map_b[..2], &[None, Some(0)]);
+        assert!(is_hardware_namespaced_zone_id(&ids[0]));
+        assert!(is_hardware_namespaced_zone_id("asus-19af-abc/argb1"));
+        assert!(!is_hardware_namespaced_zone_id("nzxt-custom/ch1"));
+        let one = native_zone_prefixes(std::slice::from_ref(&second), &ids, &[]);
+        assert_eq!(one[0], fresh[0]);
+        let dismissed = native_zone_prefixes(std::slice::from_ref(&first), &[], &ids);
+        assert_eq!(dismissed[0], fresh[1]);
+        let still_legacy = native_zone_prefixes(&specs, &["nzxt-hub/ch1".into()], &[]);
+        assert_eq!(still_legacy[1].as_deref(), Some("nzxt-hub/ch"));
+        assert_eq!(still_legacy[0], fresh[0]);
+        let remapped = native_zone_prefixes(&specs, &[ids[1].clone(), "nzxt-hub/ch1".into()], &[]);
+        assert_eq!(remapped[0].as_deref(), Some("nzxt-hub/ch"));
+        assert_eq!(remapped[1], fresh[1]);
+    }
+
+    #[test]
     fn color_order_change_invalidates_hid_cache_immediately() {
         let now = Instant::now();
         let frame = [[255u8, 0, 0]; 8];
@@ -1758,6 +2138,56 @@ mod tests {
     }
 
     #[test]
+    fn fan_handover_retries_quarantined_hubs_and_requires_every_complete_report() {
+        // The first hub accepts its report immediately. The second sees a
+        // transport error and then a short write, triggering normal quarantine.
+        // The handover still owes that same handle a third attempt.
+        for recover in [true, false] {
+            let mut attempts = [0; 2];
+            let mut consecutive = [0; 2];
+            let mut errors = [None, None];
+            let ok = handover_hubs(vec![0usize, 1], Duration::ZERO, |&mut index| {
+                attempts[index] += 1;
+                let result = write_hub_duty(3, 75, MIN_FAN_DUTY, |packet| {
+                    assert_eq!(&packet[..6], &[0x62, 1, 0b111, 75, 75, 75]);
+                    match (index, attempts[index]) {
+                        (0, 1) => Ok(packet.len()),
+                        (1, 1) => Err("USB busy".to_owned()),
+                        (1, 2) => Ok(packet.len() - 1),
+                        (1, 3) => {
+                            assert!(errors[index].is_some());
+                            if recover {
+                                Ok(packet.len())
+                            } else {
+                                Err("Disconnected".to_owned())
+                            }
+                        }
+                        _ => panic!("a successful hub was retried or the limit was exceeded"),
+                    }
+                });
+                record_fan_write_outcome(
+                    result.err(),
+                    &mut consecutive[index],
+                    &mut errors[index],
+                )
+            });
+            assert_eq!(ok, recover);
+            assert_eq!(attempts, [1, 3]);
+            assert_eq!(consecutive, [0, if recover { 0 } else { 3 }]);
+        }
+    }
+
+    #[test]
+    fn fan_handover_does_not_treat_a_failed_last_hub_as_absent() {
+        let mut attempts = 0;
+        assert!(!handover_hubs(vec![()], Duration::ZERO, |_| {
+            attempts += 1;
+            false
+        }));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
     fn last_fan_duty_survives_retry_cache_clear() {
         let mut mgr = HidOutputManager::new();
         assert_eq!(mgr.last_fan_duty(), None);
@@ -1853,5 +2283,86 @@ mod tests {
         assert_eq!(deduped_fan_port_label(0, 1), "Fan 1 #2");
         assert_eq!(deduped_fan_port_label(0, 2), "Fan 1 #3");
         assert_eq!(deduped_fan_port_label(7, 1), "Fan 8 #2");
+    }
+
+    #[test]
+    fn nzxt_feedback_expires_without_a_complete_matching_report() {
+        let mut hub = NzxtFanFeedback::default();
+        let start = Instant::now();
+        let deadline = start + FAN_RPM_MAX_AGE;
+        let just_before = deadline - Duration::from_millis(1);
+        assert!(hub.readings(start).next().is_none());
+        let mut packet = [0u8; 64];
+        packet[..2].copy_from_slice(&[0x67, 0x02]);
+        packet[32..34].copy_from_slice(&1720u16.to_le_bytes());
+        hub.observe(&packet, 5, start);
+        assert_eq!(hub.readings(start).collect::<Vec<_>>(), [(4, 1720)]);
+        // A short transfer, the wrong report type and an empty read must
+        // neither overwrite the last good sample nor extend its lifetime.
+        hub.observe(&packet[..44], 5, just_before);
+        packet[1] = 0x01;
+        hub.observe(&packet, 5, just_before);
+        hub.observe(&[], 5, just_before);
+        assert_eq!(hub.readings(just_before).next(), Some((4, 1720)));
+        assert!(hub.readings(deadline).next().is_none());
+        packet[1] = 0x02;
+        packet[32..34].fill(0);
+        hub.observe(&packet, 5, deadline);
+        assert_eq!(hub.readings(deadline).collect::<Vec<_>>(), [(4, 0)]);
+        hub.invalidate();
+        assert!(hub.readings(deadline).next().is_none());
+        hub.observe(&packet, 5, deadline);
+        assert_eq!(hub.readings(deadline).collect::<Vec<_>>(), [(4, 0)]);
+    }
+
+    #[test]
+    fn nzxt_feedback_refreshes_steady_rpm_per_hub_and_withdraws_stale_labels() {
+        let start = Instant::now();
+        let mut stopped_reporting = NzxtFanFeedback::default();
+        let mut steady = NzxtFanFeedback::default();
+        let mut packet = [0u8; 64];
+        packet[..2].copy_from_slice(&[0x67, 0x02]);
+        packet[24..26].copy_from_slice(&1234u16.to_le_bytes());
+        stopped_reporting.observe(&packet, 3, start);
+        packet[24..26].copy_from_slice(&1500u16.to_le_bytes());
+        steady.observe(&packet, 3, start);
+        let mut labels = Default::default();
+        let mut out = Vec::new();
+        let readings = |now, steady: &NzxtFanFeedback| {
+            stopped_reporting.readings(now).chain(steady.readings(now)).collect::<Vec<_>>()
+        };
+        assert!(update_fan_readings(readings(start, &steady), &mut labels, &mut out));
+        assert_eq!(out, [("Fan 1".into(), 1234), ("Fan 1 #2".into(), 1500)]);
+        let next_report = start + Duration::from_secs(2);
+        steady.observe(&packet, 3, next_report);
+        let now = start + FAN_RPM_MAX_AGE;
+        assert!(update_fan_readings(readings(now, &steady), &mut labels, &mut out));
+        assert_eq!(out, [("Fan 1".into(), 1500)]);
+        let now = next_report + FAN_RPM_MAX_AGE;
+        assert!(update_fan_readings(readings(now, &steady), &mut labels, &mut out));
+        assert!(out.is_empty());
+        assert!(!update_fan_readings(readings(now, &steady), &mut labels, &mut out));
+    }
+
+    #[test]
+    fn fan_readings_cover_multiple_hubs_and_reuse_unchanged_labels() {
+        let mut labels = Default::default();
+        let mut out = Vec::new();
+        let mut readings: Vec<(u8, u16)> = (0..6)
+            .flat_map(|hub| (0..5).map(move |port| (port, 1000 + hub)))
+            .collect();
+        assert!(update_fan_readings(readings.clone(), &mut labels, &mut out));
+        assert_eq!(out.len(), 30);
+        assert_eq!(out[0], ("Fan 1".into(), 1000));
+        assert_eq!(out[29], ("Fan 5 #6".into(), 1005));
+        let label = out[29].0.as_ptr();
+        assert!(!update_fan_readings(readings.clone(), &mut labels, &mut out));
+        readings[29].1 = 0;
+        assert!(update_fan_readings(readings.clone(), &mut labels, &mut out));
+        assert_eq!(out[29].1, 0);
+        assert_eq!(label, out[29].0.as_ptr());
+        readings.truncate(5);
+        assert!(update_fan_readings(readings, &mut labels, &mut out));
+        assert_eq!(out.len(), 5);
     }
 }

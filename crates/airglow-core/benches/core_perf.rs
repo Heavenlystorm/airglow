@@ -1128,7 +1128,7 @@ fn main() {
                     encode_packet_into(0, 0, &2u32.to_le_bytes(), &mut resp);
                     let _ = s.write_all(&resp);
                 }
-                // 2x controller data + set custom mode
+                // Enumerate both complete protocol-3 controllers before activation.
                 for name in [b"Gigabyte RTX 5080\0".as_slice(), b"Keychron K2 HE\0".as_slice()] {
                     if s.read_exact(&mut hdr).is_ok() {
                         let dev = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
@@ -1136,18 +1136,32 @@ fn main() {
                         let mut body = vec![0u8; len];
                         let _ = s.read_exact(&mut body);
                         let mut data = Vec::with_capacity(10 + name.len());
-                        data.extend_from_slice(&((10 + name.len()) as u32).to_le_bytes());
+                        data.extend_from_slice(&0u32.to_le_bytes());
                         data.extend_from_slice(&0i32.to_le_bytes());
                         data.extend_from_slice(&(name.len() as u16).to_le_bytes());
                         data.extend_from_slice(name);
+                        // Empty vendor, description, version, serial and location.
+                        for _ in 0..5 {
+                            data.extend_from_slice(&[1, 0, 0]);
+                        }
+                        data.extend_from_slice(&0u16.to_le_bytes()); // modes
+                        data.extend_from_slice(&0i32.to_le_bytes()); // active mode
+                        data.extend_from_slice(&0u16.to_le_bytes()); // no named zones
+                        data.extend_from_slice(&120u16.to_le_bytes());
+                        for led in 0..120u32 {
+                            data.extend_from_slice(&[1, 0, 0]);
+                            data.extend_from_slice(&led.to_le_bytes());
+                        }
+                        data.extend_from_slice(&120u16.to_le_bytes());
+                        data.resize(data.len() + 120 * 4, 0);
+                        let size = data.len() as u32;
+                        data[..4].copy_from_slice(&size.to_le_bytes());
                         let mut resp = Vec::new();
                         encode_packet_into(dev, 1, &data, &mut resp);
                         let _ = s.write_all(&resp);
                     }
-                    // Consume set custom mode
-                    let _ = s.read_exact(&mut hdr);
                 }
-                // Drain incoming UpdateLEDs frames continuously
+                // Drain mode switches and incoming UpdateLEDs frames continuously.
                 let mut drain = [0u8; 8192];
                 while !stop_srv_bg.load(Ordering::Relaxed) {
                     match s.read(&mut drain) {

@@ -184,7 +184,7 @@ pub fn default_rules() -> Vec<AutomationRule> {
             id: "gaming-profile".to_string(),
             enabled: false,
             trigger: Trigger::AppRunning {
-                exe: "Cyberpunk2077.exe".to_string(),
+                exe: EXAMPLE_GAME.to_string(),
             },
             action: Action::ApplyPreset {
                 preset: "gaming".to_string(),
@@ -229,8 +229,47 @@ pub fn local_time_hm_wday() -> (u8, u8, u8) {
     (st.hour as u8, st.minute as u8, wday_mon0)
 }
 
+/// Wall-clock time used by both Linux schedules and the dashboard. Ask the OS
+/// each time so changes to the local offset (including DST) are reflected.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default)]
+pub struct LocalTime {
+    pub year: u16,
+    pub month: u16,
+    pub day: u16,
+    pub day_of_week: u16,
+    pub hour: u16,
+    pub minute: u16,
+}
+
+#[cfg(target_os = "linux")]
+pub fn local_time() -> Option<LocalTime> {
+    let mut result = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: time(null) writes no output. localtime_r writes to our own buffer,
+    // which is only read after the call succeeds.
+    let t = unsafe {
+        let timestamp = libc::time(std::ptr::null_mut());
+        if libc::localtime_r(&timestamp, result.as_mut_ptr()).is_null() {
+            return None;
+        }
+        result.assume_init()
+    };
+    Some(LocalTime {
+        year: (t.tm_year + 1900) as u16,
+        month: (t.tm_mon + 1) as u16,
+        day: t.tm_mday as u16,
+        day_of_week: t.tm_wday as u16,
+        hour: t.tm_hour as u16,
+        minute: t.tm_min as u16,
+    })
+}
+
 #[cfg(not(windows))]
 pub fn local_time_hm_wday() -> (u8, u8, u8) {
+    #[cfg(target_os = "linux")]
+    if let Some(t) = local_time() {
+        return (t.hour as u8, t.minute as u8, ((t.day_of_week + 6) % 7) as u8);
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -278,9 +317,14 @@ pub fn in_time_window_on_day(
     }
 }
 
-/// Normalizes a user-supplied executable rule string by trimming whitespace and surrounding
-/// quotes (`"` / `'`), extracting the basename after `\` or `/`, and appending `.exe` when
-/// non-empty and lacking an extension dot.
+/// Strip quoting and paths. Keep extensionless Linux applications intact,
+/// including when a profile contains other rules for Windows games.
+fn needs_exe_suffix(path: &str, base: &str) -> bool {
+    !base.contains('.') && (cfg!(windows) || path.as_bytes().get(1) == Some(&b':'))
+}
+
+pub const EXAMPLE_GAME: &str = if cfg!(windows) { "Cyberpunk2077.exe" } else { "cs2" };
+
 pub fn normalize_exe_name(raw: &str) -> String {
     let unquoted = raw.trim().trim_matches(['"', '\'']).trim();
     let cleaned = unquoted.trim_end_matches(['\\', '/']);
@@ -288,7 +332,7 @@ pub fn normalize_exe_name(raw: &str) -> String {
     if base.is_empty() || base.ends_with(':') {
         return String::new();
     }
-    if !base.contains('.') {
+    if needs_exe_suffix(cleaned, base) {
         format!("{base}.exe")
     } else {
         base.to_string()
@@ -303,7 +347,7 @@ fn contains_exe_icase(running_exes: &HashSet<String>, exe: &str) -> bool {
     if base.is_empty() || base.ends_with(':') {
         return false;
     }
-    let add_ext = !base.contains('.');
+    let add_ext = needs_exe_suffix(cleaned, base);
     let bytes = base.as_bytes();
     if !add_ext && !bytes.iter().any(u8::is_ascii_uppercase) && base.is_ascii() {
         return running_exes.contains(base);
@@ -345,7 +389,7 @@ pub fn is_rule_active(
             *days_mask,
         ),
         Trigger::AppRunning { exe } => contains_exe_icase(ctx.running_exes, exe),
-        Trigger::Idle { minutes } => ctx.idle_secs >= (*minutes as u64) * 60,
+        Trigger::Idle { minutes } => *minutes > 0 && ctx.idle_secs >= (*minutes as u64) * 60,
         Trigger::Locked => ctx.locked,
         Trigger::TempAbove { source, temp_c } => {
             let limit = if was_active {
@@ -742,7 +786,7 @@ mod tests {
             normalize_exe_name(" 'D:/Steam/app.v2/eldenring' "),
             "eldenring.exe"
         );
-        assert_eq!(normalize_exe_name("blender"), "blender.exe");
+        assert_eq!(normalize_exe_name("blender"), if cfg!(windows) { "blender.exe" } else { "blender" });
         assert_eq!(normalize_exe_name("   "), "");
         assert_eq!(normalize_exe_name(r#""""#), "");
         assert_eq!(normalize_exe_name(r"C:\"), "");
@@ -760,6 +804,7 @@ mod tests {
         };
         for raw in [
             "Cyberpunk2077.exe",
+            #[cfg(windows)]
             "cyberpunk2077",
             r#""C:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe""#,
             "'C:/Games/Cyberpunk.2077/Cyberpunk2077'",
@@ -774,6 +819,17 @@ mod tests {
             };
             assert!(is_rule_active(&rule, &ctx, false), "failed to match {raw}");
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_process_rules_keep_native_names_and_explicit_windows_extensions() {
+        let names = HashSet::from(["blender".to_string(), "game.exe".to_string()]);
+        assert_eq!(normalize_exe_name("/usr/bin/blender"), "blender");
+        assert!(contains_exe_icase(&names, "/usr/bin/Blender"));
+        assert!(!contains_exe_icase(&names, "game"));
+        assert!(contains_exe_icase(&names, "game.exe"));
+        assert!(contains_exe_icase(&names, r"C:\Games\game"));
     }
 
     #[test]

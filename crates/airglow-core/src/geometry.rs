@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use std::f32::consts::PI;
 use std::sync::Arc;
 
-use crate::config::{ColorOrder, ZoneConfig};
+use crate::config::{ColorOrder, MAX_CONFIG_ZONES, ZoneConfig};
+
+mod layout;
+pub use layout::{LayoutEdit, LayoutRect, LayoutSnapshot, PcLayout, PcPreset, PlacementEdit, ZoneMount};
 
 pub const CANVAS_W: f32 = 1.6;
 pub const CANVAS_H: f32 = 1.0;
@@ -14,7 +17,30 @@ pub const MAX_ZONE_LEDS_PER_FAN: usize = 64;
 pub const MAX_ZONE_STRIP_LEDS: usize = 512;
 pub const MAX_ZONE_MATRIX_DIM: usize = 64;
 pub const MAX_ZONE_MATRIX_LEDS: usize = MAX_ZONE_MATRIX_DIM * MAX_ZONE_MATRIX_DIM;
-pub const MAX_ZONE_MATRIX_MAP_LEN: usize = 4096;
+/// An SDK matrix has a u16 byte count, eight header bytes and one u32 per cell.
+/// Sparse maps may have many more cells than addressable LEDs.
+pub const MAX_ZONE_MATRIX_MAP_LEN: usize = (u16::MAX as usize - 8) / 4;
+
+fn matrix_dimensions(rows: usize, cols: usize, map_len: usize) -> (usize, usize) {
+    // Keep the true source stride for a complete wire map. The original 64×64
+    // limit still applies to hand-entered and malformed dimensions.
+    let limit = if rows.checked_mul(cols).is_some_and(|cells| {
+        cells > 0 && cells <= MAX_ZONE_MATRIX_MAP_LEN && cells <= map_len
+    }) {
+        MAX_ZONE_MATRIX_MAP_LEN
+    } else {
+        MAX_ZONE_MATRIX_DIM
+    };
+    (rows.clamp(1, limit), cols.clamp(1, limit))
+}
+
+fn min_matrix_width(rows: usize, cols: usize) -> f32 {
+    MIN_ZONE_LENGTH * (cols.max(1) as f32 / rows.max(1) as f32).min(1.0)
+}
+
+fn fan_row_span(fans: usize) -> f32 {
+    1.0 + 1.14 * fans.min(MAX_ZONE_FANS).saturating_sub(1) as f32
+}
 
 const MIN_CANVAS_X: f32 = -1.0;
 const MAX_CANVAS_X: f32 = CANVAS_W + 1.0;
@@ -104,7 +130,12 @@ impl ZoneLayout {
                 *x = sanitize_coord(*x, DEFAULT_CANVAS_X, MIN_CANVAS_X, MAX_CANVAS_X);
                 *y = sanitize_coord(*y, DEFAULT_CANVAS_Y, MIN_CANVAS_Y, MAX_CANVAS_Y);
                 *angle = sanitize_angle_deg(*angle);
-                *size = sanitize_coord(*size, DEFAULT_FAN_SIZE, MIN_FAN_SIZE, MAX_FAN_SIZE);
+                *size = sanitize_coord(
+                    *size,
+                    DEFAULT_FAN_SIZE,
+                    MIN_FAN_SIZE / fan_row_span(*fans),
+                    MAX_FAN_SIZE,
+                );
             }
             Self::Strip {
                 leds,
@@ -136,8 +167,7 @@ impl ZoneLayout {
                 map,
                 ..
             } => {
-                *rows = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
-                *cols = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
+                (*rows, *cols) = matrix_dimensions(*rows, *cols, map.len());
                 *leds = (*leds).clamp(1, MAX_ZONE_MATRIX_LEDS);
                 *x = sanitize_coord(*x, DEFAULT_CANVAS_X, MIN_CANVAS_X, MAX_CANVAS_X);
                 *y = sanitize_coord(*y, DEFAULT_CANVAS_Y, MIN_CANVAS_Y, MAX_CANVAS_Y);
@@ -145,7 +175,7 @@ impl ZoneLayout {
                 *length = sanitize_coord(
                     *length,
                     DEFAULT_ZONE_LENGTH,
-                    MIN_ZONE_LENGTH,
+                    min_matrix_width(*rows, *cols),
                     MAX_ZONE_LENGTH,
                 );
                 if map.len() > MAX_ZONE_MATRIX_MAP_LEN {
@@ -315,8 +345,7 @@ impl ZoneGeometry {
                 map,
             } => {
                 let n = (*leds).min(MAX_ZONE_MATRIX_LEDS);
-                let r_cnt = (*rows).clamp(1, MAX_ZONE_MATRIX_DIM);
-                let c_cnt = (*cols).clamp(1, MAX_ZONE_MATRIX_DIM);
+                let (r_cnt, c_cnt) = matrix_dimensions(*rows, *cols, map.len());
                 canvas_pos = Vec::with_capacity(n);
                 local = Vec::with_capacity(n);
                 fan_index = vec![0; n];
@@ -503,6 +532,22 @@ pub fn synthesize_hardware_zones(
     hid_specs: &[crate::devices::HidControllerSpec],
     openrgb_controllers: &[crate::openrgb::OpenRgbControllerMeta],
 ) -> Vec<ZoneConfig> {
+    let mut zones = discover_hardware_zones(hid_specs, openrgb_controllers, &[], &[]);
+    zones.truncate(MAX_CONFIG_ZONES);
+    let hints = ZoneMount::sdk_hints(&zones, openrgb_controllers);
+    let plan = PcLayout::with_mounts(PcLayout::suggest(&zones, &hints), &zones, &hints);
+    plan.arrange(&mut zones, &hints);
+    zones
+}
+
+/// Use exactly the instance prefixes chosen by the native writer, including
+/// when a second controller is connected after the first was configured.
+pub(crate) fn discover_hardware_zones(
+    hid_specs: &[crate::devices::HidControllerSpec],
+    openrgb_controllers: &[crate::openrgb::OpenRgbControllerMeta],
+    existing: &[ZoneConfig],
+    dismissed: &[String],
+) -> Vec<ZoneConfig> {
     let mut zones = Vec::new();
     let native_vid_pids: Vec<(u16, u16)> = hid_specs
         .iter()
@@ -510,102 +555,57 @@ pub fn synthesize_hardware_zones(
         .map(|s| (s.vid, s.pid))
         .collect();
 
-    // 1. Native NZXT HUE 2 / Control Hub RGB channels (each <= 40 LEDs hardware cap)
-    let max_nzxt_channels = hid_specs
-        .iter()
-        .filter(|s| s.online && s.is_nzxt && s.rgb_channels > 0)
-        .map(|s| s.rgb_channels as usize)
-        .max()
-        .unwrap_or(0)
-        .min(6);
-    for ch in 0..max_nzxt_channels {
-        let ch1 = ch + 1;
-        let (name, layout) = match ch {
-            0 => (
-                "NZXT Channel 1 (Front fans)".to_string(),
-                ZoneLayout::Fans {
-                    fans: 3,
-                    leds_per_fan: 12,
-                    x: 1.36,
-                    y: 0.52,
-                    angle: 90.0,
-                    size: 0.21,
-                    reverse: false,
-                },
-            ),
-            1 => (
-                "NZXT Channel 2 (Top fans)".to_string(),
-                ZoneLayout::Fans {
-                    fans: 2,
-                    leds_per_fan: 12,
-                    x: 0.72,
-                    y: 0.17,
-                    angle: 0.0,
-                    size: 0.22,
-                    reverse: false,
-                },
-            ),
-            2 => (
-                "NZXT Channel 3 (Rear fan)".to_string(),
-                ZoneLayout::Fans {
-                    fans: 1,
-                    leds_per_fan: 16,
-                    x: 0.22,
-                    y: 0.36,
-                    angle: 0.0,
-                    size: 0.21,
-                    reverse: false,
-                },
-            ),
-            _ => (
-                format!("NZXT Channel {ch1}"),
-                ZoneLayout::Strip {
-                    leds: 20,
-                    x: 0.66,
-                    y: (0.76 + (ch - 3) as f32 * 0.07).min(0.92),
-                    angle: 0.0,
-                    length: 0.80,
-                    reverse: false,
-                },
-            ),
+    let ids: Vec<_> = existing.iter().map(|z| z.id.clone()).collect();
+    let prefixes = crate::devices::native_zone_prefixes(hid_specs, &ids, dismissed);
+    let mut bound: Vec<_> = hid_specs.iter().zip(prefixes)
+        .filter_map(|(spec, prefix)| prefix.map(|p| (spec, p)))
+        .collect();
+    bound.sort_by_key(|(spec, _)| (!spec.is_nzxt, spec.id.as_str()));
+    let (mut nzxt_index, mut aura_index) = (0, 0);
+    for (spec, prefix) in bound {
+        let index = if spec.is_nzxt { &mut nzxt_index } else { &mut aura_index };
+        *index += 1;
+        let suffix = if matches!(prefix.as_str(), "nzxt-hub/ch" | "asus-aura/argb") {
+            String::new()
+        } else {
+            format!(" #{index}")
         };
-        zones.push(ZoneConfig {
-            id: format!("nzxt-hub/ch{ch1}"),
-            name,
-            enabled: true,
-            color_order: ColorOrder::Rgb,
-            layout,
-        });
-    }
-
-    // 2. Native ASUS Aura USB motherboard ARGB headers (channels 1..=3)
-    let has_asus_aura = hid_specs.iter().any(|s| s.online && s.is_asus_aura);
-    if has_asus_aura {
-        let aura_positions = [
-            ("ASUS Aura ARGB 1", 0.56f32, 0.42f32, 0.0f32),
-            ("ASUS Aura ARGB 2", 0.56f32, 0.56f32, 0.0f32),
-            ("ASUS Aura ARGB 3", 0.66f32, 0.86f32, 0.0f32),
-        ];
-        for (idx, &(label, x, y, angle)) in aura_positions.iter().enumerate() {
+        for ch in 1..=spec.rgb_channels.min(8) {
+            let (name, layout) = if spec.is_nzxt && ch <= 3 {
+                let (fans, leds_per_fan, label) = match ch {
+                    1 => (3, 12, "Front fans"),
+                    2 => (2, 12, "Top fans"),
+                    _ => (1, 16, "Rear fan"),
+                };
+                (format!("NZXT{suffix} Channel {ch} ({label})"), ZoneLayout::Fans {
+                    fans, leds_per_fan, x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y,
+                    angle: 0.0, size: DEFAULT_FAN_SIZE, reverse: false,
+                })
+            } else {
+                let name = if spec.is_nzxt {
+                    format!("NZXT{suffix} Channel {ch}")
+                } else {
+                    format!("ASUS Aura{suffix} ARGB {ch}")
+                };
+                (name, ZoneLayout::Strip {
+                    leds: if spec.is_nzxt { 20 } else { 24 },
+                    x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y, angle: 0.0,
+                    length: DEFAULT_ZONE_LENGTH, reverse: false,
+                })
+            };
             zones.push(ZoneConfig {
-                id: format!("asus-aura/argb{}", idx + 1),
-                name: label.to_string(),
+                id: format!("{prefix}{ch}"),
+                name,
                 enabled: true,
                 color_order: ColorOrder::Rgb,
-                layout: ZoneLayout::Strip {
-                    leds: 24,
-                    x,
-                    y,
-                    angle,
-                    length: 0.64,
-                    reverse: false,
-                },
+                layout,
             });
         }
     }
 
-    // 3. OpenRGB controllers (excluding any controller already owned via native USB HID)
-    let mut orgb_slot = 0usize;
+    // OpenRGB controllers (excluding any controller already owned via native USB HID).
+    // Positions are assigned together after filtering and merging, without cycling slots.
+    let (cx, cy) = (DEFAULT_CANVAS_X, DEFAULT_CANVAS_Y);
     for ctrl in openrgb_controllers {
         if ctrl.matches_native_hid(&native_vid_pids) {
             continue;
@@ -616,8 +616,6 @@ pub fn synthesize_hardware_zones(
         if !non_empty_zones.is_empty() {
             let multi = non_empty_zones.len() > 1;
             for z in non_empty_zones {
-                let (cx, cy) = openrgb_stage_slot(orgb_slot);
-                orgb_slot += 1;
                 let name = if multi {
                     format!("{} — {}", ctrl.name, z.name)
                 } else {
@@ -627,10 +625,13 @@ pub fn synthesize_hardware_zones(
                     crate::openrgb::OpenRgbZoneType::Matrix
                         if z.matrix_rows > 0 && z.matrix_cols > 0 =>
                     {
+                        let (rows, cols) = matrix_dimensions(
+                            z.matrix_rows, z.matrix_cols, z.matrix_map.len(),
+                        );
                         ZoneLayout::Matrix {
                             leds: z.led_count.min(MAX_ZONE_MATRIX_LEDS),
-                            rows: z.matrix_rows.clamp(1, MAX_ZONE_MATRIX_DIM),
-                            cols: z.matrix_cols.clamp(1, MAX_ZONE_MATRIX_DIM),
+                            rows,
+                            cols,
                             x: cx,
                             y: cy,
                             angle: 0.0,
@@ -662,8 +663,6 @@ pub fn synthesize_hardware_zones(
                 });
             }
         } else if ctrl.led_count > 0 {
-            let (cx, cy) = openrgb_stage_slot(orgb_slot);
-            orgb_slot += 1;
             zones.push(ZoneConfig {
                 id: ctrl.zone_id(0),
                 name: ctrl.name.clone(),
@@ -682,14 +681,6 @@ pub fn synthesize_hardware_zones(
     }
 
     zones
-}
-
-fn openrgb_stage_slot(slot: usize) -> (f32, f32) {
-    let col = slot % 2;
-    let row = (slot / 2) % 4;
-    let x = if col == 0 { 0.52 } else { 1.04 };
-    let y = (0.24 + row as f32 * 0.19).clamp(0.14, 0.88);
-    (x, y)
 }
 
 /// Extracts the controller prefix of a hardware zone ID (everything before the last `/`,
@@ -787,6 +778,7 @@ fn merge_zones_impl(
         let filtered: Vec<ZoneConfig> = discovered
             .iter()
             .filter(|z| !dismissed.iter().any(|d| d == &z.id))
+            .take(MAX_CONFIG_ZONES)
             .cloned()
             .collect();
         return if filtered.is_empty() {
@@ -804,6 +796,9 @@ fn merge_zones_impl(
 
     let mut merged = existing.to_vec();
     for z in discovered {
+        if merged.len() >= MAX_CONFIG_ZONES {
+            break;
+        }
         if dismissed.iter().any(|d| d == &z.id) {
             continue;
         }
@@ -1001,6 +996,90 @@ mod tests {
     }
 
     #[test]
+    fn discovery_respects_the_persistable_limit_after_dismissals_and_keeps_existing_zones() {
+        let discovered: Vec<_> = (0..MAX_CONFIG_ZONES + 6)
+            .map(|i| ZoneConfig {
+                id: format!("openrgb:device-{i}:loc/z0"),
+                name: format!("Device {i}"),
+                enabled: true,
+                color_order: ColorOrder::Rgb,
+                layout: ZoneLayout::Strip {
+                    leds: 8,
+                    x: 0.8,
+                    y: 0.5,
+                    angle: 0.0,
+                    length: 0.21,
+                    reverse: false,
+                },
+            })
+            .collect();
+        let fresh = merge_discovered_zones_auto(
+            &sample_case_zones(), &discovered, [&discovered[0].id],
+        );
+        assert_eq!(fresh, discovered[1..=MAX_CONFIG_ZONES]);
+        let existing = &fresh[..MAX_CONFIG_ZONES - 1];
+        let explicit = merge_discovered_zones(existing, &discovered);
+        assert_eq!(explicit.len(), MAX_CONFIG_ZONES);
+        assert_eq!(&explicit[..existing.len()], existing);
+        assert_eq!(explicit.last().unwrap().id, discovered[0].id);
+        assert_eq!(merge_discovered_zones(&fresh, &discovered), fresh);
+    }
+
+    #[test]
+    fn native_instances_use_independent_channels_and_honor_existing_legacy_ids() {
+        use crate::devices::{HidControllerSpec, NZXT_CONTROL_HUB_PID, NZXT_VID};
+        let controller = |suffix: &str| HidControllerSpec {
+            id: format!("nzxt-2022-{suffix}"),
+            path_alias: None,
+            name: "NZXT Control Hub".into(),
+            vid: NZXT_VID,
+            pid: NZXT_CONTROL_HUB_PID,
+            rgb_channels: 5,
+            fan_ports: 5,
+            online: true,
+            is_nzxt: true,
+            is_asus_aura: false,
+        };
+        let specs = [controller("b"), controller("a")];
+        let fresh = synthesize_hardware_zones(&specs, &[]);
+        assert_eq!(fresh.len(), 10);
+        assert_eq!(fresh[0].id, "nzxt-2022-a/ch1");
+        assert_eq!(fresh[5].id, "nzxt-2022-b/ch1");
+        assert_ne!(fresh[0].name, fresh[5].name);
+        assert_ne!(fresh[0].layout.center(), fresh[5].layout.center());
+        let legacy = synthesize_hardware_zones(&specs[1..], &[]);
+        let discovered = discover_hardware_zones(&specs, &[], &legacy, &[]);
+        let merged = merge_discovered_zones(&legacy, &discovered);
+        assert_eq!(&merged[..5], &legacy);
+        assert_eq!(merged.len(), 10);
+        assert_eq!(merged[5].id, "nzxt-2022-b/ch1");
+        let remaining = discover_hardware_zones(&specs[..1], &[], &merged, &[]);
+        assert_eq!(remaining[0].id, "nzxt-2022-b/ch1");
+
+        let duplicates = [
+            controller("11223344-aaaaaaaa"),
+            controller("11223344-bbbbbbbb"),
+        ];
+        let saved = synthesize_hardware_zones(&duplicates, &[]);
+        let mut survivor = controller("11223344");
+        survivor.path_alias = Some(duplicates[1].id.clone());
+        let current = discover_hardware_zones(&[survivor], &[], &saved, &[]);
+        assert_eq!(current[0].id, "nzxt-2022-11223344-bbbbbbbb/ch1");
+        assert_eq!(merge_discovered_zones(&saved, &current), saved);
+
+        let mut bank: Vec<_> = (0..20).map(|i| controller(&format!("hub-{i:02}"))).collect();
+        let zones = synthesize_hardware_zones(&bank, &[]);
+        assert_eq!(zones.len(), 100);
+        let centers: std::collections::BTreeSet<_> = zones.iter().map(|z| {
+            let (x, y) = z.layout.center();
+            (x.to_bits(), y.to_bits())
+        }).collect();
+        assert_eq!(centers.len(), zones.len());
+        bank.reverse();
+        assert_eq!(zones, synthesize_hardware_zones(&bank, &[]));
+    }
+
+    #[test]
     fn synthesizes_hardware_zones_and_deduplicates_native_hid_from_openrgb() {
         use crate::devices::{ASUS_AURA_19AF_PID, ASUS_VID, HidControllerSpec, NZXT_CONTROL_HUB_PID, NZXT_VID};
         use crate::openrgb::{OpenRgbControllerMeta, OpenRgbZoneInfo, OpenRgbZoneType};
@@ -1008,6 +1087,7 @@ mod tests {
         let hid = vec![
             HidControllerSpec {
                 id: "nzxt-2022".to_string(),
+                path_alias: None,
                 name: "NZXT Control Hub".to_string(),
                 vid: NZXT_VID,
                 pid: NZXT_CONTROL_HUB_PID,
@@ -1019,6 +1099,7 @@ mod tests {
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
+                path_alias: None,
                 name: "ASUS Aura USB".to_string(),
                 vid: ASUS_VID,
                 pid: ASUS_AURA_19AF_PID,
@@ -1060,6 +1141,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((ASUS_VID, ASUS_AURA_19AF_PID)),
+                remote_sdk: false,
             },
             // Distinct OpenRGB keyboard matrix -> MUST be included!
             OpenRgbControllerMeta {
@@ -1090,6 +1172,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((0x3434, 0x0A21)),
+                remote_sdk: false,
             },
         ];
 
@@ -1100,6 +1183,15 @@ mod tests {
         assert!(synth.iter().any(|z| z.id == "asus-aura/argb3"));
         assert!(synth.iter().any(|z| z.id == "openrgb:keychron-k2-he:abc123/z0"));
         assert!(!synth.iter().any(|z| z.id.contains("asus-aura-led-controller")));
+
+        // An explicitly configured remote SDK can report the same USB model
+        // as the locally owned motherboard. Both machines keep their zones.
+        let mut remote = orgb[0].clone();
+        remote.remote_sdk = true;
+        let remote_id = remote.zone_id(0);
+        let with_remote = synthesize_hardware_zones(&hid, &[remote]);
+        assert!(with_remote.iter().any(|z| z.id == remote_id));
+        assert!(with_remote.iter().any(|z| z.id == "asus-aura/argb3"));
 
         // Fresh install replaces sample_case_zones() cleanly
         let sample = sample_case_zones();
@@ -1226,6 +1318,7 @@ mod tests {
         let hid = vec![
             HidControllerSpec {
                 id: "nzxt-2011".to_string(),
+                path_alias: None,
                 name: "NZXT RGB & Fan Controller".to_string(),
                 vid: 0x1E71,
                 pid: 0x2011,
@@ -1237,6 +1330,7 @@ mod tests {
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
+                path_alias: None,
                 name: "ASUS Aura USB".to_string(),
                 vid: 0x0B05,
                 pid: 0x19AF,
@@ -1277,6 +1371,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((0x1E71, 0x2011)),
+                remote_sdk: false,
             },
             OpenRgbControllerMeta {
                 index: 1,
@@ -1306,6 +1401,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((0x0B05, 0x19AF)),
+                remote_sdk: false,
             },
             OpenRgbControllerMeta {
                 index: 2,
@@ -1335,6 +1431,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((0x0B05, 0x1889)),
+                remote_sdk: false,
             },
         ];
 

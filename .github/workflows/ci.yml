@@ -5,12 +5,23 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
 
 jobs:
   windows-build-and-test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -40,6 +51,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
       - name: Get release binaries
         uses: actions/download-artifact@v4
         with:
@@ -77,6 +91,9 @@ jobs:
       - name: Verify packaged files and checksums
         shell: pwsh
         run: pwsh -NoProfile -File installer/test-packages.ps1 -Version $env:SMOKE_VER
+      - name: Verify the seven files embedded in the Windows installer
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-bundle.ps1 -Version $env:SMOKE_VER
       - name: Install, check, uninstall
         shell: pwsh
         run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:SMOKE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
@@ -89,4 +106,19 @@ jobs:
             ${{ runner.temp }}/airglow-smoke/
             !${{ runner.temp }}/airglow-smoke/other-copies/**
           if-no-files-found: ignore
+          retention-days: 7
+      - name: Keep the verified Windows release files
+        if: success() && inputs.ref != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/Airglow.exe
+            dist/Airglow-Setup-*-windows-x64.exe
+            dist/Airglow-Setup-windows-x64.exe
+            dist/Airglow-Helper-windows-x64.zip
+            dist/Airglow-*-windows-x64-portable.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 7

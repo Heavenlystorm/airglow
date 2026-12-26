@@ -55,6 +55,9 @@ fn usb_summary(devices: &[DiscoveredDevice]) -> Usb {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SensorSource {
     Live,
+    Native,
+    NativePartial,
+    NativeOffline,
     Cached,
     Simulated,
     Windows,
@@ -65,6 +68,14 @@ fn sensor_source(s: &airglow_core::sensors::SensorSnapshot, demo: bool) -> Senso
         SensorSource::Cached
     } else if s.lhm_connected {
         SensorSource::Live
+    } else if s.has_native_sensors() {
+        if s.native_thermal_incomplete() {
+            SensorSource::NativePartial
+        } else {
+            SensorSource::Native
+        }
+    } else if s.native.is_some() {
+        SensorSource::NativeOffline
     } else if demo && s.online {
         SensorSource::Simulated
     } else {
@@ -120,12 +131,26 @@ impl Connections {
             ),
             Lighting if self.usb.busy > 0 => Step(
                 "Check the USB connection",
-                "Airglow found a controller it could not open. Check which app is using it, then rescan in Devices.",
+                if cfg!(target_os = "linux") {
+                    "Close other lighting apps, reconnect the controller and select Rescan. If access is still blocked, sign out and back in."
+                } else {
+                    "Airglow found a controller it could not open. Check which app is using it, then rescan in Devices."
+                },
+                Devices,
+            ),
+            Lighting if self.sdk_online && self.sdk_devices == 0 && self.sample => Step(
+                "Try lighting on the sample PC",
+                "Choose an effect and see how it looks on screen. When you connect a supported light, select Rescan to find it.",
+                Preview,
+            ),
+            Lighting if self.sdk_online && self.sdk_devices == 0 => Step(
+                "Reconnect your lights",
+                "OpenRGB is running. Reconnect a supported light, then select Rescan to check your saved zones.",
                 Devices,
             ),
             Lighting if self.sdk_online => Step(
-                "Check your OpenRGB devices",
-                "The SDK server is connected. Check that OpenRGB detects your LEDs and supports Direct mode for the device.",
+                "Check your lighting zones",
+                "OpenRGB found devices, but none currently report lights. Check Devices for available zones and close any other app controlling them.",
                 Devices,
             ),
             Lighting if !self.sdk_enabled => Step(
@@ -135,7 +160,11 @@ impl Connections {
             ),
             Lighting => Step(
                 "Try an effect on screen",
-                "Preview an effect now, or connect a supported USB controller. For other lights, choose Connect devices to set up OpenRGB.",
+                if cfg!(target_os = "linux") {
+                    "Try the sample PC while Airglow checks your devices. The included OpenRGB bridge starts automatically."
+                } else {
+                    "The full installer includes OpenRGB. Preview the sample PC while Airglow checks for lights, or select Rescan after connecting a device."
+                },
                 Preview,
             ),
             Cooling | Sensors if self.sensors == SensorSource::Cached => Step(
@@ -143,9 +172,33 @@ impl Connections {
                 "Airglow is reconnecting to LibreHardwareMonitor. The last readings are still visible. Check the connection before tuning fans.",
                 Setup,
             ),
-            Cooling | Sensors if self.sensors != SensorSource::Live => Step(
+            Cooling | Sensors if self.sensors == SensorSource::NativeOffline => Step(
+                "Check available Linux sensors",
+                "Airglow checks Linux automatically. This system currently exposes no hardware readings. Processor and memory usage are available on Overview.",
+                Devices,
+            ),
+            Cooling | Sensors if self.sensors == SensorSource::NativePartial => Step(
+                "Check missing temperatures",
+                "A sensor stopped reporting. Devices shows the readings still available. Airglow checks for the missing sensor on each poll.",
+                Devices,
+            ),
+            Sensors if self.sensors == SensorSource::Native => Step(
+                "Pin your Linux readings",
+                "Open Devices to view the readings Linux provides. Pin individual sensors to Overview to follow them over time.",
+                Devices,
+            ),
+            Cooling if self.sensors == SensorSource::Native && self.usb.fan_ports == 0 => Step(
+                "Review fan speeds",
+                "Linux fan and pump speeds are read-only. You can preview curves in Fans. A supported USB fan controller is needed to change speeds.",
+                Fans,
+            ),
+            Cooling | Sensors if !matches!(self.sensors, SensorSource::Live | SensorSource::Native) => Step(
                 "Connect hardware sensors",
-                "Set up LibreHardwareMonitor for temperatures and fan data. The full install can do this for you. If you already run it, check the web server address.",
+                if cfg!(target_os = "linux") {
+                    "Airglow reads local Linux sensors automatically when the server address is empty. Check the address if you use a remote LibreHardwareMonitor server."
+                } else {
+                    "The full installer sets up temperature and fan readings. Check the connection in Settings if the readings stay offline."
+                },
                 Setup,
             ),
             Cooling if !self.fan_temp => Step(
@@ -280,7 +333,7 @@ fn instructions<'a>(
     if destination == Destination::Preview {
         actions = actions.push(action(
             t,
-            "Connect devices",
+            "Check connections",
             Destination::Setup.action().1,
             false,
         ));
@@ -331,7 +384,7 @@ fn preview<'a>(
     } else {
         "Lights off"
     };
-    let header = row![
+    let mut header = row![
         text(rig).size(16).font(theme::ui_semibold(t.design)),
         Space::new().width(Length::Fill),
         text(format!(
@@ -345,6 +398,15 @@ fn preview<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+    if c.zones > 0 && !app.engine_dead {
+        header = header.push(
+            button(text("PC layout").size(12.5).font(theme::ui_semibold(t.design)))
+                .padding([5, 10])
+                .class(theme::btn_secondary_cls(false))
+                .on_press(Message::OpenPcLayout),
+        );
+    }
+    let header = header.wrap().vertical_spacing(4);
     // The setup preview should never change the user's active lighting scope.
     let stage = container(views::overview_stage(app, t).map(|_| Message::Noop))
         .width(Length::Fill)
@@ -393,6 +455,11 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
             "Off".into(),
             "Enable the SDK connection to use OpenRGB devices.".into(),
         )
+    } else if snapshot.openrgb.starting {
+        (
+            "Starting".into(),
+            "Airglow is checking for compatible lights. This can take a few seconds.".into(),
+        )
     } else if !c.sdk_online {
         (
             "Offline".into(),
@@ -401,12 +468,12 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
     } else if c.sdk_devices == 0 {
         (
             "No devices".into(),
-            "The SDK server is running but reports no devices.".into(),
+            "OpenRGB is running. Connect a supported light and select Rescan.".into(),
         )
     } else {
         (
             quantity(c.sdk_devices as usize, "device", "devices"),
-            "SDK server connected. Check individual zones in Devices.".into(),
+            "OpenRGB is connected. Check individual zones in Devices.".into(),
         )
     };
     let (sensors, sensor_hint) = match c.sensors {
@@ -417,17 +484,34 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
                 quantity(snapshot.sensors.readings.len(), "reading", "readings")
             ),
         ),
+        SensorSource::Native => (
+            "Linux",
+            format!("Linux reports {}. Fan speeds are read-only.",
+                quantity(snapshot.sensors.readings.len(), "reading", "readings")),
+        ),
+        SensorSource::NativePartial => (
+            "Partial",
+            "A temperature sensor stopped reporting. The remaining readings are current.".into(),
+        ),
+        SensorSource::NativeOffline => (
+            "System only",
+            "Linux has no hardware readings available. Airglow will check again automatically.".into(),
+        ),
         SensorSource::Cached => (
             "Reconnecting",
             "Showing the last sensor readings while Airglow retries.".into(),
         ),
         SensorSource::Simulated => (
             "Demo mode",
-            "Temperatures and power are simulated. Windows supplies CPU and memory usage.".into(),
+            "Temperatures and power are simulated. CPU and memory usage come from your system.".into(),
         ),
         SensorSource::Windows => (
-            "Windows only",
-            "CPU and memory usage are available without LibreHardwareMonitor.".into(),
+            if cfg!(target_os = "linux") { "System only" } else { "Windows only" },
+            if cfg!(target_os = "linux") {
+                "CPU and memory use are available while Airglow checks Linux sensors.".into()
+            } else {
+                "CPU and memory usage are available without LibreHardwareMonitor.".into()
+            },
         ),
     };
     [
@@ -444,7 +528,7 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
             name: "OpenRGB",
             state: sdk,
             detail: sdk_hint,
-            live: c.sdk_online && c.sdk_devices > 0,
+            live: c.sdk_online,
             destination: if c.sdk_online {
                 Destination::Devices
             } else {
@@ -456,8 +540,12 @@ fn checks(c: Connections, snapshot: &EngineSnapshot) -> [Check; 3] {
             name: "Hardware sensors",
             state: sensors.into(),
             detail: sensor_hint,
-            live: c.sensors == SensorSource::Live,
-            destination: Destination::Setup,
+            live: matches!(c.sensors, SensorSource::Live | SensorSource::Native),
+            destination: if snapshot.sensors.native.is_some() {
+                Destination::Devices
+            } else {
+                Destination::Setup
+            },
         },
     ]
 }
@@ -531,7 +619,7 @@ fn hardware<'a>(
     font: Font,
     narrow: bool,
 ) -> Element<'a, Message> {
-    let checking = app.setup.checking();
+    let checking = cfg!(windows) && app.setup.checking();
     let mut rescan = button(
         row![
             icon_canvas(UiIcon::Refresh, theme::rgb(t.p.ink_2), 14.0),
@@ -574,7 +662,9 @@ fn hardware<'a>(
             list = list.push(check_row(check, t, font, narrow));
         }
     }
-    let note = if app.setup.busy {
+    let note = if !cfg!(windows) {
+        None
+    } else if app.setup.busy {
         Some(app.setup.phase_text())
     } else if app.setup.check_failed() {
         Some("Could not check the installed components. Try Rescan.")
@@ -632,9 +722,9 @@ fn recommended(app: &AirglowApp, c: Connections, goal: SetupGoal) -> Step {
             SetupGoal::Sensors => Step(
                 "Build a dashboard",
                 if c.sensors == SensorSource::Simulated {
-                    "Try Customize on Overview. Temperatures and power are simulated. Windows supplies processor and memory usage."
+                    "Try Customize on Overview. Temperatures and power are simulated. Processor and memory usage come from your system."
                 } else {
-                    "Choose Customize on Overview to arrange the processor, memory and network readings supplied by Windows."
+                    "Choose Customize on Overview to arrange the processor, memory and network readings from your system."
                 },
                 Destination::Overview,
             ),
@@ -882,7 +972,16 @@ mod tests {
         c.usb.busy = 0;
         c.sdk_enabled = true;
         c.sdk_online = true;
+        assert_eq!(c.next_step(Lighting).2, Destination::Preview);
+        let empty = c.next_step(Lighting);
+        assert!(empty.0.contains("sample PC"));
+        c.sample = false;
         assert_eq!(c.next_step(Lighting).2, Destination::Devices);
+        assert!(!c.next_step(Lighting).1.contains("sample PC"));
+        c.sample = true;
+        c.sdk_devices = 2;
+        assert_ne!(empty.0, c.next_step(Lighting).0);
+        assert!(empty.1.contains("Rescan"));
         c.rgb = true;
         assert_eq!(c.next_step(Lighting).2, Destination::Devices);
         c.sample = false;
@@ -902,6 +1001,26 @@ mod tests {
         s.is_cached_fallback = true;
         assert_eq!(sensor_source(&s, true), SensorSource::Cached);
         assert_eq!(sensor_source(&s, false), SensorSource::Cached);
+    }
+
+    #[test]
+    fn linux_hwmon_guide_distinguishes_live_partial_and_unavailable_sensors() {
+        use airglow_core::sensors::NativeSensorStatus;
+        let mut sample = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            ..Default::default()
+        };
+        let mut current = offline();
+        current.sensors = sensor_source(&sample, true);
+        assert_eq!(current.sensors, SensorSource::Native);
+        assert_eq!(current.next_step(SetupGoal::Sensors).2, Destination::Devices);
+        assert_eq!(current.next_step(SetupGoal::Cooling).2, Destination::Fans);
+        assert!(current.next_step(SetupGoal::Cooling).1.contains("read-only"));
+        sample.native.as_mut().unwrap().cpu_missing = true;
+        assert_eq!(sensor_source(&sample, true), SensorSource::NativePartial);
+        sample.online = false;
+        assert_eq!(sensor_source(&sample, false), SensorSource::NativeOffline);
     }
 
     #[test]

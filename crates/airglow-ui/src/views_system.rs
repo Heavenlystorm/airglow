@@ -17,7 +17,7 @@ use airglow_core::engine::{FanRpmSource, TUNED_CURVE};
 use airglow_core::fans::{SAFETY_HOTSPOT_TEMP_C, SAFETY_LIQUID_TEMP_C};
 use airglow_core::geometry::ZoneLayout;
 use airglow_core::sensors;
-use airglow_core::updates::{GITHUB_RELEASES_WEB, UpdateStatus, current_version};
+use airglow_core::updates::{UpdateStatus, current_version, platform_release_page};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, image, row, slider, stack, text,
     text_input,
@@ -38,9 +38,10 @@ use crate::views::{
 };
 use crate::views_palette::{ascii_contains_ignore_case, watch_text_input};
 use crate::setup_ui::{
-    Endpoint, SetupConnections, SetupRow, SetupTone, custom_endpoint_note, fans_setup_label, helper_row,
-    is_default_lhm_url, is_default_openrgb_endpoint, openrgb_connection, openrgb_row, primary_label,
-    sensor_address_notice, sensor_connection, sensors_row, tasks_row,
+    Endpoint, SetupConnections, SetupOpenRgb, SetupRow, SetupTone, checked_openrgb_connection,
+    custom_endpoint_note, fans_setup_label, helper_row, is_default_lhm_url, is_default_openrgb_endpoint,
+    local_openrgb_service, openrgb_connection, openrgb_row, primary_label, sensor_address_notice,
+    sensor_connection, sensors_row, tasks_row,
 };
 use crate::{
     AirglowApp, AutoActionDraft, AutoTriggerDraft, Message, PulseSpan, SettingsSection, StarterIdea,
@@ -450,11 +451,18 @@ fn card_header<'a>(t: DesignTokens, icon: UiIcon, hex: u32, title: &'a str) -> i
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FanSource {
     Live,
+    Native,
     Cached,
     Demo,
     Disabled,
     Connecting,
     Offline,
+}
+
+impl FanSource {
+    fn is_live(self) -> bool {
+        matches!(self, Self::Live | Self::Native)
+    }
 }
 
 fn fan_source(
@@ -465,15 +473,19 @@ fn fan_source(
 ) -> FanSource {
     if s.is_cached_fallback {
         FanSource::Cached
-    } else if s.lhm_connected {
+    } else if s.has_live_sensors() {
         // The engine also withholds the fan temperature if the worker has
         // stalled or the PC is waiting for its first post-resume sample.
         if fan_temp.is_none() && airglow_core::fans::source_temp(s, settings.temp_source).is_some()
         {
             FanSource::Cached
+        } else if s.has_native_sensors() {
+            FanSource::Native
         } else {
             FanSource::Live
         }
+    } else if s.native.is_some() {
+        FanSource::Offline
     } else if settings.demo_mode && s.online {
         FanSource::Demo
     } else if settings.lhm_url.trim().is_empty() {
@@ -560,11 +572,11 @@ fn fan_curve_reading(
     unit: TempUnit,
 ) -> String {
     match (source, fan_temp, drives_curve) {
-        (FanSource::Live, Some(temp), true) => {
+        (FanSource::Live | FanSource::Native, Some(temp), true) => {
             format!("{} → {duty}% target", unit.format_temp(temp))
         }
-        (FanSource::Live, Some(temp), false) => format!("{} · Preview", unit.format_temp(temp)),
-        (FanSource::Live, None, _) => "No source reading".into(),
+        (FanSource::Live | FanSource::Native, Some(temp), false) => format!("{} · Preview", unit.format_temp(temp)),
+        (FanSource::Live | FanSource::Native, None, _) => "No source reading".into(),
         (FanSource::Cached, _, _) => "Waiting for readings".into(),
         (FanSource::Demo, _, _) => "Demo preview".into(),
         _ if drives_curve => "No live temperature".into(),
@@ -608,7 +620,7 @@ pub fn view_fans<'a>(
     );
     let is_demo_fans = app.snapshot.fan_rpm_source == FanRpmSource::Demo;
     let tuning = app.snapshot.fan_tune.stage.is_running();
-    let show_marker = source == FanSource::Live && drives_curve && !tuning;
+    let show_marker = source.is_live() && drives_curve && !tuning;
     let mono = theme::mono_font();
     let hyst = app.snapshot.config.settings.fan_hysteresis_c;
     let min_fan_duty = app.snapshot.config.settings.fan_min_duty.min(MIN_FAN_DUTY);
@@ -705,6 +717,8 @@ pub fn view_fans<'a>(
         fan_curve_reading(source, fan_temp, drives_curve, app.snapshot.fan_duty, unit)
     };
     let following = match tune_status {
+        _ if s.native_thermal_incomplete() => "A temperature sensor stopped reporting. Check the available readings in Devices.",
+        _ if source == FanSource::Native && fan_temp.is_none() => "Choose a source with a temperature reading below.",
         TuneReadiness::NeedTemperature => "Choose a sensor with a live temperature below.",
         _ => "Drag a point to adjust speed. Double-click to add one or right-click to remove it.",
     };
@@ -988,7 +1002,7 @@ pub fn view_fans<'a>(
     .spacing(8);
 
     let rec_note = match source {
-        FanSource::Live => None,
+        FanSource::Live | FanSource::Native => None,
         FanSource::Demo => Some("Temperature readings in this recording are simulated."),
         FanSource::Cached => Some("Temperature readings may repeat until sensors reconnect."),
         _ => Some("Temperature data will be missing until sensors connect."),
@@ -1119,7 +1133,7 @@ pub fn view_fans<'a>(
                         palette: p,
                         accent_override: t.accent_override,
                         anim_t: app.anim_t,
-                        show_halo: source == FanSource::Live,
+                        show_halo: source.is_live(),
                     })
                     .width(Length::Fill)
                     .height(Length::Fixed(chart_height)),
@@ -1147,7 +1161,7 @@ pub fn view_fans<'a>(
 
     let telemetry_strip: Element<'a, Message> = if matches!(
         source,
-        FanSource::Live | FanSource::Demo
+        FanSource::Live | FanSource::Native | FanSource::Demo
     ) {
         let watts = |w: f32| format!("{w:.0} W");
         let extra = |w: Option<f32>| {
@@ -1177,16 +1191,34 @@ pub fn view_fans<'a>(
             t.data_secondary,
             thermal_temp_color(s.gpu_temp, t, p.ink),
         );
-        let pwr_pill = mini_thermal_pill(
-            "Est. power",
-            s.total_power_w.map(watts),
-            extra(None),
-            &app.snapshot.total_power_history,
-            (0.0, app.snapshot.power_peak_w.max(240.0)),
-            p.brass_hi,
-            p.ink,
-        );
-        row![cpu_pill, gpu_pill, pwr_pill].spacing(t.sp(10)).into()
+        let third = if source == FanSource::Native && s.liquid_temp.is_some() {
+            mini_thermal_pill(
+                "Coolant", s.liquid_temp.map(|v| unit.format_temp(v)), None, &[], (20.0, 60.0),
+                p.brass_hi, if s.liquid_temp.is_some_and(|v| v >= SAFETY_LIQUID_TEMP_C) { p.hot } else { p.ink },
+            )
+        } else if source == FanSource::Native && s.gpu_hotspot.is_some() {
+            mini_thermal_pill(
+                "Hotspot", s.gpu_hotspot.map(|v| unit.format_temp(v)), None,
+                &app.snapshot.gpu_hotspot_history, (25.0, 115.0), p.brass_hi,
+                if s.gpu_hotspot.is_some_and(|v| v >= SAFETY_HOTSPOT_TEMP_C) { p.hot } else { p.ink },
+            )
+        } else if source == FanSource::Native {
+            mini_thermal_pill(
+                "Drive", s.ssd_temp.map(|v| unit.format_temp(v)), None,
+                &app.snapshot.ssd_temp_history, (20.0, 85.0), p.brass_hi, p.ink,
+            )
+        } else {
+            mini_thermal_pill(
+                "Est. power",
+                s.total_power_w.map(watts),
+                extra(None),
+                &app.snapshot.total_power_history,
+                (0.0, app.snapshot.power_peak_w.max(240.0)),
+                p.brass_hi,
+                p.ink,
+            )
+        };
+        row![cpu_pill, gpu_pill, third].spacing(t.sp(10)).into()
     } else {
         let (headline, detail) = match source {
             _ if crate::launch_flags().preview => (
@@ -1196,6 +1228,10 @@ pub fn view_fans<'a>(
             FanSource::Cached => (
                 "Waiting for fresh temperatures",
                 "The last readings may be outdated. Airglow is reconnecting automatically.",
+            ),
+            _ if s.native.is_some() => (
+                "No Linux temperatures available",
+                "Airglow checks Linux sensors automatically. View Devices to see which readings are available.",
             ),
             FanSource::Disabled => (
                 "Temperature sensors are off",
@@ -1587,7 +1623,7 @@ pub fn view_fans<'a>(
                 "Demo mode · Simulated".to_owned()
             } else if tuning {
                 "USB fan target · Auto-tune".to_owned()
-            } else if fan_temp.is_none() || source != FanSource::Live {
+            } else if fan_temp.is_none() || !source.is_live() {
                 "USB fan target · No live temperature".to_owned()
             } else {
                 format!("USB fan target · {}", cap_first(active_name))
@@ -1709,15 +1745,43 @@ pub fn view_fans<'a>(
             );
         }
 
-        if app.snapshot.lhm_channels.is_empty() && !crate::launch_flags().preview {
+        if s.native.is_some() {
+            // Hardware-monitor tachometers are independent of USB fan targets.
+            // Never draw a control or an inferred duty next to a measured RPM.
+            for (i, fan) in s.readings.iter().filter(|r| r.sensor_type == "fan").enumerate() {
+                let speed = row![
+                    icon_canvas(UiIcon::Fans, theme::rgb(t.data_secondary), 16.0),
+                    column![
+                        text(fan.name.as_str()).size(13).font(row_name_font(t)).color(theme::rgb(p.ink)),
+                        text(fan.hardware.as_ref()).size(11).font(font).color(theme::rgb(p.ink_3)),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    text(format!("{:.0} RPM", fan.value)).size(13).font(mono).color(theme::rgb(p.ink)),
+                ].spacing(10).align_y(Alignment::Center);
+                channels_list = list_push(
+                    t, channels_list, usb_rpms.len() + i,
+                    container(speed).padding([11, 6]).width(Length::Fill).style(list_row_style(t)),
+                );
+            }
+            let note = if s.readings.iter().any(|r| r.sensor_type == "fan") {
+                "Linux reports these speeds in read-only mode. Airglow can change speed on supported USB controllers."
+            } else {
+                "Linux currently reports no fan speeds. Airglow will check again automatically."
+            };
+            channels_list = channels_list.push(
+                text(note).size(12).font(font).color(theme::rgb(p.ink_2)),
+            );
+        } else if app.snapshot.lhm_channels.is_empty() && !crate::launch_flags().preview {
             let setup = &app.setup;
             let lhm_live = source == FanSource::Live;
             let reboot_note = setup.reboot_note_visible_for(
                 lhm_live,
-                app.snapshot.openrgb.connected,
+                windows_openrgb_check(app).ready(),
                 settings.openrgb_enabled,
             );
-            let offer_install = is_default_lhm_url(&settings.lhm_url)
+            let offer_install = cfg!(windows)
+                && is_default_lhm_url(&settings.lhm_url)
                 && matches!(source, FanSource::Offline | FanSource::Demo)
                 && !reboot_note;
             let mut hint = column![].spacing(10);
@@ -1741,8 +1805,10 @@ pub fn view_fans<'a>(
                     "LibreHardwareMonitor is online but reports no adjustable headers. Check the controls it exposes on your board."
                 } else if offer_install {
                     "Full install sets up LibreHardwareMonitor, fan control and OpenRGB. Windows will ask for administrator approval."
+                } else if cfg!(target_os = "linux") {
+                    "Airglow reads Linux fan speeds automatically. Use a supported USB controller to change speeds."
                 } else {
-                    "Connect LibreHardwareMonitor to find adjustable fan and pump headers on your motherboard."
+                    "Check the sensor connection to find adjustable fan and pump headers on your motherboard."
                 };
                 let usb_hint = if has_hub {
                     "A USB controller is connected. Check its fan connections, then rescan to look for speed readings."
@@ -1760,7 +1826,7 @@ pub fn view_fans<'a>(
                 actions = actions.push(if setup.checking() || setup.check_failed() {
                     setup_check_action(t, setup.busy, setup.checking(), false)
                 } else {
-                    setup_primary_action(t, label, !setup.can_run(), false, true)
+                    setup_primary_action(t, label, !setup.can_install(), false, true)
                 });
             }
             if !setup.busy {
@@ -1864,7 +1930,14 @@ pub fn view_fans<'a>(
         .spacing(if t.glass { 8 } else { 7 })
         .align_y(Alignment::Center);
         let count = app.snapshot.lhm_channels.len();
-        let (label, tone) = if count > 0 || !usb_rpms.is_empty() {
+        let native_fans = s.readings.iter().filter(|r| s.has_native_sensors() && r.sensor_type == "fan").count();
+        let (label, tone) = if native_fans > 0 {
+            let mut label = format!("{native_fans} read-only");
+            if !usb_rpms.is_empty() {
+                label.push_str(&format!(" · {} USB", usb_rpms.len()));
+            }
+            (label, p.ok)
+        } else if count > 0 || !usb_rpms.is_empty() {
             let cached = count > 0 && source == FanSource::Cached;
             (
                 fan_channel_summary(count, usb_rpms.len(), cached),
@@ -2357,6 +2430,10 @@ fn fan_tune_card<'a>(
             None,
         ),
         TuneReadiness::Ready | TuneReadiness::NoSpeedFeedback => (None, None),
+        TuneReadiness::NeedSensors if app.snapshot.sensors.native.is_some() => (
+            Some("Auto-tune is unavailable with Linux sensors in this beta. Adjust the curve above for supported USB fans."),
+            None,
+        ),
         TuneReadiness::NeedSensors if app.snapshot.sensors.lhm_connected => (
             Some("Wait for fresh temperatures before tuning. You can keep editing the curve."),
             Some(("Rescan", Message::RescanHardware)),
@@ -2619,7 +2696,10 @@ mod fans_tests {
 
     #[test]
     fn fan_source_distinguishes_disabled_waiting_demo_and_cached() {
-        let mut settings = AppSettings::default();
+        let mut settings = AppSettings {
+            lhm_url: "http://127.0.0.1:8085".into(),
+            ..AppSettings::default()
+        };
         let mut s = SensorSnapshot::default();
         assert_eq!(
             fan_source(&s, &settings, None, false),
@@ -2647,6 +2727,28 @@ mod fans_tests {
             fan_source(&s, &settings, Some(42.0), false),
             FanSource::Cached
         );
+    }
+
+    #[test]
+    fn linux_hwmon_readings_support_usb_curves_but_never_enable_auto_tune() {
+        use airglow_core::sensors::NativeSensorStatus;
+        let mut settings = AppSettings::default();
+        settings.lhm_url.clear();
+        settings.demo_mode = true;
+        settings.temp_source = TempSource::Cpu;
+        let mut sample = SensorSnapshot {
+            native: Some(NativeSensorStatus::default()),
+            online: true,
+            cpu_temp: Some(50.0),
+            ..Default::default()
+        };
+        let source = fan_source(&sample, &settings, sample.cpu_temp, false);
+        assert_eq!(source, FanSource::Native);
+        assert_eq!(fan_curve_reading(source, sample.cpu_temp, false, 40, TempUnit::C), "50°C · Preview");
+        assert_eq!(fan_curve_reading(source, sample.cpu_temp, true, 40, TempUnit::C), "50°C → 40% target");
+        assert_eq!(tune_readiness(source, sample.cpu_temp, &[], true, &[("Fan".into(), 800)]), TuneReadiness::NeedSensors);
+        sample.online = false;
+        assert_eq!(fan_source(&sample, &settings, None, false), FanSource::Offline);
     }
 
     #[test]
@@ -2987,7 +3089,7 @@ pub fn view_automations<'a>(
         "App launch",
         p.brass_hi,
         "Gaming boost",
-        Cow::Borrowed("Cyberpunk2077.exe  →  Gaming"),
+        Cow::Owned(format!("{}  →  Gaming", airglow_core::automations::EXAMPLE_GAME)),
         "Switches to the vivid Gaming profile the moment the game starts.",
         StarterIdea::GamingBoost,
     );
@@ -3478,7 +3580,7 @@ pub fn view_automations<'a>(
             .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::TimeWindow,
             ))
             .on_press(Message::SetAutoTriggerDraft(AutoTriggerDraft::TimeWindow)),
-        button(text(if compact_composer { "App" } else { "App (.exe)" }).size(11.5).font(font))
+            button(text(if compact_composer || !cfg!(windows) { "App" } else { "App (.exe)" }).size(11.5).font(font))
             .padding([6, 10])
             .width(Length::Fill)
             .class(theme::segmented_pill_cls(app.auto_trigger == AutoTriggerDraft::AppRunning,
@@ -3557,7 +3659,7 @@ pub fn view_automations<'a>(
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
             watch_text_input(
-                text_input("Cyberpunk2077.exe", &app.auto_exe_draft)
+            text_input(if cfg!(windows) { "Cyberpunk2077.exe" } else { "Process name" }, &app.auto_exe_draft)
                     .font(mono)
                     .size(input_px(t))
                     .style(theme::text_input_style(t))
@@ -3577,7 +3679,9 @@ pub fn view_automations<'a>(
                     .on_input(Message::SetAutoIdleDraft)
                     .width(Length::Fixed(70.0)),
             ),
-            text(format!("minutes idle (now {}s)", app.snapshot.idle_secs))
+            text(if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                "minutes idle (requires an X11 session)".to_owned()
+            } else { format!("minutes idle (now {}s)", app.snapshot.idle_secs) })
                 .size(12)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -3586,7 +3690,9 @@ pub fn view_automations<'a>(
         .align_y(Alignment::Center)
         .into(),
         AutoTriggerDraft::Locked => text(
-            "Activates the moment Windows workstation locks (Win+L) and restores upon unlock.",
+            if cfg!(target_os = "linux") {
+                "Applies while your desktop reports a locked session to logind."
+            } else { "Activates the moment Windows workstation locks (Win+L) and restores upon unlock." },
         )
         .size(12)
         .font(font)
@@ -4731,21 +4837,27 @@ pub fn view_devices<'a>(
         ("Preview", "Bridge off")
     } else if !app.snapshot.config.settings.openrgb_enabled {
         ("Off", "Enable in Settings")
+    } else if orgb.starting {
+        ("Starting", "Checking for lights")
     } else if !orgb.connected {
-        ("Offline", "Check SDK server")
+        ("Offline", "Check connections")
     } else if orgb.controller_count == 0 {
         ("Online", "No devices found")
     } else {
-        ("Online", "SDK server")
+        ("Online", "Lighting service")
     };
     let (sensor_label, sensor_detail) = if s.is_cached_fallback {
         ("Cached", "Reconnecting")
     } else if s.lhm_connected {
         ("Live", "LibreHardwareMonitor")
-    } else if s.online && !s.lhm_connected {
+    } else if s.has_native_sensors() && s.native_thermal_incomplete() {
+        ("Partial", "Linux sensor lost")
+    } else if s.has_native_sensors() {
+        ("Live", "Linux sensors")
+    } else if s.is_simulated() {
         ("Demo", "Includes simulated data")
     } else {
-        ("Basic", "Windows readings")
+        ("Basic", "System readings")
     };
     let zone_detail = if app.snapshot.using_sample_zones {
         Cow::Borrowed("Sample layout")
@@ -5388,13 +5500,23 @@ pub fn view_devices<'a>(
     if let Some(controls) = page.controls(t) {
         explorer_col = explorer_col.push(controls);
     }
-    if !s.lhm_connected || s.is_cached_fallback {
+    if s.has_native_sensors() {
+        let detail = if s.native_thermal_incomplete() {
+            "A temperature sensor stopped reporting. Only current readings appear here."
+        } else {
+            "Linux hardware readings are read-only. Pin a sensor to track it on Overview."
+        };
+        explorer_col = explorer_col.push(text(detail).size(12).font(font)
+            .color(theme::rgb(if s.native_thermal_incomplete() { p.warm } else { p.ink_2 })));
+    } else if !s.lhm_connected || s.is_cached_fallback {
         let detail = if s.is_cached_fallback {
             "Last readings shown. Reconnecting to LibreHardwareMonitor…"
-        } else if s.online {
+        } else if s.native.is_some() {
+            "No Linux hardware sensors are reporting. Airglow checks again automatically."
+        } else if s.is_simulated() {
             "Demo readings include sample temperatures and power."
         } else if preview {
-            "Sample readings are off. Windows provides CPU and memory usage."
+            "Sample readings are off. CPU and memory usage come from your system."
         } else {
             "Connect sensors to see temperatures and fan data."
         };
@@ -6176,6 +6298,17 @@ fn setup_removal_confirmation<'a>(
     .into()
 }
 
+fn windows_openrgb_check(app: &AirglowApp) -> SetupOpenRgb {
+    let settings = &app.snapshot.config.settings;
+    let sdk = &app.snapshot.openrgb;
+    SetupOpenRgb {
+        enabled: settings.openrgb_enabled,
+        starting: sdk.starting,
+        live_count: sdk.connected.then_some(sdk.controller_count),
+        service: local_openrgb_service(app.setup.backend.as_ref(), settings),
+    }
+}
+
 fn view_full_install_card<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -6189,12 +6322,9 @@ fn view_full_install_card<'a>(
     let lhm_cached = app.snapshot.sensors.is_cached_fallback;
     let lhm_connected = app.snapshot.sensors.lhm_connected && !lhm_cached;
     let openrgb_enabled = settings.openrgb_enabled;
-    let openrgb_connected = openrgb_enabled && app.snapshot.openrgb.connected;
-    let reboot_note = setup.reboot_note_visible_for(
-        lhm_connected,
-        openrgb_connected,
-        openrgb_enabled,
-    );
+    let openrgb = windows_openrgb_check(app);
+    let reboot_note =
+        setup.reboot_note_visible_for(lhm_connected, openrgb.ready(), openrgb_enabled);
     let stacked = setup_actions_stacked(app);
     let endpoint_note = state.and_then(|st| {
         custom_endpoint_note(
@@ -6209,8 +6339,7 @@ fn view_full_install_card<'a>(
         SetupConnections {
             lhm_connected,
             lhm_cached,
-            openrgb_connected,
-            openrgb_enabled,
+            openrgb,
             custom_endpoints: endpoint_note.is_some(),
         },
         reboot_note,
@@ -6256,7 +6385,7 @@ fn view_full_install_card<'a>(
         setup_primary_action(
             t,
             primary_label(state, setup.busy, setup.op),
-            !setup.can_run(),
+            !setup.can_install(),
             stacked,
             advice.emphasize_install,
         )
@@ -6487,7 +6616,7 @@ fn view_full_install_card<'a>(
             lhm_connected,
             reboot_note && setup.pawnio_reboot_pending(),
         );
-        let mut rgb = openrgb_row(state, openrgb_connected, openrgb_enabled);
+        let mut rgb = openrgb_row(state, openrgb);
         if !is_default_lhm_url(&settings.lhm_url) {
             sensors.detail = "Airglow is using the LibreHardwareMonitor address below.".into();
         }
@@ -6549,14 +6678,14 @@ fn preview_settings<'a>(
         SettingsSection::SensorsDevices => (
             UiIcon::Devices,
             "Explore the sample rig",
-            "Airglow skips USB, OpenRGB and sensor connections in preview. Open Airglow normally to run setup or connect your own services.",
+            "Airglow skips USB, OpenRGB and sensor connections in preview. Open Airglow normally to detect your devices.",
             "View sample rig",
             Message::SelectTab(crate::Tab::Devices),
         ),
         SettingsSection::BackupDiagnostics => (
             UiIcon::Check,
             "Save your preview",
-            r"Export the layouts, profiles, zones, rules and fan curves you tried here to %APPDATA%\Airglow-rs\Preview. Open Airglow normally to restore a backup.",
+            "Export the layouts, profiles, zones, rules and fan curves you tried here to your preview folder. Open Airglow normally to restore a backup.",
             "Export preview backup",
             Message::ExportRigBundle,
         ),
@@ -7203,7 +7332,9 @@ fn view_settings_appearance<'a>(
                 hairline(),
                 setting(
                     "Motion",
-                    "Page transitions, chart animations and the living backdrop. Match Windows follows its Animation effects switch.",
+                    if cfg!(target_os = "linux") {
+                        "Set how much the interface, charts and background move."
+                    } else { "Page transitions, chart animations and the living backdrop. Match Windows follows its Animation effects switch." },
                     container(motion_seg)
                         .padding(3)
                         .style(theme::segmented_track_style(t))
@@ -7551,7 +7682,11 @@ fn view_settings_updates<'a>(
                         .size(13.5)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.ink)),
-                    text("Direct HTTPS check against Heavenlystorm/airglow — zero telemetry or background bloat.")
+                    text(if cfg!(target_os = "linux") {
+                        "Airglow checks for Linux updates in the same package format you installed."
+                    } else {
+                        "Airglow checks for Windows x64 updates only."
+                    })
                         .size(11.5)
                         .font(font)
                         .color(theme::rgb(p.ink_3)),
@@ -7604,7 +7739,7 @@ fn view_settings_updates<'a>(
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.ok)),
                     text(format!(
-                        "Running the latest {} release · Verified at {checked_at}",
+                        "No newer {} release for this system · Checked at {checked_at}",
                         cfg.update_channel.label().to_ascii_lowercase()
                     ))
                     .size(11.5)
@@ -7649,10 +7784,10 @@ fn view_settings_updates<'a>(
             }
 
             let mut actions = row![].spacing(8).align_y(Alignment::Center);
-            if exe_url.is_some() {
+            if cfg!(windows) && exe_url.is_some() {
                 actions = actions.push(
                     button(
-                        text("Download and stage update")
+                        text("Download Windows update")
                             .size(12)
                             .font(theme::ui_semibold(t.design)),
                     )
@@ -7661,11 +7796,20 @@ fn view_settings_updates<'a>(
                     .on_press(Message::DownloadAndStageUpdate),
                 );
             }
+            if cfg!(target_os = "linux") {
+                let label = if html_url.ends_with(".deb") { "Download .deb" } else { "Download .rpm" };
+                actions = actions.push(
+                    button(text(label).size(12).font(theme::ui_semibold(t.design)))
+                        .padding([8, 16])
+                        .style(theme::btn_primary(t))
+                        .on_press(Message::OpenUrl(html_url.clone())),
+                );
+            }
             actions = actions.push(
                 button(text("Release notes").size(12).font(font))
                     .padding([8, 14])
                     .class(theme::btn_secondary_cls(false))
-                    .on_press(Message::OpenUrl(html_url.clone())),
+                    .on_press(Message::OpenUrl(platform_release_page(latest))),
             );
 
             let notes_text = if notes.trim().is_empty() {
@@ -8043,11 +8187,19 @@ fn view_settings_updates<'a>(
             "De-duplicated RGB callout pills, 164px HSV color wheel, and thermal regime fan curves.",
             t.pink_rose,
         ),
-        (
-            "SHA-256 verified native GitHub auto-updater",
-            "Stages verified binaries locally and swaps seamlessly on restart with zero external installers.",
-            p.ok,
-        ),
+        if cfg!(target_os = "linux") {
+            (
+                "Linux package updates",
+                "Open the downloaded .deb or .rpm in your software installer to update Airglow.",
+                p.ok,
+            )
+        } else {
+            (
+                "Windows x64 updates",
+                "Airglow checks the Windows file type and SHA-256 checksum before an update can restart the app.",
+                p.ok,
+            )
+        },
     ]
     .into_iter()
     .enumerate()
@@ -8069,13 +8221,13 @@ fn view_settings_updates<'a>(
             highlights,
             row![
                 button(
-                    text("Open GitHub releases ↗")
+                    text("View this release ↗")
                         .size(12)
                         .font(theme::ui_semibold(t.design)),
                 )
                 .padding([7, 14])
                 .class(theme::btn_secondary_cls(false))
-                .on_press(Message::OpenUrl(GITHUB_RELEASES_WEB.to_string())),
+                .on_press(Message::OpenUrl(platform_release_page(current_version()))),
                 button(
                     text("Keyboard shortcuts")
                         .size(12)
@@ -8237,8 +8389,14 @@ fn view_settings_updates<'a>(
 
     let security_card = container(
         column![
-            card_head(UiIcon::Check, p.ok, "Update integrity"),
-            kv_list(vec![
+            card_head(UiIcon::Check, p.ok, if cfg!(target_os = "linux") { "Linux updates" } else { "Update integrity" }),
+            kv_list(if cfg!(target_os = "linux") {
+                vec![
+                    kv_row("Download", "Full Linux installer".to_string(), p.ink),
+                    kv_row("Installation", "System package manager".to_string(), p.ink_2),
+                    kv_row("Source", "GitHub Releases".to_string(), t.data_primary),
+                ]
+            } else { vec![
                 kv_row("Release verification", "SHA256SUMS.txt enforced".to_string(), p.ok),
                 kv_row(
                     "Staging path",
@@ -8250,7 +8408,7 @@ fn view_settings_updates<'a>(
                     "Rustls TLS 1.3 · api.github.com".to_string(),
                     t.data_primary,
                 ),
-            ]),
+            ] }),
         ]
         .spacing(if t.glass { 12 } else { 8 }),
     )
@@ -8284,6 +8442,8 @@ fn view_settings_updates<'a>(
                         )
                     } else if !cfg.settings.openrgb_enabled {
                         "Disabled".to_string()
+                    } else if app.snapshot.openrgb.starting {
+                        "Starting".to_string()
                     } else {
                         format!(
                             "Standby ({}:{})",
@@ -8294,10 +8454,16 @@ fn view_settings_updates<'a>(
                 ),
                 kv_row(
                     "Sensor bridge",
-                    if s.lhm_connected {
+                    if s.is_cached_fallback {
+                        "Last readings · Reconnecting".to_string()
+                    } else if s.lhm_connected {
                         format!("LHM active ({} sensors)", s.readings.len())
+                    } else if s.has_native_sensors() {
+                        format!("Linux ({} readings)", s.readings.len())
+                    } else if s.is_simulated() {
+                        "Demo readings".to_string()
                     } else {
-                        "Windows sysinfo active".to_string()
+                        "System readings only".to_string()
                     },
                     t.data_primary,
                 ),
@@ -8484,13 +8650,17 @@ fn view_settings_general<'a>(
         (
             settings.start_with_windows,
             "Start Airglow at sign-in",
-            "Start in the system tray and restore your lighting and cooling settings.",
+            if cfg!(target_os = "linux") {
+                "Restore lighting and cooling when you sign in. Airglow opens a window if your desktop has no tray."
+            } else { "Start in the system tray and restore your lighting and cooling settings." },
             Message::ToggleStartWithWindows(!settings.start_with_windows),
         ),
         (
             settings.minimize_to_tray_on_close,
             "Keep running when I close the window",
-            "Keep lighting and fan control active in the system tray. To exit, press Ctrl + K and search for Quit Airglow.",
+            if cfg!(target_os = "linux") {
+                "On desktops with a system tray, closing the window keeps lighting and fan control active. Use Quit Airglow to exit."
+            } else { "Keep lighting and fan control active in the system tray. To exit, press Ctrl + K and search for Quit Airglow." },
             Message::ToggleMinimizeToTray(!settings.minimize_to_tray_on_close),
         ),
         (
@@ -8502,11 +8672,12 @@ fn view_settings_general<'a>(
         (
             settings.demo_mode,
             if crate::launch_flags().preview { "Show sample temperatures and fan speeds" } else { "Show simulated readings before sensors connect" },
-            "Demo mode can show sample temperatures, fan speeds and power. CPU and memory usage still come from Windows.",
+            "Demo mode can show sample temperatures, fan speeds and power. CPU and memory usage still come from this PC.",
             Message::ToggleDemoMode(!settings.demo_mode),
         ),
     ]
     .into_iter()
+    .filter(|(_, _, _, msg)| cfg!(windows) || !matches!(msg, Message::ToggleGlobalHotkeys(_)))
     .filter(|(_, _, _, msg)| !crate::launch_flags().preview || !crate::preview_blocks(msg))
     .enumerate()
     {
@@ -8690,7 +8861,7 @@ fn view_settings_lighting_cooling<'a>(
             font,
             settings.lights_off_on_lock,
             Message::ToggleLightsOffLock(!settings.lights_off_on_lock),
-            "Turn lights off while Windows is locked (Win+L)",
+            if cfg!(target_os = "linux") { "Turn lights off when the desktop reports a locked session" } else { "Turn lights off while Windows is locked (Win+L)" },
             "Saves OLED and LED wear whenever your workstation is locked.",
         ),
     );
@@ -9002,7 +9173,7 @@ fn endpoint_actions<'a>(
     }
     if !local {
         actions = actions.push(
-            button(label("Use local address"))
+            button(label(if cfg!(target_os = "linux") && endpoint == Endpoint::Sensors { "Use Linux sensors" } else { "Use local address" }))
                 .padding([7, 10])
                 .class(quiet_btn_cls(false))
                 .on_press(Message::UseLocalEndpoint(endpoint)),
@@ -9039,6 +9210,116 @@ fn endpoint_actions<'a>(
     Some(body.push(actions.wrap()).into())
 }
 
+/// The Linux package already contains the bridge and USB rules. Start with
+/// what is connected. Custom server addresses are an optional second step.
+fn linux_hardware_card<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+    sensors: SetupRow,
+    rgb: SetupRow,
+) -> Element<'a, Message> {
+    let settings = &app.snapshot.config.settings;
+    let devices = &app.snapshot.hid_devices;
+    let direct = devices.iter().filter(|d| d.online).count();
+    let usb = if direct < devices.len() {
+        SetupRow {
+            title: "Direct USB",
+            status: "Check access",
+            detail: "Close other controller apps, reconnect the device and rescan. If needed, sign out and back in to refresh USB access.".into(),
+            tone: SetupTone::Warm,
+        }
+    } else if direct > 0 {
+        SetupRow {
+            title: "Direct USB",
+            status: "Connected",
+            detail: format!("{} connected directly. Open Devices to check each channel.", quantity(direct, "controller", "controllers")),
+            tone: SetupTone::Ok,
+        }
+    } else {
+        SetupRow {
+            title: "Direct USB",
+            status: "No controllers",
+            detail: "Supported NZXT and ASUS Aura controllers appear here. Other lighting devices connect through OpenRGB.".into(),
+            tone: SetupTone::Neutral,
+        }
+    };
+    let stacked = setup_actions_stacked(app);
+    let buttons = row![
+        button(text("Rescan").size(12.5).font(theme::ui_semibold(t.design)))
+            .padding([8, 15]).style(theme::btn_primary(t))
+            .on_press_maybe((!app.engine_dead).then_some(Message::RescanHardware)),
+        button(text("View devices").size(12.5).font(font))
+            .padding([8, 14]).class(theme::btn_secondary_cls(false))
+            .on_press(Message::SelectTab(crate::Tab::Devices)),
+        button(text("PC layout").size(12.5).font(font))
+            .padding([8, 14]).class(theme::btn_secondary_cls(false))
+            .on_press(Message::OpenPcLayout),
+        button(text(if app.setup.details_open() { "Hide server addresses" } else { "Custom servers" }).size(12.5).font(font))
+            .padding([8, 14]).class(quiet_btn_cls(false))
+            .on_press(Message::ToggleSetupDetails),
+    ].spacing(8).align_y(Alignment::Center).wrap();
+    let mut list = column![card_header(t, UiIcon::Devices, t.data_primary, "Hardware connections")].spacing(6);
+    for line in [usb, sensors, rgb] {
+        list = list.push(hairline()).push(setup_row_view(t, line, font, stacked));
+    }
+    let toggle = switch_row(t, font, settings.openrgb_enabled,
+        Message::ToggleOpenRgb(!settings.openrgb_enabled), "Use OpenRGB",
+        "Airglow reuses a local server or starts its included bridge. Turning this off keeps direct USB lighting available.");
+    container(list.push(hairline()).push(toggle).push(buttons))
+        .width(Length::Fill)
+        .padding(gpad(t, 18, 20))
+        .class(theme::rich_instrument_card_cls(card_tint(t, t.data_primary), false))
+        .into()
+}
+
+fn linux_connections(app: &AirglowApp) -> (SetupRow, SetupRow) {
+    let settings = &app.snapshot.config.settings;
+    let s = &app.snapshot.sensors;
+    let mut sensor = sensor_connection(s.lhm_connected, s.is_cached_fallback, settings.demo_mode && s.online, s.readings.len());
+    if settings.lhm_url.trim().is_empty() {
+        sensor = if s.has_native_sensors() {
+            SetupRow {
+                title: "Linux sensors",
+                status: if s.native_thermal_incomplete() { "Partial" } else { "Live" },
+                tone: if s.native_thermal_incomplete() { SetupTone::Warm } else { SetupTone::Ok },
+                detail: format!("{} from Linux. Motherboard fan speeds are read-only. Supported USB controllers can adjust fans.", quantity(s.readings.len(), "reading", "readings")),
+            }
+        } else if s.is_simulated() {
+            SetupRow { title: "Linux sensors", status: "Demo", tone: SetupTone::Info,
+                detail: "Showing sample readings. Turn off demo mode in General to see only real data.".into() }
+        } else {
+            SetupRow { title: "Linux sensors", status: "System only", tone: SetupTone::Neutral,
+                detail: "Linux has no hardware readings available yet. Airglow keeps checking and shows CPU and memory use on Overview.".into() }
+        };
+    } else if !s.lhm_connected && !s.is_cached_fallback {
+        sensor.detail = "Check your custom LibreHardwareMonitor address or select Use Linux sensors to return to local readings.".into();
+    }
+    let orgb = &app.snapshot.openrgb;
+    let mut rgb = openrgb_connection(settings.openrgb_enabled, orgb.connected, orgb.controller_count);
+    if settings.openrgb_enabled && !orgb.connected && !is_default_openrgb_endpoint(&settings.openrgb_host, settings.openrgb_port) {
+        rgb.detail = "Check your custom OpenRGB address, or select Use local address to start the included service.".into();
+    } else if settings.openrgb_enabled && is_default_openrgb_endpoint(&settings.openrgb_host, settings.openrgb_port) {
+        if orgb.starting {
+            rgb.status = "Starting";
+            rgb.tone = SetupTone::Info;
+            rgb.detail = "Airglow is starting the included service and checking for lights.".into();
+        } else if orgb.connected && orgb.controller_count == 0 {
+            rgb.detail = "Connected and listening for lights. If a device is missing, reconnect it and select Rescan.".into();
+            rgb.tone = SetupTone::Neutral;
+        } else if !orgb.connected {
+            if orgb.message.contains("included OpenRGB") {
+                rgb.detail.clone_from(&orgb.message);
+            } else {
+                rgb.status = "Connecting";
+                rgb.tone = SetupTone::Info;
+                rgb.detail = "Airglow checks the local bridge automatically. If this continues, close other lighting apps and rescan.".into();
+            }
+        }
+    }
+    (sensor, rgb)
+}
+
 fn view_settings_sensors_devices<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -9056,15 +9337,26 @@ fn view_settings_sensors_devices<'a>(
             .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink }))
     };
 
-    let lhm = sensor_connection(
-        s.lhm_connected, s.is_cached_fallback, settings.demo_mode && s.online, s.readings.len(),
-    );
+    let (lhm, orgb) = if cfg!(target_os = "linux") {
+        linux_connections(app)
+    } else {
+        (
+            sensor_connection(s.lhm_connected, s.is_cached_fallback, settings.demo_mode && s.online, s.readings.len()),
+            checked_openrgb_connection(windows_openrgb_check(app)),
+        )
+    };
+    let full_install_card = if cfg!(target_os = "linux") {
+        linux_hardware_card(app, t, font, lhm.clone(), orgb.clone())
+    } else {
+        view_full_install_card(app, t, font)
+    };
     let lhm_changed = app.endpoint_drafts.changed(Endpoint::Sensors, settings);
     let openrgb_changed = app.endpoint_drafts.changed(Endpoint::OpenRgb, settings);
-    let lhm_valid = sensors::validate_lhm_url_syntax(&settings.lhm_url).is_ok();
+    let native = cfg!(target_os = "linux") && settings.lhm_url.trim().is_empty();
+    let lhm_valid = native || sensors::validate_lhm_url_syntax(&settings.lhm_url).is_ok();
     let lhm_col = setup_tone_color(t, lhm.tone);
     let endpoint = watch_text_input(
-        text_input("http://127.0.0.1:8085", &app.endpoint_drafts.lhm_url)
+        text_input(if cfg!(target_os = "linux") { "Local Linux sensors" } else { "http://127.0.0.1:8085" }, &app.endpoint_drafts.lhm_url)
             .font(mono)
             .size(input_px(t))
             .padding(input_pad)
@@ -9097,7 +9389,7 @@ fn view_settings_sensors_devices<'a>(
             .into()
     };
     let mut lhm_col_body = column![
-        card_header(t, UiIcon::Sliders, t.data_primary, lhm.title)
+        card_header(t, UiIcon::Sliders, t.data_primary, if cfg!(target_os = "linux") { "Sensor server" } else { lhm.title })
             .push(Space::new().width(Length::Fill))
             .push(status_dot(lhm_col, if t.glass { 6.0 } else { 7.5 }))
             .push(
@@ -9106,7 +9398,9 @@ fn view_settings_sensors_devices<'a>(
                 .font(if t.glass { font } else { mono })
                 .color(theme::rgb(if t.glass { p.ink_2 } else { lhm_col })),
             ),
-        text(lhm.detail)
+        text(if native {
+            "Leave the address empty to read Linux sensors, or enter an HTTP address for your own LibreHardwareMonitor server.".to_string()
+        } else { lhm.detail })
             .size(12.5)
             .font(font)
             .color(theme::rgb(p.ink_2)),
@@ -9139,6 +9433,7 @@ fn view_settings_sensors_devices<'a>(
         );
     }
 
+    if !native || lhm_changed {
     lhm_col_body = lhm_col_body.push(
         container(
             row![
@@ -9167,6 +9462,7 @@ fn view_settings_sensors_devices<'a>(
         .style(list_row_style(t)),
     );
 
+    }
     let lhm_card = container(lhm_col_body)
         .padding(gpad(t, 18, 20))
     .width(Length::Fill)
@@ -9174,11 +9470,6 @@ fn view_settings_sensors_devices<'a>(
         false,
     ));
 
-    let orgb = openrgb_connection(
-        settings.openrgb_enabled,
-        app.snapshot.openrgb.connected,
-        app.snapshot.openrgb.controller_count,
-    );
     let orgb_col = setup_tone_color(t, orgb.tone);
     let orgb_card = container(
         column![
@@ -9267,7 +9558,9 @@ fn view_settings_sensors_devices<'a>(
                             .size(if t.glass { 14.0 } else { 13.5 })
                             .font(theme::ui_semibold(t.design))
                             .color(theme::rgb(if t.glass { p.ink } else { p.ok })),
-                        text("No competing vendor RGB daemons (iCUE, NZXT CAM, SignalRGB, Armoury Crate, MSI Center) detected.")
+                    text(if cfg!(target_os = "linux") {
+                        "Airglow hasn't detected another lighting or fan controller app."
+                    } else { "No competing vendor RGB daemons (iCUE, NZXT CAM, SignalRGB, Armoury Crate, MSI Center) detected." })
                             .size(if t.glass { 12.0 } else { 11.5 })
                             .font(font)
                             .color(theme::rgb(p.ink_3)),
@@ -9333,7 +9626,6 @@ fn view_settings_sensors_devices<'a>(
         false,
     ));
 
-    let full_install_card = view_full_install_card(app, t, font);
     let gap = t.sp(if t.glass { 16 } else { 14 });
     let connections: Element<'a, Message> = if app.window_size.width < 980.0 {
         column![lhm_card, orgb_card].spacing(gap).into()
@@ -9344,10 +9636,12 @@ fn view_settings_sensors_devices<'a>(
         settings_heading(
             t,
             "Sensors and devices",
-            "Let Airglow manage your sensor and lighting tools, or connect your own below.",
+            if cfg!(target_os = "linux") { "Airglow checks local sensors and supported USB devices automatically." } else {
+                "Let Airglow manage your sensor and lighting tools, or connect your own below."
+            },
         ),
         full_install_card,
-        connections,
+        (!cfg!(target_os = "linux") || app.setup.details_open()).then_some(connections),
         ipc_card,
         conflict_card,
     ]
@@ -9540,11 +9834,11 @@ fn view_settings_backup<'a>(
             card_header(t, UiIcon::Settings, t.data_primary, "Diagnostics and reset"),
             diag_list,
             row![
-                button(text("Import from Airglow 1.x").size(12).font(font))
+                cfg!(windows).then(|| button(text("Import from Airglow 1.x").size(12).font(font))
                     .padding([7, 14])
                     .width(Length::Fill)
                     .class(theme::btn_secondary_cls(false))
-                    .on_press(Message::ImportPythonSettings),
+                    .on_press(Message::ImportPythonSettings)),
                 button(
                     row![
                         icon_canvas(UiIcon::Reset, theme::rgb(p.hot), 13.0),

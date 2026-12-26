@@ -8,6 +8,8 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/openrgb/launcher.rs");
+    println!("cargo:rerun-if-changed=src/openrgb/server.rs");
     println!("cargo:rerun-if-changed=airglow-setup.manifest");
     println!("cargo:rerun-if-changed=../../airglow.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
@@ -18,6 +20,7 @@ fn main() {
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    build_openrgb_launcher(&out_dir);
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (maj, min, pat) = parse_version_triple(&pkg_version);
 
@@ -134,6 +137,44 @@ fn sync_manifest_version(xml: &str, version_quad: &str) -> String {
     out.push_str(version_quad);
     out.push_str(&xml[val_end..]);
     out
+}
+
+/// The launcher's bytes are part of the trusted helper. Never copy or run a
+/// separate launcher from user-writable installer or portable-pack folders.
+fn build_openrgb_launcher(out_dir: &Path) {
+    let target = env::var("TARGET").expect("Cargo target");
+    let mut rustc = Command::new(env::var_os("RUSTC").expect("Cargo rustc"));
+    rustc.args([
+        "--edition=2024",
+        "--crate-name=airglow_openrgb",
+        "--target",
+        &target,
+        "-Copt-level=z",
+        "-Cpanic=abort",
+        "-Cstrip=symbols",
+    ]);
+    if let Some(linker) = env::var_os("RUSTC_LINKER") {
+        let mut flag = std::ffi::OsString::from("-Clinker=");
+        flag.push(linker);
+        rustc.arg(flag);
+    }
+    if target.ends_with("-msvc") {
+        // /Brepro alone can retain a changing PDB identifier in the image.
+        rustc.args([
+            "-Ctarget-feature=+crt-static",
+            "-Clink-arg=/DEPENDENTLOADFLAG:0x800",
+            "-Clink-arg=/Brepro",
+            "-Clink-arg=/DEBUG:NONE",
+            "-Clink-arg=/INCREMENTAL:NO",
+        ]);
+    }
+    let status = rustc
+        .arg("src/openrgb/launcher.rs")
+        .arg("-o")
+        .arg(out_dir.join("AirglowOpenRGB.exe"))
+        .status()
+        .expect("compile Airglow's private OpenRGB launcher");
+    assert!(status.success(), "OpenRGB launcher compilation failed");
 }
 
 fn compile_with_rc(rc_path: &Path, res_path: &Path) {

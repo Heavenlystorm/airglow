@@ -1,0 +1,20 @@
+# Maintainer build environment. The desktop packages do not depend on Docker.
+FROM ubuntu:22.04
+COPY installer/linux/build-deps.sh /tmp/airglow-build-deps.sh
+RUN sed -n 's/^deb /deb-src /p' /etc/apt/sources.list > /etc/apt/sources.list.d/airglow-sources.list \
+    && test -s /etc/apt/sources.list.d/airglow-sources.list \
+    && bash /tmp/airglow-build-deps.sh \
+    && useradd --create-home --uid 1000 builder
+USER builder
+ENV HOME=/home/builder PATH=/home/builder/.cargo/bin:$PATH \
+    CARGO_BUILD_JOBS=3 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 \
+    CARGO_INCREMENTAL=0 PYTHONDONTWRITEBYTECODE=1
+WORKDIR /home/builder
+RUN curl --fail --retry 3 --silent --show-error --location \
+        https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init -o rustup-init \
+    && echo 'dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init' | sha256sum --check - \
+    && chmod 755 rustup-init \
+    && ./rustup-init -y --no-modify-path --default-toolchain 1.101.0 --profile minimal -c clippy
+COPY --chown=builder:builder . /home/builder/app
+WORKDIR /home/builder/app
+CMD ["bash", "installer/linux/ci-build.sh"]

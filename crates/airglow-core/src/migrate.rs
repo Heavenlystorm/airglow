@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 
 /// Default location of Python Airglow's per-user data directory (`%APPDATA%\Airglow`).
 pub fn default_python_airglow_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
     std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Airglow"))
 }
 

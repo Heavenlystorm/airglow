@@ -26,6 +26,9 @@ pub struct SetupResult {
     pub message: String,
     #[serde(default)]
     pub reboot_required: bool,
+    /// Windows must restart before a second, explicitly approved setup pass.
+    #[serde(default)]
+    pub resume_after_restart: bool,
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]
@@ -46,6 +49,7 @@ impl SetupResult {
             exit_code,
             message: message.into(),
             reboot_required: false,
+            resume_after_restart: false,
             warnings: Vec::new(),
             finished_at_unix: now_unix(),
             backend_dir: None,
@@ -88,12 +92,14 @@ impl SetupResult {
         serde_json::from_str(&text).ok()
     }
 
-    /// Plain-text summary for the installer's finish page: line 1 is `ok`, `reboot`,
+    /// Plain-text summary for the installer's finish page: line 1 is `ok`, `reboot`, `resume`,
     /// `cancelled` or `failed`, line 2 the message, then up to [`SUMMARY_MAX_NOTES`]
     /// notes. Every entry is one line.
     pub fn summary_text(&self) -> String {
         let status = if !self.ok {
             if self.exit_code == 5 { "cancelled" } else { "failed" }
+        } else if self.reboot_required && self.resume_after_restart {
+            "resume"
         } else if self.reboot_required {
             "reboot"
         } else {
@@ -162,6 +168,13 @@ pub struct SetupStatus {
     pub elevated: bool,
     pub lhm: ComponentStatus,
     pub openrgb: ComponentStatus,
+    /// A valid SDK server can report zero controllers. None means no valid reply.
+    #[serde(default)]
+    pub openrgb_controller_count: Option<u32>,
+    #[serde(default)]
+    pub openrgb_external: bool,
+    #[serde(default)]
+    pub openrgb_port_conflict: bool,
     pub pawnio: ComponentStatus,
     pub tasks: TaskStatus,
     pub manifest: Option<BackendManifest>,
@@ -184,8 +197,20 @@ mod tests {
 
         r.reboot_required = true;
         assert!(r.summary_text().starts_with("reboot\r\n"));
+        r.resume_after_restart = true;
+        assert!(r.summary_text().starts_with("resume\r\n"));
+        r.reboot_required = false;
+        assert!(r.summary_text().starts_with("ok\r\n"));
         assert!(SetupResult::error("declined", 5).summary_text().starts_with("cancelled\r\n"));
         assert!(SetupResult::error("boom", 1).summary_text().starts_with("failed\r\n"));
+    }
+
+    #[test]
+    fn older_restart_results_do_not_request_an_extra_setup_pass() {
+        let legacy = r#"{"ok":true,"exit_code":3010,"message":"Restart","reboot_required":true}"#;
+        let result: SetupResult = serde_json::from_str(legacy).unwrap();
+        assert!(!result.resume_after_restart);
+        assert!(result.summary_text().starts_with("reboot\r\n"));
     }
 
     #[test]
@@ -207,11 +232,13 @@ mod tests {
         let mut r = SetupResult::ok("ready", 0);
         r.warnings.push("needs reboot".to_string());
         r.reboot_required = true;
+        r.resume_after_restart = true;
         r.save(&path).unwrap();
         let loaded = SetupResult::load(&path).unwrap();
         assert_eq!(loaded.message, "ready");
         assert!(loaded.ok);
         assert!(loaded.reboot_required);
+        assert!(loaded.resume_after_restart);
         assert_eq!(loaded.warnings, vec!["needs reboot".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }

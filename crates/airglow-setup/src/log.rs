@@ -62,9 +62,9 @@ impl Log {
         }
         if self.echo {
             if level == "ERROR" || level == "WARN" {
-                eprint!("{text}");
+                let _ = std::io::stderr().write_all(text.as_bytes());
             } else {
-                print!("{text}");
+                let _ = std::io::stdout().write_all(text.as_bytes());
             }
         }
     }
