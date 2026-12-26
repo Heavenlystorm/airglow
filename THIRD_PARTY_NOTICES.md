@@ -15,7 +15,7 @@ process and retains its upstream GPL license.
 
 Runtime libraries come from Ubuntu 22.04. Each installation includes the source
 versions, package copyright notices, upstream license texts and build scripts
-under `/usr/share/doc/airglow/` (DEB) or `/usr/share/licenses/airglow/` (RPM). The accompanying
+under `/usr/share/licenses/airglow/` in both the DEB and RPM packages. The accompanying
 `Airglow-3.4.0-beta.1-linux-sources.tar.gz` contains the exact OpenRGB and hidapi
 source trees, the downstream patch, Ubuntu source packages and the Airglow sources.
 The two installers use the same libraries. Windows hardware tools are absent on Linux.

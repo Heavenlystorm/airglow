@@ -53,7 +53,7 @@ def main():
         work = Path(tmp)
         deb = OUT / f"Airglow-Setup-{VERSION}-linux-x86_64.deb"
         run("dpkg-deb", "--extract", deb, work / "installed")
-        doc = work / "installed/usr/share/doc/airglow"
+        doc = work / "installed/usr/share/licenses/airglow"
         manifest = (doc / "sources.txt").read_text()
         libraries = ubuntu_files(manifest, VENDOR / "ubuntu-sources")
         upstream = []

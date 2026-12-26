@@ -2,6 +2,7 @@
 # This test deliberately exercises normal startup. Run ONLY as a non-root
 # user in a throwaway, offline container with a private Xvfb or Weston display.
 set -euo pipefail
+trap 'echo "Installed package check failed on line $LINENO: $BASH_COMMAND" >&2' ERR
 [[ ${CI:-} = true && $EUID -ne 0 && -n ${HOME:-} ]]
 [[ -n ${DISPLAY:-} || -n ${WAYLAND_DISPLAY:-} ]]
 pass=${1:-first}
@@ -21,11 +22,12 @@ format=$(cat package-format)
 [[ $format = deb || $format = rpm ]]
 test -x /usr/bin/airglow
 test "$(airglow --version)" = "Airglow $(cat version)"
-notices=/usr/share/doc/airglow
-if [[ $format = rpm ]]; then notices=/usr/share/licenses/airglow; fi
+notices=/usr/share/licenses/airglow
+test -s "$notices/LICENSE"
 test -s "$notices/sources.txt"
 test -s "$notices/licenses/OFL-1.1.txt"
 test -s "$notices/THIRD_PARTY_NOTICES.md"
+if [[ $format = deb ]]; then test -s /usr/share/doc/airglow/copyright; fi
 test -x /opt/airglow/openrgb/openrgb
 test -f /usr/lib/udev/rules.d/70-airglow-usb.rules
 test -f /usr/share/applications/io.github.Heavenlystorm.Airglow.desktop
