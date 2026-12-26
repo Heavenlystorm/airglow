@@ -1,5 +1,5 @@
 //! Exercise the real UI message handlers and engine, without a window or device access.
-//! A child process isolates the Windows profile without mutating Cargo's test environment.
+//! A child process isolates the user's profile without mutating Cargo's test environment.
 
 use airglow_core::config::{AppConfig, ConfigStore, default_data_dir};
 use airglow_core::engine::{EngineHandle, active_profile_dir, hardware_output_disabled};
@@ -69,7 +69,8 @@ fn isolated(test_name: &str, preview: bool, test: fn()) {
     if let Some(root) = std::env::var_os(CHILD) {
         let root = std::path::PathBuf::from(root);
         assert!(root.starts_with(std::env::temp_dir()));
-        assert_eq!(default_data_dir(), root.join("Roaming/Airglow-rs"));
+        let relative = if cfg!(target_os = "linux") { "Config/airglow" } else { "Roaming/Airglow-rs" };
+        assert_eq!(default_data_dir(), root.join(relative));
         assert!(hardware_output_disabled());
         assert!(!ConfigStore::new(default_data_dir()).exists());
         test();
@@ -85,6 +86,8 @@ fn isolated(test_name: &str, preview: bool, test: fn()) {
     let result = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", test_name, "--nocapture"])
         .env(CHILD, &root)
+        .env("XDG_CONFIG_HOME", root.join("Config"))
+        .env("XDG_CACHE_HOME", root.join("Cache"))
         .env("APPDATA", root.join("Roaming"))
         .env("LOCALAPPDATA", root.join("Local"))
         .env("AIRGLOW_NO_HARDWARE", if preview { "0" } else { "1" })
@@ -226,6 +229,7 @@ fn exercise_recovery() {
         Message::DeleteStudioEffect(cfg.studio_effects[0].id.clone()),
         Message::ResetFanCurve(cfg.active_curve.clone()),
         Message::ResetActiveWorkspace,
+        #[cfg(windows)]
         Message::ImportPythonSettings,
     ] {
         dispatch(&mut app, request);
@@ -233,6 +237,11 @@ fn exercise_recovery() {
         dispatch(&mut app, Message::EscapePressed);
         assert!(!app.reviewing_change());
         dispatch(&mut app, Message::ConfirmReview);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dispatch(&mut app, Message::ImportPythonSettings);
+        assert!(!app.reviewing_change(), "the Windows migrator must stay inactive");
     }
     dispatch(&mut app, Message::DeleteWorkspace(id.clone()));
     dispatch(&mut app, Message::SelectTab(Tab::Devices));

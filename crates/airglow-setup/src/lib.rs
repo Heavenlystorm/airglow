@@ -15,6 +15,7 @@ pub mod config_xml;
 pub mod install;
 pub mod log;
 pub mod manifest;
+pub mod openrgb;
 pub mod paths;
 pub mod pawnio;
 pub mod payload;
@@ -54,9 +55,8 @@ pub const VCREDIST_ASSET: &str = "vc_redist.x64.exe";
 pub const VCRUNTIME_MIN: &str = "14.44";
 
 pub const LHM_DIR_NAME: &str = "LibreHardwareMonitor";
-pub const OPENRGB_DIR_NAME: &str = "OpenRGB";
 pub const LHM_EXE: &str = "LibreHardwareMonitor.exe";
-pub const OPENRGB_EXE: &str = "OpenRGB.exe";
+pub use openrgb::server::{OPENRGB_DIR_NAME, OPENRGB_EXE, OPENRGB_SERVER_ARGS};
 pub const LHM_CONFIG_FILE: &str = "LibreHardwareMonitor.config";
 
 pub const LHM_TASK_NAME: &str = "Airglow Sensors";
@@ -66,13 +66,3 @@ pub const LHM_URL: &str = "http://127.0.0.1:8085";
 pub const LHM_PORT: u16 = 8085;
 pub const OPENRGB_HOST: &str = "127.0.0.1";
 pub const OPENRGB_PORT: u16 = 6742;
-
-/// Arguments passed to the headless OpenRGB SDK server started by the sign-in task.
-pub const OPENRGB_SERVER_ARGS: &[&str] = &[
-    "--server",
-    "--server-host",
-    "127.0.0.1",
-    "--server-port",
-    "6742",
-    "--noautoconnect",
-];

@@ -23,6 +23,7 @@ use airglow_setup::{
     OPENRGB_DIR_NAME, OPENRGB_EXE, PAWNIO_ASSET, SETUP_EXE_NAME, VCREDIST_ASSET,
 };
 
+pub use airglow_setup::install::OpenRgbService;
 pub use airglow_setup::manifest::BackendManifest as InstalledBackendManifest;
 pub use airglow_setup::result::{SetupResult as BackendSetupResult, SetupStatus};
 
@@ -33,6 +34,9 @@ pub const HELPER_PACK_SUMS_URL: &str =
     "https://github.com/Heavenlystorm/airglow/releases/latest/download/SHA256SUMS.txt";
 
 const HELPER_PACK_DIR: &str = "extracted";
+/// Older helpers stop external OpenRGB processes and disable their sign-in
+/// entries, even if the pinned hardware packages have not changed.
+const MIN_MANAGED_OPENRGB_HELPER: &str = "3.4.0-beta.1";
 
 /// Removes a temporary file on drop unless disarmed after a successful rename.
 struct TempFileGuard(Option<PathBuf>);
@@ -158,8 +162,19 @@ pub struct HelperLocation {
     pub bundled: bool,
 }
 
+/// A pending driver replacement may require a second, user-approved run.
+/// The protected installation manifest is authoritative, never a cached toast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetupContinuation {
+    #[default]
+    None,
+    Restart,
+    Ready,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendState {
+    pub continuation: SetupContinuation,
     pub backend_dir: PathBuf,
     pub manifest: Option<BackendManifest>,
     pub helper: Option<HelperLocation>,
@@ -170,6 +185,8 @@ pub struct BackendState {
     pub installed: bool,
     pub lhm_installed: bool,
     pub openrgb_installed: bool,
+    /// Optional local SDK check, performed only by the background setup worker.
+    pub openrgb_service: OpenRgbService,
     pub pawnio_installed: bool,
     pub tasks_installed: bool,
     pub needs_update: bool,
@@ -214,6 +231,40 @@ pub fn last_result() -> Option<SetupResult> {
         }
     }
     Some(result)
+}
+
+fn setup_continuation(
+    manifest: &BackendManifest,
+    user: &str,
+    app_dir: &Path,
+    boot: u64,
+) -> SetupContinuation {
+    // A second account, a portable app in a different folder or a partial
+    // command-line installation must not be offered a full-install continuation.
+    let same_app = manifest.app_dir.as_deref().is_some_and(|installed| {
+        let normalize = |s: &str| {
+            s.trim_start_matches(r"\\?\")
+                .trim_end_matches(['\\', '/'])
+                .to_lowercase()
+        };
+        !installed.is_empty() && normalize(installed) == normalize(&app_dir.to_string_lossy())
+    });
+    if !manifest.resume_after_restart
+        || manifest.components.lhm.is_none()
+        || manifest.components.openrgb.is_none()
+        || !same_app
+        || user.is_empty()
+        || user == "."
+        || manifest.user.to_lowercase() != user.to_lowercase()
+        || manifest.installed_at_unix == 0
+    {
+        return SetupContinuation::None;
+    }
+    if boot > manifest.installed_at_unix {
+        SetupContinuation::Ready
+    } else {
+        SetupContinuation::Restart
+    }
 }
 
 fn payload_complete(dir: &Path) -> bool {
@@ -421,11 +472,37 @@ fn candidate(helper_exe: &Path, payload_dir: &Path, bundled: bool) -> Option<Hel
     }
 }
 
+fn supports_managed_openrgb(version: Option<&str>) -> bool {
+    version
+        .and_then(normalize_product_version_str)
+        .is_some_and(|version| {
+            version == MIN_MANAGED_OPENRGB_HELPER
+                || crate::updates::is_newer_version(MIN_MANAGED_OPENRGB_HELPER, &version)
+        })
+}
+
 fn is_current_helper(helper: &HelperLocation) -> bool {
-    helper
-        .version
-        .as_deref()
-        .is_some_and(|v| semver_version_at_least(v, env!("CARGO_PKG_VERSION")))
+    helper.version.as_deref().is_some_and(|v| {
+        supports_managed_openrgb(Some(v)) && semver_version_at_least(v, env!("CARGO_PKG_VERSION"))
+    })
+}
+
+fn helper_recovery(message: String) -> String {
+    format!(
+        "{message} Run the full Windows installer for Airglow {} or newer. It includes a compatible setup helper and the files needed for offline setup.",
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
+fn verify_launch_helper(helper: &HelperLocation) -> Result<(), String> {
+    // The extracted cache may have changed since the UI last checked it.
+    let version = helper_exe_version(&helper.helper_exe);
+    if !supports_managed_openrgb(version.as_deref()) {
+        return Err(helper_recovery(
+            "This setup helper cannot safely manage your OpenRGB startup settings.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Locates an already-present helper executable and payload folder. Checked in order:
@@ -518,9 +595,25 @@ fn backend_needs_update(manifest: &BackendManifest) -> bool {
 /// stale manifest alone, and `tasks_installed` requires both sign-in tasks.
 pub fn backend_state() -> BackendState {
     let backend_dir = install_dir();
-    let manifest = BackendManifest::load(&backend_manifest_path(&backend_dir))
+    let mut manifest = BackendManifest::load(&backend_manifest_path(&backend_dir))
         .ok()
         .flatten();
+    let mut continuation = SetupContinuation::None;
+    if let Some(record) = manifest.as_mut() {
+        let boot = sysinfo::System::boot_time();
+        if record.installed_at_unix > 0
+            && boot > record.installed_at_unix
+            && let Some(driver) = record.components.pawnio.as_mut()
+        {
+            driver.reboot_required = false;
+        }
+        if record.resume_after_restart
+            && let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            continuation = setup_continuation(record, &current_user(), dir, boot);
+        }
+    }
     let lhm_exe = backend_dir.join(LHM_DIR_NAME).join(LHM_EXE);
     let openrgb_exe = backend_dir.join(OPENRGB_DIR_NAME).join(OPENRGB_EXE);
     let lhm_installed = lhm_exe.is_file();
@@ -536,9 +629,11 @@ pub fn backend_state() -> BackendState {
     let helper_pack_zip_cached = helper_pack_zip.is_file();
     let needs_update = manifest.as_ref().is_some_and(backend_needs_update);
     BackendState {
+        continuation,
         installed: manifest.is_some() || lhm_installed || openrgb_installed,
         lhm_installed,
         openrgb_installed,
+        openrgb_service: OpenRgbService::default(),
         pawnio_installed,
         tasks_installed,
         needs_update,
@@ -547,10 +642,22 @@ pub fn backend_state() -> BackendState {
         helper_pack_zip,
         helper_pack_zip_cached,
         helper_current,
-        last_result: last_result(),
+        last_result: last_result().filter(|result| {
+            !result.resume_after_restart || continuation == SetupContinuation::Restart
+        }),
         manifest,
         backend_dir,
     }
+}
+
+/// Background-only variant for a normal Windows session using the local SDK.
+/// The synchronous startup and headless paths keep their disk-only behavior.
+pub fn backend_state_with_openrgb() -> BackendState {
+    let mut state = backend_state();
+    if cfg!(all(windows, not(test))) && !crate::engine::hardware_output_disabled() {
+        state.openrgb_service = airglow_setup::install::openrgb_service(&state.backend_dir);
+    }
+    state
 }
 
 /// Verifies a cached helper-pack zip against its persisted `.sha256` sidecar.
@@ -608,9 +715,9 @@ fn extract_helper_pack_with_min_version(
     }
     let staged_version = helper_exe_version(&helper_in_staging);
     if let Some(req_ver) = min_version
-        && !staged_version
-            .as_deref()
-            .is_some_and(|v| semver_version_at_least(v, req_ver))
+        && !staged_version.as_deref().is_some_and(|v| {
+            supports_managed_openrgb(Some(v)) && semver_version_at_least(v, req_ver)
+        })
     {
         return Err(format!(
             "The published helper pack ({}) is older than Airglow {req_ver}. Try again once the v{req_ver} release finishes publishing.",
@@ -842,17 +949,15 @@ fn resolve_downloaded_helper_outcome(
     require_current: bool,
     min_version: &str,
 ) -> Result<(HelperLocation, bool), String> {
+    let fallback = fallback.filter(|helper| supports_managed_openrgb(helper.version.as_deref()));
     match extracted {
         Ok(location) => {
-            let current_enough = location
-                .version
-                .as_deref()
-                .is_some_and(|v| semver_version_at_least(v, min_version));
+            let current_enough = location.version.as_deref().is_some_and(|v| {
+                supports_managed_openrgb(Some(v)) && semver_version_at_least(v, min_version)
+            });
             if current_enough {
                 Ok((location, false))
-            } else if !require_current
-                && let Some(old) = fallback
-            {
+            } else if !require_current && let Some(old) = fallback {
                 Ok((old, true))
             } else {
                 Err(format!(
@@ -865,15 +970,24 @@ fn resolve_downloaded_helper_outcome(
             // Offline/fallback: an already-present local/bundled helper can still repair an
             // existing install when `require_current` is false, whereas a fresh online download
             // with no local helper NEVER silently downgrades below `min_version`.
-            if !require_current
-                && let Some(old) = fallback
-            {
+            if !require_current && let Some(old) = fallback {
                 Ok((old, true))
             } else {
                 Err(e)
             }
         }
     }
+}
+
+/// Continuations use the original installed payloads, even if a separate
+/// development override or a newer download exists. Recheck the files on click.
+pub fn bundled_resume_helper() -> Result<HelperLocation, String> {
+    helper_locations()
+        .into_iter()
+        .find(|helper| helper.bundled && is_current_helper(helper))
+        .ok_or_else(|| {
+            "The bundled setup files are missing or out of date. Open the full Airglow installer again to restore them.".to_string()
+        })
 }
 
 /// Finds or obtains a usable helper and payload folder.
@@ -906,15 +1020,12 @@ where
             }
         }
         progress("Unpacking the setup helper…", Some(80));
-        let location = extract_helper_pack(&zip)?;
-        if require_current && !is_current_helper(&location) {
-            return Err(format!(
-                "Local helper pack ({}) is older than Airglow {}.",
-                location.version.as_deref().unwrap_or("unknown version"),
-                env!("CARGO_PKG_VERSION")
-            ));
-        }
-        return Ok(location);
+        let minimum = if require_current {
+            env!("CARGO_PKG_VERSION")
+        } else {
+            MIN_MANAGED_OPENRGB_HELPER
+        };
+        return extract_helper_pack_with_min_version(&zip, Some(minimum)).map_err(helper_recovery);
     }
 
     let existing = helper_locations();
@@ -923,12 +1034,14 @@ where
         return Ok(location.clone());
     }
 
-    let mut fallback = existing.first().cloned();
+    let mut fallback = existing
+        .into_iter()
+        .find(|helper| supports_managed_openrgb(helper.version.as_deref()));
     let cached = helper_pack_zip_file();
     if cached.is_file() {
         if verify_cached_helper_pack(&cached) {
             progress("Unpacking the cached setup helper…", Some(50));
-            match extract_helper_pack(&cached) {
+            match extract_helper_pack_with_min_version(&cached, Some(MIN_MANAGED_OPENRGB_HELPER)) {
                 Ok(location) if is_current_helper(&location) => {
                     progress("Setup helper is ready.", Some(100));
                     return Ok(location);
@@ -959,30 +1072,22 @@ where
         );
     })
     .await;
-    let zip = match downloaded {
-        Ok(zip) => zip,
-        Err(e) => {
-            if !require_current
-                && let Some(old) = fallback
-            {
-                progress("Using the existing setup helper…", Some(100));
-                return Ok(old);
-            }
-            return Err(e);
+    let extracted = downloaded.and_then(|zip| {
+        progress("Verifying and unpacking the setup helper…", Some(92));
+        let result = extract_helper_pack_with_min_version(&zip, Some(env!("CARGO_PKG_VERSION")));
+        if result.is_err() {
+            let _ = std::fs::remove_file(&zip);
+            let _ = std::fs::remove_file(helper_pack_sha256_sidecar(&zip));
         }
-    };
-    progress("Verifying and unpacking the setup helper…", Some(92));
-    let extracted = extract_helper_pack_with_min_version(&zip, Some(env!("CARGO_PKG_VERSION")));
-    if extracted.is_err() {
-        let _ = std::fs::remove_file(&zip);
-        let _ = std::fs::remove_file(helper_pack_sha256_sidecar(&zip));
-    }
+        result
+    });
     let (location, used_fallback) = resolve_downloaded_helper_outcome(
         extracted,
         fallback,
         require_current,
         env!("CARGO_PKG_VERSION"),
-    )?;
+    )
+    .map_err(helper_recovery)?;
     if used_fallback {
         progress("Using the existing setup helper…", Some(100));
     } else {
@@ -1008,6 +1113,7 @@ pub fn run_helper_install(
     user: &str,
     app_dir: Option<&Path>,
 ) -> Result<SetupResult, String> {
+    verify_launch_helper(helper)?;
     let result_path = result_file();
     if let Some(parent) = result_path.parent() {
         std::fs::create_dir_all(parent)
@@ -1099,6 +1205,7 @@ pub fn run_helper_uninstall(
     helper: &HelperLocation,
     backend_dir: &Path,
 ) -> Result<SetupResult, String> {
+    verify_launch_helper(helper)?;
     let result_path = result_file();
     if let Some(parent) = result_path.parent() {
         std::fs::create_dir_all(parent)
@@ -1174,6 +1281,39 @@ pub fn payload_file(helper: &HelperLocation, kind: PayloadKind) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn driver_continuation_is_scoped_to_the_installation_and_an_actual_restart() {
+        let mut record = BackendManifest {
+            resume_after_restart: true,
+            installed_at_unix: 700,
+            user: r"PC\Owner".into(),
+            app_dir: Some(r"C:\Apps\Airglow".into()),
+            ..BackendManifest::default()
+        };
+        record.components.lhm = Some(Default::default());
+        record.components.openrgb = Some(Default::default());
+        let here = Path::new(r"\\?\c:\apps\airglow\");
+        let owner = r"pc\owner";
+        let check = |record: &BackendManifest, boot| setup_continuation(record, owner, here, boot);
+        for boot in [0, 699, 700] {
+            assert_eq!(check(&record, boot), SetupContinuation::Restart);
+        }
+        assert_eq!(check(&record, 701), SetupContinuation::Ready);
+        assert_eq!(
+            setup_continuation(&record, r"PC\Other", here, 701),
+            SetupContinuation::None
+        );
+        assert_eq!(
+            setup_continuation(&record, owner, Path::new(r"C:\Portable"), 701),
+            SetupContinuation::None
+        );
+        record.resume_after_restart = false;
+        assert_eq!(check(&record, 701), SetupContinuation::None);
+        record.resume_after_restart = true;
+        record.components.openrgb = None;
+        assert_eq!(check(&record, 701), SetupContinuation::None);
+    }
 
     #[test]
     fn app_only_upgrade_offers_updates_only_for_outdated_payloads() {
@@ -1448,6 +1588,39 @@ mod tests {
     }
 
     #[test]
+    fn app_only_upgrades_never_run_a_legacy_or_unidentified_setup_helper() {
+        let current = HelperLocation {
+            helper_exe: PathBuf::from(r"C:\App\AirglowSetup.exe"),
+            payload_dir: PathBuf::from(r"C:\App\backend\payload"),
+            version: Some(env!("CARGO_PKG_VERSION").into()),
+            bundled: true,
+        };
+        assert!(is_current_helper(&current));
+        assert!(supports_managed_openrgb(Some("3.4.0-beta.1")));
+        assert!(supports_managed_openrgb(Some("3.4.0")));
+        assert!(supports_managed_openrgb(Some("3.5.0-beta.3")));
+        for version in [None, Some("unknown"), Some("3.3.0"), Some("3.4.0-beta.0")] {
+            let legacy = HelperLocation {
+                version: version.map(str::to_owned),
+                ..current.clone()
+            };
+            assert!(!is_current_helper(&legacy));
+            for attempt in [Err("Offline.".into()), Ok(legacy.clone())] {
+                let error = resolve_downloaded_helper_outcome(
+                    attempt,
+                    Some(legacy.clone()),
+                    false,
+                    env!("CARGO_PKG_VERSION"),
+                )
+                .map_err(helper_recovery)
+                .unwrap_err();
+                assert!(error.contains("full Windows installer"));
+                assert!(error.contains("offline setup"));
+            }
+        }
+    }
+
+    #[test]
     fn online_helper_download_rejects_downgrade_unless_local_fallback_allowed() {
         let older_downloaded = HelperLocation {
             helper_exe: PathBuf::from(r"C:\Cache\AirglowSetup.exe"),
@@ -1458,7 +1631,7 @@ mod tests {
         let local_bundled = HelperLocation {
             helper_exe: PathBuf::from(r"C:\App\AirglowSetup.exe"),
             payload_dir: PathBuf::from(r"C:\App\payload"),
-            version: Some("3.1.5".to_string()),
+            version: Some("3.4.0-beta.1".to_string()),
             bundled: true,
         };
 
@@ -1473,12 +1646,12 @@ mod tests {
         .unwrap_err();
         assert!(err_no_fallback.contains("older than Airglow 3.2.0-beta.1"));
 
-        // With an already-present local/bundled helper and `require_current == false`, falls back to local.
+        // A compatible local helper may still repair a newer app's existing setup offline.
         let (chosen, used_fb) = resolve_downloaded_helper_outcome(
-            Err("The published helper pack (3.1.0) is older than Airglow 3.2.0-beta.1.".into()),
+            Err("The published helper pack (3.1.0) is older than Airglow 3.5.0-beta.1.".into()),
             Some(local_bundled.clone()),
             false,
-            "3.2.0-beta.1",
+            "3.5.0-beta.1",
         )
         .expect("falls back to already-present local helper");
         assert!(used_fb);
@@ -1490,7 +1663,7 @@ mod tests {
                 Ok(older_downloaded),
                 Some(local_bundled),
                 true,
-                "3.2.0-beta.1",
+                "3.5.0-beta.1",
             )
             .is_err()
         );

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Airglow Preview
+Comment=Try a sample PC with device output off and separate settings
+Exec=/usr/bin/airglow --preview
+TryExec=/usr/bin/airglow
+Icon=io.github.Heavenlystorm.Airglow
+Terminal=false
+Categories=Utility;
+Keywords=RGB;demo;lighting;sample;

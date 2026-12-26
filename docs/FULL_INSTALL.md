@@ -1,4 +1,8 @@
-# Airglow full install guide
+# Airglow full install guide for Windows
+
+For Ubuntu, Debian or Fedora, see the [Linux installation guide](LINUX.md).
+
+For **3.4.0 beta 1**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
 
 Airglow runs on 64-bit Windows 10 (1809 or newer) and Windows 11. You can install
 the app for your account without administrator rights. Sign in with a Windows
@@ -12,7 +16,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.3.0 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.4.0-beta.1 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -31,15 +35,15 @@ also sit next to this guide in the app folder.
 
 ## Download options
 
-All files are on the [latest release page](https://github.com/Heavenlystorm/airglow/releases/latest).
+The [latest stable release](https://github.com/Heavenlystorm/airglow/releases/latest) and beta have different builds. Choose the full installer from the release you intend to use. The other files support portable users and in-app updates.
 
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.3.0-windows-x64.exe` | Versioned copy of the same 3.3.0 full installer. |
+| `Airglow-Setup-3.4.0-beta.1-windows-x64.exe` | Full Windows installer for this beta. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.3.0-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.4.0-beta.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
 
 To check a download in PowerShell:
@@ -89,23 +93,22 @@ source is uncertain. See [Verify your download](https://airglowrgb.com/download/
    and checks the runtime DLLs afterwards. If the runtime still can't be installed,
    OpenRGB is unpacked but not started or registered, and setup tells you to click
    **Repair full install** later. Sensors and fan control are not affected.
-7. **Registers two sign-in tasks** for the account that started setup:
-   `Airglow Sensors` and `Airglow OpenRGB`.
-8. **Turns off other copies' autostart entries.** If another LibreHardwareMonitor or
-   OpenRGB is set to start with Windows (its own sign-in task, a Run entry or a Startup
-   folder shortcut), setup turns that entry off so the two copies don't fight over the
-   same ports and hardware. See
-   [I already run LibreHardwareMonitor or OpenRGB myself](#i-already-run-librehardwaremonitor-or-openrgb-myself).
+7. **Sets up sign-in for the installing account.** Airglow starts its own sensors
+   and, if the local SDK port is free, a private OpenRGB server. Setup recognizes
+   existing servers even if they currently report zero controllers.
+8. **Avoids competing services.** Setup may stop other LibreHardwareMonitor copies
+   and disable their sign-in entries. It leaves external OpenRGB processes and
+   startup entries alone. A busy port without a valid SDK response is reported
+   separately. See [using existing tools](#i-already-run-librehardwaremonitor-or-openrgb-myself).
 9. **Starts both backends and checks them.** Setup waits for LibreHardwareMonitor's web
    server on `127.0.0.1:8085` and OpenRGB's SDK server on `127.0.0.1:6742`, and reports
    whether each one came up.
 10. **Writes the setup records** described under [Where things go](#where-things-go).
-    If PawnIO or the Visual C++ runtime needs a restart to finish, setup says so and you
-    should reboot before expecting full sensor, fan and lighting access.
+    If setup asks for a restart, restart Windows and open Airglow. Choose **Finish setup**
+    if prompted. The included files stay on your PC, ready to use offline.
 
 The installer's finish page lists anything setup wants you to know, such as an entry it
-turned off or a backend that did not start, and only says everything is running when
-there is nothing to report.
+turned off or a backend that did not start. Check **Devices** for readings after launch.
 
 Before upgrading, choose **Quit Airglow** in the system tray. Closing the window
 can leave Airglow running. Quitting lets the app save pending changes and hand
@@ -115,8 +118,7 @@ back fan control. From 3.3.0 you can also press **Ctrl + K**, search for
 When upgrading from Airglow 1.x, setup checks that the old copy has closed. Setup leaves
 its registration intact until it can proceed. After the upgrade, setup removes
 the old **Installed apps** and startup entries but leaves the old files in
-`%LOCALAPPDATA%\Airglow`. If you selected hardware setup, it also turns off the
-1.x `Airglow - OpenRGB` sign-in task.
+`%LOCALAPPDATA%\Airglow`. Check for legacy OpenRGB tasks if multiple services start.
 
 The helper and payloads are installed into the app folder as `AirglowSetup.exe` and
 `backend\payload\`, which is what lets the installed app re-run setup and repair without
@@ -138,7 +140,7 @@ installer if you want to skip the elevated backend step.)
 | --- | --- | --- |
 | Airglow (`Airglow.exe`) | Your normal account | Per-user app in `%LOCALAPPDATA%\Programs\Airglow`; no admin rights needed. |
 | `Airglow Sensors` | Installing account, highest available privileges | Runs `LibreHardwareMonitor.exe` at sign-in. LHM needs elevation for motherboard and cooler fan control. |
-| `Airglow OpenRGB` | Installing account, highest available privileges | Runs `OpenRGB.exe --server --server-host 127.0.0.1 --server-port 6742 --noautoconnect` at sign-in. |
+| `Airglow OpenRGB` | Installing account, highest available privileges | Runs `AirglowOpenRGB.exe` at sign-in. The launcher checks the local port before starting the private server. |
 | `%ProgramFiles%\Airglow\Backend` | Machine-wide, admin-owned | The elevated tasks run binaries from here, not from a user-writable folder. |
 
 ## What starts at sign-in
@@ -164,9 +166,12 @@ Scheduler.
 You do not need to open Task Scheduler to use Airglow. The tasks are visible there under
 the names `Airglow Sensors` and `Airglow OpenRGB` if you want to check or restart them.
 
-Hardware setup disables other LibreHardwareMonitor and OpenRGB startup entries
-so only the managed copies start. The list of what was turned
-off is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
+If your own OpenRGB SDK server is active during setup, Airglow uses it and
+omits the second lighting task. To switch, close your server and choose
+**Repair full install**. The private server keeps its settings under
+`%ProgramFiles%\Airglow\Backend\OpenRGBProfile\OpenRGB`.
+
+The list of disabled LibreHardwareMonitor entries is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
 (`disabled_autostarts`), and the uninstaller turns each entry back on.
 
 ## Installing step by step
@@ -248,6 +253,7 @@ backend:
 | --- | --- | --- |
 | **Install everything** | No managed backend is installed. | Installs the bundled LibreHardwareMonitor, PawnIO and OpenRGB copies into Program Files and starts them at sign-in. |
 | **Repair full install** | A backend install or manifest exists and no component update is available. | Reinstalls the managed copies and restarts the sign-in tasks. |
+| **Finish setup** | Windows had to restart before setup could replace the driver or install the runtime. | Uses the files included with Airglow and requests Windows administrator approval to finish the installation. |
 | **Update backend** | The installed manifest lists an older LibreHardwareMonitor, OpenRGB or PawnIO version, or a different archive checksum for the same LibreHardwareMonitor or OpenRGB version. | Updates the managed copies to the bundled versions and restarts the sign-in tasks. |
 
 Use **Check again** after a restart or a connection change. Open **Show details**
@@ -262,7 +268,7 @@ choose **Set up automatically**. You can also start in Settings.
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.3.0`), falling back to the latest release if that tag is not
+   own version (`v3.4.0-beta.1`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and
@@ -476,12 +482,16 @@ installed for the backend until you do.
 
 ### A restart is required after PawnIO or the Visual C++ runtime
 
-On some systems the PawnIO driver needs a reboot before it can be used, and the Visual
-C++ runtime can need one when its old files were in use. Setup detects the installer's
-"reboot required" result, says which one asks for the restart, sets
-`"reboot_required": true` in `setup-result.json`, and exits with code `3010`. The install is still successful (`"ok": true`); restart Windows, then check
-**Settings → Sensors and devices** and the **Fans** page. If sensors or fan headers are
-still missing after the reboot, re-run setup.
+Restart Windows and sign in to the account that started setup. Open Airglow from
+the Start menu or the tray. If Windows had to remove an old driver or finish an
+update first, choose **Finish setup** and approve the Windows prompt. Airglow
+uses the local installer files. If you decline, you can retry in **Settings →
+Sensors and devices**. Check **Devices** for readings before setting up fan control.
+
+The helper returns code `3010` for both kinds of restart. In `setup-result.json`,
+`reboot_required` means Windows must restart. If `resume_after_restart` is also
+true, the first step succeeded and hardware setup still needs your approval.
+When Windows can activate the installed files on its own, no second approval is needed.
 
 ### SmartScreen or "Windows protected your PC"
 
@@ -491,23 +501,16 @@ check fails, leave the file closed and obtain a fresh copy from the release page
 
 ### I already run LibreHardwareMonitor or OpenRGB myself
 
-- Setup stops running `LibreHardwareMonitor.exe` and `OpenRGB.exe` processes so the
-  managed files and loopback ports are free. It does not delete or modify a separate
-  LHM/OpenRGB installation that lives elsewhere.
-- If your copy starts with Windows, setup turns that off so it doesn't start next to the
-  managed copy after a restart. This covers sign-in tasks (LibreHardwareMonitor's own
-  "Run on Windows startup" and the `Airglow - OpenRGB` task from Airglow 1.x), Run
-  registry entries, and Startup folder shortcuts (OpenRGB's own "Start at login").
-  Nothing is deleted. Tasks are disabled in Task Scheduler, and the other entries are
-  switched off the same way **Task Manager → Startup apps** does it. The finish page and
-  the **Full install** card list each one.
-- To turn one back on by hand, enable it in **Task Manager → Startup apps** or in **Task
-  Scheduler**. Uninstalling Airglow turns them all back on. To keep setup away from your
-  own copies, run `AirglowSetup.exe --install --no-stop-existing`, but then both copies
-  can start at sign-in.
-- Airglow talks to the managed backend on `127.0.0.1:8085` and `127.0.0.1:6742`. If your
-  own copy occupies either port, close it or let setup stop it; the managed backend uses
-  those defaults.
+- If your OpenRGB SDK server is already running on `127.0.0.1:6742`, setup
+  keeps it and skips the extra lighting task. A server with no connected lights
+  is still a valid server. The private launcher will also check the port at sign-in.
+- To use the included server instead, close your own server and choose
+  **Settings → Sensors and devices → Repair full install**. If an earlier
+  release turned off your OpenRGB sign-in entry and you prefer your own server,
+  re-enable that specific entry in **Task Manager → Startup apps** or Task Scheduler.
+- Hardware setup may stop a separate LibreHardwareMonitor process and disable
+  its sign-in task, Run entry or Startup folder shortcut. The finish page lists
+  changes. To keep full control of your sensor server, clear hardware setup.
 - An older managed backend is replaced in place. Its `LibreHardwareMonitor.config`
   (including any Basic Auth settings) is preserved.
 - An existing PawnIO 2.2.0 or newer is detected and left alone; older versions are
@@ -521,11 +524,11 @@ check fails, leave the file closed and obtain a fresh copy from the release page
 OpenRGB needs the Microsoft Visual C++ runtime 14.44 or newer. Setup installs it when it
 is missing, but if Windows Update or another installer was busy, or the install was
 blocked, the finish page says the runtime could not be installed and OpenRGB is left
-off. Restart Windows if setup asked for it, then click **Repair full install** under
-**Settings → Sensors and devices**. If it still fails, install the latest x64
-redistributable from Microsoft's
-[Visual C++ Redistributable downloads](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)
-page and click **Repair full install** again. The runtime log is
+off. Restart Windows if requested, then choose **Finish setup** if offered.
+Otherwise choose **Repair full install** under **Settings → Sensors and devices**.
+If it still fails, confirm that Windows
+has finished updating and rerun the full installer. The bundled copy includes
+the required runtime. The runtime log is
 `%LOCALAPPDATA%\Airglow\vcredist.log`.
 
 ### Sensors or fan headers are missing
@@ -546,8 +549,9 @@ page and click **Repair full install** again. The runtime log is
 
 ### OpenRGB devices are missing
 
-1. Check that the `Airglow OpenRGB` task exists and that port `6742` is listening on
-   `127.0.0.1`.
+1. Check **Settings → Sensors and devices**. An existing OpenRGB server can
+   provide lighting without an `Airglow OpenRGB` task. If another program is
+   occupying port `6742`, close it and choose **Repair full install**.
 2. OpenRGB needs a moment, especially on first start; Airglow retries every 10 seconds.
 3. Some devices (RAM, older motherboards, some SMBus devices) need PawnIO and
    administrator rights, which the `Airglow OpenRGB` task provides. A reboot after
@@ -580,8 +584,8 @@ Both backends listen on loopback only:
   `user` and `password` fields in `%APPDATA%\Airglow-rs\lhm-auth.json` and choose
   **Reconnect** in Airglow. The setup helper preserves existing authentication
   settings when it merges `LibreHardwareMonitor.config`.
-- OpenRGB runs as `OpenRGB.exe --server --server-host 127.0.0.1 --server-port 6742
-  --noautoconnect`, so its SDK server is bound to loopback and, per OpenRGB's
+- The included OpenRGB service uses `OpenRGB.exe --server --server-host 127.0.0.1 --server-port 6742
+  --noautoconnect --config <private-profile>`. It binds to loopback and, per OpenRGB's
   `--noautoconnect` option, it does not try to auto-connect to a local server at startup.
 
 Some practical consequences:

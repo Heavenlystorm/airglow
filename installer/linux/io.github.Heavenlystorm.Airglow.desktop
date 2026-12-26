@@ -1,0 +1,20 @@
+[Desktop Entry]
+Type=Application
+Name=Airglow
+GenericName=PC lighting and cooling
+Comment=Arrange RGB lighting and monitor fans and temperatures
+Exec=/usr/bin/airglow
+TryExec=/usr/bin/airglow
+Icon=io.github.Heavenlystorm.Airglow
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=RGB;OpenRGB;LED;lighting;fan;temperature;cooling;
+Actions=Preview;Layout;
+
+[Desktop Action Preview]
+Name=Try a sample PC
+Exec=/usr/bin/airglow --preview
+
+[Desktop Action Layout]
+Name=Arrange lighting
+Exec=/usr/bin/airglow --arrange

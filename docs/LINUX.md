@@ -1,0 +1,47 @@
+# Airglow for Linux
+
+Airglow 3.4.0 beta 1 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
+
+| Your desktop | File to open |
+| --- | --- |
+| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.deb) |
+| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.0-beta.1/Airglow-Setup-3.4.0-beta.1-linux-x86_64.rpm) |
+
+This beta targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Use a file from a trusted source and check its SHA-256 against the matching build. Do not bypass a signature requirement on a managed PC.
+
+1. Open the file with your desktop's software installer. Choose **Install** and approve the system prompt. If it opens as an archive, use **Open With** to select your software installer.
+2. Launch **Airglow** from the applications menu as your normal desktop user. The installer includes the runtime libraries, OpenRGB bridge and USB access rules. The app reads available sensors from Linux. There are no separate drivers, accounts or commands to set up.
+3. Choose **Lighting**, **Fans** or **Sensors**. **Devices** shows what was detected. Use **Ctrl + K → Setup guide** to return at any time.
+
+To explore first, launch **Airglow Preview**. It has a separate profile with a sample PC and simulated readings. It never writes to devices, starts a bridge or changes your real setup.
+
+## Match the drawing to your PC
+
+Open **Lighting** and arrange the zones. Choose a case, desk or portable layout, or use **Auto-place**. Select a zone to change its mount, drag it or use the arrow keys to make small adjustments. Use **Done** to keep your arrangement or **Cancel** to restore the previous one. These controls affect the drawing and spatial lighting. They leave wiring, LED counts and controller assignments intact.
+
+## Device support
+
+| Function | What to expect |
+| --- | --- |
+| USB lighting | Airglow talks to supported NZXT and ASUS Aura devices directly. The included OpenRGB service discovers other compatible controllers. A device can expose only a single color or a subset of its zones. |
+| Temperatures and fans | Airglow reads [Linux hardware monitoring data](https://docs.kernel.org/hwmon/sysfs-interface.html) exposed by the kernel. A missing value stays unavailable. Motherboard fan speeds are read-only. Supported USB hubs can use manual fan curves. Auto-tune is unavailable with Linux sensors in this beta. Keep a working firmware cooling profile. |
+| Desktop | X11 and Wayland windows, per-user sign-in and a tray on compatible desktops. Without a tray, Airglow opens a window. Screen ambience and desktop idle detection require X11 in this build. Audio ambience uses an available PulseAudio-compatible playback monitor. |
+| Sleep and wake | With logind, Airglow requests a short delay to park fans before sleep. After waking it waits for fresh temperature data before lowering the handover setting. |
+
+Airglow uses product-specific [USB access rules](https://openrgb.org/udev.html) for the active desktop session. A recognized USB ID alone does not establish support. The installer does not grant system-wide access to raw I/O or motherboard SMBus devices. Some internal RGB controllers, DIMMs and GPUs will therefore be unavailable. Never run Airglow as root.
+
+## If a device is missing
+
+- Check **Settings → Sensors and devices**. If the connection is still starting, let the first scan finish. Close other lighting apps that are controlling the same device, then select **Rescan**. For a USB device, reconnect it if needed. If access is still pending, sign out and back in.
+- **No devices** means the included lighting service is running and has no compatible lights to report. Reconnect a light and select **Rescan**. You can try **Airglow Preview** while you wait.
+- If an OpenRGB SDK server already listens on `127.0.0.1:6742`, Airglow connects to it and leaves it running on exit. Otherwise the included service starts and stops with Airglow. A different program occupying that port can prevent discovery. The included server has its own profile.
+- If there are no temperatures, check **Devices** for available readings and the selected temperature source. **Use Linux sensors** returns a custom connection to the local default. Demo readings and cached temperatures never drive real fan settings.
+- A desktop with no system tray can use the normal window. To exit completely, choose **Ctrl + K → Quit Airglow**.
+
+## Upgrades and removal
+
+The update checker only offers Linux installers of the same type you installed. Choose the Beta channel to receive further betas. The [Linux release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.0-beta.1) includes the matching `SHA256SUMS` file.
+
+Quit Airglow and open the newer installer of the same type. To remove it, use your desktop's software manager. Your settings stay in `~/.config/airglow/` or the corresponding XDG configuration directory, including the private `OpenRGB/` and `Preview/` subfolders. The app lives in `/opt/airglow`. Licenses and source versions are in `/usr/share/doc/airglow` on Debian and Ubuntu or `/usr/share/licenses/airglow` on Fedora. Desktops that keep local documentation also include this guide in `/usr/share/doc/airglow`.
+
+The separate Linux sources archive is for maintainers. It contains the app, the [OpenRGB](https://codeberg.org/OpenRGB/OpenRGB) and hidapi-hotplug sources, the hybrid-controller patch, build scripts and matching Ubuntu library sources. The desktop installer is self-contained.

@@ -1,171 +1,95 @@
 name: Release
 
+# Push vVERSION and linux-vVERSION together at the same commit. Only the
+# Windows tag triggers the paired build. Linux never owns /releases/latest.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v3.0.0)"
+        description: "Existing Windows tag to publish with its matching Linux tag"
         required: true
         type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+concurrency:
+  group: airglow-desktop-publication
+  cancel-in-progress: false
 
 jobs:
-  build-and-release:
-    name: Build & Publish Windows x64 Release
-    runs-on: windows-latest
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pair.outputs.sha }}
+      version: ${{ steps.pair.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
-
-      - name: Resolve release tag
-        shell: pwsh
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
+          persist-credentials: false
+      - name: Require matching source, tags and platform notes
+        id: pair
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") {
-            $env:INPUT_TAG
-          } else {
-            $env:REF_NAME
-          }
-          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
-            throw "Invalid release tag '$tag': expected vMAJOR.MINOR.PATCH (with optional pre-release suffix)."
-          }
-          $ver = $tag -replace '^v', ''
-          $cargo = Get-Content -Raw -LiteralPath "Cargo.toml"
-          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-            throw "Could not read the workspace version from Cargo.toml"
-          }
-          $cargoVer = $Matches[1]
-          if ($cargoVer -ne $ver) {
-            throw "Release tag $tag does not match workspace version $cargoVer in Cargo.toml"
-          }
-          $notes = "docs\RELEASE_NOTES_$tag.md"
-          if (-not (Test-Path -LiteralPath $notes)) {
-            throw "Missing release notes: $notes"
-          }
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
-          Write-Host "Releasing $tag ($ver)"
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: python3 -I installer/release.py resolve
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+  windows:
+    needs: resolve
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  linux:
+    needs: resolve
+    uses: ./.github/workflows/linux.yml
+    with:
+      ref: ${{ needs.resolve.outputs.sha }}
+
+  publish:
+    needs: [resolve, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE_VER: ${{ needs.resolve.outputs.version }}
+      RELEASE_TAG: v${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
         with:
-          components: clippy
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-
-      - name: Run Clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-      - name: Run workspace tests
-        run: cargo test --locked --workspace
-
-      - name: Build release binary
-        run: cargo build --locked --release -p airglow-ui -p airglow-setup
-
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $url = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
-          $expected = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
-          $setup = Join-Path $env:RUNNER_TEMP "innosetup-6.7.3.exe"
-          $innoDir = Join-Path $env:RUNNER_TEMP "InnoSetup-6.7.3"
-          Invoke-WebRequest -Uri $url -OutFile $setup -UseBasicParsing
-          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($actual -ne $expected) { throw "Inno Setup hash mismatch: $actual" }
-          $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/SP-","/ALLUSERS","/DIR=""$innoDir""" -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($p.ExitCode)" }
-          $iscc = Join-Path $innoDir "ISCC.exe"
-          if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc after Inno Setup installation" }
-          "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
-
-      - name: Test installer choices for new and existing users
-        shell: pwsh
-        run: pwsh -NoProfile -File installer/test-ready.ps1 -IsccPath $env:ISCC_PATH
-
-      - name: Build full installer, helper pack and release assets
-        shell: pwsh
-        run: pwsh -NoProfile -File installer/build.ps1 -Version $env:RELEASE_VER -IsccPath $env:ISCC_PATH -NoBuild
-
-      - name: Verify packaged files and checksums
-        shell: pwsh
-        run: pwsh -NoProfile -File installer/test-packages.ps1 -Version $env:RELEASE_VER
-
-      - name: Smoke-test the installer
-        shell: pwsh
-        run: pwsh -NoProfile -File installer/smoke-test.ps1 -Installer "dist/Airglow-Setup-$env:RELEASE_VER-windows-x64.exe" -WorkDir "$env:RUNNER_TEMP\airglow-smoke"
-
-      - name: Keep setup logs
-        if: always()
-        uses: actions/upload-artifact@v4
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
         with:
-          name: installer-smoke-logs
-          path: |
-            ${{ runner.temp }}/airglow-smoke/
-            !${{ runner.temp }}/airglow-smoke/other-copies/**
-          if-no-files-found: ignore
-          retention-days: 7
-
-      # Airglow-Setup-windows-x64.exe is byte-identical to the versioned installer;
-      # attesting unique digests avoids duplicate subjects (gh attestation verify matches by SHA-256).
-      - name: Attest build provenance for release artifacts
+          name: windows-packages
+          path: dist/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/linux
+      - name: Verify the two separate manifests and installer formats
+        run: python3 -I installer/release.py check
+      # The Windows alias must be byte-identical to the versioned installer.
+      # Attest each distinct digest once, including both platform manifests.
+      - name: Attest the tested packages, sources and checksums
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
-            dist/Airglow.exe
-            dist/Airglow-Setup-${{ env.RELEASE_VER }}-windows-x64.exe
-            dist/Airglow-Helper-windows-x64.zip
-            dist/Airglow-${{ env.RELEASE_VER }}-windows-x64-portable.zip
-            dist/SHA256SUMS.txt
-
-      - name: Publish GitHub Release
-        shell: pwsh
+            dist/windows/Airglow.exe
+            dist/windows/Airglow-Setup-${{ env.RELEASE_VER }}-windows-x64.exe
+            dist/windows/Airglow-Helper-windows-x64.zip
+            dist/windows/Airglow-${{ env.RELEASE_VER }}-windows-x64-portable.zip
+            dist/windows/SHA256SUMS.txt
+            dist/linux/Airglow-Setup-${{ env.RELEASE_VER }}-linux-x86_64.deb
+            dist/linux/Airglow-Setup-${{ env.RELEASE_VER }}-linux-x86_64.rpm
+            dist/linux/Airglow-${{ env.RELEASE_VER }}-linux-sources.tar.gz
+            dist/linux/SHA256SUMS
+      - name: Stage both drafts, verify GitHub digests and publish
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = "Stop"
-          $tag = $env:RELEASE_TAG
-          $ver = $env:RELEASE_VER
-          $installer = "dist\Airglow-Setup-$ver-windows-x64.exe"
-          $installerAlias = "dist\Airglow-Setup-windows-x64.exe"
-          $helper = "dist\Airglow-Helper-windows-x64.zip"
-          $portable = "dist\Airglow-$ver-windows-x64-portable.zip"
-          $notesFile = "docs\RELEASE_NOTES_$tag.md"
-          $isPrerelease = $ver.Contains('-')
-
-          $ghArgs = @(
-            "release", "create", $tag, "--verify-tag",
-            "dist\Airglow.exe",
-            $installer,
-            $installerAlias,
-            $helper,
-            $portable,
-            "dist\SHA256SUMS.txt",
-            "--title", "Airglow $ver"
-          )
-          if ($isPrerelease) {
-            $ghArgs += "--prerelease"
-          } else {
-            $ghArgs += "--latest"
-          }
-          if (Test-Path -LiteralPath $notesFile) {
-            $ghArgs += @("--notes-file", $notesFile)
-          } else {
-            $ghArgs += "--generate-notes"
-          }
-
-          & gh @ghArgs
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I installer/release.py publish

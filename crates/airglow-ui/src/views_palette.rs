@@ -1262,7 +1262,7 @@ fn static_palette_catalog() -> &'static StaticPaletteCatalog {
         if !crate::launch_flags().preview {
             sleep_and_nav.push(mk(
                 "Rescan hardware".to_string(),
-                "Refresh USB HID controllers, OpenRGB SDK and LHM fans".to_string(),
+                "Check USB controllers, OpenRGB lights and fan speeds".to_string(),
                 "Devices",
                 UiIcon::Refresh,
                 Some([165, 222, 206]),
@@ -1734,7 +1734,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
     const ADD_TILE_M: (u64, u64) = qm(
         "Add Overview tile",
         "Workshop",
-        "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
+        "Add controls, built-in sensors or live hardware readings",
     );
     try_push_palette_masked(
         &mut out,
@@ -1742,7 +1742,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         ADD_TILE_M.0,
         ADD_TILE_M.1,
         "Add Overview tile",
-        "Open the tile catalog (controls, 12 sensors and live LHM sensors)",
+        "Add controls, built-in sensors or live hardware readings",
         "Workshop",
         UiIcon::Plus,
         Some([197, 155, 255]),
@@ -1780,6 +1780,23 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
                 || Message::QuitApp,
             );
         }
+    }
+
+    if !app.engine_dead && !app.snapshot.config.zones.is_empty() {
+        const LAYOUT_HELP: &str = "Arrange lighting zones, case fans and desk devices";
+        const LAYOUT_M: (u64, u64) = qm("PC layout", "Lighting", LAYOUT_HELP);
+        try_push_palette_masked(
+            &mut out,
+            &pq,
+            LAYOUT_M.0,
+            LAYOUT_M.1,
+            "PC layout",
+            LAYOUT_HELP,
+            "Lighting",
+            UiIcon::Customize,
+            None,
+            || Message::OpenPcLayout,
+        );
     }
 
     const GUIDE_HELP: &str = "Get started with lighting, fans, hardware and sensors";
@@ -2806,7 +2823,7 @@ fn shortcuts_sheet<'a>(
     let left_col = section("Navigation and window", SHORTCUTS_WINDOW, 0);
     let right_col = column![
         section("Search and Studio", SHORTCUTS_SEARCH, 0),
-        section("Anywhere in Windows", SHORTCUTS_GLOBAL, SHORTCUTS_SEARCH.len()),
+        cfg!(windows).then(|| section("Anywhere in Windows", SHORTCUTS_GLOBAL, SHORTCUTS_SEARCH.len())),
     ]
     .spacing(20)
     .width(Length::Fill);
@@ -2829,7 +2846,7 @@ fn shortcuts_sheet<'a>(
                 .size(if compact { 16 } else { 20 })
                 .font(theme::display_semibold(t.design))
                 .color(theme::rgb(p.ink)),
-            text("Keys that work across Airglow, plus a few that work anywhere in Windows.")
+            text(if cfg!(windows) { "Keys that work across Airglow, plus a few that work anywhere in Windows." } else { "Use these shortcuts while Airglow is active." })
                 .size(if compact { 11.5 } else { 12.5 })
                 .font(font)
                 .color(theme::rgb(p.ink_3)),

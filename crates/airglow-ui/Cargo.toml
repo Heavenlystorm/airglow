@@ -9,9 +9,20 @@ airglow-core = { path = "../airglow-core" }
 anyhow.workspace = true
 iced.workspace = true
 image.workspace = true
-muda.workspace = true
 tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+muda.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+iced = { workspace = true, features = ["x11", "wayland"] }
+ksni = { version = "0.3", features = ["blocking"] }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+libc = "0.2"
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
+x11rb = { version = "0.13.2", features = ["randr"] }
+tokio = { workspace = true, features = ["signal"] }
 
 [[bench]]
 name = "ui_perf"

@@ -1,6 +1,5 @@
-//! Windows system integration: conflicting RGB process detection & closing (`conflicts.py`),
-//! idle time & workstation lock detection (`system.py`), Start-with-Windows autostart toggle
-//! (`autostart.py`), and privacy-scrubbed diagnostics report export (`diagnostics.py`).
+//! Operating system integration for RGB conflicts, desktop signals, sign-in startup
+//! and privacy-scrubbed diagnostics.
 
 use crate::config::{AppConfig, default_data_dir};
 use anyhow::{Context, Result, bail};
@@ -11,6 +10,9 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 // ------------------------------------------------------------------ Conflicting RGB software
 
@@ -184,6 +186,12 @@ const KNOWN_CONFLICTS: &[KnownConflict] = &[
         path_must_have: None,
         only_for_vendor: Some("steelseries"),
     },
+    #[cfg(target_os = "linux")]
+    linux::EXTERNAL_OPENRGB,
+    #[cfg(target_os = "linux")]
+    linux::COOLERCONTROL,
+    #[cfg(target_os = "linux")]
+    linux::CKB_NEXT,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +276,10 @@ fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
 }
 
 fn path_matches(entry: &KnownConflict, exe_path: Option<&Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    if entry.exe == linux::EXTERNAL_OPENRGB.exe {
+        return linux::external_openrgb(exe_path);
+    }
     match entry.path_must_have {
         None => true,
         Some(needle) => exe_path
@@ -818,6 +830,10 @@ pub fn detect_conflicting_apps_with_system(
     sys: &mut System,
     lit_vendors: Option<&[&str]>,
 ) -> Vec<ConflictingApp> {
+    #[cfg(target_os = "linux")]
+    if linux::probes_disabled() {
+        return Vec::new();
+    }
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -832,6 +848,10 @@ pub fn detect_conflicting_apps_from_refreshed_system(
     sys: &mut System,
     lit_vendors: Option<&[&str]>,
 ) -> Vec<ConflictingApp> {
+    #[cfg(target_os = "linux")]
+    if linux::probes_disabled() {
+        return Vec::new();
+    }
     let mut matched = [false; KNOWN_CONFLICTS.len()];
     let mut need_exe: Vec<(sysinfo::Pid, usize)> = Vec::new();
 
@@ -860,7 +880,7 @@ pub fn detect_conflicting_apps_from_refreshed_system(
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&pids),
             false,
-            ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
         );
         for (pid, idx) in need_exe {
             if !matched[idx]
@@ -967,7 +987,7 @@ pub fn close_conflicting_process(name: &str) -> Result<CloseConflictResult> {
                 let raw = proc_info.name().to_string_lossy();
                 targets
                     .iter()
-                    .any(|c| !c.is_service && c.path_must_have.is_some() && raw.eq_ignore_ascii_case(c.exe))
+                    .any(|c| c.path_must_have.is_some() && raw.eq_ignore_ascii_case(c.exe))
                     .then_some(pid)
             })
             .collect();
@@ -989,11 +1009,11 @@ pub fn close_conflicting_process(name: &str) -> Result<CloseConflictResult> {
                 continue;
             };
             let exe_name = raw.into_owned();
-            if entry.is_service {
-                services.insert(exe_name);
+            if !path_matches(entry, proc_info.exe()) {
                 continue;
             }
-            if !path_matches(entry, proc_info.exe()) {
+            if entry.is_service {
+                services.insert(exe_name);
                 continue;
             }
             if proc_info.kill() {
@@ -1011,7 +1031,7 @@ pub fn close_conflicting_process(name: &str) -> Result<CloseConflictResult> {
     }
 }
 
-// ------------------------------------------------------------------ Windows idle & lock detection
+// ------------------------------------------------------------------ Desktop idle & lock detection
 
 /// Seconds elapsed since the last keyboard or mouse input (`GetLastInputInfo` Win32 FFI).
 #[cfg(windows)]
@@ -1042,7 +1062,12 @@ pub fn idle_seconds() -> f64 {
     now.wrapping_sub(info.dw_time) as f64 / 1000.0
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn idle_seconds() -> f64 {
+    linux::idle_millis().map_or(0.0, |ms| f64::from(ms) / 1000.0)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn idle_seconds() -> f64 {
     0.0
 }
@@ -1073,7 +1098,12 @@ pub fn is_workstation_locked() -> bool {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+pub fn is_workstation_locked() -> bool {
+    linux::locked_hint() == Some(true)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn is_workstation_locked() -> bool {
     false
 }
@@ -1229,6 +1259,7 @@ fn is_temp_or_archive_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
     false
 }
 
+#[cfg(windows)]
 pub(crate) fn validate_autostart_exe_path(exe_path: &Path, temp_dir: Option<&Path>) -> Result<()> {
     if is_temp_or_archive_exe_path(exe_path, temp_dir) {
         bail!(
@@ -1248,22 +1279,26 @@ fn is_ephemeral_or_dev_exe_path(path: &Path, temp_dir: Option<&Path>) -> bool {
     is_temp_or_archive_exe_path(path, temp_dir)
 }
 
+#[cfg(windows)]
 fn is_legacy_airglow_1x_path(path: &Path) -> bool {
     let norm = normalize_path_for_compare(path);
     norm.contains(r"\appdata\local\airglow\current\")
         || norm.ends_with(r"\appdata\local\airglow\update.exe")
 }
 
+#[cfg(windows)]
 fn is_downloads_path(path: &Path) -> bool {
     normalize_path_for_compare(path).contains(r"\downloads\")
 }
 
+#[cfg(windows)]
 fn autostart_command_needs_refresh(existing_cmd: &str, current_exe: &Path) -> bool {
     let existing_exists = extract_exe_path_from_command(existing_cmd).is_some_and(|p| p.is_file());
     let temp_dir = std::env::temp_dir();
     autostart_command_needs_refresh_inner(existing_cmd, current_exe, existing_exists, Some(&temp_dir))
 }
 
+#[cfg(windows)]
 fn autostart_command_needs_refresh_inner(
     existing_cmd: &str,
     current_exe: &Path,
@@ -1731,18 +1766,455 @@ mod win_reg {
     }
 }
 
-/// Returns the current `HKCU\...\Run\Airglow` command line, if configured.
+/// Per-user freedesktop autostart. The application owns only its exact
+/// generated entry. Explicit edits or unrelated files at that path survive.
+#[cfg(target_os = "linux")]
+mod linux_desktop {
+    use anyhow::{Context, Result, bail};
+    use std::fs;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Component, Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const LAUNCHER: &str = "/usr/bin/airglow";
+    const BUNDLED_EXE: &str = "/opt/airglow/airglow-ui";
+    const MAX_ENTRY: u64 = 16 * 1024;
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) struct Entry {
+        path: PathBuf,
+        pub(super) command: String,
+        disabled: bool,
+    }
+
+    impl Entry {
+        pub(super) fn enabled(&self) -> bool {
+            !self.disabled && executable(&self.path)
+        }
+    }
+
+    fn executable(path: &Path) -> bool {
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+
+    fn launcher(exe: &Path) -> &Path {
+        if exe == Path::new(BUNDLED_EXE) && executable(Path::new(LAUNCHER)) {
+            Path::new(LAUNCHER)
+        } else {
+            exe
+        }
+    }
+
+    fn absolute_path(path: &Path) -> bool {
+        path.is_absolute()
+            && path.parent().is_some()
+            && !path.components().any(|c| matches!(c, Component::ParentDir))
+    }
+
+    pub(super) fn permanent(exe: &Path) -> bool {
+        absolute_path(exe)
+            && !["/tmp", "/var/tmp", "/run/user"]
+                .iter()
+                .any(|p| exe.starts_with(p))
+            && !super::is_ephemeral_or_dev_exe_path(exe, Some(&std::env::temp_dir()))
+    }
+
+    fn entry_path(home: &Path) -> Result<PathBuf> {
+        if !absolute_path(home) {
+            bail!("A user configuration directory is required for sign-in.");
+        }
+        let directory = home.join("autostart");
+        for parent in [home, directory.as_path()] {
+            match fs::symlink_metadata(parent) {
+                Ok(metadata) if !metadata.is_dir() => {
+                    bail!(
+                        "Autostart requires a regular directory at {}",
+                        parent.display()
+                    );
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(directory.join("airglow.desktop"))
+    }
+
+    // Desktop Entry §7 applies string unescaping before Exec unquoting.
+    // Escape the executable as one argument; never construct a shell command.
+    fn contents(exe: &Path) -> Result<String> {
+        let path = exe
+            .to_str()
+            .context("Autostart requires a UTF-8 executable path")?;
+        if !absolute_path(exe) || path.contains('=') || path.chars().any(char::is_control) {
+            bail!("The executable path cannot be used in a desktop entry.");
+        }
+        let mut quoted = String::new();
+        for ch in path.chars() {
+            match ch {
+                '%' => quoted.push_str("%%"),
+                '\\' => quoted.push_str(r"\\\\"),
+                '"' | '$' | '`' => {
+                    quoted.push_str(r"\\");
+                    quoted.push(ch);
+                }
+                _ => quoted.push(ch),
+            }
+        }
+        let try_exec = path.replace('\\', r"\\");
+        Ok(format!(
+            "[Desktop Entry]\nType=Application\nName=Airglow\nIcon=io.github.Heavenlystorm.Airglow\n\
+             Terminal=false\nX-Airglow-Managed=true\nTryExec={try_exec}\n\
+             Exec=\"{quoted}\" --background\n"
+        ))
+    }
+
+    fn parse(text: &str) -> Result<Entry> {
+        let mut cleaned = String::with_capacity(text.len());
+        let mut disabled = false;
+        for line in text.lines() {
+            match line {
+                "Hidden=true" | "X-GNOME-Autostart-enabled=false" => disabled = true,
+                "Hidden=false" | "X-GNOME-Autostart-enabled=true" => {}
+                _ => {
+                    cleaned.push_str(line);
+                    cleaned.push('\n');
+                }
+            }
+        }
+        let value = |key| cleaned.lines().find_map(|line| line.strip_prefix(key));
+        let path = PathBuf::from(
+            value("TryExec=")
+                .context("Missing Airglow launcher")?
+                .replace(r"\\", "\\"),
+        );
+        if cleaned != contents(&path)? {
+            bail!("Autostart entry is not managed by Airglow.");
+        }
+        Ok(Entry {
+            path,
+            command: value("Exec=")
+                .context("Missing Airglow command")?
+                .to_owned(),
+            disabled,
+        })
+    }
+
+    fn read(path: &Path) -> Result<Option<Entry>> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !metadata.is_file() || metadata.nlink() != 1 || metadata.len() > MAX_ENTRY {
+            bail!(
+                "Refusing linked or invalid autostart entry at {}",
+                path.display()
+            );
+        }
+        // A replacement symlink or FIFO must neither redirect the reader nor
+        // block startup between the metadata check and opening the file.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let opened = file.metadata()?;
+        if !opened.is_file()
+            || opened.nlink() != 1
+            || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+        {
+            bail!("Autostart entry changed during inspection.");
+        }
+        let mut text = String::new();
+        file.take(MAX_ENTRY + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > MAX_ENTRY {
+            bail!("Autostart entry exceeds the size limit.");
+        }
+        parse(&text).map(Some).with_context(|| {
+            format!(
+                "Leaving an existing or customized file untouched at {}",
+                path.display()
+            )
+        })
+    }
+
+    pub(super) fn current(home: &Path) -> Option<Entry> {
+        read(&entry_path(home).ok()?).ok().flatten()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Action {
+        Enable,
+        Disable,
+        Refresh,
+    }
+
+    pub(super) fn update(home: &Path, exe: &Path, action: Action) -> Result<bool> {
+        let path = entry_path(home)?;
+        let previous = read(&path)?;
+        if action == Action::Disable {
+            if previous.is_none() {
+                return Ok(false);
+            }
+            fs::remove_file(&path).context("Remove Airglow sign-in entry")?;
+            return Ok(true);
+        }
+        if action == Action::Refresh
+            && previous
+                .as_ref()
+                .is_none_or(|entry| entry.disabled || entry.enabled())
+        {
+            return Ok(false);
+        }
+        let target = launcher(exe);
+        if !executable(target) {
+            bail!("Airglow cannot start from {}", target.display());
+        }
+        if previous
+            .as_ref()
+            .is_some_and(|entry| !entry.disabled && entry.path == target)
+        {
+            return Ok(false);
+        }
+        let content = contents(target)?;
+        let dir = path.parent().context("Missing autostart directory")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let tmp = dir.join(format!(
+            ".airglow-{}-{}.tmp",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut out = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let result = (|| -> Result<()> {
+            out.write_all(content.as_bytes())?;
+            out.sync_all()?;
+            if previous.is_none() {
+                // Atomic create-if-absent, including when a second writer won
+                // the race between discovery and the initial sign-in toggle.
+                fs::hard_link(&tmp, &path)?;
+            } else {
+                if read(&path)? != previous {
+                    bail!("Autostart entry changed during update.");
+                }
+                fs::rename(&tmp, &path)?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_file(&tmp);
+        result.context("Save Airglow sign-in entry")?;
+        Ok(true)
+    }
+
+    fn open_command(target: &std::ffi::OsStr, system_installed: bool) -> Command {
+        let opener = if system_installed {
+            "/usr/bin/xdg-open"
+        } else {
+            "/opt/airglow/libexec/xdg-open"
+        };
+        let mut cmd = Command::new(opener);
+        cmd.arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+
+    pub(super) fn open(target: &std::ffi::OsStr) -> Result<()> {
+        let mut child = open_command(target, executable(Path::new("/usr/bin/xdg-open")))
+            .spawn()
+            .context("Start the desktop link and folder opener")?;
+        // Some desktop handlers stay alive until their window closes. Reap
+        // them away from fan control and the render loop.
+        std::thread::Builder::new()
+            .name("airglow-xdg-open".into())
+            .spawn(move || {
+                let _ = child.wait();
+            })?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::ffi::OsStr;
+        use std::os::unix::fs::symlink;
+
+        // Only this disposable directory is used for desktop entry tests.
+        // No real config lookup, application launch, or login change.
+        struct Scratch(PathBuf);
+
+        impl Scratch {
+            fn new() -> Self {
+                let timestamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let path = std::env::temp_dir()
+                    .join(format!("airglow-xdg-{}-{timestamp}", std::process::id()));
+                fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+                Self(path)
+            }
+
+            fn fake_exe(&self, name: &str) -> PathBuf {
+                let file = self.0.join(name);
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o700)
+                    .open(&file)
+                    .unwrap();
+                file
+            }
+        }
+
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        #[test]
+        fn sign_in_entry_uses_one_escaped_executable_and_rejects_bad_paths() {
+            let path = Path::new("/opt/München path/\"test\"$HOME\\x%U");
+            let text = contents(path).unwrap();
+            let entry = parse(&text).unwrap();
+            assert_eq!(entry.path, path);
+            assert_eq!(
+                entry.command,
+                r#""/opt/München path/\\"test\\"\\$HOME\\\\x%%U" --background"#
+            );
+            for bad in [
+                "relative",
+                "/opt/../tool",
+                "/opt/x=y",
+                "/opt/a\nExec=bad",
+                "/",
+            ] {
+                assert!(contents(Path::new(bad)).is_err());
+            }
+            assert!(!permanent(Path::new("/tmp/airglow")));
+            assert!(!permanent(Path::new("/home/test/target/debug/airglow-ui")));
+            assert!(entry_path(Path::new("relative-home")).is_err());
+        }
+
+        #[test]
+        fn startup_toggle_is_idempotent_and_preserves_a_disabled_or_working_install() {
+            let scratch = Scratch::new();
+            let home = scratch.0.join("config");
+            let exe = scratch.fake_exe("Airglow Stable");
+            let moved = scratch.fake_exe("Airglow New");
+            let path = entry_path(&home).unwrap();
+            assert!(!update(&home, &exe, Action::Refresh).unwrap());
+            assert!(!update(&home, &exe, Action::Disable).unwrap());
+            assert!(!home.exists());
+            assert!(update(&home, &exe, Action::Enable).unwrap());
+            assert!(current(&home).unwrap().enabled());
+            assert!(!update(&home, &exe, Action::Enable).unwrap());
+            assert!(!update(&home, &moved, Action::Refresh).unwrap());
+            assert_eq!(current(&home).unwrap().path, exe);
+            fs::remove_file(&exe).unwrap();
+            assert!(!current(&home).unwrap().enabled());
+            for flag in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+                let text = format!("{}{flag}\n", contents(&exe).unwrap());
+                fs::write(&path, &text).unwrap();
+                assert!(!current(&home).unwrap().enabled());
+                assert!(!update(&home, &moved, Action::Refresh).unwrap());
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            }
+            fs::write(&path, contents(&exe).unwrap()).unwrap();
+            assert!(update(&home, &moved, Action::Refresh).unwrap());
+            assert_eq!(current(&home).unwrap().path, moved);
+            assert!(current(&home).unwrap().enabled());
+            assert!(update(&home, &moved, Action::Disable).unwrap());
+            assert!(!path.exists());
+        }
+
+        #[test]
+        fn startup_rejects_foreign_modified_and_linked_entries_without_clobbering() {
+            let scratch = Scratch::new();
+            let exe = scratch.fake_exe("Airglow");
+            let home = scratch.0.join("config");
+            let path = entry_path(&home).unwrap();
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let expect_refusal = || {
+                for action in [Action::Enable, Action::Disable, Action::Refresh] {
+                    assert!(update(&home, &exe, action).is_err());
+                }
+            };
+            for text in [
+                "[Desktop Entry]\nName=Other\nExec=/usr/bin/other\n".to_string(),
+                format!("{}OnlyShowIn=Other;\n", contents(&exe).unwrap()),
+            ] {
+                fs::write(&path, &text).unwrap();
+                expect_refusal();
+                assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            }
+            fs::remove_file(&path).unwrap();
+            let protected = scratch.0.join("protected");
+            let original = contents(&exe).unwrap();
+            fs::write(&protected, &original).unwrap();
+            symlink(&protected, &path).unwrap();
+            expect_refusal();
+            fs::remove_file(&path).unwrap();
+            fs::hard_link(&protected, &path).unwrap();
+            expect_refusal();
+            fs::remove_file(&path).unwrap();
+            fs::remove_dir(path.parent().unwrap()).unwrap();
+            symlink(&scratch.0, path.parent().unwrap()).unwrap();
+            expect_refusal();
+            assert_eq!(fs::read_to_string(&protected).unwrap(), original);
+        }
+
+        #[test]
+        fn xdg_open_receives_one_literal_argument_without_launching_anything() {
+            for target in [
+                "/home/user/airglow & files",
+                "https://example.test/a?b=$HOME&c='x'",
+            ] {
+                for (installed, expected) in [
+                    (true, "/usr/bin/xdg-open"),
+                    (false, "/opt/airglow/libexec/xdg-open"),
+                ] {
+                    let command = open_command(OsStr::new(target), installed);
+                    assert_eq!(command.get_program(), OsStr::new(expected));
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        vec![OsStr::new(target)]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Returns the current user's sign-in command when configured.
 pub fn current_autostart_command() -> Option<String> {
     #[cfg(windows)]
     {
         win_reg::read_run_value(AUTOSTART_VALUE_NAME)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_desktop::current(&crate::config::linux_config_home()).map(|entry| entry.command)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
     }
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn resolve_autostart_enabled<F>(
     hkcu_cmd: Option<&str>,
     hkcu_approved: bool,
@@ -1769,9 +2241,8 @@ where
     false
 }
 
-/// Returns `true` when Airglow is registered to start with Windows (checking `HKCU\...\Run` first,
-/// falling back to `HKLM\...\Run`), is not disabled in Windows Startup Apps
-/// (`StartupApproved\Run`), and its configured executable still exists.
+/// Check the Windows Run registration or the user's Linux desktop entry.
+/// A disabled or missing executable does not count as enabled.
 pub fn is_autostart_enabled() -> bool {
     #[cfg(windows)]
     {
@@ -1800,21 +2271,18 @@ pub fn is_autostart_enabled() -> bool {
             |p| p.is_file(),
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
-        resolve_autostart_enabled(
-            current_autostart_command().as_deref(),
-            true,
-            None,
-            true,
-            |p| p.is_file(),
-        )
+        linux_desktop::current(&crate::config::linux_config_home()).is_some_and(|entry| entry.enabled())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
     }
 }
 
-/// If `HKCU\...\Run\Airglow` already exists (and is not disabled in `StartupApproved\Run`)
-/// but points to a stale, deleted, moved, or Airglow 1.x executable, updates it to the
-/// currently running executable. Returns `Ok(true)` when refreshed, `Ok(false)` otherwise.
+/// Repair an existing stale sign-in command. Never opt a user into autostart
+/// or override a startup entry disabled in desktop settings.
 pub fn refresh_autostart_if_stale() -> Result<bool> {
     let exe = std::env::current_exe().context("resolve current executable path")?;
     refresh_autostart_if_stale_for_exe(&exe)
@@ -1837,27 +2305,36 @@ pub fn refresh_autostart_if_stale_for_exe(exe_path: &Path) -> Result<bool> {
         win_reg::set_run_value(AUTOSTART_VALUE_NAME, &cmd)?;
         Ok(true)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        if !linux_desktop::permanent(exe_path) {
+            return Ok(false);
+        }
+        linux_desktop::update(
+            &crate::config::linux_config_home(),
+            exe_path,
+            linux_desktop::Action::Refresh,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = exe_path;
         Ok(false)
     }
 }
 
-/// Enables or disables Start-with-Windows for the current executable (`Airglow.exe`).
+/// Enable or disable automatic startup at sign-in for the current executable.
 pub fn set_autostart(enabled: bool) -> Result<()> {
     let exe = std::env::current_exe().context("resolve current executable path")?;
     set_autostart_for_exe(enabled, &exe)
 }
 
-/// Enables or disables Start-with-Windows for an explicit executable path.
+/// Enable or disable automatic startup at sign-in for an explicit executable path.
 pub fn set_autostart_for_exe(enabled: bool, exe_path: &Path) -> Result<()> {
-    if enabled {
-        validate_autostart_exe_path(exe_path, Some(&std::env::temp_dir()))?;
-    }
     #[cfg(windows)]
     {
         if enabled {
+            validate_autostart_exe_path(exe_path, Some(&std::env::temp_dir()))?;
             let cmd = autostart_command_for_exe(exe_path);
             win_reg::set_run_value(AUTOSTART_VALUE_NAME, &cmd)?;
             win_reg::clear_airglow_startup_disabled();
@@ -1866,10 +2343,19 @@ pub fn set_autostart_for_exe(enabled: bool, exe_path: &Path) -> Result<()> {
             win_reg::delete_run_value(AUTOSTART_VALUE_NAME)
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        use linux_desktop::Action;
+        if enabled && !linux_desktop::permanent(exe_path) {
+            bail!("Install Airglow in a permanent folder before enabling startup at sign-in.");
+        }
+        let action = if enabled { Action::Enable } else { Action::Disable };
+        linux_desktop::update(&crate::config::linux_config_home(), exe_path, action).map(|_| ())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (enabled, exe_path);
-        bail!("Start with Windows is only supported on Windows")
+        bail!("Automatic startup is unavailable on this platform")
     }
 }
 
@@ -1885,8 +2371,20 @@ fn collect_env_secrets() -> Vec<String> {
         "LOCALAPPDATA",
         "APPDATA",
         "ONEDRIVE",
+        #[cfg(target_os = "linux")]
+        "HOME",
+        #[cfg(target_os = "linux")]
+        "USER",
+        #[cfg(target_os = "linux")]
+        "LOGNAME",
+        #[cfg(target_os = "linux")]
+        "HOSTNAME",
+        #[cfg(target_os = "linux")]
+        "XDG_CONFIG_HOME",
+        #[cfg(target_os = "linux")]
+        "XDG_CACHE_HOME",
     ] {
-        let min_len = if key == "USERNAME" { 2 } else { 3 };
+        let min_len = if matches!(key, "USERNAME" | "USER" | "LOGNAME") { 2 } else { 3 };
         if let Ok(val) = std::env::var(key)
             && val.len() >= min_len
         {
@@ -2826,17 +3324,24 @@ fn shell_open_path_or_url(target: &str) -> Result<()> {
 /// Opens an `http://` or `https://` URL in the user's default web browser.
 pub fn open_url(url: &str) -> Result<()> {
     let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+        || trimmed.chars().any(char::is_control)
+        || !reqwest::Url::parse(trimmed).is_ok_and(|url| url.has_host())
+    {
         bail!("Only http:// and https:// URLs can be opened");
     }
     #[cfg(windows)]
     {
         shell_open_path_or_url(trimmed)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_desktop::open(std::ffi::OsStr::new(trimmed))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = trimmed;
-        bail!("open_url is only supported on Windows")
+        bail!("Opening links is unavailable on this platform")
     }
 }
 
@@ -2848,10 +3353,14 @@ pub fn open_config_folder() -> Result<()> {
     {
         shell_open_path_or_url(&dir.to_string_lossy())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_desktop::open(std::path::absolute(dir)?.as_os_str())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = dir;
-        bail!("open_config_folder is only supported on Windows")
+        bail!("Opening folders is unavailable on this platform")
     }
 }
 
@@ -2893,6 +3402,7 @@ mod tests {
         assert!(close_conflicting_process("notepad.exe").is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn stabilizes_scoop_autostart_paths() {
         let cmd = autostart_command_for_exe(Path::new(
@@ -2903,7 +3413,7 @@ mod tests {
     }
 
     #[test]
-    fn autostart_command_parsing_approval_bytes_and_staleness() {
+    fn autostart_command_parsing_and_approval_bytes() {
         assert_eq!(
             extract_exe_path_from_command(r#""C:\Program Files\Airglow\Airglow.exe" --background"#),
             Some(PathBuf::from(r"C:\Program Files\Airglow\Airglow.exe"))
@@ -2926,6 +3436,11 @@ mod tests {
         assert!(!is_startup_approved_bytes_enabled(&[0x03, 0, 0, 0, 0xDC, 0x13, 0x20, 0xCA]));
         assert!(!is_startup_approved_bytes_enabled(&[0x07, 0, 0, 0]));
 
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn autostart_command_staleness() {
         // Staleness detection: never hijack a working install from %TEMP% / target\debug / target\release / Downloads.
         let installed = Path::new(r"C:\Tools\Airglow\Airglow.exe");
         let installed_cmd = autostart_command_for_exe(installed);
@@ -3142,8 +3657,9 @@ mod tests {
         assert!(map.contains_key("<redacted>_2"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn autostart_rejects_temp_and_zip_preview_paths_and_supports_hklm_fallback() {
+    fn autostart_rejects_temp_and_zip_preview_paths() {
         let temp_root = Path::new(r"C:\Users\Alice\AppData\Local\Temp");
         assert!(
             set_autostart_for_exe(
@@ -3177,6 +3693,10 @@ mod tests {
                 .unwrap_or_else(|e| panic!("unexpectedly rejected {valid}: {e}"));
         }
 
+    }
+
+    #[test]
+    fn autostart_hklm_fallback_respects_disabled_entries() {
         // HKLM fallback when HKCU Run is absent, respecting StartupApproved in both hives.
         let hklm_cmd = r#""C:\Program Files\Airglow\Airglow.exe" --background"#;
         assert!(resolve_autostart_enabled(None, true, Some(hklm_cmd), true, |_| true));

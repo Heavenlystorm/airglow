@@ -59,17 +59,10 @@ pub fn harden_dll_search_order() {
     }
 }
 
+#[cfg(windows)]
 fn is_redirected_file_type(file_type: u32) -> bool {
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE};
-        matches!(file_type, FILE_TYPE_PIPE | FILE_TYPE_DISK)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = file_type;
-        false
-    }
+    use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE};
+    matches!(file_type, FILE_TYPE_PIPE | FILE_TYPE_DISK)
 }
 
 /// Attaches to the parent console on Windows so GUI-subsystem CLI invocations
@@ -911,7 +904,7 @@ fn expected_final_path_with_root(
 /// to the expected non-redirected path, closing the `GetFileAttributesW` -> `CreateFile`
 /// TOCTOU gap while allowing canonicalized trusted volume mount points above the folder.
 #[cfg(windows)]
-fn verify_handle_no_reparse_with_root(
+pub(crate) fn verify_handle_no_reparse_with_root(
     file: &std::fs::File,
     expected_path: &Path,
     trusted_root: Option<&Path>,
@@ -1553,6 +1546,7 @@ pub fn current_user_can_elevate() -> Option<bool> {
     None
 }
 
+#[cfg(any(windows, test))]
 pub(crate) fn classify_standard_non_admin_token(
     elevated: bool,
     elevation_type: i32,
@@ -1625,6 +1619,7 @@ pub fn current_user_is_standard_non_admin() -> bool {
     false
 }
 
+#[cfg(any(windows, test))]
 fn classify_admin_membership(
     direct_match: bool,
     indirect_match: Option<bool>,
@@ -2224,7 +2219,10 @@ pub fn process_snapshot() -> Vec<ProcessInfo> {
 /// before stripping `\\?\`, trims trailing separators, and folds Unicode case.
 pub fn normalize_windows_path(raw: &str) -> String {
     let slashed = raw.trim().replace('/', "\\");
-    let stripped = if slashed.len() >= 8 && slashed[..8].eq_ignore_ascii_case(r"\\?\unc\") {
+    let stripped = if slashed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\unc\"))
+    {
         format!(r"\\{}", &slashed[8..])
     } else if let Some(rest) = slashed.strip_prefix(r"\\?\") {
         rest.to_string()
@@ -2249,6 +2247,7 @@ pub fn path_matches(path: Option<&str>, prefix: Option<&Path>) -> bool {
     }
 }
 
+#[cfg(any(windows, test))]
 fn process_image_matches(
     full_path: &str,
     wanted_names: &[String],
@@ -2373,7 +2372,8 @@ fn backend_stop_fallback_allowed(name: &str) -> bool {
 /// Requests a graceful `WM_CLOSE` shutdown for matching processes first (waiting up to
 /// 2.5 s so `Airglow.exe` releases LHM Super I/O fan channels and parks NZXT USB fans,
 /// and `LibreHardwareMonitor.exe` restores Super I/O registers cleanly), then falls back
-/// to the existing forced stop only for the two hardware backends. The tray app
+/// to the existing forced stop only for the two hardware backends or the
+/// path-verified managed bridge wrapper. The tray app
 /// must finish its own fan handover and flush pending settings before upgrading.
 pub fn kill_processes(
     names: &[&str],
@@ -2432,7 +2432,11 @@ pub fn kill_processes(
     // closed. stop_app checks for survivors and lets setup prompt for Quit.
     let wanted: Vec<_> = wanted
         .into_iter()
-        .filter(|name| backend_stop_fallback_allowed(name))
+        .filter(|name| {
+            backend_stop_fallback_allowed(name)
+                || (path_prefix.is_some()
+                    && name.eq_ignore_ascii_case(crate::openrgb::server::LAUNCHER))
+        })
         .collect();
     if wanted.is_empty() {
         return killed;
@@ -2824,52 +2828,176 @@ pub fn tcp_ready(host: &str, port: u16, timeout: Duration) -> bool {
     true
 }
 
-/// Evaluates the leading bytes of an HTTP response from LHM's web server.
-/// Accepts HTTP 2xx as well as HTTP 401 carrying a `WWW-Authenticate:` header (for users who
-/// enabled Basic Auth in LibreHardwareMonitor).
-pub fn http_response_is_lhm_ready(head: &str) -> bool {
-    let mut parts = head.split_whitespace();
-    let Some(proto) = parts.next() else {
-        return false;
-    };
-    if !proto.to_ascii_uppercase().starts_with("HTTP/") {
-        return false;
-    }
-    let Some(code) = parts.next() else {
-        return false;
-    };
-    if matches!(code, "200" | "201" | "202" | "204") {
-        return true;
-    }
-    if code == "401" {
-        return head.to_ascii_lowercase().contains("www-authenticate:");
-    }
-    false
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LhmStatus {
+    Unavailable,
+    AuthenticationRequired,
+    Ready,
 }
 
-/// Checks that LHM's `/data.json` answers with an HTTP 2xx status (or 401 Basic Auth challenge).
-pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool {
-    use std::io::{Read, Write};
-    let Ok(addr) = format!("{host}:{port}").parse() else {
-        return false;
-    };
-    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
-        return false;
-    };
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(req.as_bytes()).is_err() {
-        return false;
+// Align with the desktop client's limits. Never retain sensor values or send credentials.
+const LHM_MAX_HEADER: usize = 16 * 1024;
+const LHM_MAX_BODY: usize = 8 * 1024 * 1024;
+
+fn has_sensor(node: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    let sensor = node
+        .get("SensorId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with('/') && id.len() > 1)
+        && node
+            .get("Type")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| !kind.is_empty())
+        && node
+            .get("Value")
+            .is_some_and(|v| v.is_string() || v.is_number());
+    sensor
+        || node
+            .get("Children")
+            .and_then(Value::as_array)
+            .is_some_and(|children| children.iter().any(has_sensor))
+}
+
+/// Stop even if a different local service is trickling one byte per read.
+struct LhmStream {
+    stream: std::net::TcpStream,
+    deadline: Instant,
+}
+
+impl std::io::Read for LhmStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .deadline
+            .checked_duration_since(Instant::now())
+            .ok_or(std::io::ErrorKind::TimedOut)?;
+        self.stream.set_read_timeout(Some(left))?;
+        std::io::Read::read(&mut self.stream, buf)
     }
-    let mut buf = [0u8; 512];
-    match stream.read(&mut buf) {
-        Ok(n) if n > 0 => {
-            let head = String::from_utf8_lossy(&buf[..n]);
-            http_response_is_lhm_ready(&head)
+}
+
+fn read_lhm_response(source: impl std::io::Read) -> Option<LhmStatus> {
+    use std::io::{BufRead, BufReader, Read};
+
+    // Bound the entire wire response too, including chunk framing.
+    let mut reader = BufReader::new(source.take((LHM_MAX_HEADER + 2 * LHM_MAX_BODY) as u64));
+    let mut header = String::new();
+    let mut limited = reader.by_ref().take(LHM_MAX_HEADER as u64);
+    loop {
+        if limited.read_line(&mut header).ok()? == 0 {
+            return None;
         }
-        _ => false,
+        if header.ends_with("\r\n\r\n") {
+            break;
+        }
     }
+    let mut lines = header.lines();
+    let mut status = lines.next()?.split_ascii_whitespace();
+    if !matches!(status.next()?, "HTTP/1.0" | "HTTP/1.1") {
+        return None;
+    }
+    match status.next()? {
+        "401" => {
+            let basic = lines.any(|line| {
+                line.split_once(':').is_some_and(|(key, value)| {
+                    key.eq_ignore_ascii_case("WWW-Authenticate")
+                        && value
+                            .split_ascii_whitespace()
+                            .next()
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Basic"))
+                })
+            });
+            return basic.then_some(LhmStatus::AuthenticationRequired);
+        }
+        "200" => {}
+        _ => return None,
+    }
+    let mut length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines.filter(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':')?;
+        if key.eq_ignore_ascii_case("Content-Length") {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(value.trim().parse().ok()?);
+        } else if key.eq_ignore_ascii_case("Transfer-Encoding") {
+            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
+                return None;
+            }
+            chunked = true;
+        }
+    }
+    let mut body = Vec::new();
+    if chunked {
+        if length.is_some() {
+            return None;
+        }
+        let mut line = String::new();
+        loop {
+            line.clear();
+            reader.by_ref().take(256).read_line(&mut line).ok()?;
+            let n =
+                usize::from_str_radix(line.strip_suffix("\r\n")?.split(';').next()?, 16).ok()?;
+            if n > LHM_MAX_BODY - body.len() {
+                return None;
+            }
+            if reader.by_ref().take(n as u64).read_to_end(&mut body).ok()? != n {
+                return None;
+            }
+            let mut end = [0; 2];
+            reader.read_exact(&mut end).ok()?;
+            if end != *b"\r\n" {
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+    } else {
+        let cap = length.unwrap_or(LHM_MAX_BODY + 1);
+        if length.is_some() && cap > LHM_MAX_BODY {
+            return None;
+        }
+        let size = reader.take(cap as u64).read_to_end(&mut body).ok()?;
+        if size > LHM_MAX_BODY || length.is_some_and(|expected| size != expected) {
+            return None;
+        }
+    }
+    let data: serde_json::Value =
+        serde_json::from_slice(body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&body)).ok()?;
+    data.get("Children")?
+        .as_array()?
+        .iter()
+        .any(has_sensor)
+        .then_some(LhmStatus::Ready)
+}
+
+/// Require a real LibreHardwareMonitor sensor tree. Neither a status line nor
+/// an HTTP authentication challenge demonstrates that readings are available.
+pub fn http_response_is_lhm_ready(response: &str) -> bool {
+    read_lhm_response(response.as_bytes()) == Some(LhmStatus::Ready)
+}
+
+fn lhm_probe(host: &str, port: u16, path: &str, timeout: Duration) -> Option<LhmStatus> {
+    use std::io::Write;
+    let deadline = Instant::now().checked_add(timeout)?;
+    let addr = format!("{host}:{port}")
+        .parse::<std::net::SocketAddr>()
+        .ok()?;
+    if timeout.is_zero() || !addr.ip().is_loopback() {
+        return None;
+    }
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout).ok()?;
+    stream
+        .set_write_timeout(Some(deadline.checked_duration_since(Instant::now())?))
+        .ok()?;
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept-Encoding: identity\r\n\r\n").ok()?;
+    read_lhm_response(LhmStream { stream, deadline })
+}
+
+pub fn http_ready(host: &str, port: u16, path: &str, timeout: Duration) -> bool {
+    lhm_probe(host, port, path, timeout) == Some(LhmStatus::Ready)
 }
 
 /// Waits for LHM and OpenRGB independently until `timeout`, returning which ports
@@ -2882,32 +3010,58 @@ pub fn wait_for_backends_in_dir(
     required_dir: Option<&Path>,
     timeout: Duration,
 ) -> (bool, bool) {
+    let (lhm, openrgb) = wait_for_backend_pair(
+        lhm_wanted,
+        openrgb_wanted,
+        required_dir,
+        required_dir,
+        timeout,
+    );
+    (!lhm_wanted || lhm == LhmStatus::Ready, openrgb)
+}
+
+pub(crate) fn wait_for_backend_pair(
+    lhm_wanted: bool,
+    openrgb_wanted: bool,
+    lhm_dir: Option<&Path>,
+    openrgb_dir: Option<&Path>,
+    timeout: Duration,
+) -> (LhmStatus, bool) {
     let start = Instant::now();
-    let mut lhm = !lhm_wanted;
+    let mut lhm = LhmStatus::Unavailable;
     let mut openrgb = !openrgb_wanted;
     loop {
-        if !lhm {
-            let port_ok = http_ready(
+        if lhm_wanted
+            && lhm == LhmStatus::Unavailable
+            && processes_running(&[crate::LHM_EXE], lhm_dir)
+        {
+            let remaining = timeout.saturating_sub(start.elapsed());
+            lhm = lhm_probe(
                 "127.0.0.1",
                 crate::LHM_PORT,
                 "/data.json",
-                Duration::from_millis(700),
-            );
-            let proc_ok = required_dir
-                .is_none_or(|dir| processes_running(&[crate::LHM_EXE], Some(dir)));
-            lhm = port_ok && proc_ok;
+                remaining.min(Duration::from_millis(700)),
+            )
+            .unwrap_or(LhmStatus::Unavailable);
         }
         if !openrgb {
-            let port_ok =
-                tcp_ready("127.0.0.1", crate::OPENRGB_PORT, Duration::from_millis(700));
-            let proc_ok = required_dir
-                .is_none_or(|dir| processes_running(&[crate::OPENRGB_EXE], Some(dir)));
-            openrgb = port_ok && proc_ok;
+            let remaining = timeout.saturating_sub(start.elapsed());
+            let proc_ok =
+                openrgb_dir.is_none_or(|dir| processes_running(&[crate::OPENRGB_EXE], Some(dir)));
+            openrgb = proc_ok
+                && crate::openrgb::probe::status(remaining.min(Duration::from_millis(700)))
+                    .count()
+                    .is_some();
         }
-        if (lhm && openrgb) || start.elapsed() >= timeout {
+        if ((!lhm_wanted || lhm != LhmStatus::Unavailable) && openrgb) || start.elapsed() >= timeout
+        {
             return (lhm, openrgb);
         }
-        std::thread::sleep(Duration::from_millis(350));
+        std::thread::sleep(
+            timeout
+                .saturating_sub(start.elapsed())
+                .min(Duration::from_millis(350)),
+        );
     }
 }
 
@@ -3100,6 +3254,7 @@ mod reg {
     }
 }
 
+#[cfg(any(windows, test))]
 fn reg_open_status_to_option(rc: u32) -> Result<Option<()>, u32> {
     const ERROR_SUCCESS_CODE: u32 = 0;
     const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
@@ -3303,6 +3458,8 @@ mod tests {
     #[test]
     fn schtasks_path_is_qualified_under_system32() {
         let p = schtasks_exe();
+        assert_eq!(p.parent(), Some(system_directory().as_path()));
+        #[cfg(windows)]
         assert!(p.is_absolute());
         assert_eq!(
             p.file_name().and_then(|s| s.to_str()).map(str::to_ascii_lowercase),
@@ -3319,6 +3476,7 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    #[cfg(windows)]
     #[test]
     fn system_and_program_files_roots_are_absolute() {
         assert!(windows_directory().is_absolute());
@@ -3464,25 +3622,100 @@ mod tests {
         ));
     }
 
+    const LHM_FIXTURE: &str = r#"{"Children":[{"Text":"CPU","Children":[{"SensorId":"/cpu/0/load/0","Type":"Load","Value":"0 %"}]}]}"#;
+
     #[test]
-    fn http_response_is_lhm_ready_accepts_2xx_and_401_basic_auth() {
-        assert!(http_response_is_lhm_ready(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{}"
-        ));
-        assert!(http_response_is_lhm_ready(
-            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"LHM\"\r\n\r\n"
-        ));
-        assert!(!http_response_is_lhm_ready(
-            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n"
-        ));
-        assert!(!http_response_is_lhm_ready(
-            "HTTP/1.1 500 Internal Server Error\r\n\r\n"
-        ));
+    fn lhm_readiness_requires_a_sensor_tree_even_on_http_success() {
+        let response = |body: &str| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+        assert!(http_response_is_lhm_ready(&response(LHM_FIXTURE)));
+        assert!(http_response_is_lhm_ready(&response(&format!(
+            "\u{feff}{LHM_FIXTURE}"
+        ))));
+        for other in [
+            "",
+            "{}",
+            "A different local service",
+            r#"{"Children":[]}"#,
+            r#"{"Children":[{"SensorId":"/cpu/0/load/0"}]}"#,
+            r#"{"Children":[{"SensorId":"unrelated","Type":"Load","Value":"42"}]}"#,
+            r#"{"sensor":{"SensorId":"/cpu/0/load/0","Type":"Load","Value":42}}"#,
+        ] {
+            assert!(!http_response_is_lhm_ready(&response(other)));
+        }
+        for code in ["201", "202", "204", "401", "500"] {
+            assert!(!http_response_is_lhm_ready(&format!(
+                "HTTP/1.1 {code} Other\r\n\r\n{LHM_FIXTURE}"
+            )));
+        }
         assert!(!http_response_is_lhm_ready("not an http response"));
     }
 
     #[test]
+    fn lhm_authentication_is_reported_without_claiming_live_sensors() {
+        let auth = "HTTP/1.1 401 Unauthorized\r\nwWw-Authenticate: Basic realm=\"LHM\"\r\n\r\n";
+        assert_eq!(
+            read_lhm_response(auth.as_bytes()),
+            Some(LhmStatus::AuthenticationRequired)
+        );
+        assert!(!http_response_is_lhm_ready(auth));
+        assert_eq!(
+            read_lhm_response(auth.replace("Basic", "Bearer").as_bytes()),
+            None
+        );
+        assert_eq!(
+            read_lhm_response(auth.replace("wWw-", "X-").as_bytes()),
+            None
+        );
+    }
+
+    #[test]
+    fn lhm_readiness_handles_split_reads_chunks_and_rejects_bad_lengths() {
+        struct Fragments<'a>(&'a [u8]);
+        impl std::io::Read for Fragments<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let max = buf.len().min(3);
+                std::io::Read::read(&mut self.0, &mut buf[..max])
+            }
+        }
+        let (a, b) = LHM_FIXTURE.split_at(16);
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+            b.len()
+        );
+        assert_eq!(
+            read_lhm_response(Fragments(chunked.as_bytes())),
+            Some(LhmStatus::Ready)
+        );
+        assert!(!http_response_is_lhm_ready(chunked.trim_end()));
+        assert!(!http_response_is_lhm_ready(
+            &chunked.replace("10\r\n", "ffffff\r\n")
+        ));
+        assert!(!http_response_is_lhm_ready(&chunked.replace(
+            "Transfer-Encoding",
+            "Content-Length: 8\r\nTransfer-Encoding"
+        )));
+        for size in [0, LHM_FIXTURE.len() + 1, LHM_MAX_BODY + 1] {
+            assert!(!http_response_is_lhm_ready(&format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n{LHM_FIXTURE}"
+            )));
+        }
+        assert!(!http_response_is_lhm_ready(&format!(
+            "HTTP/1.1 200 OK\r\nX-Long: {}\r\n\r\n{LHM_FIXTURE}",
+            "a".repeat(LHM_MAX_HEADER)
+        )));
+        assert!(http_response_is_lhm_ready(&format!(
+            "HTTP/1.0 200 OK\r\n\r\n{LHM_FIXTURE}"
+        )));
+    }
+
+    #[test]
     fn normalize_windows_path_folds_unicode_case() {
+        assert_eq!(normalize_windows_path(r"C:\Testü\APP"), r"c:\testü\app");
         assert_eq!(
             normalize_windows_path(r"\\?\C:\Users\MÜLLER\Airglow/Backend/"),
             normalize_windows_path(r"c:\users\müller\airglow\backend")

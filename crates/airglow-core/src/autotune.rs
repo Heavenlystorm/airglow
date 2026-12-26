@@ -328,21 +328,16 @@ pub fn can_start(
 /// Computes the minimum RPM across all expected fans on a multi-channel hub (e.g. NZXT RGB & Fan
 /// Controller) for stall detection.
 ///
-/// Any expected fan reporting `0 RPM` — or omitted from `live_rpms` when stopped — counts as `0`
-/// so a single stalled fan on the hub is always caught instead of filtered out.
+/// A measured zero is a stall. Missing feedback from any expected fan
+/// invalidates the whole sample, even if another port also reports zero.
 pub fn hub_min_rpm(expected_fans: &[String], live_rpms: &[(String, u16)]) -> Option<u16> {
     if expected_fans.is_empty() {
         return live_rpms.iter().map(|(_, rpm)| *rpm).min();
     }
-    expected_fans
-        .iter()
-        .map(|name| {
-            live_rpms
-                .iter()
-                .find(|(n, _)| n == name)
-                .map_or(0, |(_, rpm)| *rpm)
-        })
-        .min()
+    expected_fans.iter().try_fold(u16::MAX, |lowest, name| {
+        let (_, rpm) = live_rpms.iter().find(|(n, _)| n == name)?;
+        Some(lowest.min(*rpm))
+    })
 }
 
 impl FanTune {
@@ -565,6 +560,18 @@ impl FanTune {
                     .into(),
             );
             self.finish_partial_if_possible();
+            return true;
+        }
+        // Only channels that reported RPM at enrollment are in `chans`.
+        // Require a new reading for each one, including during load pauses.
+        // Untested headers can still join the thermal stage without a tachometer.
+        if let Some(chan) = self.chans.iter().find(|c| {
+            !inp.rpms.iter().any(|(id, rpm)| id == &c.res.id && rpm.is_some())
+        }) {
+            self.stop(format!(
+                "Lost RPM feedback from {}. Check the fan before tuning again.",
+                chan.res.name
+            ));
             return true;
         }
         self.last_temp = inp.fan_temp;
@@ -1465,6 +1472,44 @@ mod tests {
     }
 
     #[test]
+    fn enrolled_fan_feedback_is_required_through_every_tuning_phase() {
+        let start = Instant::now();
+        for phase in [
+            Phase::Baseline,
+            Phase::Sweep { idx: 0 },
+            Phase::WaitLoad { since: start },
+            Phase::Thermal { idx: 0 },
+            Phase::Paused { idx: 0, since: start },
+        ] {
+            for missing in [None, Some(("fan".to_owned(), None))] {
+                let mut tune = FanTune::start(chan(), 1, start);
+                tune.phase = phase;
+                tune.thermal_steps = vec![65];
+                let mut inp = TuneInputs {
+                    sensors_ok: true,
+                    fan_temp: Some(44.0),
+                    rpms: vec![("other".into(), Some(920)), ("untested".into(), None)],
+                    ..Default::default()
+                };
+                // A render tick between polls carries no RPM sample.
+                assert!(!tune.tick(&inp, start));
+                inp.fresh = true;
+                inp.rpms.push(("fan".into(), Some(0)));
+                assert!(tune.tick(&inp, start));
+                assert!(tune.is_running(), "measured zero in {phase:?}");
+                inp.rpms.pop();
+                inp.rpms.extend(missing);
+                assert!(tune.tick(&inp, start + Duration::from_secs(2)));
+                assert_eq!(tune.stage(), FanTuneStage::Stopped, "missing in {phase:?}");
+                assert_eq!(tune.duties(), TuneDuties::default());
+                assert!(tune.result().is_none());
+                let reason = tune.status().error.unwrap();
+                assert!(reason.contains("RPM") && reason.contains("Fan #2"));
+            }
+        }
+    }
+
+    #[test]
     fn sensor_loss_and_cancel_stop_the_run_and_release_the_fans() {
         let t0 = Instant::now();
         let mut tune = FanTune::start(chan(), 0, t0);
@@ -1738,16 +1783,15 @@ mod tests {
             ),
             Some(0)
         );
-        // One fan stalls and is omitted from the hub list -> must also report Some(0)!
+        // A missing report is loss of feedback, even if a different fan stopped.
         assert_eq!(
             hub_min_rpm(
                 &expected,
-                &[("Fan 1".into(), 1200), ("Fan 3".into(), 1100)]
+                &[("Fan 1".into(), 0), ("Fan 3".into(), 1100)]
             ),
-            Some(0)
+            None
         );
-        // All fans stalled -> Some(0), not None.
-        assert_eq!(hub_min_rpm(&expected, &[]), Some(0));
+        assert_eq!(hub_min_rpm(&expected, &[]), None);
     }
 
     #[test]

@@ -134,6 +134,8 @@ pub enum FanRpmSource {
     None,
     Usb,
     Motherboard,
+    /// Linux hwmon tachometers are read-only and can include GPU fans.
+    Native,
     Demo,
 }
 
@@ -294,6 +296,7 @@ pub enum EngineCommand {
     IdentifyZone(String),
     UpdateZone(ZoneConfig),
     UpdateZoneLayout { zone_id: String, x: f32, y: f32 },
+    EditLayout(geometry::LayoutEdit),
     CycleZoneColorOrder(String),
     RediscoverZones,
     RemoveZone(String),
@@ -742,6 +745,19 @@ fn hw_rescan_interval(
     }
 }
 
+/// Startup races only affect the SDK. Keep HID discovery on its own schedule.
+/// The five-second keepalive checks for a changed device list on live streams
+/// and re-probes an empty server that could still be enumerating hardware.
+fn sdk_rescan_interval(status: &OpenRgbStatus) -> Duration {
+    if status.starting {
+        Duration::from_millis(450)
+    } else if status.connected {
+        HW_KEEPALIVE_INTERVAL
+    } else {
+        HW_RESCAN_RETRY_INTERVAL
+    }
+}
+
 /// Caps early command wake-ups so rapid slider drags cannot exceed `ACTIVE_TICK_MS` (30 FPS),
 /// while waking immediately whenever at least one active frame interval has elapsed (e.g. idle).
 fn capped_command_deadline(next_tick_deadline: Instant, last_frame_time: Instant) -> Instant {
@@ -797,6 +813,23 @@ fn change_update_channel(
     true
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateMode {
+    Disabled,
+    ReleasePage,
+    WindowsInstaller,
+}
+
+fn update_mode(demo: bool, isolated: bool) -> UpdateMode {
+    if demo || isolated {
+        UpdateMode::Disabled
+    } else if cfg!(windows) {
+        UpdateMode::WindowsInstaller
+    } else {
+        UpdateMode::ReleasePage
+    }
+}
+
 /// Returns `true` when the engine should trigger an automatic update check:
 /// `auto_check_enabled` is `true`, `status` is `Idle` or `UpToDate`, and either no check has
 /// run yet after the initial 10 s launch grace period or 24 hours have elapsed since `last_check`.
@@ -820,12 +853,37 @@ fn should_auto_check_updates(
 
 struct SensorWorkerReport {
     lhm_source_gen: u64,
+    resume_gen: u64,
+    sampled_at: Instant,
     sensors: Arc<SensorSnapshot>,
     thermal_reason: Option<&'static str>,
     exes: Option<HashSet<String>>,
     conflicts: Option<Vec<ConflictingApp>>,
     lhm_errors: HashMap<String, String>,
     lhm_last_error: Option<String>,
+}
+
+fn sensor_worker_poller(no_hardware: bool) -> SensorPoller {
+    let mut poller = SensorPoller::new();
+    if !cfg!(test) && !no_hardware {
+        poller.enable_native_sensors();
+    }
+    poller
+}
+
+/// Keep the selected source identifiable but remove all old readings, including
+/// RPMs. A new native poll is required to make the source live again.
+fn expire_native_readings(sensors: &mut Arc<SensorSnapshot>) -> bool {
+    if sensors.native.is_none() || (!sensors.online && sensors.readings.is_empty()) {
+        return false;
+    }
+    *sensors = Arc::new(SensorSnapshot {
+        native: sensors.native,
+        cpu_name: sensors.cpu_name.clone(),
+        gpu_name: sensors.gpu_name.clone(),
+        ..SensorSnapshot::default()
+    });
+    true
 }
 
 /// Advance only on polls, never on a repeated queued target or an engine frame.
@@ -854,9 +912,20 @@ impl ThermalGuard {
     }
 }
 
+/// Generation counters request one-time work such as handing a fan back to
+/// firmware. The current power state decides whether output may restart.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum FanPower {
+    #[default]
+    Running,
+    Suspended,
+    ShuttingDown,
+}
+
 #[derive(Clone)]
 #[cfg_attr(test, derive(Default))]
 struct WorkerSharedConfig {
+    fan_power: FanPower,
     lhm_url: String,
     lhm_source_gen: u64,
     demo_mode: bool,
@@ -879,6 +948,31 @@ struct WorkerSharedConfig {
 }
 
 impl WorkerSharedConfig {
+    fn park_fans(&mut self, power: FanPower) {
+        if self.fan_power == FanPower::ShuttingDown {
+            return;
+        }
+        if self.fan_power == FanPower::Running {
+            self.lhm_release_gen = self.lhm_release_gen.wrapping_add(1);
+        }
+        self.fan_power = power;
+        self.tune_running = false;
+        self.lhm_test_ids.clear();
+        if !self.lhm_targets.is_empty() {
+            self.lhm_targets.clear();
+            self.lhm_targets_gen = self.lhm_targets_gen.wrapping_add(1);
+        }
+    }
+
+    fn resume_fans(&mut self) -> u64 {
+        if !self.stop && self.fan_power != FanPower::ShuttingDown {
+            self.fan_power = FanPower::Running;
+            self.lhm_reset_gen = self.lhm_reset_gen.wrapping_add(1);
+            self.lhm_force_resend_gen = self.lhm_force_resend_gen.wrapping_add(1);
+        }
+        self.lhm_force_resend_gen
+    }
+
     /// Rescans keep the current source, including its outage recovery state.
     /// A different server must enumerate its own channels before the first POST.
     fn select_lhm_source(&mut self, url: &str) -> u64 {
@@ -895,6 +989,8 @@ impl WorkerSharedConfig {
 
     fn supersedes_poll(&self, pending: &Self) -> bool {
         self.stop
+            || self.fan_power != FanPower::Running
+            || self.lhm_force_resend_gen != pending.lhm_force_resend_gen
             || self.lhm_source_gen != pending.lhm_source_gen
             || self.lhm_release_gen != pending.lhm_release_gen
     }
@@ -986,6 +1082,7 @@ impl WorkerSharedConfig {
     }
 }
 
+#[cfg_attr(test, derive(Default))]
 struct HwDesiredState {
     frames: Option<Arc<Vec<ZoneFrame>>>,
     zone_orders: Vec<ColorOrder>,
@@ -995,6 +1092,8 @@ struct HwDesiredState {
     frame_gen: u64,
     fan_duty: Option<u8>,
     fan_min_duty: u8,
+    fan_power: FanPower,
+    awaiting_sensor: bool,
     openrgb_enabled: bool,
     openrgb_host: String,
     openrgb_port: u16,
@@ -1009,10 +1108,119 @@ struct HwDesiredState {
     shutdown: bool,
 }
 
+impl HwDesiredState {
+    fn park_fans(&mut self, power: FanPower, blackout: bool, ack: u64) {
+        if self.fan_power != FanPower::ShuttingDown {
+            self.fan_power = power;
+        }
+        self.suspend_fan_gen = self.suspend_fan_gen.wrapping_add(1);
+        self.suspend_ack_gen = self.suspend_ack_gen.max(ack);
+        if blackout || self.fan_power == FanPower::ShuttingDown {
+            self.led_paused = true;
+            self.blackout_gen = self.blackout_gen.wrapping_add(1);
+            self.blackout_ack_gen = self.blackout_ack_gen.max(ack);
+        }
+    }
+
+    fn resume_fans(&mut self) {
+        if self.shutdown || self.fan_power == FanPower::ShuttingDown {
+            return;
+        }
+        self.led_paused = false;
+        self.fan_power = FanPower::Running;
+        self.awaiting_sensor = true;
+        self.resume_gen = self.resume_gen.wrapping_add(1);
+    }
+
+    /// Keep the curve and the reported target at the real handover floor.
+    /// This also lets the ramp ease back down once a live sample arrives.
+    fn hold_while_starting(&self, ramp: &mut FanRamp, failsafe: u8) {
+        if self.awaiting_sensor {
+            let hold = nzxt_handover_duty(self.fan_duty, Some(failsafe), None);
+            if ramp.current().is_none_or(|current| current < f32::from(hold)) {
+                ramp.set(hold);
+            }
+        }
+    }
+
+    /// Only a usable temperature after startup or resume can lower the handover duty.
+    fn request_fan_duty(&mut self, duty: u8, min_duty: u8, temperature_known: bool) -> bool {
+        if self.shutdown || self.fan_power != FanPower::Running {
+            return false;
+        }
+        let was_waiting = self.awaiting_sensor;
+        self.awaiting_sensor &= !temperature_known;
+        let duty = if self.awaiting_sensor {
+            nzxt_handover_duty(self.fan_duty, Some(duty), None)
+        } else {
+            duty
+        };
+        let changed = self.fan_duty != Some(duty)
+            || self.fan_min_duty != min_duty
+            || was_waiting != self.awaiting_sensor;
+        self.fan_duty = Some(duty);
+        self.fan_min_duty = min_duty;
+        changed
+    }
+
+    /// Re-read immediately before writing. A rescan or a bridge reconnect can
+    /// take long enough to span an entire suspend/resume sequence.
+    fn writable_fan_duty(
+        &self,
+        handled_suspend: u64,
+        handled_resume: u64,
+        requested: Option<u8>,
+        acknowledged: Option<u8>,
+    ) -> Option<(u8, u8)> {
+        if self.shutdown
+            || self.fan_power != FanPower::Running
+            || self.suspend_fan_gen != handled_suspend
+            || self.resume_gen != handled_resume
+        {
+            return None;
+        }
+        let duty = if self.awaiting_sensor {
+            nzxt_handover_duty(requested, self.fan_duty, acknowledged)
+        } else {
+            self.fan_duty?
+        };
+        Some((duty, self.fan_min_duty))
+    }
+}
+
 #[derive(Default)]
 struct SuspendSyncState {
     requested_gen: u64,
-    completed_gen: u64,
+    usb_handover_result: Option<(u64, bool)>,
+    required_lhm_release: u64,
+    lhm_release_result: Option<(u64, bool)>,
+}
+
+impl SuspendSyncState {
+    fn finish_usb(&mut self, generation: u64, confirmed: bool) {
+        // A later blackout or worker cleanup for this same request cannot
+        // turn an unconfirmed USB write into a successful handover.
+        if self
+            .usb_handover_result
+            .is_none_or(|(last, _)| generation > last)
+        {
+            self.usb_handover_result = Some((generation, confirmed));
+        }
+    }
+
+    /// USB and LHM have separate workers. A blackout alone cannot confirm
+    /// that a remote manual duty has been handed back to firmware.
+    fn outcome(&self, request: u64) -> Option<bool> {
+        let (_, usb_ok) = self
+            .usb_handover_result
+            .filter(|(generation, _)| *generation >= request)?;
+        if self.required_lhm_release == 0 {
+            return Some(usb_ok);
+        }
+        self.lhm_release_result
+            .filter(|(generation, _)| *generation >= self.required_lhm_release)
+            .map(|(_, released)| usb_ok && released)
+    }
 }
 
 struct EmergencyHandoverContext {
@@ -1186,6 +1394,15 @@ struct HwStatusReport {
     fan_rpms: Vec<(String, u16)>,
     scan_gen: u64,
     rpm_gen: u64,
+    rpm_polled_at: Option<Instant>,
+}
+
+/// A blocked worker cannot expire its own USB reports. Check the last
+/// completed poll independently of whether the RPM numbers changed.
+fn live_rpm_generation(generation: u64, polled_at: Option<Instant>, now: Instant) -> Option<u64> {
+    polled_at
+        .filter(|&at| now.saturating_duration_since(at) < HW_FAN_RPM_POLL_INTERVAL * 3)
+        .map(|_| generation)
 }
 
 struct EngineAliveGuard {
@@ -1299,12 +1516,9 @@ impl EngineHandle {
             .map_err(|_| "Airglow engine thread disconnected".to_string())
     }
 
-    /// Triggers [`EngineCommand::SystemSuspend`] and waits (bounded by `timeout`) until the
-    /// hardware worker completes HID + OpenRGB blackout, or returns immediately if
-    /// `lights_off_on_sleep` is disabled or the engine is not alive.
-    ///
-    /// Returns `true` when suspend handling completed before `timeout`, or `false` if the engine
-    /// is stopped/disconnected or `timeout` elapsed first.
+    /// Wait up to `timeout` for USB fan handover, optional LED blackout and any
+    /// outstanding LHM fan release. Read-only polling need not finish first.
+    /// An unconfirmed USB or LHM handover, stopped engine or timeout returns `false`.
     pub fn suspend_sync(&self, timeout: Duration) -> bool {
         if !self.is_alive() {
             return false;
@@ -1321,7 +1535,10 @@ impl EngineHandle {
         let deadline = Instant::now() + timeout;
         let (lock, cvar) = &*self.suspend_sync;
         let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while st.completed_gen < target_gen {
+        loop {
+            if let Some(released) = st.outcome(target_gen) {
+                return released;
+            }
             if !self.is_alive() {
                 return false;
             }
@@ -1329,15 +1546,11 @@ impl EngineHandle {
             if rem.is_zero() {
                 return false;
             }
-            let (g, res) = cvar
+            let (g, _) = cvar
                 .wait_timeout(st, rem)
                 .unwrap_or_else(|p| p.into_inner());
             st = g;
-            if res.timed_out() && st.completed_gen < target_gen {
-                return false;
-            }
         }
-        true
     }
 
     pub fn shutdown(&mut self) {
@@ -1390,6 +1603,7 @@ fn build_initial_snapshot_with_geoms(
         None,
     );
     let average_rgb = avg_rgb(&frames);
+    let startup_duty = startup_hub_duty(config.settings.fan_failsafe_duty, !hardware_output_disabled());
     EngineSnapshot {
         config: Arc::new(config.clone()),
         effective_scene: Arc::new(config.scene.clone()),
@@ -1416,8 +1630,8 @@ fn build_initial_snapshot_with_geoms(
         gpu_hotspot_history: Arc::new(Vec::new()),
         cost_history: Arc::new(Vec::new()),
         fan_temp: None,
-        fan_target: config.settings.fan_failsafe_duty as f32,
-        fan_duty: config.settings.fan_failsafe_duty,
+        fan_target: f32::from(startup_duty),
+        fan_duty: startup_duty,
         safety_override_reason: None,
         fan_rpms: Vec::new(),
         fan_rpm_source: FanRpmSource::None,
@@ -1452,6 +1666,7 @@ fn build_initial_snapshot_with_geoms(
         update_last_error: None,
         hid_devices: Arc::new(Vec::new()),
         openrgb: OpenRgbStatus {
+            starting: true,
             connected: false,
             controller_count: 0,
             message: "Scanning…".to_string(),
@@ -1885,6 +2100,16 @@ fn push_ring(buf: &mut VecDeque<f32>, val: f32) {
     buf.push_back(val);
 }
 
+/// Only old, positional profiles use a flat frame. Blank frames at suspend or quit
+/// must follow the same ownership rules as the live frame renderer.
+fn legacy_openrgb_frame_allowed(zone_ids: &[String], dismissed: &[String]) -> bool {
+    !zone_ids.is_empty()
+        && !zone_ids
+            .iter()
+            .any(|id| crate::devices::is_hardware_namespaced_zone_id(id))
+        && !dismissed.iter().any(|id| id.starts_with("openrgb:"))
+}
+
 /// Filters any OpenRGB route whose controller slot is already driven via native USB HID
 /// (`skip_fallback[slot] == true`) so Airglow never double-drives the same device over both
 /// native HID and OpenRGB even on legacy/migrated zone configs.
@@ -1923,7 +2148,9 @@ fn apply_discovered_hardware_zones(
     dismissed_zone_ids: &[String],
     explicit: bool,
 ) -> Option<ZoneDiscoveryChange> {
-    let discovered = geometry::synthesize_hardware_zones(hid_specs, openrgb_meta);
+    let discovered = geometry::discover_hardware_zones(
+        hid_specs, openrgb_meta, zones, dismissed_zone_ids,
+    );
     if discovered.is_empty() {
         return None;
     }
@@ -1978,6 +2205,22 @@ fn update_display_fan_rpms(
     if !usb.is_empty() {
         out.extend_from_slice(usb);
         return FanRpmSource::Usb;
+    }
+    if sensors.native.is_some() {
+        if sensors.has_native_sensors() {
+            out.extend(
+                sensors
+                    .readings
+                    .iter()
+                    .filter(|r| r.sensor_type == "fan" && (0.0..u16::MAX as f32).contains(&r.value))
+                    .map(|r| (format!("{} · {}", r.name, r.hardware), r.value as u16)),
+            );
+        }
+        return if out.is_empty() {
+            FanRpmSource::None
+        } else {
+            FanRpmSource::Native
+        };
     }
     out.extend(sensors.lhm_fan_channels.iter().filter_map(|ch| {
         ch.rpm
@@ -2038,7 +2281,7 @@ fn apply_tuned_curve(
 }
 
 fn fan_sample_live(sensors: &SensorSnapshot, unavailable: bool) -> bool {
-    sensors.lhm_connected && !sensors.is_cached_fallback && !unavailable
+    sensors.has_live_sensors() && !unavailable
 }
 
 /// Keep the acoustic ramp on the user's curve. A sweep changes the output
@@ -2109,19 +2352,35 @@ impl<'a> FanOutputs<'a> {
     }
 }
 
-fn discard_failed_hub(
-    rpms: &mut Vec<(String, u16)>,
-    enrolled: &[String],
-    tune: Option<&mut FanTune>,
-) -> bool {
-    rpms.clear();
-    if !enrolled.is_empty()
-        && let Some(run) = tune.filter(|run| run.is_running())
-    {
-        run.cancel("USB fan readings stopped. Check the controller before tuning again.");
-        return true;
+fn lhm_tune_rpm(
+    sensors: &SensorSnapshot,
+    channel: &crate::sensors::LhmFanReading,
+) -> Option<u16> {
+    let rpm = channel.rpm?;
+    if rpm == 0 {
+        // The channel list also uses zero for LHM's "-" and "N/A".
+        // Only a numeric zero from this exact tachometer is a measured stall.
+        let id = channel.fan_id.as_deref()?;
+        sensors.readings.iter().find(|r| {
+            r.id == id && matches!(r.sensor_type.as_ref(), "fan" | "fans") && r.value == 0.0
+        })?;
     }
-    false
+    Some(rpm)
+}
+
+fn checked_hub_tune_rpm(
+    rpms: &[(String, u16)],
+    enrolled: &[String],
+    tune: &mut FanTune,
+) -> Option<u16> {
+    if enrolled.is_empty() {
+        return None;
+    }
+    let rpm = crate::autotune::hub_min_rpm(enrolled, rpms);
+    if rpm.is_none() {
+        tune.cancel("USB fan readings stopped. Check the controller before tuning again.");
+    }
+    rpm
 }
 
 fn build_fan_tune_plan(
@@ -2131,11 +2390,11 @@ fn build_fan_tune_plan(
     hw_fan_rpms: &[(String, u16)],
 ) -> Result<(Vec<TuneChannelSpec>, usize, Vec<String>), String> {
     if !sensors.lhm_connected {
-        return Err(
-            "Fan auto-tune needs LibreHardwareMonitor running, so Airglow can read \
-             fan speeds and temperatures."
-                .to_string(),
-        );
+        return Err(if sensors.native.is_some() {
+            "Auto-tune is unavailable with Linux sensors. Adjust the curve for supported USB fans.".into()
+        } else {
+            "Auto-tune needs a live sensor connection to check temperatures and fan speeds.".into()
+        });
     }
     let fan_temp = if fan_sample_live(sensors, sensors_stale) {
         fans::source_temp(sensors, config.settings.temp_source)
@@ -2218,8 +2477,377 @@ fn compute_has_real_hardware(
     sensors: &SensorSnapshot,
 ) -> bool {
     hid_devices.iter().any(|d| d.online)
-        || (openrgb.connected && openrgb.controller_count > 0)
+        || openrgb.has_controllers()
         || sensors.lhm_connected
+        || sensors.has_native_sensors()
+}
+
+// Diagnostics are a local export that may later be shared. Only fixed categories and
+// counts cross this boundary, never environment values, device paths or user labels.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum PackageFormat {
+    Exe,
+    Deb,
+    Rpm,
+    Unknown,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum DisplayKind {
+    Windows,
+    X11,
+    Wayland,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct DiagnosticPlatform {
+    package_format: PackageFormat,
+    display_kind: DisplayKind,
+    bundled_bridge_installed: Option<bool>,
+}
+
+impl DiagnosticPlatform {
+    fn current() -> Self {
+        #[cfg(target_os = "linux")]
+        let (package, bridge) = (
+            updates::installed_package_extension(),
+            Some(crate::linux_bridge::installed()),
+        );
+        #[cfg(not(target_os = "linux"))]
+        let (package, bridge) = (None, None);
+        let set = |key| std::env::var_os(key).is_some_and(|s| !s.is_empty());
+        Self::from_hints(
+            std::env::consts::OS,
+            package,
+            bridge,
+            &std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
+            set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET"),
+            set("DISPLAY"),
+        )
+    }
+
+    fn from_hints(
+        os: &str,
+        package: Option<&str>,
+        bridge: Option<bool>,
+        session: &str,
+        wayland: bool,
+        x11: bool,
+    ) -> Self {
+        Self {
+            package_format: match (os, package) {
+                ("windows", _) => PackageFormat::Exe,
+                ("linux", Some("deb")) => PackageFormat::Deb,
+                ("linux", Some("rpm")) => PackageFormat::Rpm,
+                _ => PackageFormat::Unknown,
+            },
+            display_kind: match os {
+                "windows" => DisplayKind::Windows,
+                "linux" if wayland || session.eq_ignore_ascii_case("wayland") => {
+                    DisplayKind::Wayland
+                }
+                "linux" if x11 || session.eq_ignore_ascii_case("x11") => DisplayKind::X11,
+                _ => DisplayKind::Unknown,
+            },
+            bundled_bridge_installed: bridge,
+        }
+    }
+}
+
+fn diagnostic_layout(config: &AppConfig) -> serde_json::Value {
+    let zones = &config.zones[..config.zones.len().min(crate::config::MAX_CONFIG_ZONES)];
+    let mut mounts = BTreeMap::<String, usize>::new();
+    let (mut fans, mut strips, mut matrices) = (0, 0, 0);
+    let (mut native, mut sdk) = (0, 0);
+    for zone in zones {
+        let mount = config
+            .zone_mounts
+            .get(&zone.id)
+            .copied()
+            .unwrap_or_else(|| config.detected_mount(zone));
+        // Use the closed ZoneMount enum's stable serialized spelling as the only dynamic key.
+        if let serde_json::Value::String(key) = serde_json::json!(mount) {
+            *mounts.entry(key).or_default() += 1;
+        }
+        match zone.layout {
+            ZoneLayout::Fans { .. } => fans += 1,
+            ZoneLayout::Strip { .. } => strips += 1,
+            ZoneLayout::Matrix { .. } => matrices += 1,
+        }
+        if zone.id.starts_with("openrgb:") {
+            sdk += 1;
+        } else if crate::devices::is_hardware_namespaced_zone_id(&zone.id) {
+            native += 1;
+        }
+    }
+    let automatic = config.fitted_ids(zones).len();
+    // A legacy or sample rig without a template has no adjustment history.
+    let untemplated = if config.pc_layout.is_none() {
+        zones.len()
+    } else {
+        0
+    };
+    serde_json::json!({
+        "preset": config.pc_layout.map(|plan| plan.preset),
+        "enabled_zones": zones.iter().filter(|z| z.enabled).count(),
+        "zone_kinds": { "fans": fans, "strip": strips, "matrix": matrices },
+        "zone_mounts": mounts,
+        "bindings": { "native": native, "sdk": sdk, "other": zones.len() - native - sdk },
+        "placements": {
+            "automatic": automatic,
+            "manual": zones.len() - automatic - untemplated,
+            "untemplated": untemplated,
+        },
+        "truncated": config.zones.len() != zones.len(),
+    })
+}
+
+// Match the SDK's upper controller bound, including when a malformed snapshot is supplied.
+const DIAGNOSTIC_CONTROLLER_LIMIT: usize = 256;
+
+fn diagnostic_hid_device(device: &DiscoveredDevice) -> serde_json::Value {
+    // IDs may contain serials, product names are supplied by device firmware, and even an
+    // ordinary open error can include the full operating-system device path.
+    let name = match (device.rgb_channels > 0, device.fan_ports > 0) {
+        (true, true) => "USB lighting and fan controller",
+        (true, false) => "USB lighting controller",
+        (false, true) => "USB fan controller",
+        (false, false) => "USB controller",
+    };
+    serde_json::json!({
+        "id": "<redacted>",
+        "name": name,
+        "online": device.online,
+        "note": if device.online { "online" } else { "offline" },
+        "rgb_channels": device.rgb_channels,
+        "fan_ports": device.fan_ports,
+    })
+}
+
+fn diagnostic_settings(s: &AppSettings) -> serde_json::Value {
+    // Allowlist settings so adding a string to AppSettings cannot silently expose it.
+    let endpoint = |value: &str| match value.trim() {
+        "" => "",
+        "127.0.0.1"
+        | "localhost"
+        | "localhost."
+        | "::1"
+        | "http://127.0.0.1:8085"
+        | "http://localhost:8085" => "loopback",
+        _ => "custom",
+    };
+    serde_json::json!({
+        "design": s.design,
+        "lhm_url": endpoint(&s.lhm_url),
+        "openrgb_enabled": s.openrgb_enabled,
+        "openrgb_host": endpoint(&s.openrgb_host),
+        "openrgb_port": s.openrgb_port,
+        "temp_source": s.temp_source,
+        "temp_unit": s.temp_unit,
+        "fan_failsafe_duty": s.fan_failsafe_duty,
+        "fan_max_step": s.fan_max_step,
+        "fan_hysteresis_c": s.fan_hysteresis_c,
+        "fan_min_duty": s.fan_min_duty,
+        "energy_price_eur_kwh": s.energy_price_eur_kwh,
+        "demo_mode": s.demo_mode,
+        "lights_off_on_sleep": s.lights_off_on_sleep,
+        "lights_off_on_lock": s.lights_off_on_lock,
+        "start_with_windows": s.start_with_windows,
+        "minimize_to_tray_on_close": s.minimize_to_tray_on_close,
+        "global_hotkeys_enabled": s.global_hotkeys_enabled,
+        "ipc_enabled": s.ipc_enabled,
+    })
+}
+
+struct DiagnosticSnapshot<'a> {
+    config: &'a AppConfig,
+    sensors: &'a SensorSnapshot,
+    sensor_current: bool,
+    hid_devices: &'a [DiscoveredDevice],
+    hid_specs: &'a [HidControllerSpec],
+    openrgb: &'a OpenRgbStatus,
+    sdk: &'a [OpenRgbControllerMeta],
+    usb_rpms: &'a [(String, u16)],
+}
+
+#[derive(Default)]
+struct DiagnosticStatus<'a> {
+    // Both come from fixed internal categories (KNOWN_CONFLICTS and thermal_checks).
+    conflicts: &'a [ConflictingApp],
+    safety_override_reason: Option<&'static str>,
+    lhm_auth_configured: bool,
+    // Provider errors can contain URLs, usernames, device labels and paths.
+    lhm_error: bool,
+    screen_error: bool,
+    audio_error: bool,
+    cooling_error: bool,
+    update_error: bool,
+}
+
+impl DiagnosticSnapshot<'_> {
+    fn summary(
+        &self,
+        platform: DiagnosticPlatform,
+        status: DiagnosticStatus<'_>,
+    ) -> serde_json::Value {
+        let config = self.config;
+        let s = self.sensors;
+        let live = fan_sample_live(s, !self.sensor_current);
+        let devices = &self.hid_devices[..self.hid_devices.len().min(DIAGNOSTIC_CONTROLLER_LIMIT)];
+        let sdk_message = if self.openrgb.connected {
+            "connected"
+        } else if self.openrgb.starting && config.settings.openrgb_enabled {
+            "starting"
+        } else if config.settings.openrgb_enabled {
+            "unavailable"
+        } else {
+            "disabled"
+        };
+        let curve = match config.active_curve.as_str() {
+            known @ ("balanced" | "performance" | "silent" | TUNED_CURVE) => known,
+            _ => "custom",
+        };
+        let preset = config
+            .active_preset
+            .as_deref()
+            .map(|p| if is_builtin_preset(p) { p } else { "custom" });
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "settings": diagnostic_settings(&config.settings),
+            "active_curve": curve,
+            "active_preset": preset,
+            "zones_count": config.zones.len(),
+            "using_sample_zones": geometry::is_sample_case_zones(&config.zones),
+            "has_real_hardware": compute_has_real_hardware(devices, self.openrgb, s),
+            "presets_count": config.presets.len(),
+            "automations_count": config.automations.len(),
+            "lhm_connected": live && s.lhm_connected,
+            "native_sensors_live": live && s.has_native_sensors(),
+            "native_core_missing": s.native_core_missing(),
+            "lhm_auth_configured": status.lhm_auth_configured,
+            "lhm_last_error": status.lhm_error.then_some("reported"),
+            "lhm_fan_channels": s.lhm_fan_channels.len(),
+            "safety_override_reason": status.safety_override_reason,
+            "screen_last_error": status.screen_error.then_some("reported"),
+            "audio_last_error": status.audio_error.then_some("reported"),
+            "cooling_last_error": status.cooling_error.then_some("reported"),
+            "update_last_error": status.update_error.then_some("reported"),
+            "cpu_name": "<redacted>",
+            "gpu_name": "<redacted>",
+            "cpu_temp": s.cpu_temp.filter(|_| live),
+            "gpu_temp": s.gpu_temp.filter(|_| live),
+            "openrgb": {
+                "connected": self.openrgb.connected,
+                "controller_count": self.openrgb.controller_count,
+                "message": sdk_message,
+            },
+            "hid_devices": devices.iter().map(diagnostic_hid_device).collect::<Vec<_>>(),
+            "conflicts": status.conflicts,
+            "compatibility": {
+                "platform": platform,
+                "bridge": { "enabled": config.settings.openrgb_enabled, "connected": self.openrgb.connected },
+                "layout": diagnostic_layout(config),
+                "outputs": self.outputs(),
+                "thermal": self.thermal(),
+            },
+        })
+    }
+
+    fn outputs(&self) -> serde_json::Value {
+        let native = self
+            .hid_specs
+            .iter()
+            .take(DIAGNOSTIC_CONTROLLER_LIMIT)
+            .filter(|s| s.online);
+        let rgb = native.clone().filter(|s| s.rgb_channels > 0);
+        let native_ids: Vec<_> = rgb.clone().map(|s| (s.vid, s.pid)).collect();
+        let complete = self.openrgb.connected
+            && self.openrgb.controller_count as usize == self.sdk.len()
+            && self.sdk.len() <= DIAGNOSTIC_CONTROLLER_LIMIT
+            && self.hid_specs.len() <= DIAGNOSTIC_CONTROLLER_LIMIT;
+        // Count eligible SDK controllers under the same ownership rule as zone discovery.
+        // A fan-only USB hub does not consume any SDK lighting channels.
+        let sdk = complete.then(|| {
+            let (mut overlap, mut direct) = (0, 0);
+            for controller in self.sdk {
+                if controller.matches_native_hid(&native_ids) {
+                    overlap += 1;
+                } else if controller.has_direct_mode {
+                    direct += 1;
+                }
+            }
+            serde_json::json!({
+                "controllers": self.sdk.len() - overlap,
+                "direct_mode": direct,
+                "native_overlap": overlap,
+            })
+        });
+        let ports = native
+            .clone()
+            .map(|s| usize::from(s.fan_ports))
+            .sum::<usize>();
+        let readings = self.usb_rpms.len().min(ports);
+        serde_json::json!({
+            "native": {
+                "online": native.clone().count(),
+                "rgb_controllers": native_ids.len(),
+                "rgb_channels": rgb.map(|s| usize::from(s.rgb_channels)).sum::<usize>(),
+                "fan_controllers": native.filter(|s| s.fan_ports > 0).count(),
+                "fan_ports": ports,
+            },
+            "sdk": sdk,
+            "usb_hub_rpm": {
+                "available": readings > 0,
+                "reporting": readings,
+                "zero": self.usb_rpms.iter().take(readings).filter(|(_, rpm)| *rpm == 0).count(),
+            },
+            "truncated": self.hid_devices.len() > DIAGNOSTIC_CONTROLLER_LIMIT
+                || self.hid_specs.len() > DIAGNOSTIC_CONTROLLER_LIMIT
+                || self.sdk.len() > DIAGNOSTIC_CONTROLLER_LIMIT,
+        })
+    }
+
+    fn thermal(&self) -> serde_json::Value {
+        let s = self.sensors;
+        let live = fan_sample_live(s, !self.sensor_current);
+        let source = if !self.sensor_current {
+            "unavailable"
+        } else if s.is_cached_fallback {
+            "cached"
+        } else if s.has_native_sensors() {
+            "native"
+        } else if s.lhm_connected {
+            "lhm"
+        } else if s.is_simulated() {
+            "demo"
+        } else {
+            "unavailable"
+        };
+        let available = |temperature: Option<f32>| live && temperature.is_some_and(f32::is_finite);
+        let missing = s.native.unwrap_or_default();
+        // One valid GPU can remain while a previously observed peer has disappeared.
+        // A component never encountered on this computer isn't a disappeared peer.
+        serde_json::json!({
+            "source": source,
+            "available": {
+                "cpu": available(s.cpu_temp),
+                "gpu": available(s.gpu_temp),
+                "hotspot": available(s.gpu_hotspot),
+                "liquid": available(s.liquid_temp),
+                "ssd": available(s.ssd_temp),
+                "fan_source": available(fans::source_temp(s, self.config.settings.temp_source)),
+            },
+            "native_missing": {
+                "cpu": missing.cpu_missing,
+                "gpu": missing.gpu_missing,
+                "hotspot": missing.hotspot_missing,
+                "liquid": missing.liquid_missing,
+            },
+        })
+    }
 }
 
 fn sync_watched_exes_and_prune_running(
@@ -2588,6 +3216,14 @@ fn apply_preset_to_scene(scene: &mut SceneConfig, preset: &Preset) {
     scene.active_studio_effect = None;
 }
 
+fn startup_hub_duty(failsafe: u8, output_enabled: bool) -> u8 {
+    if output_enabled {
+        nzxt_handover_duty(None, Some(failsafe), None)
+    } else {
+        failsafe
+    }
+}
+
 fn nzxt_handover_duty(
     last_requested_duty: Option<u8>,
     fan_duty: Option<u8>,
@@ -2600,16 +3236,18 @@ fn nzxt_handover_duty(
         .max(DEFAULT_DROP_FAILSAFE_DUTY)
 }
 
-fn retry_nzxt_handover(max_attempts: usize, delay: Duration, mut write_fn: impl FnMut() -> bool) -> bool {
-    for attempt in 0..max_attempts {
-        if write_fn() {
-            return true;
-        }
-        if attempt + 1 < max_attempts && !delay.is_zero() {
-            thread::sleep(delay);
-        }
+fn park_nzxt_fans(
+    last_requested: &mut Option<u8>,
+    desired: Option<u8>,
+    last_ack: Option<u8>,
+    write: impl FnOnce(u8) -> bool,
+) -> bool {
+    let floor = nzxt_handover_duty(*last_requested, desired, last_ack);
+    if !write(floor) {
+        return false;
     }
-    false
+    *last_requested = Some(floor);
+    true
 }
 
 fn spawn_update_check(channel: UpdateChannel, tx: mpsc::Sender<UpdateStatus>) {
@@ -3073,6 +3711,7 @@ fn run_engine_inner(
     let mut refreshed_autostart = false;
     let (mut update_last_error, mut update_status) =
         initial_update_state.unwrap_or((None, UpdateStatus::Idle));
+    let isolated_updates = cfg!(test) || hardware_output_disabled();
     let mut config_writer = store.into_writer();
     let manage_startup = probe_startup_os && !cfg!(test) && !hardware_output_disabled();
     if manage_startup {
@@ -3081,11 +3720,15 @@ fn run_engine_inner(
     }
     if probe_startup_os {
         lhm_auth = migrate::load_lhm_auth_header_from(config_writer.store().dir());
-        update_last_error = updates::take_last_update_error();
+        if update_mode(config.settings.demo_mode, isolated_updates) == UpdateMode::WindowsInstaller
+        {
+            update_last_error = updates::take_last_update_error();
+        }
     }
     let mut watched_exes_lower = collect_watched_exes_lower(&config);
     let shared_cfg = Arc::new((
         Mutex::new(WorkerSharedConfig {
+            fan_power: FanPower::Running,
             lhm_url: config.settings.lhm_url.clone(),
             lhm_source_gen: 0,
             demo_mode: config.settings.demo_mode,
@@ -3113,6 +3756,7 @@ fn run_engine_inner(
     let initial_zone_orders: Vec<ColorOrder> = config.zones.iter().map(|z| z.color_order).collect();
     let initial_zone_ids: Vec<String> = config.zones.iter().map(|z| z.id.clone()).collect();
     let mut zone_meta_gen: u64 = 1;
+    let fan_output_enabled = !hardware_output_disabled();
     let hw_desired = Arc::new((
         Mutex::new(HwDesiredState {
             frames: None,
@@ -3121,8 +3765,11 @@ fn run_engine_inner(
             dismissed_zone_ids: config.dismissed_zone_ids.clone(),
             zone_meta_gen,
             frame_gen: 0,
-            fan_duty: None,
+            // Discovery can finish before the first sensor report.
+            fan_duty: Some(startup_hub_duty(config.settings.fan_failsafe_duty, fan_output_enabled)),
             fan_min_duty: config.settings.fan_min_duty,
+            fan_power: FanPower::Running,
+            awaiting_sensor: fan_output_enabled,
             openrgb_enabled: config.settings.openrgb_enabled,
             openrgb_host: config.settings.openrgb_host.clone(),
             openrgb_port: config.settings.openrgb_port,
@@ -3156,11 +3803,12 @@ fn run_engine_inner(
     let release_warning = Arc::new(AtomicBool::new(false));
     let worker_release_warning = Arc::clone(&release_warning);
 
-    // Offload LHM HTTP sensor polling, LHM fan POST writes, process scans,
+    // Offload native sensor reads, LHM HTTP polling and fan POSTs, process scans,
     // and conflict detection onto a dedicated worker so the 30 FPS render loop never stalls.
     let worker_cfg = Arc::clone(&shared_cfg);
     let sensor_emergency = Arc::clone(&emergency_ctx);
     let sensor_done_flag = Arc::clone(&sensor_handover_done);
+    let sensor_suspend_sync = Arc::clone(&suspend_sync);
     let sensor_worker = thread::Builder::new()
         .name("airglow-sensors".to_string())
         .spawn(move || {
@@ -3169,7 +3817,7 @@ fn run_engine_inner(
             let mut lhm_ctrl = LhmFanController::new();
             let mut shutdown_released = false;
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut poller = SensorPoller::new();
+                let mut poller = sensor_worker_poller(no_hardware);
                 let mut polls = 0u64;
                 let mut last_conflict_scan: Option<Instant> = None;
                 let mut last_force_conflict_gen = 0u64;
@@ -3204,7 +3852,7 @@ fn run_engine_inner(
                         }
                         lhm_ctrl = LhmFanController::new();
                         sensor_emergency.remember_driven_channels(&lhm_ctrl);
-                        poller = SensorPoller::new();
+                        poller = sensor_worker_poller(no_hardware);
                         last_lhm_live = None;
                         thermal = ThermalGuard::default();
                         last_lhm_source_gen = cfg_snap.lhm_source_gen;
@@ -3223,7 +3871,6 @@ fn run_engine_inner(
                         last_lhm_reset_gen = cfg_snap.lhm_reset_gen;
                         poller.reset_lhm_backoff();
                         lhm_ctrl.resend_all();
-                        shutdown_released = false;
                     }
 
                     let force_resend = cfg_snap.lhm_force_resend_gen != last_lhm_force_resend_gen;
@@ -3231,17 +3878,35 @@ fn run_engine_inner(
                         last_lhm_force_resend_gen = cfg_snap.lhm_force_resend_gen;
                         poller.reset_lhm_backoff();
                         lhm_ctrl.resend_all();
-                        shutdown_released = false;
+                        last_lhm_live = None;
                     }
 
                     let do_release = cfg_snap.lhm_release_gen != last_lhm_release_gen;
                     if do_release {
                         last_lhm_release_gen = cfg_snap.lhm_release_gen;
-                        if !no_hardware {
-                            lhm_ctrl.release_driven_channels();
+                        last_lhm_live = None;
+                        let released = no_hardware || lhm_ctrl.release_driven_channels();
+                        if !released {
+                            worker_release_warning.store(true, Ordering::Release);
                         }
                         sensor_emergency.remember_driven_channels(&lhm_ctrl);
                         shutdown_released = true;
+                        let (lock, cvar) = &*sensor_suspend_sync;
+                        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        st.lhm_release_result = Some((last_lhm_release_gen, released));
+                        cvar.notify_all();
+                    }
+                    // Sleep and wake can both arrive during one blocking GET/sysfs read.
+                    // Always perform the outstanding release, but park only if still asleep.
+                    // Rescans and target edits cannot restart capture while parked.
+                    if cfg_snap.fan_power != FanPower::Running {
+                        let (lock, cvar) = &*worker_cfg;
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let _parked = cvar.wait_while(guard, |g| {
+                            !g.stop && g.fan_power != FanPower::Running
+                                && g.lhm_release_gen == last_lhm_release_gen
+                        }).unwrap_or_else(|p| p.into_inner());
+                        continue;
                     }
 
                     let targets_changed = cfg_snap.lhm_targets_gen != last_lhm_targets_gen;
@@ -3259,12 +3924,18 @@ fn run_engine_inner(
                     let mut applied_before_poll = false;
                     if !no_hardware
                         && !do_release
-                        && !shutdown_released
                         && !sensor_emergency.tripped.load(Ordering::Acquire)
                         && (targets_changed || force_resend)
                         && !cfg_snap.lhm_url.trim().is_empty()
                         && let Some(sample) = last_lhm_live.as_deref()
                     {
+                        {
+                            let latest = worker_cfg.0.lock().unwrap_or_else(|p| p.into_inner());
+                            if !cfg_snap.accept_fan_poll(&latest) {
+                                continue;
+                            }
+                        }
+                        shutdown_released = false;
                         cfg_snap.apply_present_channels(&mut lhm_ctrl, sample, &thermal);
                         sensor_emergency.remember_driven_channels(&lhm_ctrl);
                         applied_before_poll = true;
@@ -3277,15 +3948,16 @@ fn run_engine_inner(
                         last_watched_exes_gen = cfg_snap.watched_exes_gen;
                     }
 
-                    let do_poll = !shutdown_released
-                        && !sensor_emergency.tripped.load(Ordering::Acquire)
+                    let do_poll = !sensor_emergency.tripped.load(Ordering::Acquire)
                         && (polls == 0
                             || Instant::now() >= next_poll_at
                             || lhm_reset
+                            || force_resend
                             || forced_conflict
                             || watched_changed);
 
                     if do_poll {
+                        let sampled_at = Instant::now();
                         let elapsed = started.elapsed().as_secs_f32();
                         let snap = poller.poll_arc(
                             &cfg_snap.lhm_url,
@@ -3301,7 +3973,9 @@ fn run_engine_inner(
                                 continue;
                             }
                         }
-                        thermal.observe(&snap);
+                        if snap.native.is_none() || sampled_at.elapsed() <= SENSOR_STALE_AFTER {
+                            thermal.observe(&snap);
+                        }
                         let was_connected = last_lhm_live.is_some();
                         last_lhm_live = (snap.lhm_connected && !snap.is_cached_fallback)
                             .then(|| Arc::clone(&snap));
@@ -3319,6 +3993,7 @@ fn run_engine_inner(
                                 || snap.recovered_from_miss
                                 || thermal.reason().is_some()
                             {
+                                shutdown_released = false;
                                 cfg_snap.apply_present_channels(&mut lhm_ctrl, &snap, &thermal);
                                 sensor_emergency.remember_driven_channels(&lhm_ctrl);
                             }
@@ -3360,6 +4035,8 @@ fn run_engine_inner(
                         };
                         let report = SensorWorkerReport {
                             lhm_source_gen: cfg_snap.lhm_source_gen,
+                            resume_gen: cfg_snap.lhm_force_resend_gen,
+                            sampled_at,
                             sensors: snap,
                             thermal_reason: thermal.reason(),
                             exes,
@@ -3389,10 +4066,6 @@ fn run_engine_inner(
                         && guard.lhm_release_gen == last_lhm_release_gen
                         && guard.watched_exes_gen == last_watched_exes_gen
                     {
-                        if shutdown_released {
-                            guard = cvar.wait(guard).unwrap_or_else(|p| p.into_inner());
-                            continue;
-                        }
                         let rem = next_poll_at.saturating_duration_since(Instant::now());
                         if rem.is_zero() {
                             break;
@@ -3436,6 +4109,7 @@ fn run_engine_inner(
         hid_specs: Vec::new(),
         hid_fan_port_rpms: Vec::new(),
         openrgb: OpenRgbStatus {
+            starting: true,
             connected: false,
             controller_count: 0,
             message: "Scanning…".to_string(),
@@ -3447,6 +4121,7 @@ fn run_engine_inner(
         fan_rpms: Vec::new(),
         scan_gen: 0,
         rpm_gen: 0,
+        rpm_polled_at: None,
     }));
     let hw_worker = {
         let desired = Arc::clone(&hw_desired);
@@ -3462,8 +4137,11 @@ fn run_engine_inner(
                 // developer's USB devices or a running OpenRGB instance.
                 let no_hardware = cfg!(test) || hardware_output_disabled();
                 let mut hid_mgr = HidOutputManager::new();
+                #[cfg(target_os = "linux")]
+                let mut bridge = crate::linux_bridge::BundledBridge::default();
                 let mut openrgb_client = OpenRgbClient::new();
                 let mut openrgb_status = OpenRgbStatus {
+                    starting: true,
                     connected: false,
                     controller_count: 0,
                     message: "Scanning…".to_string(),
@@ -3520,14 +4198,7 @@ fn run_engine_inner(
                         );
                         *dirty = false;
                     }
-                    let skip_mask = client.build_skip_mask_with_dismissed(
-                        hid_vid_pids,
-                        zone_ids,
-                        dismissed_ids,
-                    );
-                    if routes.has_openrgb_zones
-                        && dismissed_ids.iter().any(|id| id.starts_with("openrgb:"))
-                    {
+                    if routes.has_openrgb_zones {
                         let empty_pos = Arc::new(Vec::new());
                         let empty_rings = Arc::new(Vec::new());
                         let black_frames: Vec<ZoneFrame> = zone_ids
@@ -3550,7 +4221,12 @@ fn run_engine_inner(
                             })
                             .collect();
                         client.push_routed_plan_with_orders(routes, &black_frames, &[]);
-                    } else {
+                    } else if legacy_openrgb_frame_allowed(zone_ids, dismissed_ids) {
+                        let skip_mask = client.build_skip_mask_with_dismissed(
+                            hid_vid_pids,
+                            zone_ids,
+                            dismissed_ids,
+                        );
                         const BLACK_FRAME: [[u8; 3]; 64] = [[0, 0, 0]; 64];
                         client.push_colors_with_skip(&BLACK_FRAME, ColorOrder::Rgb, &skip_mask);
                     }
@@ -3566,7 +4242,7 @@ fn run_engine_inner(
                         has_frame,
                         frame_gen,
                         fan_duty,
-                        fan_min_duty,
+                        fan_power,
                         rescan_gen,
                         openrgb_cfg_changed,
                         blackout_gen,
@@ -3587,7 +4263,12 @@ fn run_engine_inner(
                             && guard.blackout_gen == last_blackout_gen
                             && guard.suspend_fan_gen == last_suspend_fan_gen
                             && guard.resume_gen == last_resume_gen
-                            && (guard.fan_duty == last_requested_duty
+                            && (no_hardware || guard.writable_fan_duty(
+                                last_suspend_fan_gen,
+                                last_resume_gen,
+                                last_requested_duty,
+                                hid_mgr.last_fan_duty(),
+                            ).is_none_or(|(duty, _)| Some(duty) == last_requested_duty)
                                 || fan_write_retry_at.is_some_and(|t| Instant::now() < t))
                         {
                             let mut next_wakeup = next_hid_scan.min(next_openrgb_scan);
@@ -3633,7 +4314,7 @@ fn run_engine_inner(
                             has_frame,
                             guard.frame_gen,
                             guard.fan_duty,
-                            guard.fan_min_duty,
+                            guard.fan_power,
                             guard.rescan_gen,
                             openrgb_cfg_changed,
                             guard.blackout_gen,
@@ -3646,6 +4327,7 @@ fn run_engine_inner(
                     };
 
                     if shutdown {
+                        last_seen_fan_duty = last_seen_fan_duty.max(fan_duty);
                         break;
                     }
 
@@ -3653,21 +4335,21 @@ fn run_engine_inner(
                     let now = Instant::now();
                     let mut scan_dirty = false;
                     let mut rpm_dirty = false;
+                    let mut rpm_polled_at = None;
 
                     // Park NZXT hub fans at safe handover duty on SystemSuspend before sleep.
                     let did_suspend_fan = suspend_fan_gen != last_suspend_fan_gen;
+                    let mut usb_ok = no_hardware;
                     if did_suspend_fan {
                         last_suspend_fan_gen = suspend_fan_gen;
-                        if !no_hardware && hid_mgr.has_fan_ports() {
-                            let floor = nzxt_handover_duty(
-                                last_requested_duty,
+                        fan_write_retry_at = None;
+                        if !no_hardware {
+                            usb_ok = park_nzxt_fans(
+                                &mut last_requested_duty,
                                 last_seen_fan_duty,
                                 hid_mgr.last_fan_duty(),
+                                |duty| hid_mgr.handover_fans(duty, Duration::from_millis(15)),
                             );
-                            retry_nzxt_handover(3, Duration::from_millis(15), || {
-                                !hid_mgr.has_fan_ports() || hid_mgr.write_fan_duty(floor)
-                            });
-                            last_requested_duty = Some(floor);
                         }
                     }
 
@@ -3679,7 +4361,7 @@ fn run_engine_inner(
                         last_blackout_gen = blackout_gen;
                         if !no_hardware {
                             hid_mgr.blackout();
-                            if cur_orgb_en && openrgb_status.connected {
+                            if cur_orgb_en && openrgb_status.has_controllers() {
                                 blackout_openrgb(
                                     &mut openrgb_client,
                                     &mut cached_openrgb_routes,
@@ -3692,18 +4374,29 @@ fn run_engine_inner(
                         }
                     }
                     let ack_gen = blackout_ack_gen.max(suspend_ack_gen);
-                    if (did_blackout || did_suspend_fan) && ack_gen > 0 {
+                    if did_suspend_fan && ack_gen > 0 {
                         let (slock, scvar) = &*hw_suspend_sync;
                         let mut st = slock.lock().unwrap_or_else(|p| p.into_inner());
-                        st.completed_gen = st.completed_gen.max(ack_gen);
+                        st.finish_usb(ack_gen, usb_ok);
                         scvar.notify_all();
+                    }
+                    // A fan handover must survive later frame notifications, forced
+                    // rescans and queued retries. Leave LEDs as-is if blackout was off.
+                    if fan_power != FanPower::Running {
+                        let (lock, cvar) = &*desired;
+                        let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let _parked = cvar.wait_while(guard, |g| {
+                            !g.shutdown && g.fan_power != FanPower::Running
+                                && g.suspend_fan_gen == last_suspend_fan_gen
+                                && g.blackout_gen == last_blackout_gen
+                        }).unwrap_or_else(|p| p.into_inner());
+                        continue;
                     }
 
                     let did_resume = resume_gen != last_resume_gen;
                     if did_resume {
                         last_resume_gen = resume_gen;
                         if !no_hardware {
-                            last_requested_duty = None;
                             fan_write_retry_at = None;
                             if cur_orgb_en {
                                 openrgb_client.disconnect();
@@ -3721,7 +4414,7 @@ fn run_engine_inner(
                         force_rescan || did_resume || (!did_blackout && now >= next_hid_scan);
                     let do_openrgb_scan = force_rescan
                         || openrgb_cfg_changed
-                        || (did_resume && cur_orgb_en)
+                        || did_resume
                         || (!did_blackout && now >= next_openrgb_scan);
 
                     if do_hid_scan {
@@ -3735,6 +4428,11 @@ fn run_engine_inner(
                             let vid_pids = hid_mgr.active_vid_pids();
                             (devs, specs, vid_pids)
                         };
+                        if openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths()) {
+                            openrgb_meta = openrgb_client.controller_meta().to_vec();
+                            routes_dirty = true;
+                            scan_dirty = true;
+                        }
                         if next_vid_pids != cached_hid_vid_pids {
                             cached_hid_vid_pids = next_vid_pids;
                             routes_dirty = true;
@@ -3765,6 +4463,8 @@ fn run_engine_inner(
                         && !openrgb_cfg_changed
                         && let Some(probed) = openrgb_client.check_probe_ready()
                     {
+                        #[cfg(target_os = "linux")]
+                        let probed = bridge.observe(probed, Instant::now());
                         let next_meta = openrgb_client.controller_meta().to_vec();
                         if probed != openrgb_status || next_meta != openrgb_meta || !did_initial_scan
                         {
@@ -3773,18 +4473,20 @@ fn run_engine_inner(
                             routes_dirty = true;
                             scan_dirty = true;
                         }
-                        let orgb_interval = if openrgb_status.connected {
-                            HW_RESCAN_HEALTHY_INTERVAL
-                        } else {
-                            HW_RESCAN_RETRY_INTERVAL
-                        };
-                        next_openrgb_scan = Instant::now() + orgb_interval;
+                        next_openrgb_scan = Instant::now() + sdk_rescan_interval(&openrgb_status);
                     }
 
                     if do_openrgb_scan {
                         if force_rescan || openrgb_cfg_changed {
                             openrgb_client.disconnect();
                         }
+                        #[cfg(target_os = "linux")]
+                        bridge.reconcile(
+                            cur_orgb_en && !no_hardware,
+                            &cur_orgb_host,
+                            cur_orgb_port,
+                            openrgb_client.is_connected(),
+                        );
                         if cur_orgb_en && !no_hardware {
                             let polled = openrgb_client.poll_connect_with_hid_exclusions(
                                 &cur_orgb_host,
@@ -3792,10 +4494,11 @@ fn run_engine_inner(
                                 &cached_hid_vid_pids,
                             );
                             let next_status =
-                                if !openrgb_client.is_connected() && polled.connected {
+                                if !openrgb_client.is_connected() && polled.has_controllers() {
                                     // Stream liveness check detected a dead socket or device list
                                     // change and spawned a fresh background reconnect probe.
                                     OpenRgbStatus {
+                                        starting: false,
                                         connected: false,
                                         controller_count: 0,
                                         message: "OpenRGB disconnected".to_string(),
@@ -3804,6 +4507,8 @@ fn run_engine_inner(
                                 } else {
                                     polled
                                 };
+                            #[cfg(target_os = "linux")]
+                            let next_status = bridge.observe(next_status, Instant::now());
                             let next_meta = openrgb_client.controller_meta().to_vec();
                             if next_status != openrgb_status
                                 || next_meta != openrgb_meta
@@ -3814,15 +4519,11 @@ fn run_engine_inner(
                                 routes_dirty = true;
                                 scan_dirty = true;
                             }
-                            let orgb_interval = if openrgb_status.connected {
-                                HW_RESCAN_HEALTHY_INTERVAL
-                            } else {
-                                HW_RESCAN_RETRY_INTERVAL
-                            };
-                            next_openrgb_scan = Instant::now() + orgb_interval;
+                            next_openrgb_scan = Instant::now() + sdk_rescan_interval(&openrgb_status);
                         } else {
                             openrgb_client.disconnect();
                             let next_orgb = OpenRgbStatus {
+                                starting: false,
                                 connected: false,
                                 controller_count: 0,
                                 message: "OpenRGB disabled".to_string(),
@@ -3841,20 +4542,12 @@ fn run_engine_inner(
                         }
                     }
 
-                    if cur_orgb_en && openrgb_status.connected && routes_dirty {
+                    if cur_orgb_en && openrgb_status.has_controllers() && routes_dirty {
                         cached_openrgb_routes = filter_openrgb_routes_for_hid(
                             openrgb_client
                                 .build_routes_for_zones(&cur_zone_ids, &cached_hid_vid_pids),
                         );
                         routes_dirty = false;
-                    }
-
-                    // Run the bounded non-blocking stream liveness peek every 5 s whenever
-                    // connected to OpenRGB (including while active write routes exist) so
-                    // `PKT_DEVICE_LIST_UPDATED` and dead sockets are caught promptly.
-                    if cur_orgb_en && !no_hardware && openrgb_status.connected {
-                        next_openrgb_scan =
-                            next_openrgb_scan.min(Instant::now() + HW_KEEPALIVE_INTERVAL);
                     }
 
                     if openrgb_client.is_probe_in_flight() != last_published_probe_in_flight {
@@ -3868,9 +4561,20 @@ fn run_engine_inner(
                         scan_gen += 1;
                     }
 
+                    // Do not hold the state lock during USB I/O. If a transition
+                    // arrived during discovery, process it before any routine write.
+                    let current_duty = {
+                        let latest = desired.0.lock().unwrap_or_else(|p| p.into_inner());
+                        latest.writable_fan_duty(
+                            last_suspend_fan_gen,
+                            last_resume_gen,
+                            last_requested_duty,
+                            hid_mgr.last_fan_duty(),
+                        )
+                    };
                     if !no_hardware
-                        && !did_suspend_fan
-                        && let Some(duty) = fan_duty
+                        && !hw_emergency.tripped.load(Ordering::Acquire)
+                        && let Some((duty, fan_min_duty)) = current_duty
                         && (last_requested_duty != Some(duty) || do_hid_scan || did_resume)
                         && fan_write_retry_at.is_none_or(|t| now >= t)
                     {
@@ -3884,11 +4588,12 @@ fn run_engine_inner(
                     }
 
                     if hid_mgr.has_fan_ports() {
-                        if now >= next_fan_rpm_poll {
+                        if did_resume || now >= next_fan_rpm_poll {
                             next_fan_rpm_poll = now + HW_FAN_RPM_POLL_INTERVAL;
                             let display_changed =
                                 hid_mgr.poll_fan_rpms_into(&mut cached_fan_rpms);
                             let next_ports = hid_mgr.fan_port_rpms();
+                            rpm_polled_at = Some(Instant::now());
                             let ports_changed = next_ports != cached_fan_port_rpms;
                             if ports_changed {
                                 cached_fan_port_rpms = next_ports;
@@ -3917,7 +4622,7 @@ fn run_engine_inner(
                                 &cur_zone_ids,
                                 &cur_dismissed_zone_ids,
                             );
-                            if cur_orgb_en && openrgb_status.connected {
+                            if cur_orgb_en && openrgb_status.has_controllers() {
                                 if routes_dirty {
                                     cached_openrgb_routes = filter_openrgb_routes_for_hid(
                                         openrgb_client.build_routes_for_zones(
@@ -3927,19 +4632,16 @@ fn run_engine_inner(
                                     );
                                     routes_dirty = false;
                                 }
-                                let any_hw_namespaced = cur_zone_ids
-                                    .iter()
-                                    .any(|id| crate::devices::is_hardware_namespaced_zone_id(id));
-                                let any_orgb_dismissed = cur_dismissed_zone_ids
-                                    .iter()
-                                    .any(|id| id.starts_with("openrgb:"));
                                 if cached_openrgb_routes.has_openrgb_zones {
                                     openrgb_client.push_routed_plan_with_orders(
                                         &cached_openrgb_routes,
                                         frames,
                                         &cur_zone_orders,
                                     );
-                                } else if !any_hw_namespaced && !any_orgb_dismissed {
+                                } else if legacy_openrgb_frame_allowed(
+                                    &cur_zone_ids,
+                                    &cur_dismissed_zone_ids,
+                                ) {
                                     flat_colors.clear();
                                     for frame in frames {
                                         flat_colors.extend_from_slice(&frame.colors);
@@ -3961,8 +4663,9 @@ fn run_engine_inner(
                                     openrgb_status.controllers.clear();
                                     openrgb_status.message = "OpenRGB disconnected".to_string();
                                     openrgb_meta.clear();
-                                    next_openrgb_scan = next_openrgb_scan
-                                        .min(Instant::now() + HW_RESCAN_RETRY_INTERVAL);
+                                    // The SDK server can invalidate controller indexes at
+                                    // any time. Re-probe once now, then use normal backoff.
+                                    next_openrgb_scan = Instant::now();
                                     routes_dirty = true;
                                     scan_gen += 1;
                                     scan_dirty = true;
@@ -3977,8 +4680,11 @@ fn run_engine_inner(
                             next_hid_scan.min(Instant::now() + HW_RESCAN_RETRY_INTERVAL);
                     }
 
-                    if scan_dirty || rpm_dirty {
+                    if scan_dirty || rpm_dirty || rpm_polled_at.is_some() {
                         let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
+                        if rpm_polled_at.is_some() || rpm_dirty {
+                            st.rpm_polled_at = rpm_polled_at;
+                        }
                         if scan_dirty {
                             let probe_in_flight = openrgb_client.is_probe_in_flight();
                             st.hid_devices = hid_devices.clone();
@@ -4002,17 +4708,14 @@ fn run_engine_inner(
                 }
                 // Handover: nothing will follow the fan curve once this thread ends, so park
                 // the hub fans at a safe floor (never below what they were already doing).
+                let mut usb_ok = no_hardware;
                 if !no_hardware {
-                    if hid_mgr.has_fan_ports() {
-                        let floor = nzxt_handover_duty(
-                            last_requested_duty,
-                            last_seen_fan_duty,
-                            hid_mgr.last_fan_duty(),
-                        );
-                        retry_nzxt_handover(3, Duration::from_millis(25), || {
-                            !hid_mgr.has_fan_ports() || hid_mgr.write_fan_duty(floor)
-                        });
-                    }
+                    usb_ok = park_nzxt_fans(
+                        &mut last_requested_duty,
+                        last_seen_fan_duty,
+                        hid_mgr.last_fan_duty(),
+                        |duty| hid_mgr.handover_fans(duty, Duration::from_millis(25)),
+                    );
                     hid_mgr.blackout();
                     if cur_orgb_en && openrgb_client.is_connected() {
                         blackout_openrgb(
@@ -4035,7 +4738,7 @@ fn run_engine_inner(
                 if pending_ack > 0 {
                     let (slock, scvar) = &*hw_suspend_sync;
                     let mut st = slock.lock().unwrap_or_else(|p| p.into_inner());
-                    st.completed_gen = st.completed_gen.max(pending_ack);
+                    st.finish_usb(pending_ack, usb_ok);
                     scvar.notify_all();
                 }
             })
@@ -4045,6 +4748,7 @@ fn run_engine_inner(
     let mut hid_devices: Vec<DiscoveredDevice> = Vec::new();
     let mut hid_specs: Vec<HidControllerSpec> = Vec::new();
     let mut openrgb_status = OpenRgbStatus {
+        starting: true,
         connected: false,
         controller_count: 0,
         message: "Scanning…".to_string(),
@@ -4054,7 +4758,7 @@ fn run_engine_inner(
     let mut explicit_rediscover_pending: Option<u64> = None;
     let mut hw_fan_rpms: Vec<(String, u16)> = Vec::new();
     let mut last_seen_scan_gen: u64 = 0;
-    let mut last_seen_rpm_gen: u64 = 0;
+    let mut last_seen_rpm_gen = None;
 
     let mut screen_sampler = ScreenSampler::new();
     let mut aux_screen_samplers: HashMap<u8, ScreenSampler> = HashMap::new();
@@ -4079,7 +4783,9 @@ fn run_engine_inner(
     let mut gpu_hotspot_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut cost_hist = VecDeque::with_capacity(HISTORY_LEN);
     let mut seen_lhm_live = false;
+    let mut seen_native_live = false;
     let mut selected_lhm_source = 0u64;
+    let mut selected_resume_gen = 0u64;
     let mut active_lhm_source = 0u64;
 
     let mut prev_active_rules: HashSet<String> = HashSet::new();
@@ -4109,6 +4815,7 @@ fn run_engine_inner(
     let mut system_suspended_lights_off = false;
     let mut system_shutting_down = false;
     let mut awaiting_post_resume_sensor = false;
+    let mut lhm_handover_needed = false;
     let mut sensor_worker_dead_notified = false;
     let mut hw_worker_dead_notified = false;
     let mut crossfader = RgbCrossfader::new(CROSSFADE_DURATION);
@@ -4116,7 +4823,7 @@ fn run_engine_inner(
     let mut activity_log = TrackedActivityLog::new();
     push_activity(&mut activity_log, "system", "Airglow started");
     if refreshed_autostart {
-        push_activity(&mut activity_log, "system", "Refreshed Windows startup path");
+        push_activity(&mut activity_log, "system", "Refreshed the sign-in command");
     }
     if let Some(ref err_msg) = update_last_error {
         push_activity(
@@ -4360,7 +5067,10 @@ fn run_engine_inner(
             }
             maybe_config_changed = true;
             match cmd {
-                EngineCommand::Shutdown => shutdown = true,
+                EngineCommand::Shutdown => {
+                    shutdown = true;
+                    break;
+                }
                 EngineCommand::SetPower(on) => {
                     if !on {
                         ipc_state.clear_overrides();
@@ -5144,16 +5854,16 @@ fn run_engine_inner(
                 EngineCommand::SetStartWithWindows(enabled) => {
                     if !manage_startup {
                         last_notice =
-                            Some("Windows startup is unavailable in preview mode.".into());
+                        Some("Starting at sign-in is unavailable in preview mode.".into());
                         continue;
                     }
                     match system::set_autostart(enabled) {
                         Ok(()) => {
                             config.settings.start_with_windows = system::is_autostart_enabled();
                             last_notice = Some(if enabled {
-                                "Airglow will start with Windows.".to_string()
+                                "Airglow will start when you sign in.".to_string()
                             } else {
-                                "Removed Airglow from Windows startup.".to_string()
+                                "Airglow will no longer start at sign-in.".to_string()
                             });
                             dirty_save = true;
                         }
@@ -5182,6 +5892,31 @@ fn run_engine_inner(
                         dirty_save = true;
                     }
                 }
+                EngineCommand::EditLayout(edit) => {
+                    let single = match &edit {
+                        geometry::LayoutEdit::Adjust { zone_id, .. } => {
+                            config.zones.iter().position(|z| &z.id == zone_id)
+                        }
+                        _ => None,
+                    };
+                    if config.edit_layout(edit) {
+                        // Spatial changes never alter device routes or LED counts.
+                        // Reuse the frame buffers, just as a drag on the canvas does.
+                        if !zones_dirty && cached_geoms.len() == config.zones.len() {
+                            if let Some(i) = single {
+                                cached_geoms[i] = ZoneGeometry::from_layout(&config.zones[i]);
+                            } else {
+                                for (geom, z) in cached_geoms.iter_mut().zip(&config.zones) {
+                                    *geom = ZoneGeometry::from_layout(z);
+                                }
+                            }
+                            zone_layout_moved = true;
+                        } else {
+                            zones_dirty = true;
+                        }
+                        dirty_save = true;
+                    }
+                }
                 EngineCommand::UpdateZoneLayout { zone_id, x, y } => {
                     if let Some((idx, z)) = config
                         .zones
@@ -5190,8 +5925,8 @@ fn run_engine_inner(
                         .find(|(_, z)| z.id == zone_id)
                     {
                         let (ox, oy) = z.layout.center();
-                        let cx = x.clamp(0.08, CANVAS_W - 0.08);
-                        let cy = y.clamp(0.08, CANVAS_H - 0.08);
+                        let cx = if x.is_finite() { x.clamp(0.0, CANVAS_W) } else { ox };
+                        let cy = if y.is_finite() { y.clamp(0.0, CANVAS_H) } else { oy };
                         if (cx - ox).abs() > f32::EPSILON || (cy - oy).abs() > f32::EPSILON {
                             z.layout.set_center(cx, cy);
                             if !zones_dirty && idx < cached_geoms.len() {
@@ -5224,6 +5959,7 @@ fn run_engine_inner(
                         &config.dismissed_zone_ids,
                         true,
                     ) {
+                        config.place_discovered(change.added_count, change.replaced_samples, &openrgb_meta);
                         if change.replaced_samples {
                             config
                                 .scene
@@ -5268,7 +6004,7 @@ fn run_engine_inner(
                 }
                 EngineCommand::RemoveZone(zid) => {
                     if let Some(pos) = config.zones.iter().position(|z| z.id == zid) {
-                        let removed = config.zones.remove(pos);
+                        let removed = config.remove_layout_zone(pos);
                         config.dismiss_zone_id(&removed.id);
                         explicit_rediscover_pending = None;
                         config.scene.zone_overrides.remove(&removed.id);
@@ -5478,39 +6214,45 @@ fn run_engine_inner(
                     );
                 }
                 EngineCommand::ExportDiagnostics => {
-                    let summary = serde_json::json!({
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "settings": &config.settings,
-                        "active_curve": &config.active_curve,
-                        "active_preset": &config.active_preset,
-                        "zones_count": config.zones.len(),
-                        "using_sample_zones": geometry::is_sample_case_zones(&config.zones),
-                        "has_real_hardware": compute_has_real_hardware(&hid_devices, &openrgb_status, &sensors),
-                        "presets_count": config.presets.len(),
-                        "automations_count": config.automations.len(),
-                        "lhm_connected": sensors.lhm_connected,
-                        "lhm_auth_configured": lhm_auth.is_some(),
-                        "lhm_last_error": &lhm_last_error,
-                        "lhm_fan_channels": sensors.lhm_fan_channels.len(),
-                        "safety_override_reason": safety_override_reason_str,
-                        "screen_last_error": &screen_last_error,
-                        "audio_last_error": &audio_last_error,
-                        "cooling_last_error": &cooling_last_error,
-                        "update_last_error": &update_last_error,
-                        "cpu_name": &sensors.cpu_name,
-                        "gpu_name": &sensors.gpu_name,
-                        "cpu_temp": sensors.cpu_temp,
-                        "gpu_temp": sensors.gpu_temp,
-                        "openrgb": {
-                            "connected": openrgb_status.connected,
-                            "controller_count": openrgb_status.controller_count,
-                            "message": &openrgb_status.message,
+                    let awake =
+                        !system_suspended && !system_shutting_down && !awaiting_post_resume_sensor;
+                    let sensor_current = awake
+                        && !sensor_worker_dead_notified
+                        && active_lhm_source == selected_lhm_source
+                        && last_sensor_report.is_some_and(|at| {
+                            cmd_now.saturating_duration_since(at) <= SENSOR_STALE_AFTER
+                        });
+                    // Verify the generation of the cached USB readings without polling the hub.
+                    let rpm_current = awake
+                        && !hw_worker_dead_notified
+                        && last_seen_rpm_gen.is_some()
+                        && hw_status.try_lock().is_ok_and(|st| {
+                            live_rpm_generation(st.rpm_gen, st.rpm_polled_at, cmd_now)
+                                == last_seen_rpm_gen
+                        });
+                    let summary = DiagnosticSnapshot {
+                        config: &config,
+                        sensors: &sensors,
+                        sensor_current,
+                        hid_devices: &hid_devices,
+                        hid_specs: &hid_specs,
+                        openrgb: &openrgb_status,
+                        sdk: &openrgb_meta,
+                        usb_rpms: if rpm_current { &hw_fan_rpms } else { &[] },
+                    }
+                    .summary(
+                        DiagnosticPlatform::current(),
+                        DiagnosticStatus {
+                            conflicts: &conflicts,
+                            safety_override_reason: safety_override_reason_str,
+                            lhm_auth_configured: lhm_auth.is_some(),
+                            lhm_error: lhm_last_error.is_some(),
+                            screen_error: screen_last_error.is_some(),
+                            audio_error: audio_last_error.is_some(),
+                            cooling_error: cooling_last_error.is_some(),
+                            update_error: update_last_error.is_some(),
                         },
-                        "hid_devices": hid_devices.iter().map(|d| serde_json::json!({
-                            "id": d.id, "name": d.name, "online": d.online, "note": d.note
-                        })).collect::<Vec<_>>(),
-                        "conflicts": &conflicts,
-                    });
+                    );
                     match system::export_diagnostics_report(config_writer.store().dir(), &summary) {
                         Ok(path) => {
                             last_notice = Some(format!(
@@ -5550,6 +6292,24 @@ fn run_engine_inner(
                     if let Err(e) = system::open_config_folder() {
                         last_notice = Some(format!("Could not open config folder: {e}"));
                     }
+                }
+                EngineCommand::CheckForUpdates
+                | EngineCommand::DownloadAndStageUpdate
+                | EngineCommand::ApplyStagedUpdateAndRestart
+                    if update_mode(config.settings.demo_mode, isolated_updates)
+                        == UpdateMode::Disabled =>
+                {
+                    last_notice = Some("Updates are disabled in demo and preview sessions.".into());
+                }
+                EngineCommand::DownloadAndStageUpdate
+                | EngineCommand::ApplyStagedUpdateAndRestart
+                    if update_mode(config.settings.demo_mode, isolated_updates)
+                        == UpdateMode::ReleasePage =>
+                {
+                    // Stale UI actions must not stage, save a restart profile
+                    // or launch a swapper on a package-managed installation.
+                    last_notice =
+                        Some("Open GitHub Releases to update your Airglow package.".into());
                 }
                 EngineCommand::CheckForUpdates => {
                     if update_status.can_check_or_change_channel() {
@@ -5948,13 +6708,6 @@ fn run_engine_inner(
                 }
                 EngineCommand::SystemSuspend => {
                     system_suspended = true;
-                    let suspend_ack_gen = {
-                        let (slock, _) = &*suspend_sync;
-                        slock
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .requested_gen
-                    };
                     if let Some(tune) = fan_tune.as_mut()
                         && tune.is_running()
                     {
@@ -5966,13 +6719,22 @@ fn run_engine_inner(
                             "System suspended — fan auto-tune cancelled",
                         );
                     }
-                    {
+                    let release_gen = {
                         let (slock, scvar) = &*shared_cfg;
                         let mut wcfg = slock.lock().unwrap_or_else(|p| p.into_inner());
-                        wcfg.tune_running = false;
-                        wcfg.lhm_release_gen = wcfg.lhm_release_gen.wrapping_add(1);
+                        wcfg.park_fans(FanPower::Suspended);
                         scvar.notify_one();
-                    }
+                        wcfg.lhm_release_gen
+                    };
+                    // Set this before waking the USB worker. Repeated suspend
+                    // requests share the same LHM release, including a refusal.
+                    let suspend_ack_gen = {
+                        let mut st = suspend_sync.0.lock().unwrap_or_else(|p| p.into_inner());
+                        if std::mem::take(&mut lhm_handover_needed) {
+                            st.required_lhm_release = release_gen;
+                        }
+                        st.requested_gen
+                    };
                     let lights_off = config.settings.lights_off_on_sleep;
                     if lights_off {
                         system_suspended_lights_off = true;
@@ -5985,36 +6747,34 @@ fn run_engine_inner(
                     if hw_worker.is_some() {
                         let (lock, cvar) = &*hw_desired;
                         let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        hw.suspend_fan_gen = hw.suspend_fan_gen.wrapping_add(1);
-                        hw.suspend_ack_gen = hw.suspend_ack_gen.max(suspend_ack_gen);
-                        if lights_off {
-                            hw.led_paused = true;
-                            hw.blackout_gen = hw.blackout_gen.wrapping_add(1);
-                            hw.blackout_ack_gen = hw.blackout_ack_gen.max(suspend_ack_gen);
-                        }
+                        hw.park_fans(FanPower::Suspended, lights_off, suspend_ack_gen);
                         cvar.notify_one();
                         delegated_to_hw = true;
                     }
                     if !delegated_to_hw && suspend_ack_gen > 0 {
                         let (slock, scvar) = &*suspend_sync;
                         let mut st = slock.lock().unwrap_or_else(|p| p.into_inner());
-                        st.completed_gen = st.completed_gen.max(suspend_ack_gen);
+                        // No USB worker was started, so no USB hub was ever driven.
+                        st.finish_usb(suspend_ack_gen, true);
                         scvar.notify_all();
                     }
                     push_activity(
                         &mut activity_log,
                         "system",
                         if lights_off {
-                            "System suspending — released LHM fans and turned lights off"
+                            "System suspending — requested fan handover and lights off"
                         } else {
-                            "System suspending — released LHM fans to BIOS"
+                            "System suspending — requested fan handover"
                         },
                     );
                 }
                 EngineCommand::SystemResume => {
+                    // A queued wake must never undo a terminal shutdown handover.
+                    if system_shutting_down {
+                        continue;
+                    }
                     system_suspended = false;
                     system_suspended_lights_off = false;
-                    system_shutting_down = false;
                     awaiting_post_resume_sensor = true;
                     while sensor_rx.try_recv().is_ok() {}
                     force_render = true;
@@ -6026,15 +6786,13 @@ fn run_engine_inner(
                     {
                         let (lock, cvar) = &*hw_desired;
                         let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        hw.led_paused = false;
-                        hw.resume_gen = hw.resume_gen.wrapping_add(1);
+                        hw.resume_fans();
                         cvar.notify_one();
                     }
                     {
                         let (slock, scvar) = &*shared_cfg;
                         let mut wcfg = slock.lock().unwrap_or_else(|p| p.into_inner());
-                        wcfg.lhm_reset_gen = wcfg.lhm_reset_gen.wrapping_add(1);
-                        wcfg.lhm_force_resend_gen = wcfg.lhm_force_resend_gen.wrapping_add(1);
+                        selected_resume_gen = wcfg.resume_fans();
                         scvar.notify_one();
                     }
                     push_activity(
@@ -6057,16 +6815,13 @@ fn run_engine_inner(
                     {
                         let (slock, scvar) = &*shared_cfg;
                         let mut wcfg = slock.lock().unwrap_or_else(|p| p.into_inner());
-                        wcfg.lhm_targets.clear();
-                        wcfg.tune_running = false;
-                        wcfg.lhm_release_gen = wcfg.lhm_release_gen.wrapping_add(1);
+                        wcfg.park_fans(FanPower::ShuttingDown);
                         scvar.notify_one();
                     }
                     {
                         let (lock, cvar) = &*hw_desired;
                         let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        hw.led_paused = true;
-                        hw.blackout_gen = hw.blackout_gen.wrapping_add(1);
+                        hw.park_fans(FanPower::ShuttingDown, true, 0);
                         cvar.notify_one();
                     }
                     let _ = revert_active_trial_for_exit(&mut config, &mut trial);
@@ -6086,7 +6841,7 @@ fn run_engine_inner(
                     push_activity(
                         &mut activity_log,
                         "system",
-                        "System shutting down — released fans and blacked out LEDs",
+                        "System shutting down — requested fan handover and lights off",
                     );
                 }
             }
@@ -6096,6 +6851,19 @@ fn run_engine_inner(
         }
 
         if shutdown {
+            // Start handover before waiting for IPC, the capture workers or disk.
+            {
+                let (lock, cvar) = &*shared_cfg;
+                let mut wcfg = lock.lock().unwrap_or_else(|p| p.into_inner());
+                wcfg.stop = true;
+                cvar.notify_one();
+            }
+            {
+                let (lock, cvar) = &*hw_desired;
+                let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                hw.shutdown = true;
+                cvar.notify_one();
+            }
             // Drain any pending IPC commands that arrived concurrently with Shutdown before
             // tearing down the IPC listener so no IPC worker waits on an unanswered reply channel.
             while let Some(cmd) = queued_cmds.pop_front().or_else(|| cmd_rx.try_recv().ok()) {
@@ -6154,23 +6922,11 @@ fn run_engine_inner(
             if let Some(mut handle) = ipc_handle.take() {
                 handle.shutdown();
             }
-            {
-                let (lock, cvar) = &*shared_cfg;
-                let mut wcfg = lock.lock().unwrap_or_else(|p| p.into_inner());
-                wcfg.stop = true;
-                cvar.notify_one();
-            }
             audio_analyzer.stop();
             screen_sampler.set_active(false);
             aux_screen_samplers.clear();
             if cooling_recorder.is_recording() {
                 let _ = cooling_recorder.stop();
-            }
-            {
-                let (lock, cvar) = &*hw_desired;
-                let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                hw.shutdown = true;
-                cvar.notify_one();
             }
             let _ = revert_active_trial_for_exit(&mut config, &mut trial);
             // Finish any background write first; if it failed, or a change is still unsaved,
@@ -6223,7 +6979,8 @@ fn run_engine_inner(
         let now = Instant::now();
         let uptime = now.saturating_duration_since(started);
         if should_auto_check_updates(
-            config.auto_check_updates,
+            config.auto_check_updates
+                && update_mode(config.settings.demo_mode, isolated_updates) != UpdateMode::Disabled,
             &update_status,
             uptime,
             last_auto_update_check,
@@ -6252,7 +7009,7 @@ fn run_engine_inner(
         let mut cost_dirty = false;
         if release_warning.load(Ordering::Acquire) && release_warning.swap(false, Ordering::AcqRel)
         {
-            let warning = "The previous sensor server did not confirm automatic fan control. Check fan control on that system.";
+            let warning = "The sensor server did not confirm automatic fan control. Check fan control on that system.";
             last_notice = Some(warning.into());
             push_activity(&mut activity_log, "safety", warning);
             force_ui_publish = true;
@@ -6261,6 +7018,7 @@ fn run_engine_inner(
         if source_changed {
             active_lhm_source = selected_lhm_source;
             seen_lhm_live = false;
+            seen_native_live = false;
             last_sensor_report = None;
             sensors = Arc::new(SensorSnapshot::default());
             safety_override_reason_str = None;
@@ -6279,11 +7037,18 @@ fn run_engine_inner(
         }
         let mut reports = sensor_rx
             .try_iter()
-            .filter(|r| r.lhm_source_gen == selected_lhm_source);
+            .filter(|r| {
+                r.lhm_source_gen == selected_lhm_source
+                    && r.resume_gen == selected_resume_gen
+                    && !system_suspended && !system_shutting_down
+                    && (r.sensors.native.is_none()
+                        || now.saturating_duration_since(r.sampled_at) <= SENSOR_STALE_AFTER)
+            });
         loop {
             let report = reports.next();
-            let first_live =
-                !seen_lhm_live && report.as_ref().is_some_and(|r| r.sensors.lhm_connected);
+            let first_live = !seen_lhm_live
+                && !seen_native_live
+                && report.as_ref().is_some_and(|r| r.sensors.has_live_sensors());
             // Reset immediately, even while the new address is unreachable. The first
             // live sample must also replace any simulated history from this source.
             if (source_changed && !got_sensor_tick) || first_live {
@@ -6311,9 +7076,14 @@ fn run_engine_inner(
                 power_peak_w = 0.0;
             }
             let Some(report) = report else { break };
-            seen_lhm_live |= first_live;
+            seen_lhm_live |= report.sensors.lhm_connected;
+            seen_native_live |= report.sensors.has_native_sensors();
             if !report.sensors.is_cached_fallback {
-                last_sensor_report = Some(now);
+                last_sensor_report = Some(if report.sensors.native.is_some() {
+                    report.sampled_at
+                } else {
+                    now
+                });
                 awaiting_post_resume_sensor = false;
             }
             safety_override_reason_str = report.thermal_reason;
@@ -6337,8 +7107,11 @@ fn run_engine_inner(
             lhm_last_error = report.lhm_last_error;
             got_sensor_tick = true;
 
-            // Once real LHM is live, only record genuine LHM samples into telemetry history.
-            if !seen_lhm_live || sensors.lhm_connected {
+            // Never mix demo history into a source that has reported real sensors.
+            if (!seen_lhm_live && !seen_native_live)
+                || sensors.lhm_connected
+                || sensors.has_native_sensors()
+            {
                 if let Some(t) = sensors.cpu_temp {
                     cpu_temp_peak = cpu_temp_peak.max(t);
                     push_ring(&mut cpu_temp_hist, t);
@@ -6366,7 +7139,9 @@ fn run_engine_inner(
                     gpu_p_dirty = true;
                 }
                 push_ring(&mut cpu_load_hist, sensors.cpu_load);
-                push_ring(&mut gpu_load_hist, sensors.gpu_load);
+                if let Some(load) = sensors.gpu_load_reading() {
+                    push_ring(&mut gpu_load_hist, load);
+                }
                 if let Some(t) = sensors.gpu_hotspot {
                     push_ring(&mut gpu_hotspot_hist, t);
                 }
@@ -6464,8 +7239,9 @@ fn run_engine_inner(
             if any_marked_offline {
                 hid_devices_arc = Arc::new(hid_devices.clone());
             }
-            if openrgb_status.connected {
+            if openrgb_status.connected || openrgb_status.starting {
                 openrgb_status.connected = false;
+                openrgb_status.starting = false;
                 openrgb_status.controller_count = 0;
                 openrgb_status.controllers.clear();
                 openrgb_status.message = "Hardware worker stopped".to_string();
@@ -6473,9 +7249,9 @@ fn run_engine_inner(
             if !hw_worker_dead_notified {
                 hw_worker_dead_notified = true;
                 fan_rpms_computed_once = false;
-                if discard_failed_hub(&mut hw_fan_rpms, &fan_tune_hub_names, fan_tune.as_mut())
-                    && let Some(run) = fan_tune.as_ref()
-                {
+                hw_fan_rpms.clear();
+                if let Some(run) = fan_tune.as_mut().filter(|run| run.is_running()) {
+                    checked_hub_tune_rpm(&hw_fan_rpms, &fan_tune_hub_names, run);
                     fan_tune_arc = Arc::new(run.status());
                 }
                 let msg = "Hardware worker stopped. Check USB fan speeds and restart Airglow."
@@ -6494,11 +7270,14 @@ fn run_engine_inner(
             Err(TryLockError::WouldBlock) => None,
         };
         if let Some(st) = maybe_hw_status.filter(|_| !hw_worker_dead_notified) {
-            if st.rpm_gen != last_seen_rpm_gen {
-                last_seen_rpm_gen = st.rpm_gen;
+            let live_generation = live_rpm_generation(st.rpm_gen, st.rpm_polled_at, now);
+            if live_generation != last_seen_rpm_gen {
+                last_seen_rpm_gen = live_generation;
                 // Use the same port identities and zero-RPM readings for
                 // display, tune eligibility and stall detection.
-                hw_fan_rpms = if st.hid_fan_port_rpms.is_empty() {
+                hw_fan_rpms = if live_generation.is_none() {
+                    Vec::new()
+                } else if st.hid_fan_port_rpms.is_empty() {
                     st.fan_rpms.clone()
                 } else {
                     format_hub_port_rpms(&st.hid_fan_port_rpms)
@@ -6572,6 +7351,7 @@ fn run_engine_inner(
                     &config.dismissed_zone_ids,
                     explicit,
                 ) {
+                    config.place_discovered(change.added_count, change.replaced_samples, &openrgb_meta);
                     if change.replaced_samples {
                         config
                             .scene
@@ -6792,11 +7572,11 @@ fn run_engine_inner(
         }
         let effective_scene = &*effective_scene_arc;
 
-        // Only real LibreHardwareMonitor readings may drive fans. Simulated demo temperatures
-        // (shown before LHM first connects) are for the UI and must never set real fan speeds.
+        // Only fresh hardware readings may drive fans. Simulated temperatures
+        // are for the UI and must never set real fan speeds.
         // A dead or stuck sensor worker looks like "no new report": treat its frozen readings
         // as blind so the fans hold (never drop) instead of following stale temperatures.
-        if raw_dt > 2.0 && last_sensor_report.is_some() {
+        if raw_dt > 2.0 && last_sensor_report.is_some() && sensors.native.is_none() {
             // The whole engine was paused (sleep/hibernate): give the worker a fresh window.
             last_sensor_report = Some(now);
         }
@@ -6814,10 +7594,13 @@ fn run_engine_inner(
             );
             prev_sensors_stale = sensors_stale;
         }
-        let sensors_live = fan_sample_live(
-            &sensors,
-            sensors_stale || awaiting_post_resume_sensor || sensor_worker_dead_notified,
-        );
+        let unavailable = sensors_stale || awaiting_post_resume_sensor || sensor_worker_dead_notified;
+        if unavailable && expire_native_readings(&mut sensors) {
+            sensors_arc = Arc::clone(&sensors);
+            fan_rpms_computed_once = false;
+            force_ui_publish = true;
+        }
+        let sensors_live = fan_sample_live(&sensors, unavailable);
         let fan_temp = if sensors_live {
             fans::source_temp(&sensors, config.settings.temp_source)
         } else {
@@ -6844,6 +7627,10 @@ fn run_engine_inner(
             }
         };
         let min_fan_duty = config.settings.fan_min_duty.min(crate::config::MIN_FAN_DUTY);
+        if fan_output_enabled && fan_temp.is_none() {
+            hw_desired.0.lock().unwrap_or_else(|p| p.into_inner())
+                .hold_while_starting(&mut fan_ramp, config.settings.fan_failsafe_duty);
+        }
         let fan_target = fans::hold_when_blind(
             fans::target_duty_with_temp_and_floor(
                 curve_pts,
@@ -6873,14 +7660,20 @@ fn run_engine_inner(
         if let Some(tune) = fan_tune.as_mut()
             && tune.is_running()
         {
+            // Hub reports arrive independently of LHM. Stop on port loss
+            // immediately rather than waiting for another HTTP response.
+            let hub = if fresh_sensor_tick || hw_rpms_changed {
+                checked_hub_tune_rpm(&hw_fan_rpms, &fan_tune_hub_names, tune)
+            } else {
+                None
+            };
             let rpms: Vec<(String, Option<u16>)> = if fresh_sensor_tick {
                 let mut v: Vec<(String, Option<u16>)> = sensors
                     .lhm_fan_channels
                     .iter()
-                    .map(|ch| (ch.id.clone(), ch.rpm))
+                    .map(|ch| (ch.id.clone(), lhm_tune_rpm(&sensors, ch)))
                     .collect();
-                if !fan_tune_hub_names.is_empty() {
-                    let hub = crate::autotune::hub_min_rpm(&fan_tune_hub_names, &hw_fan_rpms);
+                if hub.is_some() {
                     v.push((TUNE_HUB_ID.to_string(), hub));
                 }
                 v
@@ -6900,7 +7693,7 @@ fn run_engine_inner(
                 load_pct: Some(sensors.cpu_load.max(sensors.gpu_load)),
                 rpms,
             };
-            if tune.tick_with_sensors(&inputs, &sensors, now) {
+            if !tune.is_running() || tune.tick_with_sensors(&inputs, &sensors, now) {
                 tune_changed = true;
                 if !tune.is_running() {
                     let done = tune.stage() == FanTuneStage::Done;
@@ -7007,7 +7800,7 @@ fn run_engine_inner(
                 })
                 .collect();
 
-            if !system_suspended {
+            if !system_suspended && !system_shutting_down && !awaiting_post_resume_sensor {
                 let (lock, cvar) = &*shared_cfg;
                 let mut wcfg = lock.lock().unwrap_or_else(|p| p.into_inner());
                 let next_targets = if seen_lhm_live && !sensors.lhm_connected && !system_shutting_down {
@@ -7046,6 +7839,9 @@ fn run_engine_inner(
                 wcfg.lhm_test_ids = lhm_test_ids;
                 if wcfg.lhm_targets != next_targets || wcfg.tune_running != tune_running {
                     let targets_changed = wcfg.lhm_targets != next_targets;
+                    // Mark ownership before the worker can POST. An Auto or
+                    // endpoint edit can clear the map during an in-flight write.
+                    lhm_handover_needed |= !next_targets.is_empty() && !hardware_output_disabled();
                     wcfg.lhm_targets = next_targets;
                     wcfg.tune_running = tune_running;
                     if targets_changed {
@@ -7070,6 +7866,7 @@ fn run_engine_inner(
             || config_gen != last_rpm_config_gen
             || (config.settings.demo_mode
                 && !sensors.lhm_connected
+                && sensors.native.is_none()
                 && stepped != last_rpm_demo_stepped);
         if rpms_dirty {
             fan_rpm_source = update_display_fan_rpms(
@@ -7410,9 +8207,7 @@ fn run_engine_inner(
             if !system_shutting_down && !system_suspended {
                 let (lock, cvar) = &*hw_desired;
                 let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                hw.fan_min_duty = min_fan_duty;
-                if hw.fan_duty != Some(stepped) {
-                    hw.fan_duty = Some(stepped);
+                if hw.request_fan_duty(stepped, min_fan_duty, fan_temp.is_some()) {
                     cvar.notify_one();
                 }
             }
@@ -7434,10 +8229,7 @@ fn run_engine_inner(
                         hw.dismissed_zone_ids.clone_from(&config.dismissed_zone_ids);
                         hw.zone_meta_gen = zone_meta_gen;
                     }
-                    hw.fan_min_duty = min_fan_duty;
-                    if !system_shutting_down && !system_suspended {
-                        hw.fan_duty = Some(stepped);
-                    }
+                    hw.request_fan_duty(stepped, min_fan_duty, fan_temp.is_some());
                     hw.frame_gen = hw.frame_gen.wrapping_add(1);
                     cvar.notify_one();
                 }
@@ -7449,9 +8241,7 @@ fn run_engine_inner(
             } else if !system_shutting_down && !system_suspended {
                 let (lock, cvar) = &*hw_desired;
                 let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
-                hw.fan_min_duty = min_fan_duty;
-                if hw.fan_duty != Some(stepped) {
-                    hw.fan_duty = Some(stepped);
+                if hw.request_fan_duty(stepped, min_fan_duty, fan_temp.is_some()) {
                     cvar.notify_one();
                 }
             }
@@ -7628,6 +8418,341 @@ fn run_engine_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_summary_excludes_private_data_and_preserves_known_settings() {
+        let mut config = AppConfig {
+            active_curve: "PRIVATE curve".into(),
+            active_preset: Some("PRIVATE preset".into()),
+            ..Default::default()
+        };
+        config.settings.lhm_url = "https://PRIVATE:secret@example.invalid/PRIVATE".into();
+        config.settings.openrgb_host = "PRIVATE.example.invalid".into();
+        let sensors = SensorSnapshot {
+            cpu_name: "PRIVATE processor".into(),
+            gpu_name: "PRIVATE GPU".into(),
+            readings: vec![crate::sensors::SensorReading {
+                id: "PRIVATE id".into(),
+                name: "PRIVATE label".into(),
+                hardware: "PRIVATE hardware".into(),
+                hw_kind: "PRIVATE type".into(),
+                sensor_type: "PRIVATE sensor".into(),
+                unit: "PRIVATE unit".into(),
+                value: 41.0,
+            }],
+            ..Default::default()
+        };
+        let openrgb = OpenRgbStatus {
+            starting: false,
+            connected: false,
+            controller_count: 0,
+            message: "Failed to connect to PRIVATE.example.invalid".into(),
+            controllers: vec![],
+        };
+        let devices = vec![
+            DiscoveredDevice {
+                id: "nzxt-PRIVATE-serial".into(),
+                name: "PRIVATE product".into(),
+                kind: "PRIVATE kind".into(),
+                rgb_channels: 0,
+                fan_ports: 3,
+                online: false,
+                note: r"Cannot open C:\Users\PRIVATE\hidraw12".into(),
+            };
+            DIAGNOSTIC_CONTROLLER_LIMIT + 1
+        ];
+        let mut snapshot = diagnostic_snapshot(&config, &sensors, &openrgb);
+        snapshot.hid_devices = &devices;
+        let report = snapshot.summary(
+            DiagnosticPlatform::from_hints(
+                "linux",
+                Some("rpm"),
+                Some(true),
+                "PRIVATE",
+                false,
+                false,
+            ),
+            DiagnosticStatus {
+                lhm_error: true,
+                screen_error: true,
+                lhm_auth_configured: true,
+                ..Default::default()
+            },
+        );
+        let text = report.to_string();
+        for prohibited in ["PRIVATE", "secret", "example.invalid", "hidraw12", "Users"] {
+            assert!(
+                !text.contains(prohibited),
+                "diagnostics leaked {prohibited}"
+            );
+        }
+        assert_eq!(report["active_curve"], "custom");
+        assert_eq!(report["active_preset"], "custom");
+        assert_eq!(report["lhm_auth_configured"], true);
+        assert_eq!(report["lhm_last_error"], "reported");
+        assert!(report["audio_last_error"].is_null());
+        assert_eq!(report["settings"]["openrgb_host"], "custom");
+        assert_eq!(report["settings"]["lhm_url"], "custom");
+        let mut expected = serde_json::json!(&config.settings);
+        expected["openrgb_host"] = "custom".into();
+        expected["lhm_url"] = "custom".into();
+        assert_eq!(report["settings"], expected);
+        assert!(report["conflicts"].is_array());
+        assert_eq!(
+            report["hid_devices"].as_array().unwrap().len(),
+            DIAGNOSTIC_CONTROLLER_LIMIT
+        );
+        assert_eq!(report["hid_devices"][0]["fan_ports"], 3);
+        assert_eq!(report["compatibility"]["outputs"]["truncated"], true);
+        assert_eq!(
+            report["compatibility"]["platform"]["bundled_bridge_installed"],
+            true
+        );
+    }
+
+    #[test]
+    fn diagnostics_outputs_skip_only_native_lighting_duplicates_and_keep_zero_rpm() {
+        let config = AppConfig::default();
+        let sensors = SensorSnapshot::default();
+        let mut openrgb = OpenRgbStatus {
+            starting: false,
+            connected: true,
+            controller_count: 3,
+            message: "PRIVATE".into(),
+            controllers: vec![],
+        };
+        let spec = |pid, rgb_channels, fan_ports, online| HidControllerSpec {
+            path_alias: Some("PRIVATE path alias".into()),
+            id: "PRIVATE device".into(),
+            name: "PRIVATE name".into(),
+            vid: 1,
+            pid,
+            rgb_channels,
+            fan_ports,
+            online,
+            is_nzxt: true,
+            is_asus_aura: false,
+        };
+        let native = [
+            spec(1, 2, 0, true),
+            spec(2, 0, 3, true),
+            spec(3, 5, 6, false),
+        ];
+        let sdk = |pid, remote_sdk| OpenRgbControllerMeta {
+            index: 0,
+            device_type: 0,
+            name: "PRIVATE name".into(),
+            slug: "PRIVATE slug".into(),
+            vendor: "PRIVATE vendor".into(),
+            description: "PRIVATE controller".into(),
+            version: String::new(),
+            serial: "PRIVATE serial".into(),
+            location: "/PRIVATE".into(),
+            location_key: "PRIVATE location".into(),
+            led_count: 20,
+            zones: vec![],
+            active_mode: 0,
+            direct_mode_index: Some(0),
+            has_direct_mode: true,
+            usb_vid_pid: Some((1, pid)),
+            remote_sdk,
+        };
+        let controllers = [sdk(1, false), sdk(2, false), sdk(1, true)];
+        let readings = [("PRIVATE port".into(), 0), ("PRIVATE port".into(), 570)];
+        let mut snapshot = diagnostic_snapshot(&config, &sensors, &openrgb);
+        snapshot.hid_specs = &native;
+        snapshot.sdk = &controllers;
+        snapshot.usb_rpms = &readings;
+        let outputs = snapshot.outputs();
+        assert!(!outputs.to_string().contains("PRIVATE"));
+        assert_eq!(
+            outputs["native"],
+            serde_json::json!({
+                "online": 2, "rgb_controllers": 1, "rgb_channels": 2, "fan_controllers": 1, "fan_ports": 3
+            })
+        );
+        assert_eq!(
+            outputs["sdk"],
+            serde_json::json!({
+                "controllers": 2, "direct_mode": 2, "native_overlap": 1
+            })
+        );
+        assert_eq!(
+            outputs["usb_hub_rpm"],
+            serde_json::json!({
+                "available": true, "reporting": 2, "zero": 1
+            })
+        );
+        snapshot.usb_rpms = &[];
+        assert_eq!(snapshot.outputs()["usb_hub_rpm"]["available"], false);
+        openrgb.controller_count += 1;
+        let mut incomplete = diagnostic_snapshot(&config, &sensors, &openrgb);
+        incomplete.sdk = &controllers;
+        assert!(incomplete.outputs()["sdk"].is_null());
+    }
+
+    #[test]
+    fn diagnostics_platform_accepts_only_known_categories_and_prefers_wayland() {
+        for (os, marker, session, wayland, display, format, kind) in [
+            ("linux", "deb", "x11", false, true, "deb", "x11"),
+            ("linux", "rpm", "Wayland", false, true, "rpm", "wayland"),
+            ("linux", "deb", "x11", true, true, "deb", "wayland"),
+            (
+                "linux", "/private", "private", false, false, "unknown", "unknown",
+            ),
+            ("windows", "rpm", "x11", true, true, "exe", "windows"),
+            (
+                "private", "deb", "private", true, true, "unknown", "unknown",
+            ),
+        ] {
+            let p =
+                DiagnosticPlatform::from_hints(os, Some(marker), None, session, wayland, display);
+            assert_eq!(
+                serde_json::json!(p),
+                serde_json::json!({
+                    "package_format": format, "display_kind": kind, "bundled_bridge_installed": null
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_layout_counts_bindings_mounts_and_adjustments_without_labels() {
+        use geometry::{LayoutEdit, PcPreset, PlacementEdit, ZoneMount};
+        let mut config = AppConfig {
+            zones: geometry::sample_case_zones(),
+            pc_layout: None,
+            ..AppConfig::default()
+        };
+        assert_eq!(diagnostic_layout(&config)["placements"]["untemplated"], 4);
+        config.zones[0].id = "nzxt-hub/ch1".into();
+        config.zones[1].id = "openrgb:PRIVATE/z0".into();
+        config.zones[1].name = "PRIVATE".into();
+        config.zones[1].enabled = false;
+        config.zones[1].layout = ZoneLayout::Matrix {
+            rows: 1,
+            cols: 2,
+            leds: 2,
+            x: 0.1,
+            y: 0.5,
+            angle: 0.0,
+            length: 0.2,
+            reverse: false,
+            map: Vec::new(),
+        };
+        config
+            .zone_mounts
+            .insert(config.zones[1].id.clone(), ZoneMount::Keyboard);
+        config.edit_layout(LayoutEdit::Apply(PcPreset::MiniItx));
+        assert_eq!(diagnostic_layout(&config)["placements"]["automatic"], 4);
+        assert!(config.edit_layout(LayoutEdit::Adjust {
+            zone_id: config.zones[0].id.clone(),
+            edit: PlacementEdit::X(0.012),
+        }));
+        let layout = diagnostic_layout(&config);
+        assert_eq!(layout["preset"], "mini_itx");
+        assert_eq!(
+            layout["placements"],
+            serde_json::json!({
+                "automatic": 3, "manual": 1, "untemplated": 0
+            })
+        );
+        assert_eq!(
+            layout["bindings"],
+            serde_json::json!({"native": 1, "sdk": 1, "other": 2})
+        );
+        assert_eq!(
+            layout["zone_kinds"],
+            serde_json::json!({"fans": 2, "matrix": 1, "strip": 1})
+        );
+        assert_eq!(layout["zone_mounts"]["keyboard"], 1);
+        assert_eq!(layout["enabled_zones"], 3);
+        assert!(!layout.to_string().contains("PRIVATE"));
+    }
+
+    fn diagnostic_snapshot<'a>(
+        config: &'a AppConfig,
+        sensors: &'a SensorSnapshot,
+        openrgb: &'a OpenRgbStatus,
+    ) -> DiagnosticSnapshot<'a> {
+        DiagnosticSnapshot {
+            config,
+            sensors,
+            sensor_current: true,
+            hid_devices: &[],
+            hid_specs: &[],
+            openrgb,
+            sdk: &[],
+            usb_rpms: &[],
+        }
+    }
+
+    #[test]
+    fn diagnostics_thermal_distinguishes_partial_samples_and_unavailable_data() {
+        let config = AppConfig::default();
+        let openrgb = OpenRgbStatus {
+            starting: false,
+            connected: false,
+            controller_count: 0,
+            message: String::new(),
+            controllers: vec![],
+        };
+        let mut sensors = SensorSnapshot {
+            online: true,
+            cpu_temp: Some(51.0),
+            gpu_temp: Some(45.0),
+            native: Some(crate::sensors::NativeSensorStatus {
+                gpu_missing: true,
+                hotspot_missing: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut snapshot = diagnostic_snapshot(&config, &sensors, &openrgb);
+        let native = snapshot.thermal();
+        assert_eq!(native["source"], "native");
+        assert_eq!(native["available"]["gpu"], true);
+        assert_eq!(native["native_missing"]["gpu"], true);
+        assert_eq!(native["available"]["fan_source"], false);
+        assert_eq!(native["available"]["liquid"], false);
+        assert_eq!(native["native_missing"]["liquid"], false);
+        snapshot.sensor_current = false;
+        let stale = snapshot.summary(
+            DiagnosticPlatform::from_hints("linux", None, None, "", false, false),
+            DiagnosticStatus::default(),
+        );
+        assert_eq!(stale["compatibility"]["thermal"]["source"], "unavailable");
+        assert_eq!(stale["compatibility"]["thermal"]["available"]["cpu"], false);
+        assert_eq!(stale["native_sensors_live"], false);
+        assert!(stale["cpu_temp"].is_null());
+        assert!(stale["compatibility"]["outputs"]["sdk"].is_null());
+        sensors.native = None;
+        for (lhm, cached, source, live) in [
+            (false, false, "demo", false),
+            (true, true, "cached", false),
+            (true, false, "lhm", true),
+        ] {
+            sensors.lhm_connected = lhm;
+            sensors.is_cached_fallback = cached;
+            let thermal = diagnostic_snapshot(&config, &sensors, &openrgb).thermal();
+            assert_eq!(thermal["source"], source);
+            assert_eq!(thermal["available"]["cpu"], live);
+            assert_eq!(thermal["available"]["fan_source"], live);
+        }
+    }
+
+    #[test]
+    fn openrgb_shutdown_and_live_frames_share_ownership_rules() {
+        assert!(legacy_openrgb_frame_allowed(&["strip-1".into()], &[]));
+        assert!(!legacy_openrgb_frame_allowed(&[], &[]));
+        for id in ["openrgb:ram/z1", "asus-aura/argb1", "nzxt-hub/ch2"] {
+            assert!(!legacy_openrgb_frame_allowed(&["legacy".into(), id.into()], &[]));
+        }
+        assert!(!legacy_openrgb_frame_allowed(
+            &["legacy".into()],
+            &["openrgb:keyboard/z0".into()]
+        ));
+    }
 
     #[test]
     fn profile_clearing_override_detaches_without_changing_the_saved_version() {
@@ -9197,6 +10322,53 @@ mod tests {
     }
 
     #[test]
+    fn physical_layout_updates_live_frames_and_cancel_restores_only_geometry() {
+        use crate::geometry::{LayoutEdit, PcPreset, PlacementEdit};
+        let dir = std::env::temp_dir().join(format!("airglow_physical_layout_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut cfg = AppConfig {
+            auto_check_updates: false,
+            automations_paused: true,
+            ..AppConfig::default()
+        };
+        cfg.settings.lhm_url.clear();
+        cfg.settings.openrgb_enabled = false;
+        cfg.settings.ipc_enabled = false;
+        let start = cfg.layout_snapshot();
+        let original = cfg.zones.clone();
+        let mut handle = spawn_test_engine(&dir, cfg);
+        let send = |edit| handle.send(EngineCommand::EditLayout(edit)).unwrap();
+        send(LayoutEdit::Apply(PcPreset::RightGlass));
+        let applied = wait_for_snapshot(&handle, Duration::from_secs(3), |s| s.config.pc_layout.is_some());
+        send(LayoutEdit::Adjust {
+            zone_id: original[0].id.clone(),
+            edit: PlacementEdit::X(0.37),
+        });
+        let moved = wait_for_snapshot(&handle, Duration::from_secs(3), |s| {
+            s.frames[0].layout.center().0 == 0.37
+        });
+        handle.send(EngineCommand::SetBrightness(43)).unwrap();
+        send(LayoutEdit::Restore(start));
+        let restored = wait_for_snapshot(&handle, Duration::from_secs(3), |s| {
+            s.config.pc_layout.is_none() && s.config.scene.brightness == 43
+        });
+        handle.shutdown();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(applied.config.pc_layout.unwrap().preset, PcPreset::RightGlass);
+        assert_eq!(moved.frames[0].layout.center().0, 0.37);
+        assert_eq!(moved.frames[0].layout, moved.config.zones[0].layout);
+        assert_ne!(applied.frames[0].canvas_pos, moved.frames[0].canvas_pos);
+        assert!(Arc::ptr_eq(&applied.frames[1].canvas_pos, &moved.frames[1].canvas_pos));
+        assert_eq!(restored.config.zones, original);
+        assert!(restored.config.pc_layout.is_none());
+        assert_eq!(restored.config.scene.brightness, 43);
+        for (frame, zone) in restored.frames.iter().zip(&original) {
+            assert_eq!(frame.layout, zone.layout);
+            assert_eq!(frame.canvas_pos, ZoneGeometry::from_layout(zone).canvas_pos);
+        }
+    }
+
+    #[test]
     fn auto_zone_discovery_replaces_sample_zones_preserves_custom_and_dedups_hid() {
         use crate::devices::{ASUS_AURA_19AF_PID, ASUS_VID, NZXT_CONTROL_HUB_PID, NZXT_VID};
         use crate::openrgb::{OpenRgbZoneInfo, OpenRgbZoneType};
@@ -9207,6 +10379,7 @@ mod tests {
         let hid_specs = vec![
             HidControllerSpec {
                 id: "nzxt-2022".to_string(),
+                path_alias: None,
                 name: "NZXT Control Hub".to_string(),
                 vid: NZXT_VID,
                 pid: NZXT_CONTROL_HUB_PID,
@@ -9218,6 +10391,7 @@ mod tests {
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
+                path_alias: None,
                 name: "ASUS Aura USB".to_string(),
                 vid: ASUS_VID,
                 pid: ASUS_AURA_19AF_PID,
@@ -9258,6 +10432,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((ASUS_VID, ASUS_AURA_19AF_PID)),
+                remote_sdk: false,
             },
             // Distinct OpenRGB peripheral -> must be synthesized
             OpenRgbControllerMeta {
@@ -9288,6 +10463,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: Some((0x3434, 0x0A21)),
+                remote_sdk: false,
             },
         ];
 
@@ -9351,6 +10527,7 @@ mod tests {
             direct_mode_index: Some(0),
             has_direct_mode: true,
             usb_vid_pid: None,
+            remote_sdk: false,
         });
 
         let append = apply_discovered_hardware_zones(
@@ -9389,6 +10566,7 @@ mod tests {
 
         // 3. HID + OpenRGB route filter removes native-HID slots even on legacy routed configs
         let raw_routes = OpenRgbZoneRoutes {
+            session_id: 0,
             has_openrgb_zones: true,
             routes: vec![(0, vec![0]), (1, vec![1])],
             route_zones: vec![(0, vec![(0, 0)]), (1, vec![(0, 1)])],
@@ -9464,6 +10642,7 @@ mod tests {
 
         let hid_specs = vec![HidControllerSpec {
             id: "asus-19af".to_string(),
+            path_alias: None,
             name: "ASUS Aura USB".to_string(),
             vid: ASUS_VID,
             pid: ASUS_AURA_19AF_PID,
@@ -9503,6 +10682,7 @@ mod tests {
             direct_mode_index: Some(0),
             has_direct_mode: true,
             usb_vid_pid: None,
+            remote_sdk: false,
         }];
 
         // Automatic background discovery must leave the migrated config 100% untouched
@@ -9612,6 +10792,7 @@ mod tests {
         // Automatic background discovery after restart must NOT respawn dismissed nzxt-hub/ch2
         let hid_specs = vec![HidControllerSpec {
             id: "nzxt-2022".to_string(),
+            path_alias: None,
             name: "NZXT Control Hub".to_string(),
             vid: crate::devices::NZXT_VID,
             pid: crate::devices::NZXT_CONTROL_HUB_PID,
@@ -9811,6 +10992,46 @@ mod tests {
     }
 
     #[test]
+    fn native_linux_readings_never_authorize_an_automatic_fan_sweep() {
+        let sample = SensorSnapshot {
+            online: true,
+            native: Some(crate::sensors::NativeSensorStatus::default()),
+            cpu_temp: Some(50.0),
+            gpu_temp: Some(45.0),
+            ..SensorSnapshot::default()
+        };
+        let rpms = [("CPU Fan".to_owned(), 1220)];
+        let cfg = AppConfig::default();
+        assert!(fan_sample_live(&sample, false));
+        let Err(message) = build_fan_tune_plan(&cfg, &sample, false, &rpms) else {
+            panic!("native sensor data must leave auto-tune disabled");
+        };
+        assert!(message.contains("Linux sensors"));
+        assert!(!message.contains("LibreHardwareMonitor"));
+    }
+
+    #[test]
+    fn sdk_startup_is_fast_but_an_empty_reply_never_counts_as_a_device() {
+        let mut status = OpenRgbStatus {
+            starting: true,
+            connected: false,
+            controller_count: 0,
+            message: String::new(),
+            controllers: Vec::new(),
+        };
+        assert!(sdk_rescan_interval(&status) < Duration::from_secs(1));
+        status.starting = false;
+        assert_eq!(sdk_rescan_interval(&status), HW_RESCAN_RETRY_INTERVAL);
+        status.connected = true;
+        assert_eq!(sdk_rescan_interval(&status), HW_KEEPALIVE_INTERVAL);
+        assert!(!status.has_controllers());
+        assert!(!compute_has_real_hardware(&[], &status, &SensorSnapshot::default()));
+        status.controller_count = 1;
+        assert!(status.has_controllers());
+        assert!(compute_has_real_hardware(&[], &status, &SensorSnapshot::default()));
+    }
+
+    #[test]
     fn fan_tune_sweep_never_changes_the_normal_ramp_or_unswept_outputs() {
         let start = Instant::now();
         let tested = ["fan", TUNE_HUB_ID]
@@ -9915,25 +11136,67 @@ mod tests {
     }
 
     #[test]
-    fn fan_tune_hub_failure_invalidates_rpms_and_only_stops_enrolled_runs() {
+    fn fan_tune_lhm_requires_a_numeric_rpm_from_the_enrolled_header() {
+        for (value, expected) in [
+            ("1010 RPM", Some(1010)),
+            ("0 RPM", Some(0)),
+            ("N/A", None),
+            ("-", None),
+        ] {
+            let body = serde_json::json!({
+                "Text": "Computer",
+                "Children": [{
+                    "Text": "SuperIO", "HardwareId": "/lpc/0",
+                    "Children": [
+                        { "SensorId": "/lpc/0/fan/0", "Text": "Fan 1", "Type": "Fan", "Value": value },
+                        { "SensorId": "/lpc/0/fan/1", "Text": "Fan 2", "Type": "Fan", "Value": "0 RPM" },
+                        { "SensorId": "/lpc/0/control/0", "Text": "Fan 1", "Type": "Control", "Value": "30 %" }
+                    ]
+                }]
+            });
+            let sample = crate::sensors::parse_lhm_bytes(&serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(lhm_tune_rpm(&sample, &sample.lhm_fan_channels[0]), expected);
+        }
+    }
+
+    #[test]
+    fn fan_tune_hub_worker_liveness_is_independent_of_rpm_changes() {
+        let start = Instant::now();
+        let tick = HW_FAN_RPM_POLL_INTERVAL;
+        assert_eq!(live_rpm_generation(7, None, start), None);
+        assert_eq!(live_rpm_generation(7, Some(start), start + tick * 2), Some(7));
+        assert_eq!(live_rpm_generation(7, Some(start), start + tick * 3), None);
+        // The worker can recover with exactly the same observed fan speeds.
+        let next_poll = start + tick * 4;
+        assert_eq!(live_rpm_generation(7, Some(next_poll), next_poll), Some(7));
+    }
+
+    #[test]
+    fn fan_tune_hub_failure_stops_only_enrolled_runs_and_accepts_real_zeroes() {
         let cfg = AppConfig::default();
         let sensors = SensorSnapshot {
             lhm_connected: true,
             cpu_temp: Some(45.0),
             ..SensorSnapshot::default()
         };
-        let mut rpms = vec![("Fan 1".into(), 1000)];
+        let mut rpms = vec![("Fan 1".into(), 1000), ("Fan 2".into(), 880)];
         let (tested, untested, names) = build_fan_tune_plan(&cfg, &sensors, false, &rpms).unwrap();
         let mut tune = FanTune::start(tested, untested, Instant::now());
-        assert!(discard_failed_hub(&mut rpms, &names, Some(&mut tune)));
+        assert_eq!(checked_hub_tune_rpm(&rpms, &names, &mut tune), Some(880));
+        rpms[1].1 = 0;
+        assert_eq!(checked_hub_tune_rpm(&rpms, &names, &mut tune), Some(0));
+        assert!(tune.is_running());
+        let mut disconnected = tune.clone();
+        assert_eq!(checked_hub_tune_rpm(&[], &names, &mut disconnected), None);
+        assert_eq!(disconnected.stage(), FanTuneStage::Stopped);
+        rpms.remove(0);
+        assert_eq!(checked_hub_tune_rpm(&rpms, &names, &mut tune), None);
         assert_eq!(tune.stage(), FanTuneStage::Stopped);
-        assert!(rpms.is_empty());
+        assert!(tune.status().error.unwrap().contains("USB fan readings stopped"));
         assert!(build_fan_tune_plan(&cfg, &sensors, false, &rpms).is_err());
 
         let mut board_only = FanTune::start(Vec::new(), 1, Instant::now());
-        rpms.push(("Fan 2".into(), 750));
-        assert!(!discard_failed_hub(&mut rpms, &[], Some(&mut board_only)));
-        assert!(rpms.is_empty());
+        assert_eq!(checked_hub_tune_rpm(&[], &[], &mut board_only), None);
         assert!(board_only.is_running());
     }
 
@@ -9985,6 +11248,104 @@ mod tests {
         assert_eq!(cfg.active_curve, TUNED_CURVE);
         assert_eq!(cfg.fan_curves[TUNED_CURVE], next.result().unwrap().curve);
         assert_ne!(cfg.fan_curves[TUNED_CURVE], saved);
+    }
+
+    #[test]
+    fn linux_hwmon_preview_and_test_workers_never_opt_into_local_devices() {
+        for disabled in [true, false] {
+            let mut worker = sensor_worker_poller(disabled);
+            let snapshot = worker.poll_arc("", None, false, 0.0);
+            assert!(snapshot.native.is_none());
+            assert!(!snapshot.has_live_sensors());
+        }
+    }
+
+    #[test]
+    fn linux_hwmon_rpms_remain_distinct_from_control_channels_and_demo_data() {
+        use crate::sensors::{NativeSensorStatus, SensorReading};
+        let fan = |id: &str, value| SensorReading {
+            id: format!("/linux/hwmon/{id}/fan1_input"),
+            hardware: id.into(),
+            hw_kind: "board".into(),
+            name: "Fan 1".into(),
+            sensor_type: "fan".into(),
+            value,
+            unit: "RPM".into(),
+        };
+        let mut sensors = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            cpu_temp: Some(53.0),
+            readings: vec![fan("hwmon0", 0.0), fan("hwmon1", 875.0), fan("bad", f32::NAN)],
+            ..SensorSnapshot::default()
+        };
+        let mut out = Vec::new();
+        assert_eq!(
+            update_display_fan_rpms(&mut out, &[], &sensors, true, 55),
+            FanRpmSource::Native
+        );
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].1, out[1].1), (0, 875));
+        assert_ne!(out[0].0, out[1].0);
+        let usb = format_hub_port_rpms(&[(0, 1000)]);
+        assert_eq!(
+            update_display_fan_rpms(&mut out, &usb, &sensors, true, 55),
+            FanRpmSource::Usb
+        );
+        assert_eq!(out, usb);
+        assert!(sensors.lhm_fan_channels.is_empty());
+        assert!(build_fan_tune_plan(&AppConfig::default(), &sensors, false, &usb).is_err());
+        sensors.readings.clear();
+        assert_eq!(
+            update_display_fan_rpms(&mut out, &[], &sensors, true, 55),
+            FanRpmSource::None
+        );
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn linux_hwmon_stale_or_incomplete_sources_cannot_clear_a_hot_component() {
+        use crate::sensors::NativeSensorStatus;
+        let mut thermal = ThermalGuard::default();
+        let mut sample = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            cpu_temp: Some(fans::SAFETY_CORE_TEMP_C),
+            gpu_temp: Some(42.0),
+            gpu_hotspot: Some(fans::SAFETY_HOTSPOT_TEMP_C),
+            ..SensorSnapshot::default()
+        };
+        assert!(fan_sample_live(&sample, false));
+        assert!(!fan_sample_live(&sample, true));
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("CPU"));
+        sample.cpu_temp = Some(43.0);
+        sample.gpu_hotspot = Some(50.0);
+        sample.native.as_mut().unwrap().cpu_missing = true;
+        sample.native.as_mut().unwrap().hotspot_missing = true;
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("CPU"));
+        let mut expired = Arc::new(sample.clone());
+        assert!(expire_native_readings(&mut expired));
+        assert!(!expire_native_readings(&mut expired));
+        assert!(!expired.online && !fan_sample_live(&expired, false));
+        assert!(expired.cpu_temp.is_none() && expired.gpu_temp.is_none());
+        assert!(expired.native.is_some());
+        thermal.observe(&expired);
+        assert_eq!(thermal.reason(), Some("CPU"));
+        sample.native.as_mut().unwrap().cpu_missing = false;
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), Some("GPU hotspot"));
+        sample.native.as_mut().unwrap().hotspot_missing = false;
+        thermal.observe(&sample);
+        assert_eq!(thermal.reason(), None);
+        let mut remote = Arc::new(SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            ..Default::default()
+        });
+        assert!(!expire_native_readings(&mut remote));
+        assert!(remote.lhm_connected);
     }
 
     #[test]
@@ -10120,7 +11481,7 @@ mod tests {
             s_err
                 .last_notice
                 .as_deref()
-                .is_some_and(|m| m.contains("LibreHardwareMonitor")),
+                .is_some_and(|m| m.contains("live sensor connection")),
             "expected immediate notice on StartFanTune rejection, got {:?}",
             s_err.last_notice
         );
@@ -10229,6 +11590,7 @@ mod tests {
             note: "Busy".to_string(),
         }];
         let orgb_off = OpenRgbStatus {
+            starting: false,
             connected: false,
             controller_count: 0,
             message: "Offline".to_string(),
@@ -10250,6 +11612,7 @@ mod tests {
         ));
 
         let orgb_on = OpenRgbStatus {
+            starting: false,
             connected: true,
             controller_count: 1,
             message: "Connected".to_string(),
@@ -10270,8 +11633,27 @@ mod tests {
         url: String,
         events: Arc<Mutex<Vec<(String, Instant)>>>,
         offline: Arc<AtomicBool>,
+        hold_get: Arc<AtomicBool>,
+        reject_release: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         join: Option<thread::JoinHandle<()>>,
+    }
+
+    impl MockSensorServer {
+        fn wait_for_event(&self, needle: &str) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if self.events.lock().unwrap().iter().any(|(line, _)| line.contains(needle)) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Missing {needle} in {:?}",
+                    self.events.lock().unwrap()
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
     }
 
     impl Drop for MockSensorServer {
@@ -10293,6 +11675,10 @@ mod tests {
         let stop_bg = Arc::clone(&stop_srv);
         let offline = Arc::new(AtomicBool::new(false));
         let offline_bg = Arc::clone(&offline);
+        let hold_get = Arc::new(AtomicBool::new(false));
+        let hold_get_bg = Arc::clone(&hold_get);
+        let reject_release = Arc::new(AtomicBool::new(false));
+        let reject_release_bg = Arc::clone(&reject_release);
         let events = Arc::new(Mutex::new(Vec::<(String, Instant)>::new()));
         let events_bg = Arc::clone(&events);
 
@@ -10343,10 +11729,25 @@ mod tests {
                             let req = String::from_utf8_lossy(&buf[..n]);
                             let first_line = req.lines().next().unwrap_or("").to_string();
                             let body = if first_line.starts_with("POST ") {
+                                let reject = first_line.contains("value=null")
+                                    && reject_release_bg.load(Ordering::Acquire);
                                 events_bg.lock().unwrap().push((first_line, Instant::now()));
-                                r#"{"result":"ok"}"#.to_string()
+                                if reject {
+                                    r#"{"result":"error","message":"locked"}"#.to_string()
+                                } else {
+                                    r#"{"result":"ok"}"#.to_string()
+                                }
                             } else {
-                                events_bg.lock().unwrap().push((first_line, Instant::now()));
+                                let held = {
+                                    let mut events = events_bg.lock().unwrap();
+                                    events.push((first_line, Instant::now()));
+                                    hold_get_bg.load(Ordering::Acquire)
+                                };
+                                while held && hold_get_bg.load(Ordering::Acquire)
+                                    && !stop_bg.load(Ordering::Relaxed)
+                                {
+                                    thread::sleep(Duration::from_millis(2));
+                                }
                                 if offline_bg.load(Ordering::Acquire) {
                                     let _ = stream.write_all(
                                         b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -10374,6 +11775,8 @@ mod tests {
             url: format!("http://{addr}"),
             events,
             offline,
+            hold_get,
+            reject_release,
             stop: stop_srv,
             join: Some(srv),
         }
@@ -10603,6 +12006,266 @@ mod tests {
             2
         );
         assert!(controller.driven_ids().is_empty());
+    }
+
+    #[test]
+    fn blind_start_and_wake_hold_the_hub_and_reported_curve_until_fresh() {
+        assert_eq!(startup_hub_duty(30, true), DEFAULT_DROP_FAILSAFE_DUTY);
+        assert_eq!(startup_hub_duty(90, true), 90);
+        assert_eq!(startup_hub_duty(30, false), 30);
+        let mut hw = HwDesiredState { awaiting_sensor: true, ..Default::default() };
+        let mut ramp = FanRamp::new();
+        hw.hold_while_starting(&mut ramp, 30);
+        assert_eq!(ramp.current_u8(), Some(DEFAULT_DROP_FAILSAFE_DUTY));
+        hw.request_fan_duty(30, 20, false);
+        assert_eq!(hw.writable_fan_duty(0, 0, None, None), Some((DEFAULT_DROP_FAILSAFE_DUTY, 20)));
+        hw.hold_while_starting(&mut ramp, 85);
+        assert_eq!(ramp.current_u8(), Some(85));
+        hw.request_fan_duty(90, 20, true);
+        hw.hold_while_starting(&mut ramp, 100);
+        assert_eq!(ramp.current_u8(), Some(85));
+        hw.park_fans(FanPower::Suspended, true, 1);
+        hw.resume_fans();
+        hw.hold_while_starting(&mut ramp, 25);
+        assert_eq!(ramp.current_u8(), Some(90));
+        hw.request_fan_duty(30, 20, false);
+        assert_eq!(hw.writable_fan_duty(1, 1, None, None), Some((90, 20)));
+        let next = ramp.update(30.0, 10.0, 1.0);
+        hw.request_fan_duty(next, 20, true);
+        assert_eq!(hw.writable_fan_duty(1, 1, None, None), Some((80, 20)));
+    }
+
+    #[test]
+    fn suspend_hub_stays_parked_across_rescan_late_targets_and_shutdown() {
+        for blackout in [false, true] {
+            let mut hw = HwDesiredState::default();
+            hw.request_fan_duty(20, 10, true);
+            assert_eq!(hw.writable_fan_duty(0, 0, None, None), Some((20, 10)));
+            // A scan started before the sleep event cannot finish with an old write.
+            hw.park_fans(FanPower::Suspended, blackout, 1);
+            assert_eq!(hw.writable_fan_duty(0, 0, Some(20), Some(20)), None);
+            assert_eq!(hw.led_paused, blackout);
+            let floor = nzxt_handover_duty(Some(20), hw.fan_duty, Some(20));
+            assert_eq!(floor, DEFAULT_DROP_FAILSAFE_DUTY);
+            for _ in 0..4 {
+                hw.rescan_gen += 1;
+                assert!(!hw.request_fan_duty(10, 0, true));
+                assert_eq!(
+                    hw.writable_fan_duty(hw.suspend_fan_gen, 0, Some(floor), Some(floor)),
+                    None
+                );
+            }
+            hw.park_fans(FanPower::Suspended, blackout, 2);
+            assert_eq!(hw.suspend_ack_gen, 2);
+            hw.resume_fans();
+            // Consuming only the suspend event or only the resume event is insufficient.
+            assert_eq!(hw.writable_fan_duty(2, 0, Some(floor), None), None);
+            assert_eq!(hw.writable_fan_duty(1, 1, Some(floor), None), None);
+            hw.request_fan_duty(25, 0, false);
+            assert_eq!(hw.writable_fan_duty(2, 1, Some(floor), Some(92)), Some((92, 0)));
+            hw.request_fan_duty(100, 0, false);
+            assert_eq!(hw.writable_fan_duty(2, 1, Some(floor), None), Some((100, 0)));
+            hw.request_fan_duty(25, 0, true);
+            assert_eq!(hw.writable_fan_duty(2, 1, Some(floor), None), Some((25, 0)));
+            hw.park_fans(FanPower::ShuttingDown, true, 0);
+            hw.resume_fans();
+            assert_eq!(hw.fan_power, FanPower::ShuttingDown);
+            assert!(hw.led_paused);
+            assert!(!hw.request_fan_duty(15, 0, true));
+            assert_eq!(hw.writable_fan_duty(3, 1, Some(floor), None), None);
+        }
+    }
+
+    #[test]
+    fn suspend_sensor_power_supersedes_stale_polls_and_pending_tune_targets() {
+        let mut current = WorkerSharedConfig {
+            tune_running: true,
+            lhm_targets: BTreeMap::from([("fan".into(), 15)]),
+            lhm_test_ids: vec!["fan".into()],
+            ..Default::default()
+        };
+        let mut pending = current.clone();
+        current.park_fans(FanPower::Suspended);
+        current.park_fans(FanPower::Suspended);
+        current.lhm_reset_gen += 1;
+        assert_eq!(current.lhm_release_gen, 1);
+        assert_eq!(current.fan_power, FanPower::Suspended);
+        assert!(!current.tune_running && current.lhm_test_ids.is_empty());
+        assert!(current.lhm_targets.is_empty());
+        assert!(!pending.accept_fan_poll(&current));
+        assert_eq!(current.resume_fans(), 1);
+        assert!(!pending.accept_fan_poll(&current));
+        let mut fresh = current.clone();
+        assert!(fresh.accept_fan_poll(&current));
+        current.park_fans(FanPower::ShuttingDown);
+        current.resume_fans();
+        assert_eq!(current.fan_power, FanPower::ShuttingDown);
+        assert!(!fresh.accept_fan_poll(&current));
+    }
+
+    #[test]
+    fn suspend_and_resume_during_blocked_get_release_then_repoll_before_writing() {
+        let channel = "/lpc/nct6798d/control/0";
+        let server = mock_sensor_server(channel, 54);
+        let dir = std::env::temp_dir().join(format!(
+            "airglow-suspend-blocked-get-{}", std::process::id()
+        ));
+        let mut cfg = AppConfig::default();
+        cfg.settings.lhm_url = server.url.clone();
+        cfg.settings.demo_mode = false;
+        cfg.settings.openrgb_enabled = false;
+        cfg.settings.ipc_enabled = false;
+        cfg.settings.lights_off_on_sleep = true;
+        cfg.scene.on = true;
+        cfg.auto_check_updates = false;
+        cfg.automations_paused = true;
+        cfg.fan_channels.insert(channel.into(), FanChannelMode::Steady { duty: 85 });
+        let mut handle = spawn_test_engine(&dir, cfg);
+        let wait = Duration::from_secs(5);
+        let first = wait_for_snapshot(&handle, wait, |s| s.sensors.lhm_connected);
+        assert!(first.sensors.lhm_connected);
+        if !hardware_output_disabled() {
+            server.wait_for_event("value=85");
+        }
+        {
+            let mut events = server.events.lock().unwrap();
+            events.clear();
+            server.hold_get.store(true, Ordering::Release);
+        }
+        handle.send(EngineCommand::RescanHardware).unwrap();
+        server.wait_for_event("GET ");
+        // The hardware worker can acknowledge its blackout immediately. A blocked
+        // sensor worker cannot have released an active channel, even after that ack.
+        let finished = handle.suspend_sync(Duration::from_millis(250));
+        assert_eq!(finished, hardware_output_disabled());
+        assert!(!wait_for_snapshot(&handle, wait, |s| !s.effective_scene.on).effective_scene.on);
+        handle.send(EngineCommand::RescanHardware).unwrap();
+        handle.send(EngineCommand::SystemResume).unwrap();
+        assert!(wait_for_snapshot(&handle, wait, |s| s.effective_scene.on).effective_scene.on);
+        server.events.lock().unwrap().clear();
+        server.hold_get.store(false, Ordering::Release);
+        // The worker observes release + resume in a single snapshot. No further command
+        // should be needed to wake it, and every resumed POST requires a new GET.
+        server.wait_for_event("GET ");
+        if !hardware_output_disabled() {
+            server.wait_for_event("value=85");
+            let events = server.events.lock().unwrap();
+            let index = |needle: &str| events.iter().position(|(line, _)| line.contains(needle)).unwrap();
+            assert!(index("value=null") < index("GET "));
+            assert!(index("GET ") < index("value=85"));
+        }
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_sync_requires_confirmed_lhm_release_even_without_blackout() {
+        if hardware_output_disabled() {
+            return;
+        }
+        let channel = "/lpc/nct6798d/control/0";
+        let server = mock_sensor_server(channel, 54);
+        let dir = std::env::temp_dir().join(format!(
+            "airglow-suspend-release-{}", std::process::id()
+        ));
+        let mut cfg = AppConfig::default();
+        cfg.settings.lhm_url = server.url.clone();
+        cfg.settings.demo_mode = false;
+        cfg.settings.openrgb_enabled = false;
+        cfg.settings.ipc_enabled = false;
+        cfg.settings.lights_off_on_sleep = false;
+        cfg.auto_check_updates = false;
+        cfg.automations_paused = true;
+        cfg.fan_channels.insert(channel.into(), FanChannelMode::Steady { duty: 85 });
+        let mut handle = spawn_test_engine(&dir, cfg);
+        let wait = Duration::from_secs(3);
+        server.wait_for_event("value=85");
+        server.reject_release.store(true, Ordering::Release);
+        assert!(!handle.suspend_sync(wait));
+        assert!(server.events.lock().unwrap().iter().any(|(line, _)| line.contains("value=null")));
+        assert!(!handle.suspend_sync(wait), "a repeated suspend cannot turn refusal into success");
+        let warning = wait_for_snapshot(&handle, wait, |s| {
+            s.last_notice.as_deref().is_some_and(|msg| msg.contains("did not confirm"))
+        });
+        assert!(warning.last_notice.as_deref().unwrap().contains("automatic fan control"));
+
+        server.reject_release.store(false, Ordering::Release);
+        server.events.lock().unwrap().clear();
+        handle.send(EngineCommand::SystemResume).unwrap();
+        server.wait_for_event("value=85");
+        assert!(handle.suspend_sync(wait));
+        assert!(server.events.lock().unwrap().iter().any(|(line, _)| line.contains("value=null")));
+        handle.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn suspend_rescans_and_late_shutdown_updates_cannot_resume_control() {
+        if hardware_output_disabled() {
+            return;
+        }
+        let channel = "/lpc/nct6798d/control/0";
+        let server = mock_sensor_server(channel, 54);
+        let dir = std::env::temp_dir().join(format!(
+            "airglow-suspend-repeat-{}", std::process::id()
+        ));
+        let mut cfg = AppConfig::default();
+        cfg.settings.lhm_url = server.url.clone();
+        cfg.settings.demo_mode = false;
+        cfg.settings.openrgb_enabled = false;
+        cfg.settings.ipc_enabled = false;
+        cfg.settings.lights_off_on_sleep = false;
+        cfg.scene.on = true;
+        cfg.auto_check_updates = false;
+        cfg.automations_paused = true;
+        cfg.fan_channels.insert(channel.into(), FanChannelMode::Steady { duty: 85 });
+        let mut handle = spawn_test_engine(&dir, cfg);
+        let wait = Duration::from_secs(3);
+        let update = |duty| EngineCommand::SetFanChannelMode {
+            channel_id: channel.into(),
+            mode: FanChannelMode::Steady { duty },
+        };
+        server.wait_for_event("value=85");
+        for duty in [70, 65] {
+            server.events.lock().unwrap().clear();
+            assert!(handle.suspend_sync(wait));
+            server.wait_for_event("value=null");
+            handle.send(EngineCommand::RescanHardware).unwrap();
+            handle.send(update(duty)).unwrap();
+            handle.send(EngineCommand::RescanHardware).unwrap();
+            assert!(handle.suspend_sync(wait));
+            let parked = wait_for_snapshot(&handle, wait, |s| {
+                s.config.fan_channels.get(channel) == Some(&FanChannelMode::Steady { duty })
+            });
+            assert!(parked.effective_scene.on);
+            assert_eq!(parked.config.fan_channels[channel], FanChannelMode::Steady { duty });
+            {
+                let events = server.events.lock().unwrap();
+                let released = events.iter().position(|(line, _)| line.contains("value=null")).unwrap();
+                assert_eq!(events.len(), released + 1, "traffic while parked: {events:?}");
+            }
+            handle.send(EngineCommand::SystemResume).unwrap();
+            server.wait_for_event(&format!("value={duty}"));
+            let events = server.events.lock().unwrap();
+            let released = events.iter().position(|(line, _)| line.contains("value=null")).unwrap();
+            assert!(events[released + 1].0.starts_with("GET "));
+        }
+        server.events.lock().unwrap().clear();
+        handle.send(EngineCommand::SystemShutdown).unwrap();
+        server.wait_for_event("value=null");
+        handle.send(EngineCommand::SystemResume).unwrap();
+        handle.send(EngineCommand::RescanHardware).unwrap();
+        handle.send(update(55)).unwrap();
+        let terminal = wait_for_snapshot(&handle, wait, |s| {
+            s.config.fan_channels.get(channel) == Some(&FanChannelMode::Steady { duty: 55 })
+        });
+        assert_eq!(terminal.config.fan_channels[channel], FanChannelMode::Steady { duty: 55 });
+        assert!(!terminal.effective_scene.on);
+        handle.shutdown();
+        let events = server.events.lock().unwrap();
+        let released = events.iter().position(|(line, _)| line.contains("value=null")).unwrap();
+        assert_eq!(events.len(), released + 1, "traffic after shutdown: {events:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -10861,7 +12524,7 @@ mod tests {
             .expect("send SystemResume");
         let _ = wait_for_snapshot(&handle, Duration::from_secs(2), |s| s.effective_scene.on);
 
-        // With lights_off_on_sleep = false, suspend_sync completes immediately without blackout.
+        // Keeping the lights on skips blackout but still waits for fan handover.
         let mut settings = handle.rx.borrow().config.settings.clone();
         settings.lights_off_on_sleep = false;
         handle
@@ -10872,7 +12535,7 @@ mod tests {
         });
         assert!(
             handle.suspend_sync(Duration::from_secs(2)),
-            "suspend_sync must return true immediately when lights_off_on_sleep is disabled"
+            "suspend_sync must complete when lights_off_on_sleep is disabled"
         );
         let s_kept = handle.rx.borrow().clone();
         assert!(s_kept.effective_scene.on);
@@ -11181,6 +12844,7 @@ mod tests {
             direct_mode_index: Some(0),
             has_direct_mode: true,
             usb_vid_pid: Some((0x0B05, 0x19AF)),
+            remote_sdk: false,
         }];
 
         // User starts with discovered OpenRGB zone, then dismisses it via RemoveZone.
@@ -11246,6 +12910,17 @@ mod tests {
             true
         ));
         assert_eq!(pending_disabled, None);
+    }
+
+    #[test]
+    fn update_modes_keep_demo_and_preview_offline_and_package_installs_manual() {
+        assert_eq!(update_mode(true, false), UpdateMode::Disabled);
+        assert_eq!(update_mode(false, true), UpdateMode::Disabled);
+        assert_eq!(update_mode(true, true), UpdateMode::Disabled);
+        #[cfg(windows)]
+        assert_eq!(update_mode(false, false), UpdateMode::WindowsInstaller);
+        #[cfg(not(windows))]
+        assert_eq!(update_mode(false, false), UpdateMode::ReleasePage);
     }
 
     #[test]
@@ -11490,20 +13165,59 @@ mod tests {
     }
 
     #[test]
-    fn nzxt_handover_duty_and_retry_recover_from_transient_error() {
+    fn nzxt_handover_duty_only_advances_after_a_confirmed_write() {
         assert_eq!(nzxt_handover_duty(None, None, None), DEFAULT_DROP_FAILSAFE_DUTY);
         assert_eq!(nzxt_handover_duty(Some(40), None, None), DEFAULT_DROP_FAILSAFE_DUTY);
         assert_eq!(nzxt_handover_duty(None, Some(75), None), 75);
         assert_eq!(nzxt_handover_duty(None, Some(25), Some(80)), 80);
         assert_eq!(nzxt_handover_duty(Some(40), Some(85), None), 85);
 
-        let mut attempts = 0usize;
-        let ok = retry_nzxt_handover(3, Duration::ZERO, || {
-            attempts += 1;
-            attempts >= 2
+        let mut last_requested = Some(25);
+        assert!(!park_nzxt_fans(&mut last_requested, None, Some(80), |duty| {
+            assert_eq!(duty, 80);
+            false
+        }));
+        assert_eq!(last_requested, Some(25));
+        assert!(park_nzxt_fans(&mut last_requested, Some(20), Some(80), |duty| {
+            assert_eq!(duty, 80);
+            true
+        }));
+        assert_eq!(last_requested, Some(80));
+    }
+
+    #[test]
+    fn suspend_requires_confirmed_usb_handover_with_or_without_lhm() {
+        let mut state = SuspendSyncState::default();
+        assert_eq!(state.outcome(1), None);
+        state.finish_usb(1, false);
+        assert_eq!(state.outcome(1), Some(false));
+        state.finish_usb(1, true);
+        assert_eq!(state.outcome(1), Some(false));
+        assert_eq!(state.outcome(2), None);
+        state.finish_usb(2, true);
+        assert_eq!(state.outcome(2), Some(true));
+
+        state.required_lhm_release = 5;
+        state.finish_usb(3, false);
+        state.lhm_release_result = Some((4, true));
+        assert_eq!(state.outcome(3), None);
+        state.lhm_release_result = Some((5, true));
+        assert_eq!(state.outcome(3), Some(false));
+        state.finish_usb(4, true);
+        assert_eq!(state.outcome(4), Some(true));
+        state.lhm_release_result = Some((5, false));
+        assert_eq!(state.outcome(4), Some(false));
+    }
+
+    #[test]
+    fn suspend_with_no_open_fans_needs_no_write() {
+        let mut manager = HidOutputManager::new();
+        let mut last_requested = None;
+        let ok = park_nzxt_fans(&mut last_requested, None, None, |duty| {
+            manager.handover_fans(duty, Duration::ZERO)
         });
         assert!(ok);
-        assert_eq!(attempts, 2);
+        assert_eq!(manager.last_fan_duty(), None);
     }
 
     #[test]
@@ -11773,6 +13487,7 @@ mod tests {
         execute_emergency_fan_handover_for(&[]);
         let shared_cfg = Arc::new((
             Mutex::new(WorkerSharedConfig {
+                fan_power: FanPower::Running,
                 lhm_url: String::new(),
                 lhm_source_gen: 0,
                 demo_mode: false,
@@ -11805,6 +13520,8 @@ mod tests {
                 frame_gen: 0,
                 fan_duty: Some(55),
                 fan_min_duty: crate::config::MIN_FAN_DUTY,
+                fan_power: FanPower::Running,
+                awaiting_sensor: false,
                 openrgb_enabled: false,
                 openrgb_host: String::new(),
                 openrgb_port: 6742,

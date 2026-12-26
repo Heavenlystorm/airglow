@@ -15,6 +15,8 @@ pub mod inputs;
 pub mod ipc;
 pub mod journeys;
 pub mod lhm_control;
+#[cfg(target_os = "linux")]
+pub mod linux_bridge;
 pub mod migrate;
 pub mod openrgb;
 pub mod sensors;

@@ -334,11 +334,14 @@ fn expand_env_vars_with_profile(
         return expand_env_vars(raw);
     };
     let profile_str = profile.to_string_lossy();
-    let appdata_fallback = profile.join("AppData").join("Roaming");
+    // Task XML always contains Windows paths, including when inspected on
+    // another platform. Use Windows separators for these textual expansions.
+    let base = profile_str.trim_end_matches(['\\', '/']);
+    let appdata_fallback = PathBuf::from(format!(r"{base}\AppData\Roaming"));
     let appdata_str = appdata_dir
         .unwrap_or(appdata_fallback.as_path())
         .to_string_lossy();
-    let local_fallback = profile.join("AppData").join("Local");
+    let local_fallback = PathBuf::from(format!(r"{base}\AppData\Local"));
     let local_str = local_appdata_dir
         .unwrap_or(local_fallback.as_path())
         .to_string_lossy();
@@ -417,6 +420,31 @@ fn task_commands_for_sid(xml: &str, user_sid: Option<&str>) -> Vec<String> {
 /// Commands of every `<Exec>` action in a task definition, unescaped and env-expanded.
 pub fn task_commands(xml: &str) -> Vec<String> {
     task_commands_for_sid(xml, None)
+}
+
+/// Managed sign-in tasks always use one absolute executable. Keep the literal
+/// command here. Expanding environment variables could turn another user's
+/// action into a different path in the elevated helper's environment.
+pub(crate) fn single_task_command(xml: &str) -> Option<String> {
+    let actions = element_texts(xml, "Actions");
+    let [actions] = actions.as_slice() else {
+        return None;
+    };
+    if ["ComHandler", "ShowMessage", "SendEmail"]
+        .iter()
+        .any(|tag| !element_texts(actions, tag).is_empty())
+    {
+        return None;
+    }
+    let exec = element_texts(actions, "Exec");
+    let [exec] = exec.as_slice() else {
+        return None;
+    };
+    let commands = element_texts(exec, "Command");
+    let [command] = commands.as_slice() else {
+        return None;
+    };
+    Some(xml_unescape(command.trim()))
 }
 
 /// Whether the task itself is enabled (`<Settings><Enabled>`; absent means enabled).
@@ -1336,6 +1364,11 @@ mod tests {
             r"C:\Program Files\Airglow\Backend\OpenRGB\OpenRGB.exe"
         );
 
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_shortcut_resolves_against_windows_startup_folder() {
         // Even when only a relative path is present, normalizing against the Startup folder
         // resolves `..` so `is_managed` recognizes the managed backend.
         let startup_folder =

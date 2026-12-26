@@ -81,7 +81,7 @@ end;
 $form = (Get-WizardSection 'var' 'function GetTaskUser') + $simulated + [Environment]::NewLine +
     (Get-WizardSection 'function AllowLiveOperation' 'function InitializeSetup') +
     (Get-WizardSection 'function ShouldSetUpHardware' 'function IsCleanFinish') +
-    (Get-WizardSection 'procedure RegisterPreviousData' 'function ReadBackendNotes') +
+    (Get-WizardSection 'procedure RegisterPreviousData' 'procedure RemoveLegacySquirrelEntry') +
     (Get-WizardSection 'function UpdateReadyMemo' 'procedure InitializeWizard')
 $form = $form.Replace('if WizardSilent or ReadyOptionsPlaced', "if HasCmdSwitch('TESTSILENT') or ReadyOptionsPlaced")
 $form = $form.Replace("RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Airglow')", 'HasSimulatedRun')
@@ -99,8 +99,24 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   WriteStartup, ResetApproval: Boolean;
+  SummaryPath, Summary, Notes: String;
 begin
   if AllowLiveOperation(True) = HasCmdSwitch('EXPECTBLOCK') then Fail('Incorrect dry-run handling');
+  if HasCmdSwitch('RESUME') or HasCmdSwitch('RESTART') then
+  begin
+    BackendOutcome := 'reboot';
+    SummaryPath := ExpandConstant('{tmp}\test-summary.txt');
+    if HasCmdSwitch('RESUME') then Summary := 'resume' else Summary := 'reboot';
+    SaveStringToFile(SummaryPath, Summary + #13#10 + 'Staged' + #13#10 + 'One note', False);
+    Notes := ReadBackendNotes(SummaryPath);
+    if (Notes <> '- One note') or (BackendResume <> HasCmdSwitch('RESUME')) then
+      Fail('Incorrect handling of restart summary');
+    if (Pos('Finish setup', RestartInstructions(BackendResume)) > 0) <> BackendResume then
+      Fail('Wrong instructions for hardware handoff');
+    BackendOutcome := 'ok';
+    Notes := ReadBackendNotes(SummaryPath);
+    if BackendResume then Fail('An old summary must not trigger continuation');
+  end;
   WizardForm.ReadyMemo.Text := UpdateReadyMemo('  ', #13#10, '', '', '', '', '', '');
   WasAlreadyInstalled := HasCmdSwitch('UPGRADE');
   HadExistingRunValue := HasSimulatedRun;
@@ -191,6 +207,7 @@ $exe = Join-Path $root 'AirglowFormChecks.exe'
 $state = Join-Path $root 'form-state.txt'
 $cases = @(
     '/FRESH', '/UPGRADE', '/PREVIOUSAUTOSTART', '/PREVIOUSDESKTOP',
+    '/RESUME /UPGRADE', '/RESTART',
     '/NOBACKEND', '/NOAUTOSTART', '/DESKTOPICON',
     '/NOBACKEND /NOAUTOSTART /DESKTOPICON', '/TESTSILENT',
     '/TESTSILENT /NOBACKEND /NOAUTOSTART /DESKTOPICON',
@@ -203,7 +220,7 @@ $cases = @(
     '/TESTSILENT /UPGRADE /DIRECTRUN /DISABLEDSTARTUP /PREVIOUSDESKTOP /NOBACKEND /DESKTOPICON',
     '/TESTSILENT /UPGRADE /DIRECTRUN /NOBACKEND /NOAUTOSTART',
     '/SQUIRRELRUN /DISABLEDSTARTUP', '/SQUIRRELRUN', '/FRESH /DISABLEDSTARTUP',
-    '/EXPECTBLOCK --dry-run', '/EXPECTBLOCK /DRYRUN', '/EXPECTBLOCK /DRY-RUN'
+    '/EXPECTBLOCK --dry-run', '/EXPECTBLOCK /DRYRUN', '/EXPECTBLOCK /DRY-RUN', '/EXPECTBLOCK /VERIFYBUNDLE'
 )
 foreach ($noBackend in @($false, $true)) {
     $defines = @()

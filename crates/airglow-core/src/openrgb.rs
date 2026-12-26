@@ -20,6 +20,15 @@ const PKT_UPDATE_LEDS: u32 = 1050;
 const PKT_UPDATE_ZONE_LEDS: u32 = 1051;
 const PKT_SET_CUSTOM_MODE: u32 = 1100;
 const PKT_UPDATE_MODE: u32 = 1101;
+// OpenRGB 1.1 advertises SDK 6 but negotiates 5 for this client. Protocols
+// 0–5 share indexed controller IDs. SDK 6 uses a different ID and ACK model.
+const SDK_VERSION: u32 = 5;
+const MAX_CONTROLLERS: usize = 256;
+const MAX_ENUMERATION_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ZONES_PER_CONTROLLER: usize = 4096;
+const MAX_ZONE_LEDS: usize = u16::MAX as usize;
+const ZONE_SIZE_EFFECTS_ONLY: u32 = 1;
+const CONTROLLER_HIDDEN: u32 = 1 << 3;
 const MAX_SKIPPED_ASYNC_PACKETS: usize = 16;
 const LIVENESS_DEADLINE: Duration = Duration::from_millis(100);
 const LIVENESS_PER_READ_MAX: Duration = Duration::from_millis(50);
@@ -151,6 +160,9 @@ pub struct OpenRgbControllerMeta {
     pub direct_mode_index: Option<i32>,
     pub has_direct_mode: bool,
     pub usb_vid_pid: Option<(u16, u16)>,
+    /// True only when the connected socket identifies another machine.
+    /// USB identifiers and device-node numbers belong to that machine.
+    pub remote_sdk: bool,
 }
 
 impl OpenRgbControllerMeta {
@@ -162,7 +174,7 @@ impl OpenRgbControllerMeta {
     /// True when this OpenRGB controller represents a USB HID device already owned by Airglow's
     /// native HID driver (so Airglow never double-drives the same hardware over both HID and OpenRGB).
     pub fn matches_native_hid(&self, native_vid_pids: &[(u16, u16)]) -> bool {
-        if native_vid_pids.is_empty() {
+        if self.remote_sdk || native_vid_pids.is_empty() {
             return false;
         }
         // When OpenRGB reports a concrete USB VID/PID, trust exact matching instead of falling
@@ -171,9 +183,15 @@ impl OpenRgbControllerMeta {
         if let Some(vp) = self.usb_vid_pid {
             return native_vid_pids.contains(&vp);
         }
+        // On Linux the worker has already resolved every open native RGB
+        // path to its exact VID/PID. A different hidraw node must not be
+        // suppressed just because a fan-only hub has a similar product name.
+        if hid_location(&self.location).is_some_and(|path| path.starts_with("/dev/hidraw")) {
+            return false;
+        }
         let lower_name = self.name.to_ascii_lowercase();
-        let is_hid_loc = self.location.to_ascii_lowercase().starts_with("hid:");
-        let has_asus_hid = native_vid_pids.iter().any(|&(v, _)| v == 0x0B05);
+        let is_hid_loc = hid_location(&self.location).is_some();
+        let has_asus_hid = native_vid_pids.iter().any(|&(v, _)| v == crate::devices::ASUS_VID);
         if has_asus_hid
             && is_hid_loc
             && lower_name.contains("aura")
@@ -183,7 +201,7 @@ impl OpenRgbControllerMeta {
         {
             return true;
         }
-        let has_nzxt_hid = native_vid_pids.iter().any(|&(v, _)| v == 0x1E71);
+        let has_nzxt_hid = native_vid_pids.iter().any(|&(v, _)| v == crate::devices::NZXT_VID);
         has_nzxt_hid
             && lower_name.contains("nzxt")
             && (lower_name.contains("hue")
@@ -198,6 +216,8 @@ impl OpenRgbControllerMeta {
 /// `skip_fallback` mask marking OpenRGB controllers already driven directly via native USB HID.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenRgbZoneRoutes {
+    /// Slot numbers are only valid for the connection that supplied them.
+    pub session_id: u64,
     pub has_openrgb_zones: bool,
     pub routes: Vec<(usize, Vec<usize>)>,
     pub route_zones: Vec<(usize, Vec<(u32, usize)>)>,
@@ -213,10 +233,20 @@ pub struct OpenRgbControllerInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRgbStatus {
+    /// A scan or a newly launched service is still starting up.
+    pub starting: bool,
+    /// The SDK answered, including a valid response with zero controllers.
+    /// Only the client itself owns and tracks a writable stream.
     pub connected: bool,
     pub controller_count: u32,
     pub message: String,
     pub controllers: Vec<OpenRgbControllerInfo>,
+}
+
+impl OpenRgbStatus {
+    pub fn has_controllers(&self) -> bool {
+        self.connected && self.controller_count > 0
+    }
 }
 
 /// Lower-case, hyphen-separated form of a controller name, as used inside zone ids.
@@ -448,10 +478,36 @@ fn reorder_rgb(c: [u8; 3], order: ColorOrder) -> [u8; 3] {
     }
 }
 
+/// A custom host can resolve to loopback or to the machine's own LAN address.
+/// Compare the connected socket's addresses, including IPv4-mapped IPv6.
+/// Inconclusive comparisons retain the native duplicate protection.
+fn remote_sdk_peer(local: Option<SocketAddr>, peer: Option<SocketAddr>) -> bool {
+    let (Some(local), Some(peer)) = (local, peer) else {
+        return false;
+    };
+    let local = local.ip().to_canonical();
+    let peer = peer.ip().to_canonical();
+    let unicast = |ip: IpAddr| {
+        !ip.is_loopback()
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && !matches!(ip, IpAddr::V4(v4) if v4.is_broadcast() || v4.octets()[0] == 0)
+    };
+    local != peer && local.is_ipv4() == peer.is_ipv4() && unicast(local) && unicast(peer)
+}
+
 fn resolve_socket_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let trimmed = host.trim();
     if trimmed.is_empty() {
         return Err(format!("Invalid address :{port}"));
+    }
+    // Minimal Linux images may omit localhost in /etc/hosts or map it only
+    // to ::1. Never send this special-use name to an external DNS resolver.
+    if trimmed.eq_ignore_ascii_case("localhost") || trimmed.eq_ignore_ascii_case("localhost.") {
+        return Ok(vec![
+            SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+        ]);
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -480,6 +536,7 @@ struct ConnectedSession {
     protocol: u32,
     controllers: Vec<OpenRgbControllerInfo>,
     controller_meta: Vec<OpenRgbControllerMeta>,
+    mode_packets: Vec<ControllerMode>,
 }
 
 struct ProbeOutcome {
@@ -652,13 +709,13 @@ fn check_stream_liveness_with_deadline(
 fn connect_and_handshake(
     host: &str,
     port: u16,
-    native_hid_vid_pids: &[(u16, u16)],
 ) -> (OpenRgbStatus, Option<ConnectedSession>) {
     let addrs = match resolve_socket_addrs(host, port) {
         Ok(a) => a,
         Err(msg) => {
             return (
                 OpenRgbStatus {
+                    starting: false,
                     connected: false,
                     controller_count: 0,
                     message: msg,
@@ -679,6 +736,7 @@ fn connect_and_handshake(
     let Some(mut stream) = connected_stream else {
         return (
             OpenRgbStatus {
+                starting: false,
                 connected: false,
                 controller_count: 0,
                 message: format!("OpenRGB SDK offline at {}:{port}", host.trim()),
@@ -693,29 +751,26 @@ fn connect_and_handshake(
     let _ = stream.set_read_timeout(Some(PACKET_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
 
-    // Negotiate protocol version (ask for 3; protocol 0 servers may not answer).
-    let ver_req = encode_packet(0, PKT_REQUEST_PROTOCOL_VERSION, &3u32.to_le_bytes());
+    // Protocol 0 ignores version requests. Reserve the rest of the handshake
+    // deadline for its count/data replies instead of using it all on this read.
+    let ver_req = encode_packet(0, PKT_REQUEST_PROTOCOL_VERSION, &SDK_VERSION.to_le_bytes());
+    let version_deadline = Instant::now() + PACKET_READ_TIMEOUT;
     let mut protocol = 0u32;
     if stream.write_all(&ver_req).is_ok()
-        && let Some((_, pkt_type, body)) =
-            read_packet_skip_async(&mut stream, PKT_REQUEST_PROTOCOL_VERSION, None, deadline)
-        && pkt_type == PKT_REQUEST_PROTOCOL_VERSION
+        && let Some((body, _)) =
+            read_packet_skip_async(&mut stream, PKT_REQUEST_PROTOCOL_VERSION, None, version_deadline)
         && body.len() >= 4
     {
-        protocol = u32::from_le_bytes([body[0], body[1], body[2], body[3]]).min(3);
+        protocol = u32::from_le_bytes([body[0], body[1], body[2], body[3]]).min(SDK_VERSION);
     }
 
     if let Some(rem) = remaining_timeout(deadline, PACKET_READ_TIMEOUT) {
         let _ = stream.set_write_timeout(Some(rem));
     }
-    let _ = stream.write_all(&encode_packet(0, PKT_SET_CLIENT_NAME, b"Airglow\0"));
-    if remaining_timeout(deadline, PACKET_READ_TIMEOUT).is_none()
-        || stream
-            .write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &[]))
-            .is_err()
-    {
+    if stream.write_all(&encode_packet(0, PKT_SET_CLIENT_NAME, b"Airglow\0")).is_err() {
         return (
             OpenRgbStatus {
+                starting: false,
                 connected: false,
                 controller_count: 0,
                 message: "OpenRGB handshake failed".to_string(),
@@ -725,11 +780,28 @@ fn connect_and_handshake(
         );
     }
 
-    let Some((_, PKT_REQUEST_CONTROLLER_COUNT, body)) =
+    enumerate_controllers(stream, protocol, deadline, MAX_ENUMERATION_BYTES, true)
+}
+
+/// A controller list is indexed, so even a same-count replacement can change
+/// every route. Retry a changing inventory once, keeping the original handshake
+/// deadline and byte budget. No mode or pixel commands are sent during discovery.
+fn enumerate_controllers(
+    mut stream: TcpStream,
+    protocol: u32,
+    deadline: Instant,
+    mut remaining_bytes: usize,
+    can_retry: bool,
+) -> (OpenRgbStatus, Option<ConnectedSession>) {
+    let count_reply = remaining_timeout(deadline, PACKET_READ_TIMEOUT).and_then(|timeout| {
+        stream.set_write_timeout(Some(timeout)).ok()?;
+        stream.write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &[])).ok()?;
         read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_COUNT, None, deadline)
-    else {
+    });
+    let Some((body, _)) = count_reply else {
         return (
             OpenRgbStatus {
+                starting: false,
                 connected: false,
                 controller_count: 0,
                 message: "OpenRGB controller count read failed".to_string(),
@@ -738,9 +810,10 @@ fn connect_and_handshake(
             None,
         );
     };
-    if body.len() < 4 {
+    if body.len() != 4 {
         return (
             OpenRgbStatus {
+                starting: false,
                 connected: false,
                 controller_count: 0,
                 message: "OpenRGB invalid controller count packet".to_string(),
@@ -753,7 +826,8 @@ fn connect_and_handshake(
     if count == 0 {
         return (
             OpenRgbStatus {
-                connected: false,
+                starting: false,
+                connected: true,
                 controller_count: 0,
                 message: "OpenRGB SDK online (0 controllers)".to_string(),
                 controllers: Vec::new(),
@@ -762,39 +836,78 @@ fn connect_and_handshake(
         );
     }
 
-    let expected_count = count.min(32);
+    if count > MAX_CONTROLLERS as u32 {
+        return (
+            OpenRgbStatus {
+                starting: false,
+                connected: false,
+                controller_count: 0,
+                message: format!("OpenRGB reported {count} controllers (limit {MAX_CONTROLLERS})"),
+                controllers: Vec::new(),
+            },
+            None,
+        );
+    }
+    let expected_count = count;
+    let remote_sdk = remote_sdk_peer(stream.local_addr().ok(), stream.peer_addr().ok());
     let mut controllers = Vec::with_capacity(expected_count as usize);
     let mut controller_meta = Vec::with_capacity(expected_count as usize);
+    let mut mode_packets = Vec::with_capacity(expected_count as usize);
 
     for idx in 0..expected_count {
         let Some(write_timeout) = remaining_timeout(deadline, PACKET_READ_TIMEOUT) else {
             break;
         };
         let _ = stream.set_write_timeout(Some(write_timeout));
-        let req_body = protocol.to_le_bytes();
+        let version = protocol.to_le_bytes();
+        let req_body: &[u8] = if protocol == 0 { &[] } else { &version };
         if stream
-            .write_all(&encode_packet(idx, PKT_REQUEST_CONTROLLER_DATA, &req_body))
+            .write_all(&encode_packet(idx, PKT_REQUEST_CONTROLLER_DATA, req_body))
             .is_err()
         {
             break;
         }
         let pkt_deadline = deadline.min(Instant::now() + PACKET_READ_DEADLINE);
-        let Some((_, PKT_REQUEST_CONTROLLER_DATA, body)) =
+        let Some((body, list_changed)) =
             read_packet_skip_async(&mut stream, PKT_REQUEST_CONTROLLER_DATA, Some(idx), pkt_deadline)
         else {
             // Abort enumeration on timeout/EOF/desync instead of shifting subsequent replies.
             break;
         };
-        let (meta, direct_mode_bytes) = parse_controller_data(idx, &body, protocol);
-        let owned_by_native_hid = meta.matches_native_hid(native_hid_vid_pids);
-        if !owned_by_native_hid {
-            if let (Some(mode_idx), Some(raw_bytes)) = (meta.direct_mode_index, direct_mode_bytes) {
-                let mode_payload = encode_update_mode(mode_idx, &raw_bytes);
-                let _ = stream.write_all(&encode_packet(idx, PKT_UPDATE_MODE, &mode_payload));
-            } else {
-                let _ = stream.write_all(&encode_packet(idx, PKT_SET_CUSTOM_MODE, &[]));
+        if body.len() > remaining_bytes {
+            break;
+        }
+        remaining_bytes -= body.len();
+        if list_changed {
+            if can_retry {
+                // Consume the outstanding reply before reusing this socket. The
+                // new count and every descriptor, including slot 0, must agree.
+                return enumerate_controllers(stream, protocol, deadline, remaining_bytes, false);
+            }
+            break;
+        }
+        let (mut meta, direct_mode_bytes) = parse_controller_data(idx, &body, protocol);
+        meta.remote_sdk = remote_sdk;
+        if !remote_sdk
+            && let Some(path) = hid_location(&meta.location)
+            && path.starts_with("/dev/hidraw")
+            && is_placeholder_serial(&slugify(&meta.serial))
+        {
+            let stable = crate::devices::stable_hid_path(path);
+            if stable != path {
+                meta.location_key = format!("usb-{:08x}", fnv1a_32(&stable));
             }
         }
+        // Discovery itself is read-only. The worker activates only the first
+        // time a nonempty frame actually targets this exact controller.
+        let mode = if meta.led_count == 0 {
+            Vec::new()
+        } else if let (Some(mode_idx), Some(raw)) = (meta.direct_mode_index, direct_mode_bytes) {
+            encode_packet(idx, PKT_UPDATE_MODE, &encode_update_mode(mode_idx, &raw))
+        } else {
+            encode_packet(idx, PKT_SET_CUSTOM_MODE, &[])
+        };
+        mode_packets.push(ControllerMode { packet: mode, active: false });
         controllers.push(OpenRgbControllerInfo {
             index: idx,
             name: meta.name.clone(),
@@ -806,6 +919,7 @@ fn connect_and_handshake(
     if controllers.len() != expected_count as usize {
         return (
             OpenRgbStatus {
+                starting: false,
                 connected: false,
                 controller_count: 0,
                 message: "OpenRGB controller enumeration failed".to_string(),
@@ -821,6 +935,7 @@ fn connect_and_handshake(
     let _ = stream.set_write_timeout(Some(PACKET_READ_TIMEOUT));
     let loaded_count = controllers.len() as u32;
     let status = OpenRgbStatus {
+        starting: false,
         connected: true,
         controller_count: loaded_count,
         message: format!("Connected ({loaded_count} controllers)"),
@@ -831,6 +946,7 @@ fn connect_and_handshake(
         protocol,
         controllers,
         controller_meta,
+        mode_packets,
     };
     (status, Some(session))
 }
@@ -838,12 +954,30 @@ fn connect_and_handshake(
 type ZoneFrameCache = HashMap<(usize, u32), (Vec<[u8; 3]>, Option<Instant>)>;
 type UnmatchedZoneGroups = HashMap<(String, Option<String>), Vec<(u32, usize)>>;
 
+struct ControllerMode {
+    packet: Vec<u8>,
+    active: bool,
+}
+
+fn append_pending_mode(modes: &mut [ControllerMode], slot: usize, packets: &mut Vec<u8>) {
+    if let Some(mode) = modes.get_mut(slot)
+        && !mode.active
+    {
+        packets.extend_from_slice(&mode.packet);
+        mode.active = true;
+    }
+}
+
 pub struct OpenRgbClient {
     stream: Option<TcpStream>,
     protocol: u32,
     controllers: Vec<OpenRgbControllerInfo>,
     controller_meta: Vec<OpenRgbControllerMeta>,
     controller_slugs: Vec<String>,
+    pending_modes: Vec<ControllerMode>,
+    native_paths: Vec<(String, u16, u16)>,
+    native_vid_pids: Vec<(u16, u16)>,
+    native_slots: Vec<bool>,
     last_sent: Vec<Vec<[u8; 3]>>,
     last_send_at: Vec<Option<Instant>>,
     last_zone_sent: ZoneFrameCache,
@@ -861,10 +995,14 @@ impl OpenRgbClient {
     pub fn new() -> Self {
         Self {
             stream: None,
-            protocol: 3,
+            protocol: SDK_VERSION,
             controllers: Vec::new(),
             controller_meta: Vec::new(),
             controller_slugs: Vec::new(),
+            pending_modes: Vec::new(),
+            native_paths: Vec::new(),
+            native_vid_pids: Vec::new(),
+            native_slots: Vec::new(),
             last_sent: Vec::new(),
             last_send_at: Vec::new(),
             last_zone_sent: HashMap::new(),
@@ -876,6 +1014,7 @@ impl OpenRgbClient {
             probe_in_flight: None,
             probe_thread_active: Arc::new(AtomicBool::new(false)),
             last_status: OpenRgbStatus {
+                starting: true,
                 connected: false,
                 controller_count: 0,
                 message: "Scanning…".to_string(),
@@ -910,10 +1049,13 @@ impl OpenRgbClient {
         self.controllers.clear();
         self.controller_meta.clear();
         self.controller_slugs.clear();
+        self.pending_modes.clear();
+        self.native_slots.clear();
         self.last_sent.clear();
         self.last_send_at.clear();
         self.last_zone_sent.clear();
         self.last_status = OpenRgbStatus {
+            starting: false,
             connected: false,
             controller_count: 0,
             message: "Disconnected".to_string(),
@@ -924,16 +1066,68 @@ impl OpenRgbClient {
     fn install_session(&mut self, session: ConnectedSession) {
         self.protocol = session.protocol;
         self.controller_slugs = session
-            .controllers
+            .controller_meta
             .iter()
-            .map(|c| slugify(&c.name))
+            .map(|c| c.slug.clone())
             .collect();
         self.controllers = session.controllers;
         self.controller_meta = session.controller_meta;
+        self.pending_modes = session.mode_packets;
         self.last_sent = vec![Vec::new(); self.controllers.len()];
         self.last_send_at = vec![None; self.controllers.len()];
         self.last_zone_sent.clear();
         self.stream = Some(session.stream);
+        self.refresh_native_slots();
+    }
+
+    /// Resolve local VID/PID from the same paths Airglow successfully
+    /// opened. Never infer identity from another computer's hidraw numbering.
+    pub fn set_native_rgb_paths(&mut self, paths: Vec<(String, u16, u16)>) -> bool {
+        if self.native_paths == paths {
+            return false;
+        }
+        self.native_vid_pids = paths.iter().map(|(_, v, p)| (*v, *p)).collect();
+        self.native_paths = paths;
+        self.refresh_native_slots();
+        true
+    }
+
+    fn refresh_native_slots(&mut self) {
+        self.native_slots.resize(self.controller_meta.len(), false);
+        for (slot, meta) in self.controller_meta.iter_mut().enumerate() {
+            if !meta.remote_sdk && let Some(path) = hid_location(&meta.location) {
+                let key = crate::devices::physical_hid_key(path);
+                meta.usb_vid_pid = parse_vid_pid_from_location(path).or_else(|| {
+                    self.native_paths.iter()
+                        .find(|(p, _, _)| p == &key)
+                        .map(|(_, v, p)| (*v, *p))
+                });
+            }
+            let owned = meta.matches_native_hid(&self.native_vid_pids);
+            if self.native_slots[slot] != owned {
+                // A native driver may change both mode and colors during its
+                // ownership. Resend even a previously cached static frame.
+                self.native_slots[slot] = owned;
+                self.pending_modes[slot].active = false;
+                self.last_sent[slot].clear();
+                self.last_send_at[slot] = None;
+                self.last_zone_sent.retain(|&(s, _), _| slot != s);
+            }
+        }
+    }
+
+    /// Stop using indexed IDs as soon as the server reports a list update.
+    /// This also protects an active animation between periodic idle scans.
+    fn flush_packets(&mut self) {
+        if self.pkt_buf.is_empty() {
+            return;
+        }
+        if let Some(stream) = self.stream.as_mut()
+            && (check_stream_liveness(stream) != StreamLiveness::Alive
+                || stream.write_all(&self.pkt_buf).is_err())
+        {
+            self.disconnect();
+        }
     }
 
     /// Checks whether a background probe started by `poll_connect` has completed without blocking.
@@ -972,6 +1166,10 @@ impl OpenRgbClient {
         port: u16,
         native_hid_vid_pids: &[(u16, u16)],
     ) -> OpenRgbStatus {
+        if self.native_vid_pids != native_hid_vid_pids {
+            native_hid_vid_pids.clone_into(&mut self.native_vid_pids);
+            self.refresh_native_slots();
+        }
         if let Some(status) = self.check_probe_ready() {
             return status;
         }
@@ -981,6 +1179,7 @@ impl OpenRgbClient {
             match check_stream_liveness(stream) {
                 StreamLiveness::Alive => {
                     let status = OpenRgbStatus {
+                        starting: false,
                         connected: true,
                         controller_count: self.controllers.len() as u32,
                         message: format!("Connected ({} controllers)", self.controllers.len()),
@@ -1008,13 +1207,11 @@ impl OpenRgbClient {
         let slot_bg = Arc::clone(&slot);
         let active_bg = Arc::clone(&self.probe_thread_active);
         let host_owned = host.to_string();
-        let hid_exclusions = native_hid_vid_pids.to_vec();
         if thread::Builder::new()
             .name("airglow-orgb-probe".to_string())
             .spawn(move || {
                 let _guard = ResetBoolGuard(active_bg);
-                let (status, session) =
-                    connect_and_handshake(&host_owned, port, &hid_exclusions);
+                let (status, session) = connect_and_handshake(&host_owned, port);
                 if let Ok(mut g) = slot_bg.lock() {
                     *g = Some(ProbeOutcome {
                         probe_gen,
@@ -1028,12 +1225,13 @@ impl OpenRgbClient {
             self.probe_in_flight = Some((probe_gen, slot));
         } else {
             self.probe_thread_active.store(false, Ordering::Release);
-            return self.ensure_connected_with_hid_exclusions(host, port, native_hid_vid_pids);
+            self.last_status.message = "OpenRGB discovery worker unavailable".to_string();
         }
         self.last_status.clone()
     }
 
-    /// Synchronous connect and handshake (used by `probe_server`, tests, and benchmarks).
+    /// Synchronously acquire all non-native controllers. For read-only
+    /// diagnostics use `probe_server`; the worker uses deferred activation.
     pub fn ensure_connected(&mut self, host: &str, port: u16) -> OpenRgbStatus {
         self.ensure_connected_with_hid_exclusions(host, port, &[])
     }
@@ -1044,11 +1242,16 @@ impl OpenRgbClient {
         port: u16,
         native_hid_vid_pids: &[(u16, u16)],
     ) -> OpenRgbStatus {
+        if self.native_vid_pids != native_hid_vid_pids {
+            native_hid_vid_pids.clone_into(&mut self.native_vid_pids);
+            self.refresh_native_slots();
+        }
         if let Some(stream) = self.stream.as_mut()
             && !self.controllers.is_empty()
             && check_stream_liveness(stream) == StreamLiveness::Alive
         {
             let status = OpenRgbStatus {
+                starting: false,
                 connected: true,
                 controller_count: self.controllers.len() as u32,
                 message: format!("Connected ({} controllers)", self.controllers.len()),
@@ -1058,9 +1261,19 @@ impl OpenRgbClient {
             return status;
         }
         self.disconnect();
-        let (status, session) = connect_and_handshake(host, port, native_hid_vid_pids);
+        let (status, session) = connect_and_handshake(host, port);
         if let Some(sess) = session {
             self.install_session(sess);
+            self.pkt_buf.clear();
+            for (slot, &owned) in self.native_slots.iter().enumerate() {
+                if !owned && !self.controller_meta[slot].remote_sdk {
+                    append_pending_mode(&mut self.pending_modes, slot, &mut self.pkt_buf);
+                }
+            }
+            self.flush_packets();
+            if !self.is_connected() {
+                return self.last_status.clone();
+            }
         }
         self.last_status = status.clone();
         status
@@ -1089,7 +1302,8 @@ impl OpenRgbClient {
         self.controller_meta
             .iter()
             .map(|m| {
-                if m.matches_native_hid(native_hid_vid_pids) {
+                // A legacy positional frame has no remote controller binding.
+                if m.remote_sdk || m.matches_native_hid(native_hid_vid_pids) {
                     return true;
                 }
                 let has_active = active_zone_ids.iter().any(|id| matches_ctrl(id, m));
@@ -1117,11 +1331,17 @@ impl OpenRgbClient {
         let skip_fallback: Vec<bool> = self
             .controller_meta
             .iter()
-            .map(|m| m.matches_native_hid(native_hid_vid_pids))
+            .enumerate()
+            .map(|(slot, m)| {
+                m.led_count == 0
+                    || self.native_slots.get(slot) == Some(&true)
+                    || m.matches_native_hid(native_hid_vid_pids)
+            })
             .collect();
         let has_openrgb = zone_ids.iter().any(|id| id.starts_with("openrgb:"));
         if !has_openrgb || self.controllers.is_empty() {
             return OpenRgbZoneRoutes {
+                session_id: self.probe_gen,
                 has_openrgb_zones: has_openrgb,
                 routes: Vec::new(),
                 route_zones: Vec::new(),
@@ -1177,7 +1397,11 @@ impl OpenRgbClient {
                 .controller_slugs
                 .iter()
                 .enumerate()
-                .find(|(slot, cs)| *cs == &slug && assigned_zones[*slot].is_empty())
+                .filter(|(slot, cs)| {
+                    *cs == &slug && assigned_zones[*slot].is_empty()
+                        && skip_fallback.get(*slot) != Some(&true)
+                })
+                .min_by_key(|(slot, _)| self.controller_meta.get(*slot).map(|m| &m.location_key))
                 .map(|(slot, _)| slot);
             if let Some(slot) = free_slot {
                 assigned_zones[slot].extend(zones);
@@ -1186,7 +1410,20 @@ impl OpenRgbClient {
 
         let mut routes = Vec::new();
         let mut route_zones = Vec::new();
-        for (slot, zpairs) in assigned_zones.into_iter().enumerate() {
+        for (slot, mut zpairs) in assigned_zones.into_iter().enumerate() {
+            if skip_fallback.get(slot) == Some(&true) {
+                continue;
+            }
+            if let Some(meta) = self.controller_meta.get(slot) {
+                zpairs.retain(|&(z, _)| {
+                    if meta.zones.is_empty() {
+                        z == 0
+                    } else {
+                        meta.zones.get(z as usize).is_some_and(|zone| zone.led_count > 0)
+                    }
+                });
+            }
+            zpairs.dedup_by_key(|pair| pair.0);
             if zpairs.is_empty() {
                 continue;
             }
@@ -1195,6 +1432,7 @@ impl OpenRgbClient {
             route_zones.push((slot, zpairs));
         }
         OpenRgbZoneRoutes {
+            session_id: self.probe_gen,
             has_openrgb_zones: true,
             routes,
             route_zones,
@@ -1231,7 +1469,7 @@ impl OpenRgbClient {
                 }
                 offset += zmeta.led_count;
             }
-            return ctrl.led_count == 0 || offset == ctrl.led_count;
+            return offset == ctrl.led_count;
         }
         zpairs
             .iter()
@@ -1256,6 +1494,9 @@ impl OpenRgbClient {
             let Some(ctrl) = self.controllers.get(*ctrl_slot) else {
                 continue;
             };
+            if self.native_slots.get(*ctrl_slot) == Some(&true) || ctrl.led_count == 0 {
+                continue;
+            }
             let meta = self.controller_meta.get(*ctrl_slot);
             if Self::routes_cover_full_controller(ctrl, meta, zpairs, frames) {
                 self.scratch_rgb.clear();
@@ -1272,7 +1513,24 @@ impl OpenRgbClient {
                         }
                     }
                 }
-                if self.scratch_rgb.is_empty()
+                if self.scratch_rgb.is_empty() {
+                    continue;
+                }
+                if self.scratch_rgb.len() != ctrl.led_count
+                    && let [(0, zi)] = zpairs.as_slice()
+                    && let Some(frame) = frames.get(*zi)
+                {
+                    // Devices without zone metadata can still have a real
+                    // controller color buffer larger than the visual strip.
+                    resample_colors_into(&frame.colors, ctrl.led_count, &mut self.scratch_rgb);
+                    let order = zone_orders.get(*zi).copied().unwrap_or(ColorOrder::Rgb);
+                    if order != ColorOrder::Rgb {
+                        for c in &mut self.scratch_rgb {
+                            *c = reorder_rgb(*c, order);
+                        }
+                    }
+                }
+                if self.scratch_rgb.len() != ctrl.led_count
                     || !should_send(
                         self.last_sent.get(*ctrl_slot).map(Vec::as_slice),
                         self.last_send_at.get(*ctrl_slot).copied().flatten(),
@@ -1283,6 +1541,7 @@ impl OpenRgbClient {
                 {
                     continue;
                 }
+                append_pending_mode(&mut self.pending_modes, *ctrl_slot, &mut self.pkt_buf);
                 append_update_leds_packet(
                     ctrl.index,
                     &self.scratch_rgb,
@@ -1305,10 +1564,10 @@ impl OpenRgbClient {
                     *at = None;
                 }
                 for &(znum, zi) in zpairs {
-                    if let Some(m) = meta
-                        && !m.zones.is_empty()
-                        && (znum as usize) >= m.zones.len()
-                    {
+                    let Some(zone) = meta.and_then(|m| m.zones.get(znum as usize)) else {
+                        continue;
+                    };
+                    if zone.led_count == 0 || zone.index != znum as usize {
                         continue;
                     }
                     let Some(frame) = frames.get(zi) else {
@@ -1318,10 +1577,8 @@ impl OpenRgbClient {
                         continue;
                     }
                     let order = zone_orders.get(zi).copied().unwrap_or(ColorOrder::Rgb);
-                    let target_leds = meta
-                        .and_then(|m| m.zones.get(znum as usize))
-                        .map_or(0, |z| z.led_count);
-                    if target_leds > 0 && frame.colors.len() != target_leds {
+                    let target_leds = zone.led_count;
+                    if frame.colors.len() != target_leds {
                         resample_colors_into(&frame.colors, target_leds, &mut self.scratch_rgb);
                         if order != ColorOrder::Rgb {
                             for c in &mut self.scratch_rgb {
@@ -1347,6 +1604,7 @@ impl OpenRgbClient {
                     if !should_send(prev_slice, prev_at, &self.scratch_rgb, now, force) {
                         continue;
                     }
+                    append_pending_mode(&mut self.pending_modes, *ctrl_slot, &mut self.pkt_buf);
                     append_update_zone_leds_packet(
                         ctrl.index,
                         znum,
@@ -1362,29 +1620,23 @@ impl OpenRgbClient {
             }
         }
 
-        let mut any_failed = false;
-        if !self.pkt_buf.is_empty()
-            && let Some(stream) = self.stream.as_mut()
-            && stream.write_all(&self.pkt_buf).is_err()
-        {
-            any_failed = true;
-        }
+        self.flush_packets();
         if force {
             self.last_keepalive = now;
         }
-        if any_failed {
-            self.disconnect();
-        }
     }
 
-    /// Zero-allocation, single-syscall batched frame push using precomputed `OpenRgbZoneRoutes`
-    /// (preserving zone indices so removed/resized earlier zones use `UpdateZoneLEDs`).
+    /// Batch frames for a precomputed route plan. The generation protects
+    /// against a reconnect reusing a controller slot for another device.
     pub fn push_routed_plan_with_orders(
         &mut self,
         plan: &OpenRgbZoneRoutes,
         frames: &[crate::engine::ZoneFrame],
         zone_orders: &[ColorOrder],
     ) {
+        if plan.session_id != self.probe_gen {
+            return;
+        }
         if !plan.route_zones.is_empty() {
             self.push_routed_zone_pairs_with_orders(&plan.route_zones, frames, zone_orders);
         } else {
@@ -1392,9 +1644,8 @@ impl OpenRgbClient {
         }
     }
 
-    /// Zero-allocation, single-syscall batched frame push using pre-resolved
-    /// `(controller_slot, zone_indices)` routes directly from `ZoneFrame` slices, respecting
-    /// per-zone `ColorOrder`.
+    /// Convert legacy frame routes to controller/zone pairs. The render loop
+    /// uses `push_routed_plan_with_orders` to avoid reparsing IDs each tick.
     pub fn push_routed_frames_with_orders(
         &mut self,
         routes: &[(usize, Vec<usize>)],
@@ -1440,71 +1691,16 @@ impl OpenRgbClient {
             return;
         }
         self.sync_controller_slugs();
-        let now = Instant::now();
-        let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
-        self.pkt_buf.clear();
-
-        let mut dirty_slots = [usize::MAX; 32];
-        let mut dirty_count = 0usize;
-        for (i, (ctrl, slug)) in self
-            .controllers
-            .iter()
-            .zip(self.controller_slugs.iter())
-            .enumerate()
-        {
-            let Some(colors) = by_slug.get(slug.as_str()) else {
-                continue;
-            };
-            if colors.is_empty()
-                || !should_send(
-                    self.last_sent.get(i).map(Vec::as_slice),
-                    self.last_send_at.get(i).copied().flatten(),
-                    colors,
-                    now,
-                    force,
-                )
-            {
-                continue;
-            }
-            append_update_leds_packet(ctrl.index, colors, ColorOrder::Rgb, &mut self.pkt_buf);
-            if dirty_count < dirty_slots.len() {
-                dirty_slots[dirty_count] = i;
-                dirty_count += 1;
-            }
-        }
-
-        let mut any_failed = false;
-        if !self.pkt_buf.is_empty()
-            && let Some(stream) = self.stream.as_mut()
-        {
-            if stream.write_all(&self.pkt_buf).is_err() {
-                any_failed = true;
-            } else {
-                for &i in &dirty_slots[..dirty_count] {
-                    if let Some(slug) = self.controller_slugs.get(i)
-                        && let Some(colors) = by_slug.get(slug.as_str())
-                        && let Some(slot) = self.last_sent.get_mut(i)
-                    {
-                        slot.clear();
-                        slot.extend_from_slice(colors);
-                    }
-                    if let Some(at) = self.last_send_at.get_mut(i) {
-                        *at = Some(now);
-                    }
-                }
-            }
-        }
-        if force {
-            self.last_keepalive = now;
-        }
-        if any_failed {
-            self.disconnect();
-        }
+        self.queue_controller_updates(
+            |slug| by_slug.get(slug).map(Vec::as_slice),
+            &[],
+            ColorOrder::Rgb,
+            false,
+        );
     }
 
-    /// Fallback unmapped frame push: resamples `colors` cleanly to each controller's real
-    /// `led_count` (when parsed > 0) and skips controllers flagged in `skip_slots` (e.g.
-    /// controllers already driven directly via native USB HID).
+    /// Resample a shared frame to each controller's actual color buffer.
+    /// Slots skipped by the caller or owned by native HID remain untouched.
     pub fn push_colors_with_skip(
         &mut self,
         colors: &[[u8; 3]],
@@ -1514,135 +1710,76 @@ impl OpenRgbClient {
         if self.stream.is_none() || self.controllers.is_empty() || colors.is_empty() {
             return;
         }
+        self.queue_controller_updates(|_| Some(colors), skip_slots, order, true);
+    }
+
+    fn queue_controller_updates<'a>(
+        &mut self,
+        colors_for: impl Fn(&str) -> Option<&'a [[u8; 3]]>,
+        skip_slots: &[bool],
+        order: ColorOrder,
+        shared: bool,
+    ) {
         let now = Instant::now();
         let force = now.duration_since(self.last_keepalive) >= Duration::from_secs(5);
         self.pkt_buf.clear();
-
-        let count = self.controllers.len().min(32);
-        let mut any_uniform = true;
-        for (i, ctrl) in self.controllers.iter().enumerate().take(count) {
-            if skip_slots.get(i).copied().unwrap_or(false) {
+        self.payload_buf.clear();
+        for (i, ctrl) in self.controllers.iter().enumerate() {
+            if ctrl.led_count == 0
+                || self.native_slots.get(i) == Some(&true)
+                || skip_slots.get(i) == Some(&true)
+                || (shared && self.controller_meta.get(i).is_some_and(|meta| meta.remote_sdk))
+            {
                 continue;
             }
-            let lc = ctrl.led_count;
-            if lc > 0 && lc != colors.len() {
-                any_uniform = false;
-                break;
-            }
-        }
-
-        if any_uniform && order == ColorOrder::Rgb {
-            let mut dirty_slots = [usize::MAX; 32];
-            let mut dirty_count = 0usize;
-            for i in 0..count {
-                if skip_slots.get(i).copied().unwrap_or(false) {
-                    continue;
-                }
-                if should_send(
-                    self.last_sent.get(i).map(Vec::as_slice),
-                    self.last_send_at.get(i).copied().flatten(),
-                    colors,
-                    now,
-                    force,
-                ) {
-                    dirty_slots[dirty_count] = i;
-                    dirty_count += 1;
-                }
-            }
-            if dirty_count == 0 {
-                return;
-            }
-            encode_update_leds_into(colors, ColorOrder::Rgb, &mut self.payload_buf);
-            for &i in &dirty_slots[..dirty_count] {
-                let ctrl_index = self.controllers[i].index;
-                append_packet_frame(
-                    ctrl_index,
-                    PKT_UPDATE_LEDS,
-                    &self.payload_buf,
-                    &mut self.pkt_buf,
-                );
-            }
-            let mut any_failed = false;
-            if !self.pkt_buf.is_empty()
-                && let Some(stream) = self.stream.as_mut()
-            {
-                if stream.write_all(&self.pkt_buf).is_err() {
-                    any_failed = true;
-                } else {
-                    for &i in &dirty_slots[..dirty_count] {
-                        if let Some(slot) = self.last_sent.get_mut(i) {
-                            slot.clear();
-                            slot.extend_from_slice(colors);
-                        }
-                        if let Some(at) = self.last_send_at.get_mut(i) {
-                            *at = Some(now);
-                        }
+            let slug = self.controller_slugs.get(i).map_or("", String::as_str);
+            let Some(colors) = colors_for(slug).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let unmodified = ctrl.led_count == colors.len() && order == ColorOrder::Rgb;
+            let next = if unmodified {
+                colors
+            } else {
+                resample_colors_into(colors, ctrl.led_count, &mut self.scratch_rgb);
+                if order != ColorOrder::Rgb {
+                    for color in &mut self.scratch_rgb {
+                        *color = reorder_rgb(*color, order);
                     }
                 }
-            }
-            if force {
-                self.last_keepalive = now;
-            }
-            if any_failed {
-                self.disconnect();
-            }
-            return;
-        }
-
-        for i in 0..count {
-            if skip_slots.get(i).copied().unwrap_or(false) {
+                self.scratch_rgb.as_slice()
+            };
+            if !should_send(
+                self.last_sent.get(i).map(Vec::as_slice),
+                self.last_send_at.get(i).copied().flatten(),
+                next,
+                now,
+                force,
+            ) {
                 continue;
             }
-            let target_len = self.controllers[i].led_count;
-            if target_len > 0 && target_len != colors.len() {
-                resample_colors_into(colors, target_len, &mut self.scratch_rgb);
-            } else {
-                self.scratch_rgb.clear();
-                self.scratch_rgb.extend_from_slice(colors);
-            }
-            if order != ColorOrder::Rgb {
-                for c in &mut self.scratch_rgb {
-                    *c = reorder_rgb(*c, order);
+            append_pending_mode(&mut self.pending_modes, i, &mut self.pkt_buf);
+            if shared && unmodified {
+                if self.payload_buf.is_empty() {
+                    encode_update_leds_into(next, ColorOrder::Rgb, &mut self.payload_buf);
                 }
+                append_packet_frame(ctrl.index, PKT_UPDATE_LEDS, &self.payload_buf, &mut self.pkt_buf);
+            } else {
+                append_update_leds_packet(ctrl.index, next, ColorOrder::Rgb, &mut self.pkt_buf);
             }
-            if self.scratch_rgb.is_empty()
-                || !should_send(
-                    self.last_sent.get(i).map(Vec::as_slice),
-                    self.last_send_at.get(i).copied().flatten(),
-                    &self.scratch_rgb,
-                    now,
-                    force,
-                )
-            {
-                continue;
-            }
-            append_update_leds_packet(
-                self.controllers[i].index,
-                &self.scratch_rgb,
-                ColorOrder::Rgb,
-                &mut self.pkt_buf,
-            );
+            // A failed batch disconnects and discards all caches. No fixed-size
+            // dirty-slot array or second pass is required for large rigs.
             if let Some(slot) = self.last_sent.get_mut(i) {
                 slot.clear();
-                slot.extend_from_slice(&self.scratch_rgb);
+                slot.extend_from_slice(next);
             }
             if let Some(at) = self.last_send_at.get_mut(i) {
                 *at = Some(now);
             }
+            self.last_zone_sent.retain(|&(slot, _), _| slot != i);
         }
-
-        let mut any_failed = false;
-        if !self.pkt_buf.is_empty()
-            && let Some(stream) = self.stream.as_mut()
-            && stream.write_all(&self.pkt_buf).is_err()
-        {
-            any_failed = true;
-        }
+        self.flush_packets();
         if force {
             self.last_keepalive = now;
-        }
-        if any_failed {
-            self.disconnect();
         }
     }
 
@@ -1714,13 +1851,17 @@ fn read_packet_skip_async(
     expected_pkt_type: u32,
     expected_dev_idx: Option<u32>,
     deadline: Instant,
-) -> Option<(u32, u32, Vec<u8>)> {
+) -> Option<(Vec<u8>, bool)> {
+    let mut list_changed = false;
     for _ in 0..MAX_SKIPPED_ASYNC_PACKETS {
         if Instant::now() >= deadline {
             return None;
         }
         let (dev_idx, pkt_type, body) = read_packet_with_deadline(stream, deadline)?;
         if pkt_type == PKT_DEVICE_LIST_UPDATED {
+            // A notification before the version/count reply is harmless. Once
+            // the count is known it can invalidate even the very first slot.
+            list_changed = true;
             continue;
         }
         if pkt_type != expected_pkt_type {
@@ -1731,7 +1872,7 @@ fn read_packet_skip_async(
         {
             return None;
         }
-        return Some((dev_idx, pkt_type, body));
+        return Some((body, list_changed));
     }
     None
 }
@@ -1791,6 +1932,11 @@ impl<'a> BinReader<'a> {
         let trimmed = raw.split(|&b| b == 0).next().unwrap_or(raw);
         Some(String::from_utf8_lossy(trimmed).trim().to_string())
     }
+
+    fn skip_bstring(&mut self) -> Option<()> {
+        let len = usize::from(self.read_u16()?);
+        self.read_bytes(len).map(|_| ())
+    }
 }
 
 fn fnv1a_32(s: &str) -> u32 {
@@ -1802,24 +1948,54 @@ fn fnv1a_32(s: &str) -> u32 {
     h
 }
 
+fn hid_location(location: &str) -> Option<&str> {
+    let location = location.trim();
+    if location.starts_with("/dev/hidraw") {
+        return Some(location);
+    }
+    let (kind, path) = location.split_once(':')?;
+    kind.trim().eq_ignore_ascii_case("hid").then_some(path.trim())
+}
+
 /// Extracts USB `(vid, pid)` from an OpenRGB controller `location` string (such as Windows
 /// `HID: \\?\hid#vid_0b05&pid_19af&mi_02#...` or `VID_1E71&PID_2022`).
 pub fn parse_vid_pid_from_location(location: &str) -> Option<(u16, u16)> {
     let lower = location.to_ascii_lowercase();
-    let vid_pos = lower.find("vid_")?;
-    let vid_hex = lower.get(vid_pos + 4..vid_pos + 8)?;
-    let pid_pos = lower.find("pid_")?;
-    let pid_hex = lower.get(pid_pos + 4..pid_pos + 8)?;
-    let vid = u16::from_str_radix(vid_hex, 16).ok()?;
-    let pid = u16::from_str_radix(pid_hex, 16).ok()?;
-    Some((vid, pid))
+    let parse_id = |digits: &str| {
+        let hex = digits.get(..4)?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit())
+            || digits.as_bytes().get(4).is_some_and(u8::is_ascii_hexdigit)
+        {
+            return None;
+        }
+        u16::from_str_radix(hex, 16).ok()
+    };
+    if let Some((_, rest)) = lower.split_once("vid_") {
+        let vid = parse_id(rest)?;
+        let pid = parse_id(rest.split_once("pid_")?.1)?;
+        return Some((vid, pid));
+    }
+    // Linux sysfs paths identify a USB HID node as 0003:VVVV:PPPP.instance.
+    // Never interpret hidapi's bus:address:interface as a VID/PID.
+    for component in lower.split(['/', ' ']) {
+        if let Some(pair) = component.strip_prefix("0003:")
+            && let Some((vid, tail)) = pair.split_once(':')
+            && let Some((pid, instance)) = tail.split_once('.')
+            && !instance.is_empty()
+            && instance.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Some((parse_id(vid)?, parse_id(pid)?));
+        }
+    }
+    None
 }
 
-fn is_placeholder_serial(slug: &str) -> bool {
+pub(crate) fn is_placeholder_serial(slug: &str) -> bool {
     slug.is_empty()
         || matches!(
             slug,
             "n-a" | "na" | "none" | "null" | "unknown" | "default" | "0123456789"
+                | "not-specified" | "not-available" | "default-string" | "tobefilledbyoem"
                 | "to-be-filled-by-o-e-m"
         )
         || slug.bytes().all(|b| b == b'0' || b == b'-')
@@ -1871,7 +2047,7 @@ fn disambiguate_controller_location_keys(metas: &mut [OpenRgbControllerMeta]) {
     }
 }
 
-/// Parses an OpenRGB `PKT_REQUEST_CONTROLLER_DATA` payload (protocol versions 0–3) into
+/// Parses an OpenRGB `PKT_REQUEST_CONTROLLER_DATA` payload (protocol versions 0–5) into
 /// `OpenRgbControllerMeta` plus the raw mode bytes of the `"Direct"` mode if present.
 /// Gracefully handles truncated payloads that only contain header + controller name.
 pub fn parse_controller_data(
@@ -1880,11 +2056,14 @@ pub fn parse_controller_data(
     protocol: u32,
 ) -> (OpenRgbControllerMeta, Option<Vec<u8>>) {
     let mut r = BinReader::new(data);
-    let _data_size = r.read_u32();
+    let data_size = r.read_u32();
     let device_type = r.read_i32().unwrap_or(0);
     let parsed_name = r.read_bstring().filter(|s| !s.is_empty());
-    let name = parsed_name.unwrap_or_else(|| format!("Controller {}", index + 1));
-    let slug = slugify(&name);
+    let name = parsed_name.unwrap_or_else(|| format!("Controller {}", u64::from(index) + 1));
+    let mut slug = slugify(&name);
+    if slug.is_empty() {
+        slug = format!("device-{:08x}", fnv1a_32(&name));
+    }
 
     let mut meta = OpenRgbControllerMeta {
         index,
@@ -1903,6 +2082,7 @@ pub fn parse_controller_data(
         direct_mode_index: None,
         has_direct_mode: false,
         usb_vid_pid: None,
+        remote_sdk: false,
     };
 
     if r.pos >= data.len() {
@@ -1945,171 +2125,155 @@ pub fn parse_controller_data(
     meta.serial = serial;
     meta.location = location;
 
-    let mut direct_mode_bytes: Option<Vec<u8>> = None;
-    let Some(num_modes) = r.read_u16() else {
+    // Only publish topology and mode bytes after the complete body has been
+    // validated. A truncated record can still be displayed by name, but cannot
+    // become an output target or shift a neighboring controller's index.
+    if data_size != Some(data.len() as u32) || protocol > SDK_VERSION {
+        return (meta, None);
+    }
+    let Some(topology) = parse_topology(&mut r, protocol) else {
         return (meta, None);
     };
-    let Some(active_mode) = r.read_i32() else {
-        return (meta, None);
-    };
-    meta.active_mode = active_mode;
+    meta.active_mode = topology.active_mode;
+    meta.led_count = topology.led_count;
+    meta.zones = topology.zones;
+    if let Some((index, bytes)) = topology.direct {
+        meta.direct_mode_index = Some(index);
+        meta.has_direct_mode = true;
+        (meta, Some(bytes.to_vec()))
+    } else {
+        (meta, None)
+    }
+}
 
-    for m_idx in 0..num_modes {
-        let mode_start = r.pos;
-        let Some(mode_name) = r.read_bstring() else {
-            return (meta, direct_mode_bytes);
-        };
-        if r.read_i32().is_none() // value
-            || r.read_u32().is_none() // flags
-            || r.read_u32().is_none() // speed_min
-            || r.read_u32().is_none() // speed_max
-        {
-            return (meta, direct_mode_bytes);
-        }
-        if protocol >= 3 && (r.read_u32().is_none() || r.read_u32().is_none()) {
-            // brightness_min, brightness_max
-            return (meta, direct_mode_bytes);
-        }
-        if r.read_u32().is_none() // colors_min
-            || r.read_u32().is_none() // colors_max
-            || r.read_u32().is_none() // speed
-        {
-            return (meta, direct_mode_bytes);
-        }
-        if protocol >= 3 && r.read_u32().is_none() {
-            // brightness
-            return (meta, direct_mode_bytes);
-        }
-        if r.read_u32().is_none() // direction
-            || r.read_u32().is_none() // color_mode
-        {
-            return (meta, direct_mode_bytes);
-        }
-        let Some(mode_num_colors) = r.read_u16() else {
-            return (meta, direct_mode_bytes);
-        };
-        if r.read_bytes((mode_num_colors as usize).saturating_mul(4))
-            .is_none()
-        {
-            return (meta, direct_mode_bytes);
-        }
-        let mode_end = r.pos;
-        if meta.direct_mode_index.is_none() && mode_name.eq_ignore_ascii_case("direct") {
-            meta.direct_mode_index = Some(m_idx as i32);
-            meta.has_direct_mode = true;
-            direct_mode_bytes = Some(data[mode_start..mode_end].to_vec());
+struct ControllerTopology<'a> {
+    active_mode: i32,
+    direct: Option<(i32, &'a [u8])>,
+    led_count: usize,
+    zones: Vec<OpenRgbZoneInfo>,
+}
+
+fn parse_topology<'a>(r: &mut BinReader<'a>, protocol: u32) -> Option<ControllerTopology<'a>> {
+    let num_modes = r.read_u16()?;
+    let active_mode = r.read_i32()?;
+    let mut direct = None;
+    for mode_idx in 0..num_modes {
+        let start = r.pos;
+        let name = r.read_bstring()?;
+        // value, flags, speed min/max, [brightness min/max], colors min/max,
+        // speed, [brightness], direction, color mode. Replay the exact bytes
+        // returned by this server rather than guessing vendor mode values.
+        r.read_bytes(if protocol >= 3 { 12 * 4 } else { 9 * 4 })?;
+        let n = usize::from(r.read_u16()?);
+        r.read_bytes(n * 4)?;
+        if direct.is_none() && name.eq_ignore_ascii_case("direct") {
+            direct = Some((i32::from(mode_idx), &r.data[start..r.pos]));
         }
     }
 
-    let Some(num_zones) = r.read_u16() else {
-        return (meta, direct_mode_bytes);
-    };
+    let num_zones = usize::from(r.read_u16()?);
+    if num_zones > MAX_ZONES_PER_CONTROLLER {
+        return None;
+    }
+    let mut zones = Vec::new();
     let mut start_led = 0usize;
-    for z_idx in 0..num_zones {
-        let Some(zone_name) = r.read_bstring() else {
-            break;
-        };
-        let Some(zone_type_raw) = r.read_i32() else {
-            break;
-        };
-        let Some(leds_min) = r.read_u32() else {
-            break;
-        };
-        let Some(leds_max) = r.read_u32() else {
-            break;
-        };
-        let Some(leds_count) = r.read_u32() else {
-            break;
-        };
-        let Some(matrix_len) = r.read_u16() else {
-            break;
-        };
-        let Some(mat_bytes) = r.read_bytes(matrix_len as usize) else {
-            break;
-        };
-
-        let mut matrix_rows = 0usize;
-        let mut matrix_cols = 0usize;
-        let mut matrix_map = Vec::new();
-        if mat_bytes.len() >= 8 {
-            matrix_rows = u32::from_le_bytes([
-                mat_bytes[0],
-                mat_bytes[1],
-                mat_bytes[2],
-                mat_bytes[3],
-            ]) as usize;
-            matrix_cols = u32::from_le_bytes([
-                mat_bytes[4],
-                mat_bytes[5],
-                mat_bytes[6],
-                mat_bytes[7],
-            ]) as usize;
-            let cells = matrix_rows.saturating_mul(matrix_cols).min(4096);
-            let avail_cells = (mat_bytes.len() - 8) / 4;
-            let take = cells.min(avail_cells);
-            matrix_map.reserve(take);
-            for &chunk in mat_bytes[8..8 + take * 4].as_chunks::<4>().0 {
-                let raw = u32::from_le_bytes(chunk);
-                matrix_map.push(if raw == u32::MAX { -1 } else { raw as i32 });
+    for index in 0..num_zones {
+        let name = r.read_bstring()?;
+        let kind = r.read_i32()?;
+        let leds_min = r.read_u32()? as usize;
+        let leds_max = r.read_u32()? as usize;
+        let mut led_count = r.read_u32()? as usize;
+        let matrix_len = usize::from(r.read_u16()?);
+        let matrix = r.read_bytes(matrix_len)?;
+        if protocol >= 4 {
+            // Segments are subranges of the parent zone, not additional zones
+            // with their own UpdateZoneLEDs ID.
+            for _ in 0..r.read_u16()? {
+                r.skip_bstring()?;
+                r.read_bytes(3 * 4)?; // type, first LED, length
             }
         }
-
-        let zone_type = match zone_type_raw {
+        let flags = if protocol >= 5 { r.read_u32()? } else { 0 };
+        if flags & ZONE_SIZE_EFFECTS_ONLY != 0 {
+            // The configured count is only used by firmware effects. OpenRGB's
+            // LEDsInZone() allocates a single direct-mode color for this zone.
+            led_count = led_count.min(1);
+        }
+        let next_led = start_led.checked_add(led_count)?;
+        if next_led > MAX_ZONE_LEDS {
+            return None;
+        }
+        let (matrix_rows, matrix_cols, matrix_map) =
+            parse_matrix(matrix, led_count).unwrap_or_default();
+        let zone_type = match kind {
             0 => OpenRgbZoneType::Single,
-            2 => OpenRgbZoneType::Matrix,
+            2 | 4 | 5 => OpenRgbZoneType::Matrix,
             _ => OpenRgbZoneType::Linear,
         };
-        let z_leds = leds_count as usize;
-        meta.zones.push(OpenRgbZoneInfo {
-            index: z_idx as usize,
-            name: if zone_name.is_empty() {
-                format!("Zone {}", z_idx + 1)
-            } else {
-                zone_name
-            },
+        zones.push(OpenRgbZoneInfo {
+            index,
+            name: if name.is_empty() { format!("Zone {}", index + 1) } else { name },
             zone_type,
-            led_count: z_leds,
-            leds_min: leds_min as usize,
-            leds_max: leds_max as usize,
+            led_count,
+            leds_min,
+            leds_max,
             start_led,
             matrix_rows,
             matrix_cols,
             matrix_map,
         });
-        start_led = start_led.saturating_add(z_leds);
+        start_led = next_led;
     }
 
-    let mut parsed_leds = 0usize;
-    if let Some(num_leds) = r.read_u16() {
-        parsed_leds = num_leds as usize;
-        let mut leds_ok = true;
-        for _ in 0..num_leds {
-            if r.read_bstring().is_none() || r.read_u32().is_none() {
-                leds_ok = false;
-                break;
-            }
+    for _ in 0..r.read_u16()? {
+        r.skip_bstring()?;
+        r.read_u32()?; // LED value
+    }
+    // UpdateLEDs writes the color buffer, which may have fewer entries than
+    // the LED description array on controllers with effects-only zones.
+    let led_count = usize::from(r.read_u16()?);
+    r.read_bytes(led_count * 4)?;
+    if protocol >= 5 {
+        for _ in 0..r.read_u16()? {
+            r.skip_bstring()?;
         }
-        if leds_ok
-            && let Some(num_colors) = r.read_u16()
-            && parsed_leds == 0
-        {
-            parsed_leds = num_colors as usize;
+        if r.read_u32()? & CONTROLLER_HIDDEN != 0 {
+            return None;
         }
     }
+    if r.pos != r.data.len() || (start_led != 0 && start_led > led_count) {
+        return None;
+    }
+    if start_led == 0 {
+        // With no addressable zones, route the single synthesized strip as a
+        // whole-controller packet; the server has no zone 0 to address.
+        zones.clear();
+    }
+    Some(ControllerTopology { active_mode, direct, led_count, zones })
+}
 
-    meta.led_count = if parsed_leds > 0 {
-        parsed_leds
-    } else {
-        start_led
-    };
-
-    (meta, direct_mode_bytes)
+fn parse_matrix(bytes: &[u8], led_count: usize) -> Option<(usize, usize, Vec<i32>)> {
+    let mut r = BinReader::new(bytes);
+    let rows = r.read_u32()? as usize;
+    let cols = r.read_u32()? as usize;
+    let cells = rows.checked_mul(cols)?;
+    if cells == 0 || cells != (bytes.len() - 8) / 4 || !(bytes.len() - 8).is_multiple_of(4) {
+        return None;
+    }
+    let mut map = Vec::with_capacity(cells);
+    for _ in 0..cells {
+        let led = r.read_u32()? as usize;
+        map.push(if led < led_count { led as i32 } else { -1 });
+    }
+    Some((rows, cols, map))
 }
 
 pub fn probe_server(host: &str, port: u16) -> OpenRgbStatus {
-    let mut client = OpenRgbClient::new();
-    client.ensure_connected(host, port)
+    connect_and_handshake(host, port).0
 }
+
+#[cfg(test)]
+mod compatibility;
 
 #[cfg(test)]
 mod tests {
@@ -2301,7 +2465,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_connected_disconnects_on_failed_count_read_or_zero_controllers_and_recovers() {
+    fn empty_sdk_is_online_without_a_writer_and_recovers_on_a_later_probe() {
         use std::net::TcpListener;
         use std::thread;
 
@@ -2395,7 +2559,11 @@ mod tests {
         assert_eq!(st1.controller_count, 0);
 
         let st2 = client.ensure_connected("127.0.0.1", addr.port());
-        assert!(!st2.connected);
+        // An empty server completed the SDK handshake. It has no stream for
+        // lighting output, so later discovery must still be able to retry.
+        assert!(st2.connected);
+        assert!(!st2.has_controllers());
+        assert!(!st2.starting);
         assert!(!client.is_connected());
         assert_eq!(st2.controller_count, 0);
 
@@ -2406,6 +2574,7 @@ mod tests {
 
         let st4 = client.ensure_connected("127.0.0.1", addr.port());
         assert!(st4.connected);
+        assert!(st4.has_controllers());
         assert!(client.is_connected());
         assert_eq!(st4.controller_count, 1);
         assert_eq!(st4.controllers.len(), 1);
@@ -2415,14 +2584,14 @@ mod tests {
         server.join().expect("mock server thread");
     }
 
-    fn write_bstring(buf: &mut Vec<u8>, s: &str) {
+    pub(super) fn write_bstring(buf: &mut Vec<u8>, s: &str) {
         let len = (s.len() + 1) as u16;
         buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(s.as_bytes());
         buf.push(0);
     }
 
-    fn build_mock_controller_data(
+    pub(super) fn build_mock_controller_data(
         name: &str,
         vendor: &str,
         serial: &str,
@@ -2475,6 +2644,12 @@ mod tests {
             body.extend_from_slice(&zleds.to_le_bytes()); // leds_max
             body.extend_from_slice(&zleds.to_le_bytes()); // leds_count
             body.extend_from_slice(&0u16.to_le_bytes()); // matrix_len
+            if protocol >= 4 {
+                body.extend_from_slice(&0u16.to_le_bytes()); // segment count
+            }
+            if protocol >= 5 {
+                body.extend_from_slice(&0u32.to_le_bytes()); // zone flags
+            }
             total_leds += zleds;
         }
 
@@ -2486,6 +2661,10 @@ mod tests {
         body.extend_from_slice(&(total_leds as u16).to_le_bytes());
         for _ in 0..total_leds {
             body.extend_from_slice(&[0u8; 4]);
+        }
+        if protocol >= 5 {
+            body.extend_from_slice(&0u16.to_le_bytes()); // alternate LED names
+            body.extend_from_slice(&0u32.to_le_bytes()); // controller flags
         }
 
         let len = body.len() as u32;
@@ -2545,6 +2724,11 @@ mod tests {
             let _ = read_packet(&mut s); // controller data 0
             let _ = s.write_all(&encode_packet(0, PKT_DEVICE_LIST_UPDATED, &[])); // async noise!
             let _ = s.write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_DATA, &raw_clone));
+            // A change after the count invalidates the entire inventory.
+            assert_eq!(read_packet(&mut s).unwrap(), (0, PKT_REQUEST_CONTROLLER_COUNT, vec![]));
+            s.write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_COUNT, &1u32.to_le_bytes())).unwrap();
+            assert_eq!(read_packet(&mut s).unwrap().1, PKT_REQUEST_CONTROLLER_DATA);
+            s.write_all(&encode_packet(0, PKT_REQUEST_CONTROLLER_DATA, &raw_clone)).unwrap();
             read_packet(&mut s) // expect PKT_UPDATE_MODE (1101)
         });
 
@@ -3202,6 +3386,7 @@ mod tests {
             direct_mode_index: None,
             has_direct_mode: false,
             usb_vid_pid: None,
+            remote_sdk: false,
         };
         let mut metas = vec![mk(0, "I2C: 0x58"), mk(1, "I2C: 0x58"), mk(2, "I2C: 0x5A")];
         disambiguate_controller_location_keys(&mut metas);
@@ -3230,6 +3415,7 @@ mod tests {
                 direct_mode_index: Some(0),
                 has_direct_mode: true,
                 usb_vid_pid: None, // No VID/PID parsed -> relies on matches_native_hid name heuristic!
+                remote_sdk: false,
             };
 
         let mut client = OpenRgbClient::new();

@@ -14,6 +14,10 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+if ($env:GITHUB_ACTIONS -cne "true" -or $env:RUNNER_ENVIRONMENT -cne "github-hosted" -or $env:RUNNER_OS -cne "Windows") {
+    throw "This destructive installer test requires a disposable GitHub-hosted Windows runner."
+}
+
 $failures = New-Object System.Collections.Generic.List[string]
 function Check([bool]$Condition, [string]$What) {
     if ($Condition) {
@@ -55,8 +59,6 @@ if (Test-Path -LiteralPath $WorkDir) {
         throw "The smoke-test log directory must be empty: $WorkDir"
     }
 }
-New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-
 $appDir = Join-Path $env:LOCALAPPDATA "Programs\Airglow"
 $backendRoot = Join-Path $env:ProgramFiles "Airglow"
 $manifestPath = Join-Path $backendRoot "Backend\backend.json"
@@ -67,11 +69,34 @@ $approvedRun = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Startup
 $approvedStartup = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\StartupFolder"
 $startupDir = [Environment]::GetFolderPath("Startup")
 if (-not $startupDir) { $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup" }
+$startupLink = Join-Path $startupDir "OpenRGB.lnk"
 $fakeDir = Join-Path $WorkDir "other-copies"
 $installLog = Join-Path $WorkDir "install.log"
 $upgradeLog = Join-Path $WorkDir "upgrade.log"
 $uninstallLog = Join-Path $WorkDir "uninstall.log"
 
+# Check every fixture before entering the cleanup block. A registry value with
+# empty data still belongs to the existing profile.
+foreach ($path in @($appDir, $backendRoot, $userDir, $startMenu, $startupLink)) {
+    if (Test-Path -LiteralPath $path) { throw "Smoke test refuses to overwrite $path" }
+}
+foreach ($key in @($runKey, $approvedRun, $approvedStartup)) {
+    if (Test-Path -LiteralPath $key) {
+        foreach ($name in (Get-Item -LiteralPath $key).GetValueNames()) {
+            if ($name -in @("Airglow", "OpenRGB", "OpenRGB.lnk")) {
+                throw "Smoke test refuses to overwrite $key\$name"
+            }
+        }
+    }
+}
+foreach ($task in (Get-ScheduledTask -ErrorAction Stop)) {
+    if ($task.TaskName -in @("LibreHardwareMonitor", "Airglow Sensors", "Airglow OpenRGB")) {
+        throw "Smoke test found an existing task named '$($task.TaskName)'"
+    }
+}
+
+New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
+$createdTask = $createdRun = $createdLink = $false
 try {
     Write-Host "== Fake autostarts for other copies of LibreHardwareMonitor and OpenRGB =="
     New-Item -ItemType Directory -Force -Path $fakeDir | Out-Null
@@ -81,32 +106,53 @@ try {
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot "System32\whoami.exe") -Destination $fakeOrgb
     $action = New-ScheduledTaskAction -Execute $fakeLhm
     $trigger = New-ScheduledTaskTrigger -AtLogOn
-    Register-ScheduledTask -TaskName "LibreHardwareMonitor" -Action $action -Trigger $trigger -Force | Out-Null
+    Register-ScheduledTask -TaskName "LibreHardwareMonitor" -Action $action -Trigger $trigger | Out-Null
+    $createdTask = $true
     # A fresh runner profile may have neither the Run key nor a Startup folder yet.
     if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
     New-Item -ItemType Directory -Force -Path $startupDir | Out-Null
-    New-ItemProperty -Path $runKey -Name "OpenRGB" -Value "`"$fakeOrgb`" --startminimized" -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $runKey -Name "OpenRGB" -Value "`"$fakeOrgb`" --startminimized" -PropertyType String | Out-Null
+    $createdRun = $true
     $shell = New-Object -ComObject WScript.Shell
-    $lnk = $shell.CreateShortcut((Join-Path $startupDir "OpenRGB.lnk"))
+    $fakeLink = Join-Path $fakeDir "OpenRGB.lnk"
+    $lnk = $shell.CreateShortcut($fakeLink)
     $lnk.TargetPath = $fakeOrgb
     $lnk.Save()
-    Remove-ItemProperty -Path $approvedRun -Name "OpenRGB" -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path $approvedStartup -Name "OpenRGB.lnk" -ErrorAction SilentlyContinue
+    [IO.File]::Copy($fakeLink, $startupLink, $false)
+    $createdLink = $true
 
     Write-Host "== Silent install =="
     # The runner already has the Visual C++ runtime; make the helper run the bundled
     # redistributable anyway so its exit-code handling is exercised.
-    $env:AIRGLOW_SETUP_FORCE_VCREDIST = "1"
-    $p = Start-Process -FilePath $Installer -ArgumentList @(
-        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RESTARTEXITCODE=3010", "/LOG=`"$installLog`""
-    ) -Wait -PassThru
-    Remove-Item Env:\AIRGLOW_SETUP_FORCE_VCREDIST
+    # Wait only for Inno. A direct fallback launch can leave long-running
+    # backend descendants that Start-Process -Wait would also wait for.
+    $previousForce = $env:AIRGLOW_SETUP_FORCE_VCREDIST
+    try {
+        $env:AIRGLOW_SETUP_FORCE_VCREDIST = "1"
+        $p = Start-Process -FilePath $Installer -ArgumentList @(
+            "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/RESTARTEXITCODE=3010", "/LOG=`"$installLog`""
+        ) -PassThru
+    } finally {
+        $env:AIRGLOW_SETUP_FORCE_VCREDIST = $previousForce
+    }
+    if (-not $p.WaitForExit(600000)) { throw "Installer timed out after 10 minutes. See $installLog" }
     Check ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) "installer exit code is 0 or 3010 (got $($p.ExitCode))"
     $rebootPending = $p.ExitCode -eq 3010
 
     Write-Host "== What the install set up =="
     foreach ($file in @("Airglow.exe", "AirglowSetup.exe", "unins000.exe", "backend\payload\vc_redist.x64.exe")) {
         Check (Test-Path -LiteralPath (Join-Path $appDir $file)) "$file is installed"
+    }
+    # A new user receives only the installer. Verify the four payloads inside
+    # that install independently of any helper archive or builder cache.
+    $pinsPath = Join-Path (Split-Path -Parent $PSScriptRoot) "crates\airglow-setup\payload.lock.json"
+    $pins = Get-Content -LiteralPath $pinsPath -Raw | ConvertFrom-Json
+    $installedPayload = Join-Path $appDir "backend\payload"
+    foreach ($pin in @($pins.lhm, $pins.openrgb, $pins.pawnio, $pins.vcredist)) {
+        $payloadFile = Get-Item -LiteralPath (Join-Path $installedPayload $pin.asset)
+        Check ($payloadFile.Length -eq $pin.size) "$($pin.asset) has the expected size"
+        $payloadHash = (Get-FileHash -LiteralPath $payloadFile.FullName -Algorithm SHA256).Hash
+        Check ($payloadHash -eq $pin.sha256) "$($pin.asset) matches the pinned SHA-256"
     }
     Check (Test-Path -LiteralPath $startMenu) "Start Menu folder exists"
     $previewLink = Join-Path $startMenu "Airglow Preview.lnk"
@@ -128,31 +174,56 @@ try {
 
     $setupLog = Join-Path $userDir "setup.log"
     $logText = if (Test-Path -LiteralPath $setupLog) { Get-Content -Raw -LiteralPath $setupLog } else { "" }
-    $vcMatch = [regex]::Match($logText, "Visual C\+\+ runtime setup exited with code (-?\d+)")
-    Check $vcMatch.Success "bundled Visual C++ runtime installer ran"
+    # A busy Windows Installer (1618) is retried. Only the final attempt and
+    # the subsequent DLL check describe what is available after setup.
+    $vcAttempts = [regex]::Matches($logText, "Visual C\+\+ runtime setup exited with code (-?\d+)")
+    Check ($vcAttempts.Count -gt 0) "bundled Visual C++ runtime installer ran"
     $vcCode = $null
-    if ($vcMatch.Success) {
-        $vcCode = [int]$vcMatch.Groups[1].Value
+    $vcMissing = $false
+    if ($vcAttempts.Count -gt 0) {
+        $lastAttempt = $vcAttempts[$vcAttempts.Count - 1]
+        $vcCode = [int]$lastAttempt.Groups[1].Value
         Check ($vcCode -in @(0, 1638, 350, 3010, 1641)) "Visual C++ runtime installer reported expected code (code $vcCode)"
+        $afterSetup = $logText.Substring($lastAttempt.Index + $lastAttempt.Length)
+        $vcPresent = $afterSetup -match "Visual C\+\+ runtime [0-9.]+ is present"
+        $vcMissing = $afterSetup -match "Visual C\+\+ runtime [0-9.]+ or newer is missing"
+        if ($vcCode -in @(350, 3010, 1641)) {
+            Check ($rebootPending -and $result.reboot_required -and $result.exit_code -eq 3010) "installer and helper report the required restart"
+            Check ($vcPresent -or $vcMissing) "runtime DLLs were checked after the restart request"
+        } else {
+            Check $vcPresent "Visual C++ runtime check passes after setup"
+        }
     }
-    if ($vcCode -ne 350) {
-        Check ($null -ne (Get-ScheduledTask -TaskName "Airglow OpenRGB" -ErrorAction SilentlyContinue)) "task 'Airglow OpenRGB' is registered"
-        Check ($logText -match "Visual C\+\+ runtime [0-9.]+ is present") "Visual C++ runtime check passes after setup"
+    $rgbTask = Get-ScheduledTask -TaskName "Airglow OpenRGB" -ErrorAction SilentlyContinue
+    $launcher = Join-Path $backendRoot "Backend\OpenRGB\AirglowOpenRGB.exe"
+    if ($vcCode -eq 350 -and $vcMissing) {
+        # A blocked prerequisite requires a second setup pass. A successful
+        # 3010/1641 install can already register the next sign-in task.
+        Check ($null -eq $rgbTask -and $result.resume_after_restart) "blocked runtime defers the OpenRGB task until setup resumes"
     } else {
-        Note "Visual C++ runtime installer returned 350 (ERROR_FAIL_NOACTION_REBOOT on runner); skipping OpenRGB task presence check"
+        Check ($null -ne $rgbTask) "task 'Airglow OpenRGB' is registered"
+        Check ($null -ne $rgbTask -and $rgbTask.Actions[0].Execute.Trim('"') -eq $launcher) "task starts only the managed launcher"
     }
+    Check (Test-Path -LiteralPath $launcher -PathType Leaf) "private OpenRGB launcher is installed"
+    $profilePath = Join-Path $backendRoot "Backend\OpenRGBProfile\OpenRGB\OpenRGB.json"
+    $profileJson = Get-Content -Raw -LiteralPath $profilePath | ConvertFrom-Json
+    Check ($profileJson.Server.default_host -eq '127.0.0.1') "private server listens on loopback"
+    Check ($profileJson.Detectors.detectors.'NZXT RGB & Fan Controller 2024' -eq $false) "native controller does not get a second driver"
+    Check ($profileJson.Detectors.detectors.'ASUS Aura Motherboard' -eq $false) "native Aura lighting stays with Airglow"
     $vcLogPath = Join-Path $userDir "vcredist.log"
     Check ((Test-Path -LiteralPath $vcLogPath) -and ((Get-Item -LiteralPath $vcLogPath).Length -gt 0)) "Visual C++ runtime log was copied to %LOCALAPPDATA%\Airglow\vcredist.log"
 
-    Write-Host "== Other copies' autostarts are turned off =="
+    Write-Host "== Sensor autostart is managed and external OpenRGB startup is preserved =="
     $lhmTask = Get-ScheduledTask -TaskName "LibreHardwareMonitor" -ErrorAction SilentlyContinue
     Check ($null -ne $lhmTask -and $lhmTask.State -eq "Disabled") "task 'LibreHardwareMonitor' is disabled"
     $runBytes = Get-ApprovedBytes $approvedRun "OpenRGB"
-    Check ($null -ne $runBytes -and ($runBytes[0] -band 1) -eq 1) "Run value 'OpenRGB' is turned off in StartupApproved"
+    Check ($null -eq $runBytes) "OpenRGB Run entry stays enabled"
+    Check ((Get-ItemPropertyValue -Path $runKey -Name "OpenRGB") -eq ('"' + $fakeOrgb + '" --startminimized')) "OpenRGB Run command is unchanged"
     $lnkBytes = Get-ApprovedBytes $approvedStartup "OpenRGB.lnk"
-    Check ($null -ne $lnkBytes -and ($lnkBytes[0] -band 1) -eq 1) "Startup shortcut 'OpenRGB.lnk' is turned off in StartupApproved"
+    Check ($null -eq $lnkBytes) "OpenRGB Startup shortcut stays enabled"
+    Check ($shell.CreateShortcut((Join-Path $startupDir "OpenRGB.lnk")).TargetPath -eq $fakeOrgb) "OpenRGB Startup shortcut is unchanged"
     $recorded = if ($null -ne $manifest) { @($manifest.disabled_autostarts).Count } else { 0 }
-    Check ($recorded -eq 3) "backend.json records 3 turned-off entries (got $recorded)"
+    Check ($recorded -eq 1) "backend.json records only the sensor autostart (got $recorded)"
 
     Write-Host "== Loopback servers (reported only) =="
     if ($rebootPending) {
@@ -187,7 +258,8 @@ try {
     }
     $upgrade = Start-Process -FilePath $Installer -WindowStyle Hidden -ArgumentList @(
         "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOBACKEND", "/NOLAUNCH", "/LOG=`"$upgradeLog`""
-    ) -Wait -PassThru
+    ) -PassThru
+    if (-not $upgrade.WaitForExit(300000)) { throw "App-only upgrade timed out after 5 minutes. See $upgradeLog" }
     Check ($upgrade.ExitCode -eq 0) "app-only upgrade returned 0 (got $($upgrade.ExitCode))"
     Check ((Get-Content -Raw -LiteralPath $upgradeLog) -match 'Managed hardware setup was skipped by request') "upgrade skipped hardware setup"
     Check ((Get-FileHash -LiteralPath $manifestPath).Hash -eq $oldManifestHash) "backend manifest is unchanged"
@@ -273,9 +345,11 @@ try {
             Get-Content -LiteralPath $log | Select-Object -Last 120 | ForEach-Object { Write-Host $_ }
         }
     }
-    Unregister-ScheduledTask -TaskName "LibreHardwareMonitor" -Confirm:$false -ErrorAction SilentlyContinue
-    Remove-ItemProperty -Path $runKey -Name "OpenRGB" -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath (Join-Path $startupDir "OpenRGB.lnk") -Force -ErrorAction SilentlyContinue
+    if ($createdTask) {
+        Unregister-ScheduledTask -TaskPath "\" -TaskName "LibreHardwareMonitor" -Confirm:$false -ErrorAction SilentlyContinue
+    }
+    if ($createdRun) { Remove-ItemProperty -Path $runKey -Name "OpenRGB" -ErrorAction SilentlyContinue }
+    if ($createdLink) { Remove-Item -LiteralPath $startupLink -Force -ErrorAction SilentlyContinue }
 }
 
 Write-Host ""

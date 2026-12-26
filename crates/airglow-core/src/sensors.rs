@@ -1,4 +1,4 @@
-//! Sensor polling: LibreHardwareMonitor JSON tree (with Basic Auth) + native Windows sysinfo + demo fallback.
+//! Sensor polling via LibreHardwareMonitor, native system statistics, and Linux hwmon.
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -14,6 +14,9 @@ use sysinfo::Networks;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, get_current_pid};
 
 use crate::config::TempUnit;
+
+#[cfg(any(target_os = "linux", test))]
+mod linux_hwmon;
 
 mod arc_str_serde {
     use serde::{Deserializer, Serializer};
@@ -65,6 +68,8 @@ pub struct LhmFanReading {
 pub struct SensorSnapshot {
     pub online: bool,
     pub lhm_connected: bool,
+    /// Present only on samples from the local Linux sensor reader.
+    pub native: Option<NativeSensorStatus>,
     pub is_cached_fallback: bool,
     pub recovered_from_miss: bool,
     pub cpu_temp: Option<f32>,
@@ -90,11 +95,61 @@ pub struct SensorSnapshot {
     pub app_mem_mb: f32,
 }
 
+/// A cooler peer must not clear an alarm for a sensor that just went missing.
+/// The remaining live readings are still available for display.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeSensorStatus {
+    pub cpu_missing: bool,
+    /// Another socket's best valid reading reached the emergency limit,
+    /// even though a higher-priority package reading wins the display.
+    pub cpu_peer_hot: bool,
+    pub gpu_missing: bool,
+    pub hotspot_missing: bool,
+    pub liquid_missing: bool,
+    pub gpu_load_available: bool,
+}
+
+impl SensorSnapshot {
+    pub fn has_native_sensors(&self) -> bool {
+        self.native.is_some() && self.online && !self.lhm_connected && !self.is_cached_fallback
+    }
+
+    /// Real, uncached sensor data. Check the requested component separately.
+    pub fn has_live_sensors(&self) -> bool {
+        (self.lhm_connected && !self.is_cached_fallback) || self.has_native_sensors()
+    }
+
+    pub fn is_simulated(&self) -> bool {
+        self.online && !self.lhm_connected && self.native.is_none() && !self.is_cached_fallback
+    }
+
+    pub fn native_core_missing(&self) -> bool {
+        self.native.is_some_and(|s| s.cpu_missing || s.gpu_missing)
+    }
+
+    pub fn native_thermal_incomplete(&self) -> bool {
+        self.native_core_missing()
+            || self.native.is_some_and(|s| s.hotspot_missing || s.liquid_missing)
+    }
+
+    /// The kernel does not expose a utilization counter on every GPU.
+    /// Leave legacy LHM and demo display behavior intact.
+    pub fn gpu_load_reading(&self) -> Option<f32> {
+        if let Some(native) = self.native
+            && (!self.has_native_sensors() || !native.gpu_load_available)
+        {
+            return None;
+        }
+        Some(self.gpu_load)
+    }
+}
+
 impl Default for SensorSnapshot {
     fn default() -> Self {
         Self {
             online: false,
             lhm_connected: false,
+            native: None,
             is_cached_fallback: false,
             recovered_from_miss: false,
             cpu_temp: None,
@@ -1112,6 +1167,8 @@ mod win_telemetry {
 }
 
 pub struct SensorPoller {
+    #[cfg(any(target_os = "linux", test))]
+    native: Option<linux_hwmon::Sampler>,
     #[cfg(windows)]
     win_sys: win_telemetry::WinSysSampler,
     #[cfg(not(windows))]
@@ -1132,6 +1189,8 @@ impl SensorPoller {
         #[cfg(windows)]
         {
             Self {
+                #[cfg(test)]
+                native: None,
                 win_sys: win_telemetry::WinSysSampler::new(),
                 networks: None,
                 last_net_poll: Instant::now(),
@@ -1161,6 +1220,8 @@ impl SensorPoller {
                 .map(|c| c.brand().trim().to_string())
                 .filter(|s| !s.is_empty());
             Self {
+                #[cfg(any(target_os = "linux", test))]
+                native: None,
                 sys,
                 current_pid,
                 networks: None,
@@ -1172,6 +1233,14 @@ impl SensorPoller {
                 lhm_client: LhmKeepAliveClient::new(),
             }
         }
+    }
+
+    /// The hardware worker opts in explicitly. A preview or a standalone poller
+    /// must never start probing sysfs just because its LHM address is empty.
+    pub fn enable_native_sensors(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.native
+            .get_or_insert_with(|| linux_hwmon::Sampler::new("/sys".into()));
     }
 
     /// Resets any unreachable-LHM reconnect backoff so the next `poll_arc` connects immediately.
@@ -1288,6 +1357,26 @@ impl SensorPoller {
         elapsed_s: f32,
     ) -> Arc<SensorSnapshot> {
         let (app_cpu_pct, app_mem_mb) = self.sample_self_process();
+
+        // Never mix local temperatures into remote telemetry, including during
+        // an outage. A configured LHM server retains its existing retry policy.
+        #[cfg(any(target_os = "linux", test))]
+        if lhm_url.trim().is_empty()
+            && let Some(reader) = self.native.as_mut()
+        {
+            let mut snap = reader.sample();
+            if snap.online || reader.ever_online() || !demo_mode {
+                (snap.cpu_load, snap.ram_load, snap.ram_used_gb, snap.ram_total_gb) =
+                    self.sample_cpu_and_memory();
+                let (down, up) = self.sample_networks_lazy();
+                snap.net_down_bps = Some(down);
+                snap.net_up_bps = Some(up);
+                snap.cpu_name = self.cpu_name_fallback();
+                snap.app_cpu_pct = app_cpu_pct;
+                snap.app_mem_mb = app_mem_mb;
+                return Arc::new(snap);
+            }
+        }
 
         let mut backoff_skipped = false;
         match self.lhm_client.fetch_outcome(lhm_url, auth_header) {
@@ -1514,17 +1603,24 @@ impl SensorPoller {
         }
         #[cfg(not(windows))]
         {
+            if cfg!(test) || crate::engine::hardware_output_disabled() {
+                return (watched.map(|_| HashSet::new()), check_conflicts.then(Vec::new));
+            }
+            // Linux truncates the process name in /proc. Check the executable
+            // basename too so long native application names remain usable.
             self.sys.refresh_processes_specifics(
                 ProcessesToUpdate::All,
                 true,
-                ProcessRefreshKind::nothing(),
+                ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
             );
             let exes = watched.map(|targets| {
                 let mut found = HashSet::with_capacity(targets.len());
                 for p in self.sys.processes().values() {
                     let raw = p.name().to_string_lossy();
+                    let filename = p.exe().and_then(|path| path.file_name()).and_then(|n| n.to_str());
                     for t in targets {
-                        if !found.contains(t.as_str()) && raw.eq_ignore_ascii_case(t) {
+                        if !found.contains(t.as_str()) && (raw.eq_ignore_ascii_case(t)
+                            || filename.is_some_and(|s| s.eq_ignore_ascii_case(t))) {
                             found.insert(t.clone());
                         }
                     }

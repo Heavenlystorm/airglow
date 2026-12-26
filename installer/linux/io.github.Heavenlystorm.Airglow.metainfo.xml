@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.Heavenlystorm.Airglow</id>
+  <name>Airglow</name>
+  <summary>Arrange PC lighting and monitor cooling</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <description>
+    <p>Map lights to your PC layout, save scenes and follow temperatures and fan speeds from one dashboard. Airglow includes the OpenRGB bridge and reads sensors exposed by Linux.</p>
+    <p>Open Airglow Preview to explore a sample PC without changing your hardware or saved settings.</p>
+  </description>
+  <launchable type="desktop-id">io.github.Heavenlystorm.Airglow.desktop</launchable>
+  <url type="homepage">https://github.com/Heavenlystorm/airglow</url>
+  <url type="bugtracker">https://github.com/Heavenlystorm/airglow/issues</url>
+  <provides><binary>airglow</binary></provides>
+</component>

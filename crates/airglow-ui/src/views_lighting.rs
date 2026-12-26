@@ -15,6 +15,9 @@ use airglow_core::config::{
 };
 use airglow_core::effects::{ColorHarmony, EffectId, HARMONIES, SceneParams};
 use airglow_core::engine::EngineCommand;
+use airglow_core::geometry::{
+    CANVAS_H, CANVAS_W, LayoutEdit, PcLayout, PcPreset, PlacementEdit, ZoneLayout, ZoneMount,
+};
 use airglow_core::journeys;
 use iced::border::Radius;
 use iced::gradient::Linear;
@@ -1206,23 +1209,33 @@ impl std::fmt::Display for ZoneChoice<'_> {
 /// Short pills intentionally group a multi-strip device. Keep every enabled
 /// channel selectable, even when it overlaps another zone on the preview.
 fn all_zones_menu<'a>(zones: &[(&'a str, &'a str)], t: DesignTokens) -> Element<'a, Message> {
-    use iced::widget::{overlay::menu, pick_list};
     let entries: Vec<_> = zones
         .iter()
         .enumerate()
         .map(|(index, &(id, name))| ZoneChoice { index, id, name })
         .collect();
+    lighting_menu(t, entries, None, format!("All {} zones", zones.len()), Length::Fixed(200.0),
+        |choice| Message::Stage(StageMessage::SelectZone(Some(choice.id.to_owned()))))
+}
+
+fn lighting_menu<'a, T: ToString + Clone + PartialEq + 'a>(
+    t: DesignTokens,
+    entries: Vec<T>,
+    selected: Option<T>,
+    placeholder: String,
+    width: Length,
+    on_select: impl Fn(T) -> Message + 'a,
+) -> Element<'a, Message> {
+    use iced::widget::{overlay::menu, pick_list};
     let p = t.p;
     let edge = Border {
         width: 1.0,
         color: theme::rgb(p.line),
         radius: Radius::from(if p.square_corners { 0.0 } else { 7.0 }),
     };
-    pick_list(entries, None::<ZoneChoice<'a>>, |choice: ZoneChoice<'a>| {
-        Message::Stage(StageMessage::SelectZone(Some(choice.id.to_owned())))
-    })
-    .placeholder(format!("All {} zones", zones.len()))
-    .width(200)
+    pick_list(entries, selected, on_select)
+    .placeholder(placeholder)
+    .width(width)
     .menu_height(245)
     .font(ui_medium(t.design))
     .text_size(12)
@@ -1500,8 +1513,10 @@ fn temperature_status(
 ) -> (String, bool) {
     let qualifier = if sensors.is_cached_fallback {
         "Last reading · "
-    } else if sensors.online && !sensors.lhm_connected {
+    } else if sensors.is_simulated() {
         "Simulated · "
+    } else if sensors.has_native_sensors() && sensors.native_core_missing() {
+        "Partial · "
     } else {
         ""
     };
@@ -1519,7 +1534,7 @@ fn temperature_status(
                 reading(sensors.cpu_temp),
                 reading(sensors.gpu_temp)
             ),
-            sensors.cpu_temp.is_none() || sensors.gpu_temp.is_none(),
+            sensors.cpu_temp.is_none() || sensors.gpu_temp.is_none() || sensors.native_core_missing(),
         );
     }
     let label = source.label();
@@ -1630,6 +1645,212 @@ fn inspector_footer<'a>(
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MountChoice {
+    Auto(ZoneMount),
+    Fixed(ZoneMount),
+    Saved(ZoneMount),
+}
+
+impl std::fmt::Display for MountChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto(detected) => write!(f, "Auto · {detected}"),
+            Self::Fixed(selected) => write!(f, "{selected}"),
+            Self::Saved(selected) => write!(f, "Saved · {selected}"),
+        }
+    }
+}
+
+/// Arrangement is deliberately a full page. All devices stay reachable from
+/// the menu even when the preview is packed or a disabled zone is underneath one.
+fn layout_editor<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+    stage: Element<'a, Message>,
+    wide: bool,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let cfg = &app.snapshot.config;
+    let current = cfg.pc_layout.map(|l| l.preset);
+    let apply = |preset| Message::Stage(StageMessage::EditLayout(LayoutEdit::Apply(preset)));
+    let title = row![
+        icon_canvas(UiIcon::Customize, theme::rgb(p.brass_hi), 17.0),
+        text("PC layout").size(18).font(theme::display_semibold(t.design)).color(theme::rgb(p.ink)),
+    ].spacing(8).align_y(Alignment::Center);
+    let cancel = button(text("Cancel").size(12.5).font(font))
+        .padding([7, 14])
+        .class(theme::btn_secondary_cls(false))
+        .on_press(Message::Stage(StageMessage::CancelLayout));
+    let done = button(text("Done").size(12.5).font(ui_medium(t.design)))
+        .padding([7, 18])
+        .style(theme::btn_primary(t))
+        .on_press(Message::ToggleArrange);
+    let actions = row![tip(cancel, "Restore positions from before this session", t), done].spacing(8);
+    let presets = lighting_menu(
+        t, PcPreset::ALL.to_vec(), current, "Choose a layout".to_owned(), Length::Fixed(205.0), apply,
+    );
+    let fit = button(text("Auto-place").size(12.5).font(ui_medium(t.design)))
+        .padding([7, 12])
+        .class(theme::btn_secondary_cls(false))
+        .on_press(apply(current.unwrap_or_else(|| cfg.suggested_layout())));
+    let layout_controls = row![presets, tip(fit, "Fit all zones to this layout", t)]
+        .spacing(8).align_y(Alignment::Center).wrap().vertical_spacing(6);
+    let header: Element<'a, Message> = if wide {
+        row![title, layout_controls, Space::new().width(Length::Fill), actions]
+            .align_y(Alignment::Center).spacing(18).into()
+    } else {
+        column![
+            row![title, Space::new().width(Length::Fill), actions]
+                .align_y(Alignment::Center).spacing(8).wrap().vertical_spacing(6),
+            layout_controls,
+        ].spacing(12).into()
+    };
+
+    let choices: Vec<_> = cfg.zones.iter().enumerate()
+        .map(|(index, z)| ZoneChoice { index, id: &z.id, name: &z.name }).collect();
+    let selected = choices.iter().find(|z| Some(z.id) == app.selected_zone.as_deref()).cloned();
+    let picker = lighting_menu(
+        t, choices, selected, "Select a zone".to_owned(), Length::Fill,
+        |choice| Message::Stage(StageMessage::SelectZone(Some(choice.id.to_owned()))),
+    );
+    let info = |s: &'static str| text(s).size(12.5).font(font).color(theme::rgb(p.ink_2));
+    let mut controls = column![
+        section_label(t, "Zone"),
+        picker,
+    ].spacing(12).width(Length::Fill);
+    if let Some(zone) = app.selected_zone_cfg() {
+        let adjust = move |edit| Message::Stage(StageMessage::EditLayout(LayoutEdit::Adjust {
+            zone_id: zone.id.clone(),
+            edit,
+        }));
+        let summary = format!("{} · {} LEDs{}", zone.layout.shape_label(), zone.layout.total_leds(),
+            if zone.enabled { "" } else { " · Off" });
+        let mut detail = row![
+            text(summary).size(12).font(ui_medium(t.design)).color(theme::rgb(p.ink_2)),
+            Space::new().width(Length::Fill),
+        ].align_y(Alignment::Center).spacing(6);
+        if zone.enabled && !app.snapshot.using_sample_zones && crate::views::has_rgb_controller(app) {
+            let flashing = app.snapshot.identify_zone.as_deref() == Some(zone.id.as_str());
+            detail = detail.push(
+                button(text(if flashing { "Blinking…" } else { "Identify" }).size(12).font(font))
+                    .padding([5, 10]).class(theme::btn_secondary_cls(flashing))
+                    .on_press(Message::IdentifyZone(zone.id.clone()))
+            );
+        }
+        let (x, y) = zone.layout.center();
+        let (angle, size) = zone.layout.angle_and_size();
+        let case = cfg.pc_layout.is_none_or(PcLayout::has_case);
+        let detected = cfg.detected_mount(zone);
+        let auto = MountChoice::Auto(match current {
+            _ if case || detected.external() => detected,
+            Some(PcPreset::Handheld) => ZoneMount::Gamepad,
+            Some(PcPreset::Keyboard) => ZoneMount::Keyboard,
+            _ => ZoneMount::Desk,
+        });
+        let available = |m: &ZoneMount| match m {
+            ZoneMount::LeftGrip | ZoneMount::RightGrip => current == Some(PcPreset::Handheld),
+            ZoneMount::Laptop => current == Some(PcPreset::Laptop),
+            _ => case || m.external(),
+        };
+        let mut mounts = vec![auto];
+        mounts.extend(ZoneMount::ALL.into_iter()
+            .filter(available).map(MountChoice::Fixed));
+        // A mount kept from a different case still needs to be visible so the
+        // user can clear it with Auto without switching back to that layout.
+        let choice = match cfg.zone_mounts.get(&zone.id).copied() {
+            Some(m) if available(&m) => MountChoice::Fixed(m),
+            Some(m) => MountChoice::Saved(m),
+            None => auto,
+        };
+        let mount = lighting_menu(t, mounts, Some(choice), String::new(), Length::Fill, move |m| {
+            Message::Stage(StageMessage::EditLayout(LayoutEdit::Mount {
+                zone_id: zone.id.clone(),
+                location: match m {
+                    MountChoice::Auto(_) => None,
+                    MountChoice::Fixed(location) | MountChoice::Saved(location) => Some(location),
+                },
+            }))
+        });
+        let percent = |v: f32| (v * 100.0).round() as u16;
+        let x_control = inspector_pill_slider(
+            t, font, "Horizontal", format!("{}%", percent(x / CANVAS_W)),
+            0, 100, percent(x / CANVAS_W), None,
+            move |v| adjust(PlacementEdit::X(v as f32 * CANVAS_W / 100.0)),
+        );
+        let y_control = inspector_pill_slider(
+            t, font, "Vertical", format!("{}%", percent(y / CANVAS_H)),
+            0, 100, percent(y / CANVAS_H), None,
+            move |v| adjust(PlacementEdit::Y(v as f32 * CANVAS_H / 100.0)),
+        );
+        controls = controls.push(detail.wrap().vertical_spacing(4))
+            .push(row![info("Mount"), mount].spacing(12).align_y(Alignment::Center))
+            .push(hairline_divider(t)).push(x_control).push(y_control);
+        let point = matches!(zone.layout, ZoneLayout::Strip { leds: 1, .. });
+        let single_fan = matches!(zone.layout, ZoneLayout::Fans { fans: 1, .. });
+        if !point && !single_fan {
+            let rotate = inspector_pill_slider(
+                t, font, "Angle", format!("{:.0}°", angle),
+                0, 359, angle.round().min(359.0) as u16, None,
+                move |v| adjust(PlacementEdit::Angle(v as f32)),
+            );
+            controls = controls.push(
+                row![
+                    rotate,
+                    button(text("+90°").font(ui_medium(t.design)).size(12))
+                        .padding([7, 11]).class(theme::btn_secondary_cls(false))
+                        .on_press(adjust(PlacementEdit::Turn90)),
+                ].align_y(Alignment::Center).spacing(12),
+            );
+        }
+        if !point {
+            let span = zone.layout.span_factor();
+            let size = size * span;
+            let (label, max) = match zone.layout {
+                ZoneLayout::Fans { fans: 1, .. } => ("Fan diameter", 45),
+                ZoneLayout::Fans { .. } => ("Fan row length", 160),
+                ZoneLayout::Strip { .. } => ("Strip length", 160),
+                ZoneLayout::Matrix { rows, cols, .. } if rows > cols => ("Matrix height", 160),
+                ZoneLayout::Matrix { .. } => ("Matrix width", 160),
+            };
+            controls = controls.push(inspector_pill_slider(
+                t, font, label, format!("{}%", percent(size)),
+                2, max.max(percent(size)), percent(size), None,
+                move |v| adjust(PlacementEdit::Size(v as f32 / (100.0 * span))),
+            ));
+        }
+    } else {
+        controls = controls.push(info("Choose a zone above or click its lights to adjust it."));
+    }
+    let inspector = container(controls)
+        .padding([14, 16])
+        .width(if wide { Length::Fixed(295.0) } else { Length::Fill })
+        .style(theme::bento_stage_well_style(t));
+    let preview = column![
+        container(stage).width(Length::Fill).clip(true).style(theme::bento_stage_well_style(t)),
+        info("Drag to move a zone. Use the arrow keys to fine-tune its position."),
+    ].spacing(10).width(Length::Fill);
+    let body: Element<'a, Message> = if wide {
+        row![preview, inspector].spacing(16).into()
+    } else {
+        column![preview, inspector].spacing(14).into()
+    };
+    let editor = container(column![
+        header,
+        info("Choosing a layout moves the zones together. Wiring and LED counts stay the same."),
+        body,
+    ].spacing(14).width(Length::Fill))
+        .padding(t.pad(if wide { 18 } else { 14 }))
+        .width(Length::Fill)
+        .style(theme::hero_panel_style(t));
+    container(theme::styled_scrollable(
+        container(editor).width(Length::Fill).padding(Padding { right: 10.0, ..Padding::ZERO }), t,
+    ).height(Length::Fill))
+        .padding(if wide { [18, 26] } else { [12, 14] })
+        .width(Length::Fill).height(Length::Fill).into()
+}
+
 pub fn view_lighting<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -1643,7 +1864,6 @@ pub fn view_lighting<'a>(
     let unit = app.snapshot.config.settings.temp_unit;
 
     let window_h = app.window_size.height;
-    let stage_h = (window_h * 0.265).clamp(156.0, 295.0);
     let (active_effect, active_params) = app.active_lighting_target();
 
     // Rough inner widths of the gallery and inspector cards (the row splits 7:4 after the
@@ -1689,8 +1909,19 @@ pub fn view_lighting<'a>(
         secondary: secondary_colour(active_effect, active_params),
         sweep: app.motion.level == MotionLevel::Full,
     };
+    let wide_arrangement = content_w >= 798.0;
+    let stage_h = if app.arrange_mode {
+        if wide_arrangement {
+            (window_h - 248.0).clamp(356.0, 730.0)
+        } else {
+            (content_w * 0.56).clamp(224.0, 425.0)
+        }
+    } else {
+        (window_h * 0.265).clamp(156.0, 295.0)
+    };
     let stage = iced::widget::canvas(
         CaseStageCanvas {
+            pc_layout: app.snapshot.config.pc_layout,
             frames: app.stage_frames(),
             zone_overrides: &scene.zone_overrides,
             palette: p,
@@ -1718,6 +1949,9 @@ pub fn view_lighting<'a>(
     .width(Length::Fill)
     .height(Length::Fixed(stage_h));
     let stage_el = Element::from(stage).map(Message::Stage);
+    if app.arrange_mode {
+        return layout_editor(app, t, font, stage_el, wide_arrangement);
+    }
 
     let active_zones = app.snapshot.frames.iter().filter(|f| f.enabled).count();
     let output = OutputState::new(
@@ -1733,9 +1967,7 @@ pub fn view_lighting<'a>(
         .map(|f| f.colors.len())
         .sum();
 
-    let arrange_icon_col = if app.arrange_mode {
-        theme::rgb(t.primary_ink)
-    } else if t.glass {
+    let arrange_icon_col = if t.glass {
         theme::rgb(p.ink_2)
     } else {
         theme::rgb(p.brass_hi)
@@ -1743,11 +1975,7 @@ pub fn view_lighting<'a>(
     let arrange_btn = button(
         row![
             icon_canvas(UiIcon::Customize, arrange_icon_col, 14.0),
-            text(if app.arrange_mode {
-                "Done arranging"
-            } else {
-                "Arrange"
-            })
+            text("PC layout")
             .size(12.5)
             .font(if t.glass {
                 ui_medium(t.design)
@@ -1759,13 +1987,7 @@ pub fn view_lighting<'a>(
         .align_y(Alignment::Center),
     )
     .padding(if t.glass { [7, 14] } else { [6, 14] })
-    .style(move |th, st| {
-        if app.arrange_mode {
-            theme::btn_primary(t)(th, st)
-        } else {
-            theme::btn_secondary(t, false)(th, st)
-        }
-    })
+    .class(theme::btn_secondary_cls(false))
     .on_press(Message::ToggleArrange);
 
     let stage_title = match output {
@@ -1775,9 +1997,7 @@ pub fn view_lighting<'a>(
     };
     let zones_label = if active_zones == 1 { "zone" } else { "zones" };
     let leds_label = if total_leds == 1 { "LED" } else { "LEDs" };
-    let stage_stats = if app.arrange_mode {
-        "Drag zones to position them".to_owned()
-    } else if active_zones == 0 {
+    let stage_stats = if active_zones == 0 {
         "No zones enabled".to_owned()
     } else if gallery_inner_w >= 640.0 && app.selected_zone.is_none() && app.snapshot.fps > 0.0 {
         format!(
@@ -1804,7 +2024,7 @@ pub fn view_lighting<'a>(
     let mut stage_actions = row![]
         .spacing(if t.glass { 10 } else { 9 })
         .align_y(Alignment::Center);
-    if matches!(output, OutputState::Preview | OutputState::Disconnected) && !app.arrange_mode {
+    if matches!(output, OutputState::Preview | OutputState::Disconnected) {
         stage_actions = stage_actions.push(
             button(
                 text(if crate::launch_flags().preview {
@@ -1899,15 +2119,13 @@ pub fn view_lighting<'a>(
             .on_press(Message::ConfirmZoneReset(true)),
         );
     }
-    if active_zones > 0 || app.arrange_mode {
+    if !app.snapshot.config.zones.is_empty() {
         stage_actions = stage_actions.push(arrange_btn);
     }
     let stage_header: Element<'_, Message> = if gallery_inner_w < 480.0
         || (app.confirm_zone_reset && gallery_inner_w < 725.0)
         || (gallery_inner_w < 630.0
-            && (app.arrange_mode
-                || app.selected_zone.is_some()
-                || !scene.zone_overrides.is_empty()))
+            && (app.selected_zone.is_some() || !scene.zone_overrides.is_empty()))
     {
         column![
             stage_title_row.wrap().vertical_spacing(4),
@@ -3204,6 +3422,28 @@ mod tests {
         sensors.is_cached_fallback = true;
         let (text, missing) = status(EffectId::Temperature, &sensors);
         assert!(text.contains("Last reading") && !missing);
+    }
+
+    #[test]
+    fn linux_hwmon_temperature_effects_use_real_readings_and_warn_on_loss() {
+        use airglow_core::{config::TempUnit, sensors::{NativeSensorStatus, SensorSnapshot}};
+        let mut sensors = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            cpu_temp: Some(53.0),
+            gpu_temp: Some(58.0),
+            ..Default::default()
+        };
+        let (heatmap, warning) = temperature_status(
+            EffectId::Heatmap, TempSource::Max, &sensors, TempUnit::C,
+        );
+        assert_eq!(heatmap, "CPU 53°C · GPU 58°C");
+        assert!(!warning);
+        sensors.native.as_mut().unwrap().gpu_missing = true;
+        let (effect, warning) = temperature_status(
+            EffectId::Temperature, TempSource::Max, &sensors, TempUnit::C,
+        );
+        assert!(warning && effect.contains("unavailable"));
     }
 
     #[test]

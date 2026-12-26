@@ -1,20 +1,26 @@
 # Third-party notices
 
-This file lists the third-party software that Airglow 3.2.1 bundles, redistributes or
-runs alongside, with versions, licenses, upstream sources and SHA-256 hashes. It is a
-factual inventory, not legal advice. The license texts are in [`licenses/`](licenses/).
+Airglow is [MIT licensed](LICENSE). The following inventory covers the 3.4.0 beta.
+License texts are included in [licenses](licenses/). Backends are independent programs.
+Airglow communicates with them through their local HTTP and SDK interfaces.
 
-Airglow itself is MIT licensed; see [LICENSE](LICENSE). The bundled backends are
-independent upstream programs: Airglow controls them over loopback (LibreHardwareMonitor's
-web server on `127.0.0.1:8085`, OpenRGB's SDK server on `127.0.0.1:6742`), and PawnIO is
-the low-level driver they use for hardware access. Airglow does not link against their
-code.
+## Linux desktop packages
 
-In the installed app folder, `LICENSE`, `licenses/` and the full install guide sit next
-to this file. Repository paths such as `crates/…` and `Cargo.lock` are online source
-references.
+The DEB and RPM include a private [OpenRGB 1.1](https://codeberg.org/OpenRGB/OpenRGB/src/commit/8e16de27858cf2be6af54a33ce003df74cb9fd3e)
+build and [hidapi-hotplug 0.15.0](https://codeberg.org/OpenRGB/hidapi-hotplug/src/commit/238df449ecc0a56a70a3c8f4ebf46bb46857af27).
+Airglow changes the registration name of three six-channel NZXT controllers so the
+OpenRGB lighting detector can stay enabled while Airglow handles their fans.
+The change is in `installer/linux/prepare-bridge.py`. The bridge is a separate
+process and retains its upstream GPL license.
 
-## How the bundled backends are shipped
+Runtime libraries come from Ubuntu 22.04. Each installation includes the source
+versions, package copyright notices, upstream license texts and build scripts
+under `/usr/share/doc/airglow/` (DEB) or `/usr/share/licenses/airglow/` (RPM). The accompanying
+`Airglow-3.4.0-beta.1-linux-sources.tar.gz` contains the exact OpenRGB and hidapi
+source trees, the downstream patch, Ubuntu source packages and the Airglow sources.
+The two installers use the same libraries. Windows hardware tools are absent on Linux.
+
+## Windows full installer
 
 - **Unmodified upstream releases.** Every payload is the exact release asset published
   by its upstream project. Airglow does not patch, recompile or repackage the files
@@ -29,11 +35,12 @@ references.
   selected and the Microsoft Visual C++ runtime is missing or older than 14.44, it also
   runs Microsoft's `vc_redist.x64.exe`, which installs the runtime DLLs into
   `%SystemRoot%\System32`.
-- **Local changes.** The only file the helper writes inside an extracted backend is
-  `LibreHardwareMonitor.config`, which it creates or merges to point LibreHardwareMonitor's
+- **Local changes.** The helper creates or merges `LibreHardwareMonitor.config`
+  to point LibreHardwareMonitor's
   web server at `127.0.0.1:8085` and start it minimized to the tray. Existing LHM
-  settings, including any Basic Auth settings, are preserved. OpenRGB writes its own
-  configuration in its normal user profile location. No upstream program file is modified.
+  settings, including Basic Auth settings, are preserved. The helper adds
+  `AirglowOpenRGB.exe` beside OpenRGB. This Airglow launcher uses a separate
+  `Backend\OpenRGBProfile\OpenRGB` profile. The upstream binaries remain unchanged.
 - **Notices on disk.** The installer places this file, `LICENSE`, `licenses/` and the
   full install guide in the Airglow app folder (`%LOCALAPPDATA%\Programs\Airglow`). The
   portable zip and the helper pack include `LICENSE`, this file and `licenses/` too. The

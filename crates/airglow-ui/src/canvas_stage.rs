@@ -40,7 +40,7 @@ type DefaultHasher = Fnv1aHasher;
 use airglow_core::config::{DesignPalette, RigStyle, TempUnit, ZoneOverride};
 use airglow_core::effects::EffectId;
 use airglow_core::engine::ZoneFrame;
-use airglow_core::geometry::{CANVAS_H, CANVAS_W, ZoneLayout};
+use airglow_core::geometry::{CANVAS_H, CANVAS_W, LayoutEdit, LayoutRect, PcLayout, PcPreset, ZoneLayout};
 use iced::{Color, Point, Rectangle, Renderer, Size, Theme, keyboard, mouse, touch};
 use iced::widget::canvas::{
     self, Action, Event, Fill, Frame, Geometry, Gradient, LineCap, LineDash, LineJoin, Path,
@@ -53,9 +53,12 @@ use crate::theme::{rgb, rgba};
 pub enum StageMessage {
     SelectZone(Option<String>),
     MoveZone { zone_id: String, x: f32, y: f32 },
+    EditLayout(LayoutEdit),
+    CancelLayout,
 }
 
 pub struct CaseStageCanvas<'a> {
+    pub pc_layout: Option<PcLayout>,
     pub frames: &'a [ZoneFrame],
     pub zone_overrides: &'a BTreeMap<String, ZoneOverride>,
     pub palette: DesignPalette,
@@ -125,6 +128,7 @@ struct CachedStripChain {
 
 struct CachedZoneTopo {
     screen_pts: Vec<Point>,
+    anchor: Point,
     screen_aabb: Option<(f32, f32, f32, f32)>,
     world_center_x: f32,
     dense: bool,
@@ -364,7 +368,9 @@ fn cached_viewport(
 ) -> (f32, f32, f32, (f32, f32, f32, f32), u64) {
     let wb_key = world_bounds_hash(frames, arrange_mode);
     let wb = match state.world_bounds_cache.get() {
-        Some((k, cached_wb)) if k == wb_key => cached_wb,
+        // Keep the grab transform fixed until release. Otherwise an edge drag
+        // expands the viewport under the pointer and moves the zone twice.
+        Some((k, cached_wb)) if k == wb_key || state.dragging.is_some() => cached_wb,
         _ => {
             let computed = stage_world_bounds(frames, arrange_mode);
             state.world_bounds_cache.set(Some((wb_key, computed)));
@@ -383,9 +389,11 @@ fn ensure_stage_topo<'a>(
     ox: f32,
     oy: f32,
     scale: f32,
+    layout: Option<PcLayout>,
 ) -> std::cell::Ref<'a, CachedStageTopo> {
     let mut h = DefaultHasher::new();
     wb_key.hash(&mut h);
+    layout.hash(&mut h);
     ((ox * 4.0).round() as i32).hash(&mut h);
     ((oy * 4.0).round() as i32).hash(&mut h);
     ((scale * 4.0).round() as i32).hash(&mut h);
@@ -407,8 +415,9 @@ fn ensure_stage_topo<'a>(
 
     for zone in frames {
         let is_matrix = matches!(zone.layout, ZoneLayout::Matrix { .. });
-        let led_r = if is_matrix && zone.colors.len() > 24 {
-            (base_led_r * 0.58).clamp(1.5, 5.2)
+        let led_r = if let ZoneLayout::Matrix { length, cols, .. } = &zone.layout {
+            let pitch = *length * scale / (*cols).max(1) as f32;
+            (base_led_r * 0.58).clamp(1.5, 5.2).min((pitch * 0.42).max(0.5))
         } else {
             base_led_r
         };
@@ -496,6 +505,19 @@ fn ensure_stage_topo<'a>(
             });
         }
 
+        let (cx, cy) = zone.layout.center();
+        let anchor = Point::new(ox + cx * scale, oy + cy * scale);
+        if let ZoneLayout::Matrix { rows, cols, length, angle, .. } = zone.layout {
+            let (s, c) = angle.to_radians().sin_cos();
+            let hw = length * scale * 0.5;
+            let hh = hw * rows as f32 / cols.max(1) as f32;
+            let dx = c.abs() * hw + s.abs() * hh;
+            let dy = s.abs() * hw + c.abs() * hh;
+            x0 = x0.min(anchor.x - dx);
+            x1 = x1.max(anchor.x + dx);
+            y0 = y0.min(anchor.y - dy);
+            y1 = y1.max(anchor.y + dy);
+        }
         let screen_aabb = if x0.is_finite() {
             Some((x0, y0, x1, y1))
         } else {
@@ -616,6 +638,7 @@ fn ensure_stage_topo<'a>(
         zones.push(CachedZoneTopo {
             all_leds_on_rings,
             screen_pts,
+            anchor,
             screen_aabb,
             world_center_x,
             dense,
@@ -626,9 +649,10 @@ fn ensure_stage_topo<'a>(
         });
     }
 
-    let stage_w = CANVAS_W * scale;
-    let stage_h = CANVAS_H * scale;
-    let to_pt = |nx: f32, ny: f32| Point::new(ox + nx * stage_w, oy + ny * stage_h);
+    let to_pt = |nx: f32, ny: f32| {
+        let (x, y) = layout.map_or((nx * CANVAS_W, ny * CANVAS_H), |l| l.project(nx, ny));
+        Point::new(ox + x * scale, oy + y * scale)
+    };
     let make_curve = |pts: [Point; 4]| {
         let path = Path::new(|b| {
             b.move_to(pts[0]);
@@ -677,17 +701,10 @@ fn rig_scale_factor(scale: f32) -> f32 {
 }
 
 fn zone_center(zone: &ZoneFrame) -> Option<[f32; 2]> {
-    if zone.canvas_pos.is_empty() {
-        let (x, y) = zone.layout.center();
-        return Some([x, y]);
-    }
-    let (mut sx, mut sy) = (0.0f32, 0.0f32);
-    for p in zone.canvas_pos.iter() {
-        sx += p[0];
-        sy += p[1];
-    }
-    let n = zone.canvas_pos.len() as f32;
-    Some([sx / n, sy / n])
+    // Missing keys and partially populated fan rings bias the LED centroid.
+    // Use the physical pivot so a grab, arrow nudge or Escape never jumps.
+    let (x, y) = zone.layout.center();
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 fn zone_bounds(zone: &ZoneFrame) -> Option<(f32, f32, f32, f32)> {
@@ -745,6 +762,21 @@ fn shorten_canvas_zone_label(name: &str, group_subzones: bool) -> String {
         }
     }
     s.to_string()
+}
+
+fn arrangement_label(name: &str, number: usize) -> String {
+    let name = name.trim();
+    // Keep the size in the inspector. On the stage, retain the readable
+    // location instead of ellipsizing the middle of labels like "Top radiator".
+    let name = name.rsplit_once(" (")
+        .filter(|(_, suffix)| suffix.ends_with("mm)") && suffix.starts_with(|c: char| c.is_ascii_digit()))
+        .map_or(name, |(label, _)| label.trim());
+    if name.chars().count() > 22 {
+        let suffix = name.char_indices().rev().nth(7).map_or(0, |(idx, _)| idx);
+        format!("{number} · {}…{}", name.chars().take(12).collect::<String>(), &name[suffix..])
+    } else {
+        format!("{number} · {name}")
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -867,13 +899,17 @@ fn resolve_stage_labels(
     }
 
     let mut groups: Vec<RawGroup> = Vec::new();
+    // On dense rigs the numbered picker remains complete. Give the preview
+    // to the selected device rather than covering its handles in callouts.
+    let capacity = ((bounds.width * bounds.height / 26_000.0) as usize).clamp(2, 9);
+    let focus_only = arrange_mode && frames.len() > capacity;
 
     for (frame_idx, zone) in frames.iter().enumerate() {
         if !zone.enabled && !arrange_mode {
             continue;
         }
         let is_sel = selected_zone == Some(zone.zone_id.as_str());
-        if !(show_labels || arrange_mode || is_sel) {
+        if !(show_labels || arrange_mode || is_sel) || (focus_only && !is_sel) {
             continue;
         }
         let Some(center) = zone_center(zone) else {
@@ -881,7 +917,11 @@ fn resolve_stage_labels(
         };
         let is_hov = hovered_zone_id == Some(zone.zone_id.as_str());
         let has_ov = zone_overrides.contains_key(&zone.zone_id);
-        let base_name = shorten_canvas_zone_label(&zone.zone_name, !arrange_mode);
+        let base_name = if arrange_mode {
+            arrangement_label(&zone.zone_name, frame_idx + 1)
+        } else {
+            shorten_canvas_zone_label(&zone.zone_name, true)
+        };
         let (zb_x0, zb_y0, zb_x1, zb_y1) = zone_bounds(zone).unwrap_or((
             center[0] - 0.035,
             center[1] - 0.035,
@@ -1001,7 +1041,16 @@ fn resolve_stage_labels(
             };
 
             let pref_x = (anchor.x - pw * 0.5 + horiz_bias).clamp(6.0, max_x);
-            let pref_y = if cy_world <= 0.19 {
+            let pref_y = if arrange_mode {
+                // Leave the central grab handle and LED run uncovered.
+                let above = z_top_px - pill_h - 6.0;
+                let below = z_bot_px + 6.0;
+                if above >= top_min_y || below > bot_max_y {
+                    above.clamp(top_min_y, bot_max_y)
+                } else {
+                    below.clamp(top_min_y, bot_max_y)
+                }
+            } else if cy_world <= 0.19 {
                 (z_top_px - pill_h - 4.0).clamp(top_min_y, bot_max_y)
             } else if cy_world >= 0.80 {
                 (z_bot_px + 5.0).clamp(top_min_y, bot_max_y)
@@ -1163,6 +1212,12 @@ fn hit_test_zone_cached<'a>(
         if !z.enabled && !arrange_mode {
             continue;
         }
+        if arrange_mode && pos.distance(tz.anchor) <= 7.0 {
+            let score = pos.distance(tz.anchor) - 7.0;
+            if best.is_none_or(|(_, bd)| score < bd) {
+                best = Some((z, score));
+            }
+        }
         // Fast screen-space AABB early reject skips >90% of LEDs on mouse move.
         if let Some((ax0, ay0, ax1, ay1)) = tz.screen_aabb
             && (pos.x < ax0 - aabb_pad
@@ -1202,17 +1257,19 @@ fn hit_test_zone_cached<'a>(
                 }
             }
         }
-        // And Matrix keyboard bounding box
-        if tz.is_matrix
-            && let Some((rx0, ry0, rx1, ry1)) = tz.screen_aabb
-            && pos.x >= rx0 - mat_pad
-            && pos.x <= rx1 + mat_pad
-            && pos.y >= ry0 - mat_pad
-            && pos.y <= ry1 + mat_pad
+        // A sparse rotated keyboard is pickable between keys, but leave the
+        // empty corners of its screen-space bounding box available to neighbours.
+        if let ZoneLayout::Matrix { rows, cols, length, angle, .. } = z.layout
         {
-            let score = 12.0;
-            if best.is_none_or(|(_, bd)| score < bd) {
-                best = Some((z, score));
+            let (s, c) = angle.to_radians().sin_cos();
+            let (dx, dy) = (pos.x - tz.anchor.x, pos.y - tz.anchor.y);
+            let hw = length * scale * 0.5;
+            let hh = hw * rows as f32 / cols.max(1) as f32;
+            if (dx * c + dy * s).abs() <= hw + mat_pad
+                && (dy * c - dx * s).abs() <= hh + mat_pad
+                && best.is_none_or(|(_, bd)| bd > 12.0)
+            {
+                best = Some((z, 12.0));
             }
         }
     }
@@ -1941,6 +1998,7 @@ fn stage_static_hash(stage: &CaseStageCanvas<'_>, bounds: Rectangle) -> u64 {
     stage.palette.radius_panel.to_bits().hash(&mut h);
     stage.accent_override.hash(&mut h);
     rig_style_id(stage.rig_style).hash(&mut h);
+    stage.pc_layout.hash(&mut h);
     stage.arrange_mode.hash(&mut h);
     stage.show_labels.hash(&mut h);
     stage.animate_lighting.hash(&mut h);
@@ -1949,6 +2007,9 @@ fn stage_static_hash(stage: &CaseStageCanvas<'_>, bounds: Rectangle) -> u64 {
     stage.frames.len().hash(&mut h);
     for z in stage.frames {
         z.zone_id.hash(&mut h);
+        let (angle, size) = z.layout.angle_and_size();
+        (angle.to_bits(), size.to_bits()).hash(&mut h);
+        (std::sync::Arc::as_ptr(&z.canvas_pos) as usize).hash(&mut h);
         z.enabled.hash(&mut h);
         z.canvas_pos.len().hash(&mut h);
         z.fan_rings.len().hash(&mut h);
@@ -1993,6 +2054,7 @@ fn stage_board_overlay_hash(
     stage.palette.radius_panel.to_bits().hash(&mut h);
     stage.accent_override.hash(&mut h);
     rig_style_id(stage.rig_style).hash(&mut h);
+    stage.pc_layout.hash(&mut h);
     stage.ambient_bloom.hash(&mut h);
     stage.show_labels.hash(&mut h);
     matches!(stage.temp_unit, TempUnit::F).hash(&mut h);
@@ -2417,6 +2479,162 @@ struct Chassis {
     radius: f32,
 }
 
+/// Draw in normalized, motherboard-local coordinates so a flip/quarter turn
+/// moves the backing hardware and the LEDs together. Only the static cache calls this.
+fn draw_layout_hardware(
+    frame: &mut Frame,
+    layout: PcLayout,
+    origin: Point,
+    scale: f32,
+    tint: Color,
+    minimal: bool,
+) {
+    let screen = |(x, y): (f32, f32)| Point::new(origin.x + x * scale, origin.y + y * scale);
+    let point = |x, y| screen(layout.project(x, y));
+    let mut line = |a: Point, b: Point, alpha: f32, width| {
+        frame.stroke(
+            &Path::line(a, b),
+            Stroke::default().with_color(Color { a: alpha, ..tint })
+                .with_width(width).with_line_cap(LineCap::Round),
+        );
+    };
+    if layout.has_case() && !minimal {
+        for (x, y, w, h) in [
+            (0.22, 0.21, 0.51, 0.52),
+            (0.24, 0.25, 0.055, 0.26),
+            (0.32, 0.235, 0.22, 0.04),
+            (0.23, 0.605, 0.47, 0.095),
+        ] {
+            let (a, b, c, d) = (point(x, y), point(x + w, y), point(x + w, y + h), point(x, y + h));
+            for (p, q) in [(a, b), (b, c), (c, d), (d, a)] {
+                line(p, q, 0.25, 1.0);
+            }
+        }
+        for i in 0..4 {
+            let x = 0.56 + i as f32 * 0.027;
+            line(point(x, 0.29), point(x, 0.53), 0.26, 1.6);
+        }
+        for i in 0..6 {
+            let x = 0.27 + i as f32 * 0.04;
+            line(point(x, 0.625), point(x + 0.02, 0.68), 0.20, 1.2);
+        }
+        match layout.preset {
+            PcPreset::DualChamber => {
+                for x in [0.61, 0.77] {
+                    line(point(x, 0.04), point(x, 0.96), 0.36, 1.6);
+                }
+                for i in 0..8 {
+                    let y = 0.12 + i as f32 * 0.105;
+                    line(point(0.65, y), point(0.735, y), 0.18, 1.4);
+                }
+            }
+            PcPreset::OpenBench => {
+                for x in [0.11, 0.86] {
+                    line(point(x, 0.05), point(x, 0.95), 0.34, 3.2);
+                }
+            }
+            PcPreset::Rackmount => {
+                for y in [0.045, 0.955] {
+                    line(point(0.18, y), point(0.82, y), 0.44, 2.8);
+                }
+                for i in 0..17 {
+                    let y = 0.11 + i as f32 * 0.049;
+                    line(point(0.82, y), point(0.93, y), 0.22, 1.2);
+                }
+            }
+            _ => {
+                line(point(0.03, 0.78), point(0.76, 0.78), 0.31, 1.2);
+                line(point(0.77, 0.04), point(0.77, 0.96), 0.20, 0.9);
+                for i in 0..8 {
+                    let x = 0.08 + i as f32 * 0.048;
+                    line(point(x, 0.83), point(x + 0.026, 0.83), 0.27, 1.6);
+                }
+            }
+        }
+    }
+    if let Some(desk) = layout.desk_bounds() {
+        let at = |x, y| screen(desk.point(x, y));
+        match layout.preset {
+            PcPreset::Laptop => {
+                line(at(0.05, 0.48), at(0.95, 0.48), 0.46, 2.2);
+                for x in [0.07, 0.93] {
+                    for i in 0..6 {
+                        let y = 0.61 + i as f32 * 0.021;
+                        line(at(x - 0.012, y), at(x + 0.012, y), 0.26, 1.2);
+                    }
+                }
+            }
+            PcPreset::Handheld => {
+                for x in [0.18, 0.82] {
+                    line(at(x, 0.025), at(x, 0.975), 0.39, 1.4);
+                }
+                line(at(0.058, 0.69), at(0.135, 0.69), 0.38, 3.2);
+                line(at(0.0965, 0.60), at(0.0965, 0.78), 0.38, 3.2);
+            }
+            PcPreset::Keyboard => {
+                for x in [0.88, 0.91, 0.94] {
+                    line(at(x, 0.058), at(x + 0.013, 0.058), 0.49, 2.0);
+                }
+            }
+            _ => {
+                line(at(0.415, 0.445), at(0.415, 0.49), 0.37, 2.0);
+                line(at(0.30, 0.49), at(0.53, 0.49), 0.40, 1.6);
+            }
+        }
+        let edge = Stroke::default().with_color(Color { a: 0.33, ..tint }).with_width(1.0);
+        let mut outline = |x, y, w, h, radius: f32| {
+            let size = Size::new(w * desk.w * scale, h * desk.h * scale);
+            frame.stroke(
+                &Path::rounded_rectangle(at(x, y), size, radius.min(size.height * 0.45).into()),
+                edge,
+            );
+        };
+        match layout.preset {
+            PcPreset::Laptop => {
+                outline(0.042, 0.034, 0.916, 0.415, 5.0);
+                outline(0.108, 0.516, 0.784, 0.30, 4.0);
+                outline(0.362, 0.834, 0.276, 0.10, 4.0);
+                return;
+            }
+            PcPreset::Handheld => {
+                outline(0.202, 0.066, 0.596, 0.868, 5.0);
+                for (x, y) in [(0.0965, 0.30), (0.9035, 0.70)] {
+                    for r in [0.083, 0.115] {
+                        frame.stroke(&Path::circle(at(x, y), r * desk.h * scale), edge);
+                    }
+                }
+                for (x, y) in [(0.9035, 0.21), (0.9035, 0.39), (0.865, 0.30), (0.942, 0.30)] {
+                    frame.stroke(&Path::circle(at(x, y), 0.034 * desk.h * scale), edge);
+                }
+                return;
+            }
+            PcPreset::Keyboard => {
+                outline(0.03, 0.10, 0.94, 0.81, 5.0);
+                return;
+            }
+            _ => {}
+        }
+        outline(0.03, 0.025, 0.77, 0.42, 4.0);
+        outline(0.025, 0.52, 0.735, 0.36, 4.0);
+        outline(0.79, 0.54, 0.18, 0.32, desk.w * scale * 0.085);
+        outline(0.82, 0.04, 0.15, 0.39, 3.0);
+    }
+    if layout.has_case() && !minimal {
+        let LayoutRect { w, h, .. } = layout.case_bounds();
+        let radius = (scale * w.min(h) * 0.094).clamp(2.5, 50.0);
+        let socket = point(0.42, 0.40);
+        for r in [radius, radius * 0.76] {
+            frame.stroke(
+                &Path::circle(socket, r),
+                Stroke::default().with_color(Color { a: 0.35, ..tint }).with_width(1.1),
+            );
+        }
+        for (x, y) in [(0.235, 0.23), (0.715, 0.23), (0.235, 0.71), (0.715, 0.71)] {
+            frame.fill(&Path::circle(point(x, y), 1.4), Color { a: 0.4, ..tint });
+        }
+    }
+}
+
 impl<'a> CaseStageCanvas<'a> {
     fn blades_in_motion(&self) -> bool {
         self.spinning_fans && self.animate_lighting && self.fan_duty > 0
@@ -2431,6 +2649,18 @@ impl<'a> CaseStageCanvas<'a> {
         oy: f32,
         wb: (f32, f32, f32, f32),
     ) -> Chassis {
+        if let Some(layout) = self.pc_layout {
+            let rect = layout.case_bounds();
+            let x = ox + rect.x * scale;
+            let y = oy + rect.y * scale;
+            let (w, h) = (rect.w * scale, rect.h * scale);
+            let radius = if self.palette.square_corners || self.rig_style == RigStyle::Architectural {
+                2.0
+            } else {
+                (w.min(h) * 0.055).clamp(3.0, 14.0)
+            };
+            return Chassis { x, y, w, h, r: x + w, radius };
+        }
         let pad_ch_x = (scale * 0.024).clamp(5.0, 14.0);
         let pad_ch_y = (scale * 0.014).clamp(3.0, 9.0);
         let mut ch_x = (ox + wb.0 * scale - pad_ch_x).max(8.0);
@@ -2648,7 +2878,7 @@ impl<'a> CaseStageCanvas<'a> {
             self.arrange_mode,
         );
         let hit_zone = {
-            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale, self.pc_layout);
             hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
         };
         if let Some(zone) = hit_zone {
@@ -2717,8 +2947,8 @@ impl<'a> CaseStageCanvas<'a> {
                         self.arrange_mode,
                     );
                     state.hover_pos = pos_in_bounds;
-                    let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
-                    let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
+                    let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.0, CANVAS_W);
+                    let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.0, CANVAS_H);
                     return (
                         Some(StageMessage::MoveZone {
                             zone_id: zid.clone(),
@@ -2750,7 +2980,7 @@ impl<'a> CaseStageCanvas<'a> {
                 );
                 let next_id = {
                     let topo =
-                        ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+                        ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale, self.pc_layout);
                     hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
                         .map(|z| z.zone_id.as_str())
                 };
@@ -2785,8 +3015,8 @@ impl<'a> CaseStageCanvas<'a> {
                         self.frames,
                         self.arrange_mode,
                     );
-                    let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.08, CANVAS_W - 0.08);
-                    let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.08, CANVAS_H - 0.08);
+                    let cx = ((pos.x - ox) / scale + offset[0]).clamp(0.0, CANVAS_W);
+                    let cy = ((pos.y - oy) / scale + offset[1]).clamp(0.0, CANVAS_H);
                     return (
                         Some(StageMessage::MoveZone {
                             zone_id: zid.clone(),
@@ -2849,8 +3079,8 @@ impl<'a> CaseStageCanvas<'a> {
                     };
                     if let Some((dx, dy)) = delta {
                         let center = zone_center(zone).unwrap_or([0.5, 0.5]);
-                        let nx = (center[0] + dx).clamp(0.08, CANVAS_W - 0.08);
-                        let ny = (center[1] + dy).clamp(0.08, CANVAS_H - 0.08);
+                        let nx = (center[0] + dx).clamp(0.0, CANVAS_W);
+                        let ny = (center[1] + dy).clamp(0.0, CANVAS_H);
                         return (
                             Some(StageMessage::MoveZone {
                                 zone_id: sel_id.to_string(),
@@ -2916,11 +3146,15 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             self.frames,
             self.arrange_mode,
         );
-        let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+        let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale, self.pc_layout);
         let s_fac = rig_scale_factor(scale);
-        let stage_w = CANVAS_W * scale;
-        let stage_h = CANVAS_H * scale;
-        let to_pt = |nx: f32, ny: f32| Point::new(ox + nx * stage_w, oy + ny * stage_h);
+        let stage_w = self.pc_layout.map_or(CANVAS_W, |p| p.case_bounds().w) * scale;
+        let stage_h = self.pc_layout.map_or(CANVAS_H, |p| p.case_bounds().h) * scale;
+        let to_pt = |nx: f32, ny: f32| {
+            let (x, y) = self.pc_layout.map_or((nx * CANVAS_W, ny * CANVAS_H), |p| p.project(nx, ny));
+            Point::new(ox + x * scale, oy + y * scale)
+        };
+        let has_case = self.pc_layout.is_none_or(PcLayout::has_case);
 
         let Chassis {
             x: ch_x,
@@ -2948,18 +3182,34 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             to_pt(0.65, 0.47),
             to_pt(0.34, 0.47),
         ];
-        let aio_c = to_pt(0.47, 0.39);
-        let aio_r = (stage_h * 0.098).clamp(13.0, 56.0);
-        let gpu_tl = to_pt(0.27, 0.57);
-        let gpu_w = stage_w * 0.47;
-        let gpu_h = stage_h * 0.105;
+        let (aio_c, aio_r, gpu_tl, gpu_w, gpu_h) = if self.pc_layout.is_some() {
+            let a = to_pt(0.23, 0.605);
+            let b = to_pt(0.70, 0.70);
+            (
+                to_pt(0.42, 0.40),
+                (stage_w.min(stage_h) * 0.094).clamp(2.5, 50.0),
+                Point::new(a.x.min(b.x), a.y.min(b.y)),
+                (b.x - a.x).abs(),
+                (b.y - a.y).abs(),
+            )
+        } else {
+            (
+                to_pt(0.47, 0.39), (stage_h * 0.098).clamp(13.0, 56.0),
+                to_pt(0.27, 0.57), stage_w * 0.47, stage_h * 0.105,
+            )
+        };
+        let show_board_temps = self.rig_style == RigStyle::Living
+            && !self.show_labels && has_case && aio_r >= 13.0;
 
         // =========================================================================
         // LAYER 1 (CACHED): Static glass backdrop, widescreen atmospheric staging,
         // dot-grid, sheen, chassis, PCB, VRM heatsink, AIO housing/hoses, GPU shroud,
         // PSU bulkhead, fan housings, and Keychron K2 HE keycap matrix!
         // =========================================================================
-        let key = stage_static_hash(self, bounds);
+        let mut static_hasher = DefaultHasher::new();
+        stage_static_hash(self, bounds).hash(&mut static_hasher);
+        (ox.to_bits(), oy.to_bits(), scale.to_bits()).hash(&mut static_hasher);
+        let key = static_hasher.finish();
         if state.static_key.get() != key {
             state.static_cache.clear();
             state.static_key.set(key);
@@ -3373,7 +3623,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 Size::new(ch_w, ch_h),
                 iced::border::Radius::from(ch_rad),
             );
-            if !minimal {
+            if !minimal && !self.pc_layout.is_some_and(|p| p.preset == PcPreset::OpenBench) {
                 let plate_grad = if glass && !architectural {
                     gradient::Linear::new(
                         Point::new(ch_x, ch_y),
@@ -3500,7 +3750,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             }
 
             // 5. Architectural PC Internals (Living & Architectural modes only)
-            if !minimal {
+            if let Some(layout) = self.pc_layout {
+                draw_layout_hardware(frame, layout, Point::new(ox, oy), scale, line_tint, minimal);
+            } else if !minimal {
                 let hw_fill = if architectural {
                     Color::from_rgba8(20, 40, 68, 0.24)
                 } else if glass {
@@ -3837,8 +4089,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                             .with_color(base_ring_col)
                             .with_width((1.1 * s_fac.sqrt()).clamp(0.9, 2.0)),
                     );
-                    let cell_w = ((w / c_cnt) * scale * 0.78).clamp(2.8, 20.0);
-                    let cell_h = ((h / r_cnt) * scale * 0.78).clamp(2.8, 20.0);
+                    let cell_w = ((w / c_cnt) * scale * 0.78).clamp(0.9, 20.0);
+                    let cell_h = ((h / r_cnt) * scale * 0.78).clamp(0.9, 20.0);
                     let cap_stroke = ring_tone(0.35);
                     for pos in zone.canvas_pos.iter() {
                         let pt = Point::new(ox + pos[0] * scale, oy + pos[1] * scale);
@@ -3948,7 +4200,6 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         let hovered_zone = hovered_idx.map(|i| &self.frames[i]);
 
         if !self.animate_lighting {
-            let show_board_temps = self.rig_style == RigStyle::Living && !self.show_labels;
             let hover_swatch = hovered_zone.map(|hz| hover_swatch_color(self.lights_on, hz, p));
             let hovered_aabb = hovered_idx.and_then(|i| topo.zones[i].screen_aabb);
             let overlay_key = static_overlay_hash(
@@ -4137,7 +4388,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         // 2. Dynamic Living Internals: PCB trace pulses & AIO coolant glints
         // (AIO LCD pump screen & GPU temp badge are drawn AFTER airflow ribbons & LEDs for clean Z-order!)
-        if self.rig_style == RigStyle::Living {
+        if self.rig_style == RigStyle::Living && has_case {
             let pulse_a = if firefly {
                 Color::from_rgb8(165, 222, 206) // mint
             } else {
@@ -4149,7 +4400,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             draw_pcb_trace_pulse(frame, &trace_b, pulse_b, self.anim_t * 0.18 + 0.62, s_fac);
 
             // Faint coolant flow glint along curved AIO hoses
-            for (idx, dx) in [-0.012_f32, 0.014_f32].iter().enumerate() {
+            for (idx, dx) in [-0.012_f32, 0.014_f32].iter().enumerate().filter(|_| self.pc_layout.is_none()) {
                 let h0 = Point::new(
                     aio_c.x + aio_r * 0.55 + dx * stage_w,
                     aio_c.y - aio_r * 0.45,
@@ -4171,6 +4422,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         // 3. Animated Airflow & Thermal Ribbons (pre-built bezier paths + gradient polyline pulses)
         if self.airflow_lines
+            && has_case
             && self.fan_duty > 0
             && !minimal
             && let Some(curves) = &topo.airflow_curves
@@ -4782,7 +5034,6 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         // 5b + 8a (CACHED ~1 Hz): Living Mode AIO LCD Pump Screen, GPU Temp Micro-Badge, and
         // static Overview eyebrow text (`label` + `"{active_zones} zones · {total_leds} LEDs"`).
-        let show_board_temps = self.rig_style == RigStyle::Living && !self.show_labels;
         if show_board_temps || self.eyebrow.is_some() {
             let mut oh = DefaultHasher::new();
             stage_board_overlay_hash(self, bounds, None, None).hash(&mut oh);
@@ -4939,8 +5190,9 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             layers.push(hud_frame.into_geometry());
         }
 
-        // 7 (CACHED). Hover Zone X-Ray Tooltip Pill ("Front F420 RGB · 48 LEDs · Aurora")
-        if let (Some(hz), Some(hpos)) = (hovered_zone, hovered_pos) {
+        // The layout editor already shows numbered labels and a full inspector.
+        // A floating tooltip there can cover neighbouring zones on small displays.
+        if !self.arrange_mode && let (Some(hz), Some(hpos)) = (hovered_zone, hovered_pos) {
             let eff_label = self
                 .zone_overrides
                 .get(&hz.zone_id)
@@ -5009,7 +5261,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 self.frames,
                 self.arrange_mode,
             );
-            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale);
+            let topo = ensure_stage_topo(&state.topo_cache, wb_key, self.frames, ox, oy, scale, self.pc_layout);
             if hit_test_zone_cached(self.frames, &topo.zones, self.arrange_mode, scale, pos)
                 .is_some()
             {
@@ -5215,6 +5467,7 @@ mod tests {
         lights_on: bool,
     ) -> CaseStageCanvas<'a> {
         CaseStageCanvas {
+            pc_layout: None,
             frames,
             zone_overrides: overrides,
             palette: airglow_core::config::DesignId::Aurora.palette(),
@@ -5240,6 +5493,111 @@ mod tests {
     }
 
     #[test]
+    fn sample_callouts_keep_the_mount_names_without_clipping_dimensions() {
+        assert_eq!(arrangement_label("Front intake (3×120mm)", 1), "1 · Front intake");
+        assert_eq!(arrangement_label("Top radiator (2×140mm)", 2), "2 · Top radiator");
+        assert_eq!(arrangement_label("Rear exhaust (1×120mm)", 3), "3 · Rear exhaust");
+        assert_eq!(arrangement_label("ARGB 1 (Desk)", 4), "4 · ARGB 1 (Desk)");
+    }
+
+    #[test]
+    fn case_bounds_and_airflow_follow_the_selected_plan_at_any_preview_size() {
+        let overrides = BTreeMap::new();
+        let mut stage = make_stage_for_test(&[], &overrides, TempUnit::C, None, None, true);
+        let cache = RefCell::default();
+        for (w, h) in [(245.0, 180.0), (600.0, 280.0), (1420.0, 600.0)] {
+            let bounds = Rectangle::new(Point::ORIGIN, Size::new(w, h));
+            let (scale, ox, oy, wb) = viewport(bounds, false, false, &[], false);
+            stage.pc_layout = None;
+            let legacy_key = stage_static_hash(&stage, bounds);
+            for preset in PcPreset::ALL {
+                let plan = PcLayout::for_zones(preset, &[]);
+                stage.pc_layout = Some(plan);
+                assert_ne!(legacy_key, stage_static_hash(&stage, bounds));
+                let ch = stage.chassis(bounds, scale, ox, oy, wb);
+                let r = plan.case_bounds();
+                assert!((ch.w - r.w * scale).abs() < 0.001);
+                assert!((ch.h - r.h * scale).abs() < 0.001);
+                assert!(ch.x > 0.0 && ch.y > 0.0 && ch.r < w && ch.y + ch.h < h);
+                let topo = ensure_stage_topo(&cache, 1, &[], ox, oy, scale, Some(plan));
+                let start = topo.airflow_curves.as_ref().unwrap()[0].0[0];
+                let (x, y) = plan.project(0.08, 0.31);
+                assert!((start.x - (ox + x * scale)).abs() < 0.001);
+                assert!((start.y - (oy + y * scale)).abs() < 0.001);
+            }
+        }
+    }
+
+    fn sparse_board() -> ZoneFrame {
+        ZoneFrame {
+            zone_id: "sparse".into(),
+            zone_name: "Keyboard".into(),
+            enabled: true,
+            layout: ZoneLayout::Matrix {
+                leds: 2, rows: 2, cols: 8, x: 0.8, y: 0.5,
+                angle: 45.0, length: 0.8, reverse: false, map: vec![0, 1],
+            },
+            canvas_pos: Arc::new(vec![[0.58, 0.22], [0.65, 0.29]]),
+            fan_rings: Arc::new(vec![]),
+            colors: vec![[34, 112, 220]; 2],
+        }
+    }
+
+    #[test]
+    fn rotated_sparse_matrix_uses_its_true_pivot_and_rejects_empty_corners() {
+        let frames = [sparse_board()];
+        assert_eq!(zone_center(&frames[0]), Some([0.8, 0.5]));
+        let cache = RefCell::default();
+        let topo = ensure_stage_topo(&cache, 1, &frames, 0.0, 0.0, 300.0, None);
+        let hit = |x, y| hit_test_zone_cached(
+            &frames, &topo.zones, true, 300.0, Point::new(x, y)
+        ).is_some();
+        assert!(hit(240.0, 150.0));
+        assert!(hit(300.0, 210.0));
+        assert!(!hit(310.0, 80.0));
+    }
+
+    #[test]
+    fn dense_layout_keeps_only_the_selected_callout_and_preserves_a_disabled_zone() {
+        let frames: Vec<_> = (0..128).map(|i| {
+            let mut frame = sparse_board();
+            frame.zone_id = format!("zone-{i}");
+            frame.zone_name = format!("Very long keyboard product name — Channel {i}");
+            frame.enabled = i != 103;
+            frame
+        }).collect();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(280.0, 176.0));
+        let (scale, ox, oy, _) = viewport(bounds, false, true, &frames, true);
+        let labels = resolve_stage_labels(
+            &frames, &BTreeMap::new(), Some("zone-103"), None,
+            true, true, ox, oy, scale, bounds, false,
+        );
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].is_selected);
+        assert!(!labels[0].any_enabled);
+        assert!(labels[0].tag.contains("103"));
+        let rect = labels[0].rect;
+        assert!(rect.x >= 0.0 && rect.x + rect.width <= bounds.width);
+        assert!(rect.y >= 0.0 && rect.y + rect.height <= bounds.height);
+    }
+
+    #[test]
+    fn dragging_keeps_the_stage_stable_until_the_pointer_is_released() {
+        let mut state = StageDragState::default();
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(520.0, 345.0));
+        let mut frames = [sparse_board()];
+        let viewport = |state: &StageDragState, frames: &[ZoneFrame]| {
+            cached_viewport(state, bounds, false, true, frames, true).3
+        };
+        let original = viewport(&state, &frames);
+        state.dragging = Some(("sparse".into(), [0.0, 0.0], [0.8, 0.5]));
+        frames[0].layout.set_center(1.6, 0.0);
+        assert_eq!(viewport(&state, &frames), original);
+        state.dragging = None;
+        assert_ne!(viewport(&state, &frames), original);
+    }
+
+    #[test]
     fn only_complete_fan_rings_can_skip_individual_leds() {
         let mut frame = ZoneFrame {
             zone_id: "ring".into(),
@@ -5262,7 +5620,7 @@ mod tests {
         let covered = |frame: &ZoneFrame, scale| {
             let zones = std::slice::from_ref(frame);
             let key = world_bounds_hash(zones, false);
-            ensure_stage_topo(&cache, key, zones, 0.0, 0.0, scale).zones[0].all_leds_on_rings
+            ensure_stage_topo(&cache, key, zones, 0.0, 0.0, scale, None).zones[0].all_leds_on_rings
         };
         assert!(covered(&frame, 500.0));
         assert!(!covered(&frame, 10.0)); // Ring too small to draw.

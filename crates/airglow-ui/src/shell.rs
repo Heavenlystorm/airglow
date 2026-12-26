@@ -756,6 +756,17 @@ struct Readout {
     color: u32,
 }
 
+fn readout_text(
+    figure: std::borrow::Cow<'static, str>,
+    unit: &str,
+) -> std::borrow::Cow<'static, str> {
+    match unit {
+        "" => figure,
+        "W" | "RPM" => format!("{figure} {unit}").into(),
+        _ => format!("{figure}{unit}").into(),
+    }
+}
+
 struct ReadoutList {
     items: [Option<Readout>; 5],
     len: usize,
@@ -832,6 +843,12 @@ fn readouts(app: &AirglowApp, t: DesignTokens) -> ReadoutList {
                 color: p.ink,
             });
         }
+        "fan_duty" if views::native_read_only_fans(app) => out.push(Readout {
+            label: "Fans",
+            figure: std::borrow::Cow::Borrowed("—"),
+            unit: "",
+            color: p.ink_3,
+        }),
         "fan_duty" => out.push(Readout {
             label: "Fans",
             figure: views::int_cow_f32(glided(app, "fan_duty", app.snapshot.fan_duty as f32)),
@@ -1214,13 +1231,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         let numeral = theme::numeral_regular(design);
         let mut readout_col = column![].spacing(5);
         for r in readouts(app, t).into_iter() {
-            let val_text: std::borrow::Cow<'static, str> = if r.unit.is_empty() {
-                r.figure
-            } else if r.unit == "W" {
-                std::borrow::Cow::Owned(format!("{} {}", r.figure, r.unit))
-            } else {
-                std::borrow::Cow::Owned(format!("{}{}", r.figure, r.unit))
-            };
+            let val_text = readout_text(r.figure, r.unit);
             readout_col = readout_col.push(
                 row![
                     text(r.label).size(12).font(med).color(theme::rgb(p.ink_3)),
@@ -1736,6 +1747,16 @@ pub fn view_peek<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
 #[cfg(test)]
 mod tests {
     use super::split_unit;
+
+    #[test]
+    fn linux_hwmon_sidebar_keeps_the_figure_and_unit_on_one_line() {
+        use super::readout_text;
+        assert_eq!(readout_text("53".into(), "°C"), "53°C");
+        assert_eq!(readout_text("122".into(), "°F"), "122°F");
+        assert_eq!(readout_text("0".into(), "%"), "0%");
+        assert_eq!(readout_text("80".into(), "W"), "80 W");
+        assert_eq!(readout_text("—".into(), ""), "—");
+    }
 
     #[test]
     fn readings_split_into_figure_and_unit() {

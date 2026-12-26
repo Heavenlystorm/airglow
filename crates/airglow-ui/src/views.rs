@@ -744,7 +744,7 @@ pub fn view_conflict_banner<'a>(
         let mut actions = row![].spacing(6).align_y(Alignment::Center);
         if app_c.is_service {
             actions = actions.push(
-                text("Windows service")
+                text(if cfg!(windows) { "Windows service" } else { "Manage externally" })
                     .size(11.5)
                     .font(font)
                     .color(theme::rgb(p.ink_2)),
@@ -1020,7 +1020,7 @@ pub fn view_update_available_banner<'a>(
             is_prerelease,
             ..
         } => {
-            let can_stage = exe_url.is_some() && sha256_url.is_some();
+            let can_stage = cfg!(windows) && exe_url.is_some() && sha256_url.is_some();
             let title = if *is_prerelease {
                 format!("Airglow v{latest} (pre-release) is available")
             } else {
@@ -1033,7 +1033,11 @@ pub fn view_update_available_banner<'a>(
                         .size(12.5)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.brass_hi)),
-                    text("A newer version is ready with verified SHA-256 download.")
+                    text(if cfg!(target_os = "linux") {
+                        "Open Updates to get the full Linux installer."
+                    } else {
+                        "A newer version is ready with verified SHA-256 download."
+                    })
                         .size(11.5)
                         .font(font)
                         .color(theme::rgb(p.ink)),
@@ -1145,7 +1149,7 @@ fn view_preview_setup_banner<'a>(
     let kind = preview_setup_banner_kind(
         app.edit_tiles_mode,
         has_rgb_hw,
-        s.lhm_connected && !s.is_cached_fallback,
+        s.has_live_sensors(),
         app.snapshot.using_sample_zones,
     )?;
     let p = t.p;
@@ -1162,13 +1166,21 @@ fn view_preview_setup_banner<'a>(
                 "Temperatures and power are examples. Open the guide to connect your hardware.",
             )
         }
+        PreviewSetupBannerKind::NoRgbNoLhm if s.native.is_some() => (
+            "Lighting preview · System readings only",
+            "Linux reports no hardware sensors. Check Devices for available readings and controllers.",
+        ),
         PreviewSetupBannerKind::NoRgbNoLhm => (
-            "Lighting preview · Windows readings only",
-            "Connect your lights or set up LibreHardwareMonitor for temperatures and fan controls.",
+            "Lighting preview · System readings only",
+            "Airglow checks for lights and sensors automatically. Open the guide to review your connections.",
         ),
         PreviewSetupBannerKind::LhmOnlyNoRgb => (
             "Lighting preview · Sensors connected",
-            "Connect a USB lighting controller or enable the OpenRGB SDK server to control your LEDs.",
+            if cfg!(target_os = "linux") {
+                "Connect a supported USB device and select Rescan. Airglow includes the OpenRGB bridge."
+            } else {
+                "Connect a supported light and select Rescan in Devices. The full installer includes OpenRGB."
+            },
         ),
         PreviewSetupBannerKind::SampleZonesWithRgbHw => (
             "Lighting preview · Controller detected",
@@ -1450,8 +1462,8 @@ fn view_overview_masthead<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    if s.is_cached_fallback
-        || (!s.lhm_connected && s.online && app.snapshot.config.settings.demo_mode)
+    if s.is_cached_fallback || s.native_thermal_incomplete()
+        || (s.is_simulated() && app.snapshot.config.settings.demo_mode)
     {
         subtitle_row = subtitle_row
             .push(
@@ -1462,7 +1474,13 @@ fn view_overview_masthead<'a>(
             )
             .push(
                 container(
-                    text(if s.is_cached_fallback { "Last readings" } else { "Demo mode" })
+                    text(if s.is_cached_fallback {
+                        "Last readings"
+                    } else if s.native_thermal_incomplete() {
+                        "Sensor lost"
+                    } else {
+                        "Demo mode"
+                    })
                         .size(11)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.warm)),
@@ -1509,7 +1527,7 @@ fn view_overview_masthead<'a>(
             || preview_setup_banner_kind(
                 false,
                 connected,
-                s.lhm_connected && !s.is_cached_fallback,
+                s.has_live_sensors(),
                 sample,
             )
             .is_none())
@@ -1715,7 +1733,7 @@ fn view_overview_masthead<'a>(
     .into()
 }
 
-/// Interactive `+ Add Tile` Catalog Drawer (Controls, 12 Built-in Sensors, Live 222+ LHM Sensors).
+/// Controls, built-in instruments and individually pinnable hardware readings.
 fn view_add_tile_catalog<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
@@ -1726,8 +1744,10 @@ fn view_add_tile_catalog<'a>(
     let lhm_count = app.snapshot.sensors.readings.len();
     let sensor_tab = if app.snapshot.sensors.is_cached_fallback {
         format!("Cached readings ({lhm_count})")
+    } else if app.snapshot.sensors.native.is_some() {
+        format!("Linux readings ({lhm_count})")
     } else {
-        format!("LHM readings ({lhm_count})")
+        format!("Hardware readings ({lhm_count})")
     };
 
     let tab_rail = container(
@@ -1769,7 +1789,7 @@ fn view_add_tile_catalog<'a>(
                 .size(16)
                 .font(theme::display_semibold(t.design))
                 .color(theme::rgb(p.ink)),
-            text("Pin controls, built-in instruments, or any live LibreHardwareMonitor sensor onto Overview.")
+            text("Pin controls, built-in instruments or individual hardware readings to Overview.")
                 .size(11.5)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -1953,8 +1973,10 @@ fn view_add_tile_catalog<'a>(
                     text(if lhm_count == 0 {
                         if crate::launch_flags().preview {
                             "Hardware sensors are off in preview. Use the built-in sensor tiles to explore your dashboard."
+                        } else if app.snapshot.sensors.native.is_some() {
+                            "Linux has no hardware readings to pin. Use the built-in tiles for processor and memory usage."
                         } else {
-                            "Connect LibreHardwareMonitor to pin hardware readings."
+                            "Check your sensor connection to pin hardware readings."
                         }
                     } else {
                         "No readings match your search."
@@ -2259,6 +2281,7 @@ pub(crate) fn overview_stage(app: &AirglowApp, t: DesignTokens) -> Element<'_, M
     let unit = app.snapshot.config.settings.temp_unit;
     let stage = iced::widget::canvas(
         CaseStageCanvas {
+            pc_layout: app.snapshot.config.pc_layout,
             frames: if appr.overview_stage_animated {
                 app.stage_frames()
             } else {
@@ -2791,8 +2814,12 @@ fn render_power_draw_tile<'a>(
         );
     }
 
-    if source == ReadingSource::Missing || (cpu.is_none() && gpu.is_none()) {
-        let (detail, action, msg) = if s.lhm_connected && !s.is_cached_fallback {
+    // On Linux the CPU and GPU can share a power rail. The graph can present
+    // each measured value without fabricating a combined total or energy cost.
+    if (source == ReadingSource::Missing && !s.has_native_sensors())
+        || (cpu.is_none() && gpu.is_none())
+    {
+        let (detail, action, msg) = if s.has_live_sensors() || s.native.is_some() {
             (
                 "No power sensors reported. Check your available readings.",
                 "View sensors",
@@ -2800,7 +2827,7 @@ fn render_power_draw_tile<'a>(
             )
         } else {
             (
-                "Connect LibreHardwareMonitor to see\npower, temperatures and GPU load.",
+                "Check your sensor connection to see\npower, temperatures and GPU load.",
                 "Set up sensors",
                 Message::JumpSettingsSection(crate::SettingsSection::SensorsDevices),
             )
@@ -2990,6 +3017,41 @@ fn render_fans_tile<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let mono = theme::mono_font();
+    if app.snapshot.fan_rpm_source == airglow_core::engine::FanRpmSource::Native
+        && native_read_only_fans(app)
+    {
+        let mut lines = column![
+            row![
+                tile_title("Fan speeds", 14.5, t),
+                Space::new().width(Length::Fill),
+                glass_meta("Read-only", t),
+            ]
+            .align_y(Alignment::Center)
+        ]
+        .spacing(7);
+        let limit = if tile_h >= 200.0 { 4 } else { 2 };
+        for (name, rpm) in app.snapshot.fan_rpms.iter().take(limit) {
+            lines = lines.push(
+                row![
+                    text(truncate_str(name, if span == 1 { 15 } else { 38 }))
+                        .size(12)
+                        .font(font)
+                        .width(Length::Fill)
+                        .color(theme::rgb(p.ink_2)),
+                    text(format!("{rpm} RPM")).size(12).font(mono).color(theme::rgb(p.ink)),
+                ].spacing(6).align_y(Alignment::Center),
+            );
+        }
+        if !app.edit_tiles_mode {
+            lines = lines.push(Space::new().height(Length::Fill)).push(
+                button(text("View all speeds").size(12).font(font))
+                    .padding([5, 9])
+                    .class(theme::btn_secondary_cls(false))
+                    .on_press(Message::SelectTab(crate::Tab::Fans)),
+            );
+        }
+        return wrap_tile(app, tile, lines.into(), t, font);
+    }
     let full_perf_label = span >= 2 || overview_unit_width(app, t) >= 268.0;
     let choices = curve_choices(app);
     let mut curve_btns: Vec<Element<'a, Message>> = Vec::with_capacity(choices.len());
@@ -3018,7 +3080,7 @@ fn render_fans_tile<'a>(
     let sensors = &app.snapshot.sensors;
     let rpm_badge = if has_fans && sensors.is_cached_fallback {
         Cow::Borrowed("Last readings")
-    } else if has_fans && !sensors.lhm_connected && app.snapshot.config.settings.demo_mode {
+    } else if has_fans && app.snapshot.fan_rpm_source == airglow_core::engine::FanRpmSource::Demo {
         Cow::Borrowed("Demo mode")
     } else {
         fans.label()
@@ -3037,7 +3099,7 @@ fn render_fans_tile<'a>(
         if t.glass
             || !has_fans
             || sensors.is_cached_fallback
-            || (!sensors.lhm_connected && app.snapshot.config.settings.demo_mode)
+            || app.snapshot.fan_rpm_source == airglow_core::engine::FanRpmSource::Demo
         {
             if let Some(badge) = rpm_badge_opt.take() {
                 head = head.push(glass_meta(badge, t));
@@ -3175,10 +3237,14 @@ fn render_hardware_tile<'a>(
             (p.warm, "Last readings")
         } else if s.lhm_connected {
             (p.ok, "LHM live")
+        } else if s.has_native_sensors() && s.native_thermal_incomplete() {
+            (p.warm, "Sensor lost")
+        } else if s.has_native_sensors() {
+            (p.ok, "Linux live")
         } else if s.online {
             (p.warm, "Demo mode")
         } else {
-            (t.data_primary, "Windows readings")
+            (t.data_primary, "System readings")
         };
         head = head.push(
             row![
@@ -3607,6 +3673,7 @@ fn custom_sensor_fraction(value: f32, unit: &str) -> Option<f32> {
 /// The parser represents missing GPU load as zero. A zero is a reading only
 /// when the selected GPU actually supplies a load sensor (or in demo mode).
 pub(crate) fn gpu_load_reading(s: &sensors::SensorSnapshot) -> Option<f32> {
+    let load = s.gpu_load_reading()?;
     if !s.gpu_load.is_finite() || !(s.online || s.lhm_connected) {
         return None;
     }
@@ -3627,7 +3694,7 @@ pub(crate) fn gpu_load_reading(s: &sensors::SensorSnapshot) -> Option<f32> {
         }
         return (integrated && !discrete).then_some(0.0);
     }
-    Some(s.gpu_load)
+    Some(load)
 }
 
 /// Keep the model number and drop the OS-supplied core count and clock suffix.
@@ -3646,6 +3713,7 @@ fn tile_model(raw: &str) -> &str {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReadingSource {
     Current,
+    Partial,
     Cached,
     Demo,
     Missing,
@@ -3655,13 +3723,14 @@ impl ReadingSource {
     fn label(self) -> Option<&'static str> {
         match self {
             Self::Cached => Some("Last reading"),
+            Self::Partial => Some("Partial"),
             Self::Demo => Some("Demo"),
             _ => None,
         }
     }
 }
 
-/// Windows continues to refresh CPU load, memory and networking while LHM
+/// The OS continues to refresh CPU load, memory and networking while LHM
 /// reconnects. Demo mode can substitute download traffic on a quiet adapter.
 fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> ReadingSource {
     use OverviewTileKind::*;
@@ -3692,8 +3761,16 @@ fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> Readi
         Current
     } else if s.is_cached_fallback && !matches!(kind, NetDown) {
         Cached
-    } else if s.online && !s.lhm_connected {
+    } else if s.is_simulated() {
         Demo
+    } else if s.native.is_some_and(|native| match kind {
+        CpuTemp => native.cpu_missing,
+        GpuTemp => native.gpu_missing,
+        GpuHotspot => native.hotspot_missing,
+        LiquidTemp => native.liquid_missing,
+        _ => false,
+    }) {
+        Partial
     } else {
         Current
     }
@@ -3746,7 +3823,7 @@ fn missing_sensor_tile<'a>(
         "Waiting for data"
     } else if s.is_cached_fallback {
         "Reconnecting…"
-    } else if s.lhm_connected {
+    } else if s.has_live_sensors() {
         "No reading"
     } else {
         "Sensor offline"
@@ -3764,7 +3841,7 @@ fn missing_sensor_tile<'a>(
         LiquidTemp => (GaugeFace::Meter, t.data_primary, "Coolant sensor"),
         PowerDraw | CostEfficiency => (GaugeFace::Meter, t.p.brass_hi, "Power draw"),
         CustomSensor { .. } => (GaugeFace::Meter, t.p.brass_hi, "Pinned sensor"),
-        _ => (GaugeFace::Meter, t.data_primary, "Windows"),
+        _ => (GaugeFace::Meter, t.data_primary, "System"),
     };
     let ink = if t.p.is_light { t.p.ink_2 } else { color };
     let mark = iced::widget::canvas(SensorMark(face, ink))
@@ -3860,7 +3937,7 @@ fn temp_range_parts(
     unit: TempUnit,
 ) -> (Cow<'static, str>, Cow<'static, str>) {
     let Some(sum) = app.cached_hist_summary(slot_idx, samples, app.pulse_span.max_samples()) else {
-        let label = if app.snapshot.sensors.lhm_connected {
+        let label = if app.snapshot.sensors.has_live_sensors() {
             "No reading"
         } else {
             "Sensors offline"
@@ -4005,15 +4082,15 @@ fn extract_sensor_data<'a>(
         }
         OverviewTileKind::CpuLoad => {
             // These auxiliary readings can be stale or simulated even when
-            // the load itself is still coming from Windows.
-            let detail = if s.lhm_connected && !s.is_cached_fallback {
+            // the load itself is still coming from the operating system.
+            let detail = if s.has_live_sensors() {
                 load_detail(
                     shown_opt(app, "cpu_power", s.cpu_power_w),
                     shown_opt(app, "cpu_temp", s.cpu_temp),
                     unit,
                 )
             } else {
-                Some(Cow::Borrowed("Windows"))
+                Some(Cow::Borrowed(if cfg!(target_os = "linux") { "Linux" } else { "Windows" }))
             };
             let load = shown(app, "cpu_load", s.cpu_load);
             SensorTileData {
@@ -4243,7 +4320,7 @@ fn extract_sensor_data<'a>(
                 }),
                 lead_sub: Cow::Borrowed(""),
                 trail_sub: sub,
-                right_meta: Some(Cow::Borrowed("LHM")),
+                right_meta: Some(Cow::Borrowed(if s.native.is_some() { "Linux" } else { "LHM" })),
                 num,
                 unit: Cow::Borrowed(display_unit),
                 fraction: (target.unwrap_or_default() * entry).clamp(0.0, 1.0),
@@ -4897,6 +4974,9 @@ fn preview_hud_status(preview: bool, demo: bool) -> Option<&'static str> {
 }
 
 fn hud_fan_duty(app: &AirglowApp) -> String {
+    if native_read_only_fans(app) {
+        return "—".into();
+    }
     if crate::launch_flags().preview
         && app.snapshot.fan_rpm_source == airglow_core::engine::FanRpmSource::None
     {
@@ -4906,6 +4986,12 @@ fn hud_fan_duty(app: &AirglowApp) -> String {
         "{:.0}%",
         shown(app, "fan_duty", app.snapshot.fan_duty as f32)
     )
+}
+
+pub(super) fn native_read_only_fans(app: &AirglowApp) -> bool {
+    app.snapshot.sensors.native.is_some()
+        && app.snapshot.fan_rpm_source != airglow_core::engine::FanRpmSource::Usb
+        && !app.snapshot.hid_devices.iter().any(|d| d.online && d.fan_ports > 0)
 }
 
 /// Cinematic full-viewport Theater Rig Mode (`Shift+F11` or button on Living Rig tile).
@@ -5123,6 +5209,7 @@ pub fn view_theater_rig<'a>(
     };
 
     let stage = iced::widget::canvas(CaseStageCanvas {
+        pc_layout: app.snapshot.config.pc_layout,
         frames: app.stage_frames(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
@@ -5457,6 +5544,7 @@ pub fn view_compact_companion<'a>(
 
     // Compact Live Living Rig preview + Brightness slider
     let stage = iced::widget::canvas(CaseStageCanvas {
+        pc_layout: app.snapshot.config.pc_layout,
         frames: app.stage_frames(),
         zone_overrides: &eff.zone_overrides,
         palette: p,
@@ -5628,7 +5716,7 @@ pub fn view_compact_companion<'a>(
 
     let compact_footer = container(
         row![
-            status_dot(if s.lhm_connected { p.ok } else { p.warm }, 6.5),
+            status_dot(if s.has_live_sensors() && !s.native_thermal_incomplete() { p.ok } else { p.warm }, 6.5),
             text(format!("Power {power_str}"))
                 .size(10.5)
                 .font(mono)
@@ -6465,6 +6553,7 @@ pub fn view_studio<'a>(
         .map(|f| f.colors.len())
         .sum();
     let stage = iced::widget::canvas(CaseStageCanvas {
+        pc_layout: app.snapshot.config.pc_layout,
         frames: preview_frames,
         zone_overrides: &app.snapshot.config.scene.zone_overrides,
         palette: p,
@@ -7626,6 +7715,42 @@ mod tests {
             load_detail(Some(85.1), Some(62.1), TempUnit::C).as_deref(),
             Some("85 W · 62°C")
         );
+    }
+
+    #[test]
+    fn linux_hwmon_tiles_distinguish_partial_data_and_zero_load_from_demo() {
+        use super::{ReadingSource::*, gpu_load_reading, reading_source};
+        use airglow_core::{
+            config::OverviewTileKind::*,
+            sensors::{NativeSensorStatus, SensorSnapshot},
+        };
+        let mut s = SensorSnapshot {
+            online: true,
+            native: Some(NativeSensorStatus::default()),
+            cpu_temp: Some(50.0),
+            gpu_temp: Some(42.0),
+            gpu_hotspot: Some(67.0),
+            liquid_temp: Some(37.0),
+            ssd_temp: Some(52.0),
+            net_down_bps: Some(0.0),
+            ..Default::default()
+        };
+        for kind in [CpuTemp, GpuTemp, GpuHotspot, LiquidTemp, DriveTemp, NetDown] {
+            assert_eq!(reading_source(&s, &kind), Current);
+        }
+        assert_eq!(gpu_load_reading(&s), None);
+        assert_eq!(reading_source(&s, &GpuLoad), Missing);
+        s.native.as_mut().unwrap().gpu_load_available = true;
+        assert_eq!(gpu_load_reading(&s), Some(0.0));
+        assert_eq!(reading_source(&s, &GpuLoad), Current);
+        s.native.as_mut().unwrap().gpu_missing = true;
+        assert_eq!(reading_source(&s, &GpuTemp), Partial);
+        assert_eq!(reading_source(&s, &CpuTemp), Current);
+        s.gpu_temp = None;
+        assert_eq!(reading_source(&s, &GpuTemp), Missing);
+        s.online = false;
+        assert_eq!(gpu_load_reading(&s), None);
+        assert_eq!(reading_source(&s, &CpuTemp), Missing);
     }
 
     #[test]
