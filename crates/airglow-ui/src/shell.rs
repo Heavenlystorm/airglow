@@ -240,6 +240,11 @@ pub fn rail_mode(app: &AirglowApp) -> bool {
     is_narrow(app) || app.snapshot.config.appearance.sidebar_collapsed
 }
 
+/// Keep every settings section reachable above the sidebar footer on a short window.
+pub(crate) fn settings_strip(app: &AirglowApp) -> bool {
+    rail_mode(app) || app.window_size.height < 870.0
+}
+
 fn update_available(app: &AirglowApp) -> bool {
     matches!(
         app.snapshot.update_status,
@@ -925,21 +930,23 @@ fn window_tools<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Element
         Space::new().width(Length::Fill),
         hint(
             button(
-                text(match (app.snapshot.config.appearance.ui_scale_pct == 0, scale_pct) {
-                    (true, 100) => std::borrow::Cow::Borrowed("Auto 100%"),
-                    (true, 115) => std::borrow::Cow::Borrowed("Auto 115%"),
-                    (true, 125) => std::borrow::Cow::Borrowed("Auto 125%"),
-                    (true, 140) => std::borrow::Cow::Borrowed("Auto 140%"),
-                    (true, 150) => std::borrow::Cow::Borrowed("Auto 150%"),
-                    (false, 85) => std::borrow::Cow::Borrowed("85%"),
-                    (false, 100) => std::borrow::Cow::Borrowed("100%"),
-                    (false, 115) => std::borrow::Cow::Borrowed("115%"),
-                    (false, 125) => std::borrow::Cow::Borrowed("125%"),
-                    (false, 140) => std::borrow::Cow::Borrowed("140%"),
-                    (false, 150) => std::borrow::Cow::Borrowed("150%"),
-                    (true, p) => std::borrow::Cow::Owned(format!("Auto {p}%")),
-                    (false, p) => std::borrow::Cow::Owned(format!("{p}%")),
-                })
+                text(
+                    match (app.snapshot.config.appearance.ui_scale_pct == 0, scale_pct) {
+                        (true, 100) => std::borrow::Cow::Borrowed("Auto scale 100%"),
+                        (true, 115) => std::borrow::Cow::Borrowed("Auto scale 115%"),
+                        (true, 125) => std::borrow::Cow::Borrowed("Auto scale 125%"),
+                        (true, 140) => std::borrow::Cow::Borrowed("Auto scale 140%"),
+                        (true, 150) => std::borrow::Cow::Borrowed("Auto scale 150%"),
+                        (false, 85) => std::borrow::Cow::Borrowed("Scale 85%"),
+                        (false, 100) => std::borrow::Cow::Borrowed("Scale 100%"),
+                        (false, 115) => std::borrow::Cow::Borrowed("Scale 115%"),
+                        (false, 125) => std::borrow::Cow::Borrowed("Scale 125%"),
+                        (false, 140) => std::borrow::Cow::Borrowed("Scale 140%"),
+                        (false, 150) => std::borrow::Cow::Borrowed("Scale 150%"),
+                        (true, p) => std::borrow::Cow::Owned(format!("Auto scale {p}%")),
+                        (false, p) => std::borrow::Cow::Owned(format!("Scale {p}%")),
+                    }
+                )
                 .size(11.5)
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
@@ -1191,7 +1198,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             );
 
             // Settings sections nest under Settings while it is open.
-            if tab == Tab::Settings && active {
+            if tab == Tab::Settings && active && !settings_strip(app) {
                 nav_items.push(settings_sections(app, t, font, upd));
             }
         }

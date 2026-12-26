@@ -6,14 +6,15 @@ use anyhow::{Result, bail};
 
 use crate::{
     BACKEND_MANIFEST_NAME, HELPER_PACK_ASSET, LHM_DIR_NAME, OPENRGB_DIR_NAME,
+    args::Args,
     win::{
-        current_token_user_name, current_user_sid, expand_system_root_vars,
-        final_path_of_existing_dir, has_any_reparse_point, has_forbidden_device_prefix,
-        is_elevated, is_reparse_point, known_local_app_data_dir, known_program_data_dir,
-        known_roaming_app_data_dir, normalize_windows_path, profile_image_path_for_sid,
-        program_files_dir, program_files_x86_dir, read_hklm_string, reject_reparse_points_for_write,
-        resolve_deepest_existing_final_path, resolve_user_sid, system_drive_prefix,
-        windows_directory,
+        create_admin_only_temp_dir, current_token_user_name, current_user_sid,
+        expand_system_root_vars, final_path_of_existing_dir, has_any_reparse_point,
+        has_forbidden_device_prefix, is_elevated, is_reparse_point, known_local_app_data_dir,
+        known_program_data_dir, known_roaming_app_data_dir, normalize_windows_path,
+        profile_image_path_for_sid, program_files_dir, program_files_x86_dir, read_hklm_string,
+        reject_reparse_points_for_write, resolve_deepest_existing_final_path, resolve_user_sid,
+        system_drive_prefix, windows_directory,
     },
 };
 
@@ -38,6 +39,66 @@ pub fn default_backend_dir() -> PathBuf {
         }
     }
     canonical_default_backend_dir()
+}
+
+/// Resolve every dry-run destination before even an early payload error can write
+/// to the installed app's setup log or result file. Never inherit AIRGLOW_BACKEND_DIR.
+pub fn prepare_dry_run_outputs(args: &mut Args) -> Result<Option<PathBuf>> {
+    if !args.dry_run {
+        return Ok(None);
+    }
+
+    let outputs = [
+        args.backend_dir.as_deref(),
+        args.log_file.as_deref(),
+        args.result_file.as_deref(),
+        args.summary_file.as_deref(),
+    ];
+    for path in outputs.into_iter().flatten() {
+        validate_dry_run_output(path)?;
+    }
+    if outputs.iter().all(Option::is_some) {
+        return Ok(None);
+    }
+
+    if !is_elevated() {
+        validate_dry_run_output(&std::env::temp_dir())?;
+    }
+    let root = create_admin_only_temp_dir("airglow-dry-run")?;
+    args.backend_dir.get_or_insert_with(|| root.join("backend"));
+    args.log_file.get_or_insert_with(|| root.join("setup.log"));
+    args.result_file
+        .get_or_insert_with(|| root.join("setup-result.json"));
+    args.summary_file
+        .get_or_insert_with(|| root.join("summary.txt"));
+    Ok(Some(root))
+}
+
+/// Real backends, including custom ones, live under Program Files\Airglow.
+/// Check the resolved ancestor too so Windows short names cannot alias that tree.
+fn validate_dry_run_output(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() {
+        bail!("A dry-run output path cannot be empty.");
+    }
+    let absolute = std::path::absolute(path)?;
+    reject_reparse_points_for_write(&absolute)?;
+    let Some(resolved) = resolve_deepest_existing_final_path(&absolute) else {
+        bail!("Could not verify dry-run output path {}.", path.display());
+    };
+    let mut protected = vec![program_files_airglow_dir()];
+    if let Some(dir) = final_path_of_existing_dir(&program_files_dir()) {
+        protected.push(dir.join("Airglow"));
+    }
+    for candidate in [path, &absolute, &resolved] {
+        let normalized = normalize_windows_path(&candidate.to_string_lossy());
+        if path_is_within_forbidden_roots(&normalized, &protected).is_some() {
+            bail!(
+                "Choose a dry-run output outside the managed Airglow folder: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Returns true when `path` is lexically inside the HKLM-authoritative Program Files
@@ -380,6 +441,76 @@ pub fn env_path(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dry_run_uses_one_fresh_directory_per_check() {
+        let mut previous = None;
+        for _ in 0..2 {
+            let mut args = Args::parse(["--install", "--dry-run"]).unwrap();
+            let root = prepare_dry_run_outputs(&mut args).unwrap().unwrap();
+            assert_ne!(previous.as_ref(), Some(&root));
+            assert_eq!(args.backend_dir, Some(root.join("backend")));
+            assert_eq!(args.log_file, Some(root.join("setup.log")));
+            assert_eq!(args.result_file, Some(root.join("setup-result.json")));
+            assert_eq!(args.summary_file, Some(root.join("summary.txt")));
+            // Only the fresh, empty test folder exists. No backend has run.
+            std::fs::remove_dir(&root).unwrap();
+            previous = Some(root);
+        }
+    }
+
+    #[test]
+    fn dry_run_preserves_explicit_outputs_and_isolates_the_rest() {
+        let scratch = std::env::temp_dir().join("airglow-explicit-check");
+        let mut args = Args::parse(["--install", "--dry-run", "--no-elevate"]).unwrap();
+        args.backend_dir = Some(scratch.join("custom-backend"));
+        args.log_file = Some(scratch.join("custom.log"));
+        let root = prepare_dry_run_outputs(&mut args).unwrap().unwrap();
+        assert_eq!(args.backend_dir, Some(scratch.join("custom-backend")));
+        assert_eq!(args.log_file, Some(scratch.join("custom.log")));
+        assert_eq!(args.result_file, Some(root.join("setup-result.json")));
+        assert_eq!(args.summary_file, Some(root.join("summary.txt")));
+        std::fs::remove_dir(&root).unwrap();
+
+        args.result_file = Some(scratch.join("custom.json"));
+        args.summary_file = Some(scratch.join("custom.txt"));
+        assert!(prepare_dry_run_outputs(&mut args).unwrap().is_none());
+        assert_eq!(args.result_file, Some(scratch.join("custom.json")));
+        assert_eq!(args.summary_file, Some(scratch.join("custom.txt")));
+    }
+
+    #[test]
+    fn dry_run_rejects_managed_paths_before_creating_any_outputs() {
+        let managed = canonical_default_backend_dir();
+        let mut args = Args::parse(["--install", "--dry-run"]).unwrap();
+        for path in [
+            managed.clone(),
+            managed.join("OpenRGB"),
+            program_files_airglow_dir(),
+            program_files_dir().join("AIRGLOW").join("backend"),
+        ] {
+            args.backend_dir = Some(path);
+            assert!(prepare_dry_run_outputs(&mut args).is_err());
+            assert!(args.log_file.is_none());
+        }
+        for flag in ["--log-file", "--result-file", "--summary-file"] {
+            let output = managed.join("backend.json");
+            let mut args =
+                Args::parse(["--install", "--dry-run", flag, &output.to_string_lossy()]).unwrap();
+            assert!(prepare_dry_run_outputs(&mut args).is_err());
+            assert!(args.backend_dir.is_none());
+        }
+    }
+
+    #[test]
+    fn real_install_keeps_its_normal_paths() {
+        let mut args = Args::parse(["--install"]).unwrap();
+        assert!(prepare_dry_run_outputs(&mut args).unwrap().is_none());
+        assert!(args.backend_dir.is_none());
+        assert!(args.log_file.is_none());
+        assert!(args.result_file.is_none());
+        assert!(args.summary_file.is_none());
+    }
 
     #[test]
     fn manifest_path_is_inside_backend() {

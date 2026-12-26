@@ -29,7 +29,7 @@ use crate::canvas_widgets::{
 };
 use crate::motion::{self, MotionLevel};
 use crate::theme::{self, DesignTokens};
-use crate::views_palette::{self, ascii_contains_ignore_case};
+use crate::views_palette;
 use crate::{AddTileTab, AirglowApp, LayerPatch, Message};
 
 pub const CURATED_SWATCHES: [[u8; 3]; 12] = [
@@ -174,7 +174,12 @@ pub fn thermal_temp_color(temp_c: Option<f32>, t: DesignTokens, normal: u32) -> 
 // other design renders exactly as before.
 // ---------------------------------------------------------------------------
 
-/// Geist Medium: tile titles and section headings.
+/// Number and count-sensitive English noun for UI status labels.
+pub(crate) fn quantity(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Geist Medium for tile titles and section headings.
 fn ui_medium(t: DesignTokens) -> iced::Font {
     iced::Font {
         weight: iced::font::Weight::Medium,
@@ -656,11 +661,44 @@ pub fn pill_toggle<'a>(t: DesignTokens, on: bool, on_press: Message) -> Element<
     Element::new(PillToggle { t, on, on_press })
 }
 
+pub(crate) fn device_confirmation<'a>(
+    t: DesignTokens,
+    font: iced::Font,
+    action: crate::DeviceAction,
+    detail: String,
+    confirm: &'static str,
+) -> Element<'a, Message> {
+    column![
+        text(detail)
+            .size(12.5)
+            .font(font)
+            .color(theme::rgb(t.p.ink)),
+        row![
+            button(text(confirm).size(12.0).font(theme::ui_semibold(t.design)))
+                .padding([6, 11])
+                .style(theme::btn_danger(t))
+                .on_press(Message::ConfirmDeviceAction(action)),
+            button(text("Cancel").size(12.0).font(font))
+                .padding([6, 11])
+                .class(theme::btn_secondary_cls(false))
+                .on_press(Message::ReviewDeviceAction(None)),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(8)
+    .width(Length::Fill)
+    .into()
+}
+
 pub fn view_conflict_banner<'a>(
     app: &'a AirglowApp,
     t: DesignTokens,
     font: iced::Font,
 ) -> Option<Element<'a, Message>> {
+    if crate::launch_flags().preview {
+        return None;
+    }
     let config = &app.snapshot.config;
     let mut visible = app
         .snapshot
@@ -680,41 +718,56 @@ pub fn view_conflict_banner<'a>(
     .spacing(6);
 
     for app_c in visible {
-        let mut r = row![
-            text(format!(
-                "{} is running — can fight Airglow over {}.",
-                app_c.name, app_c.conflicts_with
-            ))
-            .size(12)
-            .font(font)
-            .color(theme::rgb(p.ink))
-            .width(Length::Fill),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let target = crate::DeviceAction::ForceClose(app_c.name.clone());
+        if app.pending_device_action.as_ref() == Some(&target) {
+            items = items.push(device_confirmation(
+                t,
+                font,
+                target,
+                format!(
+                    "Force close {}? Unsaved changes in that app will be lost.",
+                    app_c.name
+                ),
+                "Force close",
+            ));
+            continue;
+        }
 
+        let detail = text(format!(
+            "{} may also control {}.",
+            app_c.name, app_c.conflicts_with
+        ))
+        .size(12.5)
+        .font(font)
+        .color(theme::rgb(p.ink))
+        .width(Length::Fill);
+        let mut actions = row![].spacing(6).align_y(Alignment::Center);
         if app_c.is_service {
-            r = r.push(
-                text("Windows service (stop in Services)")
-                    .size(11)
+            actions = actions.push(
+                text("Windows service")
+                    .size(11.5)
                     .font(font)
-                    .color(theme::rgb(p.ink_3)),
+                    .color(theme::rgb(p.ink_2)),
             );
         } else {
-            r = r.push(
-                button(text(format!("Close {}", app_c.name)).size(11).font(font))
-                    .padding([5, 11])
-                    .style(theme::btn_danger(t))
-                    .on_press(Message::CloseConflictingApp(app_c.name.clone())),
+            actions = actions.push(
+                button(text("Force close…").size(11.5).font(font))
+                    .padding([5, 10])
+                    .class(theme::btn_secondary_cls(false))
+                    .on_press(Message::ReviewDeviceAction(Some(target))),
             );
         }
-        r = r.push(
-            button(text("Dismiss").size(11).font(font))
-                .padding([5, 11])
+        actions = actions.push(
+            button(text("Hide warning").size(11.5).font(font))
+                .padding([5, 10])
                 .class(theme::btn_secondary_cls(false))
                 .on_press(Message::SetConflictWarningHidden(app_c.name.clone(), true)),
         );
-        items = items.push(r);
+        if app.tab == crate::Tab::Devices || app.window_size.width < 980.0 {
+            items = items.push(column![detail, actions].spacing(6));
+        } else {
+            items = items.push(row![detail, actions].spacing(10).align_y(Alignment::Center));
+        }
     }
 
     Some(
@@ -1058,9 +1111,14 @@ fn preview_setup_banner_kind(
     }
 }
 
-fn has_rgb_controller(app: &AirglowApp) -> bool {
-    app.snapshot.hid_devices.iter().any(|d| d.online)
-        || (app.snapshot.openrgb.connected && app.snapshot.openrgb.controller_count > 0)
+pub(crate) fn has_rgb_controller(app: &AirglowApp) -> bool {
+    let snap = &app.snapshot;
+    snap.hid_devices
+        .iter()
+        .any(|d| d.online && d.rgb_channels > 0)
+        || (snap.config.settings.openrgb_enabled
+            && snap.openrgb.connected
+            && snap.openrgb.controllers.iter().any(|d| d.led_count > 0))
 }
 
 // A frame can be enabled even when its controller has disconnected. Only claim
@@ -1079,19 +1137,34 @@ fn view_preview_setup_banner<'a>(
     t: DesignTokens,
     font: iced::Font,
 ) -> Option<Element<'a, Message>> {
+    if crate::launch_flags().preview {
+        return None;
+    }
     let s = &app.snapshot.sensors;
     let has_rgb_hw = has_rgb_controller(app);
     let kind = preview_setup_banner_kind(
         app.edit_tiles_mode,
         has_rgb_hw,
-        s.lhm_connected,
+        s.lhm_connected && !s.is_cached_fallback,
         app.snapshot.using_sample_zones,
     )?;
     let p = t.p;
     let (headline, detail) = match kind {
+        PreviewSetupBannerKind::NoRgbNoLhm if s.is_cached_fallback => (
+            "Lighting preview · Last sensor readings",
+            "LibreHardwareMonitor stopped responding. Airglow is reconnecting.",
+        ),
+        PreviewSetupBannerKind::NoRgbNoLhm
+            if s.online && app.snapshot.config.settings.demo_mode =>
+        {
+            (
+                "Lighting preview · Simulated readings",
+                "Temperatures and power are examples. Open the guide to connect your hardware.",
+            )
+        }
         PreviewSetupBannerKind::NoRgbNoLhm => (
-            "Lighting preview · Basic sensors",
-            "Connect an RGB controller for lighting. Run LibreHardwareMonitor as administrator for fan control.",
+            "Lighting preview · Windows readings only",
+            "Connect your lights or set up LibreHardwareMonitor for temperatures and fan controls.",
         ),
         PreviewSetupBannerKind::LhmOnlyNoRgb => (
             "Lighting preview · Sensors connected",
@@ -1129,16 +1202,18 @@ fn view_preview_setup_banner<'a>(
         .padding([5, 11])
         .class(theme::btn_secondary_cls(false))
         .on_press(Message::SelectTab(crate::Tab::Devices)),
-        button(text("Setup").size(11.5).font(font))
+        button(text("Rescan").size(11.5).font(font))
             .padding([5, 11])
             .class(theme::btn_secondary_cls(false))
-            .on_press(Message::JumpSettingsSection(
-                crate::SettingsSection::SensorsDevices
-            )),
-        button(text("Rescan").size(11.5).font(theme::ui_semibold(t.design)))
-            .padding([5, 12])
-            .style(theme::btn_primary(t))
             .on_press(Message::RescanHardware),
+        button(
+            text("Setup guide")
+                .size(11.5)
+                .font(theme::ui_semibold(t.design))
+        )
+        .padding([5, 12])
+        .style(theme::btn_primary(t))
+        .on_press(Message::OpenSetupGuide(crate::SetupGoal::Lighting)),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
@@ -1375,7 +1450,9 @@ fn view_overview_masthead<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
-    if !s.lhm_connected && app.snapshot.config.settings.demo_mode {
+    if s.is_cached_fallback
+        || (!s.lhm_connected && s.online && app.snapshot.config.settings.demo_mode)
+    {
         subtitle_row = subtitle_row
             .push(
                 text("·")
@@ -1385,7 +1462,7 @@ fn view_overview_masthead<'a>(
             )
             .push(
                 container(
-                    text("Demo mode")
+                    text(if s.is_cached_fallback { "Last readings" } else { "Demo mode" })
                         .size(11)
                         .font(theme::ui_semibold(t.design))
                         .color(theme::rgb(p.warm)),
@@ -1426,6 +1503,34 @@ fn view_overview_masthead<'a>(
             .style(theme::btn_frameless(t))
             .on_press(Message::ToggleWorkspacesBar),
         );
+
+    if !app.edit_tiles_mode
+        && (crate::launch_flags().preview
+            || preview_setup_banner_kind(
+                false,
+                connected,
+                s.lhm_connected && !s.is_cached_fallback,
+                sample,
+            )
+            .is_none())
+    {
+        subtitle_row = subtitle_row
+            .push(text("·").size(13).font(font).color(theme::rgb(p.ink_3)))
+            .push(
+                button(
+                    text(if crate::launch_flags().preview {
+                        "Explore"
+                    } else {
+                        "Setup guide"
+                    })
+                    .size(13)
+                    .font(ui_medium(t)),
+                )
+                .padding([1, 4])
+                .style(theme::btn_frameless(t))
+                .on_press(Message::OpenSetupGuide(crate::SetupGoal::Lighting)),
+            );
+    }
 
     let title_stack = column![
         text(truncate_str(
@@ -1619,6 +1724,11 @@ fn view_add_tile_catalog<'a>(
     let p = t.p;
     let mono = theme::mono_font();
     let lhm_count = app.snapshot.sensors.readings.len();
+    let sensor_tab = if app.snapshot.sensors.is_cached_fallback {
+        format!("Cached readings ({lhm_count})")
+    } else {
+        format!("LHM readings ({lhm_count})")
+    };
 
     let tab_rail = container(
         row![
@@ -1637,7 +1747,7 @@ fn view_add_tile_catalog<'a>(
                 ))
                 .on_press(Message::SetAddTileTab(AddTileTab::Sensors)),
             button(
-                text(format!("Live sensors ({lhm_count} LHM)"))
+                text(sensor_tab)
                     .size(11.5)
                     .font(font),
             )
@@ -1803,32 +1913,18 @@ fn view_add_tile_catalog<'a>(
         }
         AddTileTab::LiveLhm => {
             let q = app.sensor_search_query.trim();
-            let mut total_matches = 0usize;
-            let mut shown: Vec<&sensors::SensorReading> = Vec::with_capacity(48);
-            for r in app.snapshot.sensors.readings.iter() {
-                let hit = if q.is_empty() {
-                    true
-                } else {
-                    q.split_whitespace().all(|tok| {
-                        ascii_contains_ignore_case(&r.name, tok)
-                            || ascii_contains_ignore_case(&r.hardware, tok)
-                            || ascii_contains_ignore_case(&r.sensor_type, tok)
-                            || ascii_contains_ignore_case(&r.hw_kind, tok)
-                            || ascii_contains_ignore_case(&r.id, tok)
-                    })
-                };
-                if hit {
-                    total_matches += 1;
-                    if shown.len() < 48 {
-                        shown.push(r);
-                    }
-                }
-            }
+            let page = crate::sensor_browser::Page::new(
+                &app.snapshot.sensors.readings,
+                q,
+                app.sensor_page,
+            );
+            let shown = &page.rows;
+            let total_matches = page.total;
 
             let search_bar = row![
                 views_palette::watch_text_input(
                     text_input(
-                        "Search live LHM sensors (e.g. Vcore, Clock, Fan, NVMe, Coolant, Voltage)…",
+                        "Search by name, device or unit…",
                         &app.sensor_search_query
                     )
                     .style(theme::text_input_style(t))
@@ -1836,7 +1932,7 @@ fn view_add_tile_catalog<'a>(
                     .width(Length::Fill),
                 ),
                 container(
-                    text(format!("{total_matches} match(es)"))
+                    text(format!("{total_matches} found"))
                         .size(11)
                         .font(mono)
                         .color(theme::rgb(if t.glass { p.ink_3 } else { t.data_primary })),
@@ -1853,25 +1949,51 @@ fn view_add_tile_catalog<'a>(
 
             let mut list = column![].spacing(6);
             if shown.is_empty() {
-                list = list.push(
-                    container(
-                        text(if lhm_count == 0 {
-                            "No live hardware sensors yet — run Full install under Settings → Sensors and devices (or connect LibreHardwareMonitor) to browse 200+ sensors."
+                let mut empty = column![
+                    text(if lhm_count == 0 {
+                        if crate::launch_flags().preview {
+                            "Hardware sensors are off in preview. Use the built-in sensor tiles to explore your dashboard."
                         } else {
-                            "No live sensors match your search query."
-                        })
-                        .size(12)
-                        .font(font)
-                        .color(theme::rgb(p.ink_3)),
+                            "Connect LibreHardwareMonitor to pin hardware readings."
+                        }
+                    } else {
+                        "No readings match your search."
+                    })
+                    .size(13)
+                    .font(font)
+                    .color(theme::rgb(p.ink_2)),
+                ]
+                .spacing(10);
+                let (label, msg) = if lhm_count == 0 && crate::launch_flags().preview {
+                    (
+                        "View sample readings",
+                        Message::SelectTab(crate::Tab::Devices),
                     )
-                    .padding([16, 12]),
+                } else if lhm_count == 0 {
+                    (
+                        "Set up sensors",
+                        Message::OpenSetupGuide(crate::SetupGoal::Sensors),
+                    )
+                } else {
+                    ("Clear search", Message::SensorSearchChanged(String::new()))
+                };
+                empty = empty.push(
+                    button(text(label).size(12.5).font(theme::ui_semibold(t.design)))
+                        .padding([7, 12])
+                        .class(theme::btn_secondary_cls(false))
+                        .on_press(msg),
                 );
+                list = list.push(container(empty).padding([16, 12]));
             } else {
                 let temp_unit = app.snapshot.config.settings.temp_unit;
                 for chunk in shown.chunks(2) {
                     let mut r = row![].spacing(8);
                     for &reading in chunk {
                         let val_str = format_custom_reading(reading.value, &reading.unit, temp_unit);
+                        let pinned = crate::sensor_browser::has_sensor(
+                            app.snapshot.config.active_workspace(),
+                            &reading.id,
+                        );
                         r = r.push(
                             container(
                                 row![
@@ -1902,13 +2024,16 @@ fn view_add_tile_catalog<'a>(
                                             p.brass_hi
                                         })),
                                     button(
-                                        text("+ Pin")
+                                        text(if pinned { "Pinned" } else { "+ Pin" })
                                             .size(10.5)
                                             .font(theme::ui_semibold(t.design)),
                                     )
                                     .padding([4, 9])
                                     .style(catalog_add_btn(t))
-                                    .on_press(Message::PinLhmSensor(reading.id.clone())),
+                                    .on_press_maybe(
+                                        (!pinned)
+                                            .then(|| Message::PinLhmSensor(reading.id.clone()))
+                                    ),
                                 ]
                                 .spacing(8)
                                 .align_y(Alignment::Center),
@@ -1925,8 +2050,9 @@ fn view_add_tile_catalog<'a>(
                 }
             }
 
-            column![
-                search_bar,
+            column![search_bar]
+                .extend(page.controls(t))
+                .push(
                 theme::styled_scrollable(
                     container(list)
                         .padding(Padding {
@@ -1938,8 +2064,9 @@ fn view_add_tile_catalog<'a>(
                         .width(Length::Fill),
                     t,
                 )
+                .id(iced::widget::Id::new(crate::sensor_browser::LIST_ID))
                 .height(Length::Fixed(210.0)),
-            ]
+            )
             .spacing(8)
             .into()
         }
@@ -2124,6 +2251,67 @@ fn view_overview_tile<'a>(
     }
 }
 
+pub(crate) fn overview_stage(app: &AirglowApp, t: DesignTokens) -> Element<'_, Message> {
+    let p = t.p;
+    let s = &app.snapshot.sensors;
+    let eff = &app.snapshot.effective_scene;
+    let appr = &app.snapshot.config.appearance;
+    let unit = app.snapshot.config.settings.temp_unit;
+    let stage = iced::widget::canvas(
+        CaseStageCanvas {
+            frames: if appr.overview_stage_animated {
+                app.stage_frames()
+            } else {
+                &app.snapshot.frames
+            },
+            zone_overrides: &eff.zone_overrides,
+            palette: p,
+            accent_override: t.accent_override,
+            rig_style: appr.rig_style,
+            airflow_lines: appr.airflow_lines,
+            spinning_fans: appr.spinning_fans,
+            ambient_bloom: appr.ambient_bloom,
+            lights_on: eff.on,
+            show_labels: false,
+            arrange_mode: false,
+            selected_zone: None,
+            active_effect: eff.effect,
+            temp_unit: unit,
+            anim_t: if appr.overview_stage_animated {
+                app.anim_t
+            } else {
+                0.0
+            },
+            fan_duty: app.snapshot.fan_duty,
+            cpu_temp: s.cpu_temp,
+            gpu_temp: s.gpu_temp,
+            ambient_rgb: app.snapshot.average_rgb,
+            eyebrow: None,
+            animate_lighting: appr.overview_stage_animated,
+        }
+        .with_flare(crate::canvas_stage::StageFlare {
+            level: if eff.on {
+                app.motion.flare_level()
+            } else {
+                0.0
+            },
+            color: eff.params.color,
+            secondary: eff.params.secondary,
+            sweep: app.motion.level == crate::motion::MotionLevel::Full,
+        }),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill);
+    let stage_el = Element::from(stage).map(Message::Stage);
+
+    container(stage_el)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .clip(true)
+        .style(theme::bento_stage_well_style(t))
+        .into()
+}
+
 fn render_lighting_tile<'a>(
     app: &'a AirglowApp,
     tile: &'a OverviewTile,
@@ -2134,12 +2322,10 @@ fn render_lighting_tile<'a>(
     font: iced::Font,
 ) -> Element<'a, Message> {
     let p = t.p;
-    let s = &app.snapshot.sensors;
     let eff = &app.snapshot.effective_scene;
     let appr = &app.snapshot.config.appearance;
-    let unit = app.snapshot.config.settings.temp_unit;
 
-    let compact = span == 1 || (span == 2 && app.window_size.width < 1280.0);
+    let compact = span == 1 || (span == 2 && overview_unit_width(app, t) < 251.0);
     let mut header = row![
         tile_title(
             if compact {
@@ -2190,7 +2376,7 @@ fn render_lighting_tile<'a>(
                             12.0,
                         ),
                         text(if appr.overview_stage_animated {
-                            "Live"
+                            "Animated"
                         } else {
                             "Still"
                         })
@@ -2253,52 +2439,7 @@ fn render_lighting_tile<'a>(
         eff.effect.label()
     };
 
-    let stage = iced::widget::canvas(CaseStageCanvas {
-        frames: if appr.overview_stage_animated {
-            app.stage_frames()
-        } else {
-            &app.snapshot.frames
-        },
-        zone_overrides: &eff.zone_overrides,
-        palette: p,
-        accent_override: t.accent_override,
-        rig_style: appr.rig_style,
-        airflow_lines: appr.airflow_lines,
-        spinning_fans: appr.spinning_fans,
-        ambient_bloom: appr.ambient_bloom,
-        lights_on: eff.on,
-        show_labels: false,
-        arrange_mode: false,
-        selected_zone: None,
-        active_effect: eff.effect,
-        temp_unit: unit,
-        anim_t: if appr.overview_stage_animated {
-            app.anim_t
-        } else {
-            0.0
-        },
-        fan_duty: app.snapshot.fan_duty,
-        cpu_temp: s.cpu_temp,
-        gpu_temp: s.gpu_temp,
-        ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: None,
-        animate_lighting: appr.overview_stage_animated,
-    }
-    .with_flare(crate::canvas_stage::StageFlare {
-        level: if eff.on { app.motion.flare_level() } else { 0.0 },
-        color: eff.params.color,
-        secondary: eff.params.secondary,
-        sweep: app.motion.level == crate::motion::MotionLevel::Full,
-    }))
-    .width(Length::Fill)
-    .height(Length::Fill);
-    let stage_el = Element::from(stage).map(Message::Stage);
-
-    let stage_well = container(stage_el)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .clip(true)
-        .style(theme::bento_stage_well_style(t));
+    let stage_well = overview_stage(app, t);
 
     let profile_subtitle: Cow<'_, str> = if let Some(rule_id) = &app.snapshot.automation_status.light_winner {
         Cow::Owned(format!("Automation · {rule_id}"))
@@ -2619,96 +2760,15 @@ fn render_power_draw_tile<'a>(
 
     let p = t.p;
     let s = &app.snapshot.sensors;
-    let cpu_w_str: Cow<'static, str> = shown_opt(app, "cpu_power", s.cpu_power_w)
-        .map(int_cow_f32)
-        .unwrap_or(Cow::Borrowed("—"));
-    let gpu_w_str: Cow<'static, str> = shown_opt(app, "gpu_power", s.gpu_power_w)
-        .map(int_cow_f32)
-        .unwrap_or(Cow::Borrowed("—"));
-
-    let (cpu_col, gpu_col) = crate::canvas_widgets::power_graph_colors(p, t.accent_override);
-    let dashed_gpu_swatch = dashed_swatch(gpu_col);
-
-    let legend_row = if t.glass {
-        // Glass: two light readings with a quiet legend key, like the other hero numbers.
-        let reading = |key: Element<'a, Message>, label: &'static str, val: Cow<'static, str>| {
-            row![
-                key,
-                text(label).size(12.5).font(font).color(theme::rgb(p.ink_3)),
-                bento_hero_number(
-                    val,
-                    Cow::Borrowed("W"),
-                    if tile_h < 155.0 || span == 1 {
-                        22.0
-                    } else {
-                        28.0
-                    },
-                    13.0,
-                    p.ink,
-                    p.ink_3,
-                    t
-                ),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-        };
-        row![
-            reading(dash_swatch(cpu_col), "CPU", cpu_w_str),
-            reading(dashed_gpu_swatch, "GPU", gpu_w_str),
-        ]
-        .spacing(if span == 1 { 10 } else { 28 })
-        .align_y(Alignment::Center)
-    } else {
-        row![
-            row![
-                dash_swatch(cpu_col),
-                text("CPU power")
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
-                text(cpu_w_str)
-                    .size(20)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink)),
-                text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-            row![
-                dashed_gpu_swatch,
-                text("GPU power")
-                    .size(12)
-                    .font(font)
-                    .color(theme::rgb(p.ink_3)),
-                text(gpu_w_str)
-                    .size(20)
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(p.ink)),
-                text("W").size(12).font(font).color(theme::rgb(p.ink_3)),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(16)
-        .align_y(Alignment::Center)
+    let source = reading_source(s, &tile.kind);
+    let cpu = shown_opt(app, "cpu_power", s.cpu_power_w.filter(|v| v.is_finite()));
+    let gpu = shown_opt(app, "gpu_power", s.gpu_power_w.filter(|v| v.is_finite()));
+    let title = match (cpu.is_some(), gpu.is_some()) {
+        (true, false) => "CPU power",
+        (false, true) => "GPU power",
+        _ => "CPU + GPU power",
     };
-
-    // CPU draws in first, GPU a beat later; both glide between samples.
-    let chart = iced::widget::canvas(
-        PowerGraphCanvas {
-            cpu_w: app.pulse_span.recent(&app.snapshot.cpu_power_history),
-            gpu_w: app.pulse_span.recent(&app.snapshot.gpu_power_history),
-            palette: p,
-            accent_override: t.accent_override,
-            anim_t: app.anim_t,
-            show_halo: false,
-        }
-        .moving(chart_motion(app, rank)),
-    )
-    .width(Length::Fill)
-    .height(Length::Fill);
-
-    let mut header = row![tile_title("CPU + GPU power", 14.0, t)].align_y(Alignment::Center);
+    let mut header = row![tile_title(title, 14.0, t)].align_y(Alignment::Center);
     if span >= 2 && !app.edit_tiles_mode {
         let mut spans = row![].spacing(3);
         for period in crate::PulseSpan::ALL {
@@ -2731,8 +2791,122 @@ fn render_power_draw_tile<'a>(
         );
     }
 
+    if source == ReadingSource::Missing || (cpu.is_none() && gpu.is_none()) {
+        let (detail, action, msg) = if s.lhm_connected && !s.is_cached_fallback {
+            (
+                "No power sensors reported. Check your available readings.",
+                "View sensors",
+                Message::SelectTab(crate::Tab::Devices),
+            )
+        } else {
+            (
+                "Connect LibreHardwareMonitor to see\npower, temperatures and GPU load.",
+                "Set up sensors",
+                Message::JumpSettingsSection(crate::SettingsSection::SensorsDevices),
+            )
+        };
+        let note = text(if span == 1 {
+            "No power readings"
+        } else {
+            detail
+        })
+        .font(font)
+        .size(13)
+        .line_height(1.4)
+        .color(theme::rgb(p.ink_2))
+        .width(Length::Fill);
+        let setup = button(
+            row![
+                text(action).size(12).font(theme::ui_semibold(t.design)),
+                icon_canvas(UiIcon::ArrowUpRight, theme::rgb(p.ink_2), 12.0),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([7, 11])
+        .class(theme::btn_secondary_cls(false))
+        .on_press(msg);
+        let body: Element<'a, Message> = if app.edit_tiles_mode {
+            note.into()
+        } else if span == 1 {
+            column![note, setup].spacing(8).into()
+        } else {
+            row![note, setup]
+                .spacing(14)
+                .align_y(Alignment::Center)
+                .into()
+        };
+        let inner = column![header, container(body).center_y(Length::Fill)];
+        return wrap_tile(app, tile, inner.into(), t, font);
+    }
+
+    let (cpu_col, gpu_col) = crate::canvas_widgets::power_graph_colors(p, t.accent_override);
+    let reading = |key: Element<'a, Message>, label: &'static str, watts: f32| {
+        row![
+            key,
+            text(label).size(12.5).font(font).color(theme::rgb(p.ink_3)),
+            bento_hero_number(
+                int_cow_f32(watts),
+                Cow::Borrowed("W"),
+                if tile_h < 155.0 || span == 1 {
+                    22.0
+                } else {
+                    28.0
+                },
+                13.0,
+                p.ink,
+                p.ink_3,
+                t,
+            ),
+        ]
+        .spacing(if span == 1 { 4 } else { 8 })
+        .align_y(Alignment::Center)
+    };
+    let mut legend = row![]
+        .spacing(if span == 1 { 9 } else { 26 })
+        .align_y(Alignment::Center);
+    if let Some(watts) = cpu {
+        legend = legend.push(reading(dash_swatch(cpu_col), "CPU", watts));
+    }
+    if let Some(watts) = gpu {
+        legend = legend.push(reading(dashed_swatch(gpu_col), "GPU", watts));
+    }
+    if source == ReadingSource::Demo {
+        legend = legend.push(glass_meta("Demo", t));
+    }
+    let chart: Element<'a, Message> = if source == ReadingSource::Cached {
+        container(glass_meta("Last readings · Reconnecting…", t))
+            .center_y(Length::Fill)
+            .into()
+    } else {
+        // A missing component may still have old samples. Do not mix those
+        // with a new reading from the other component.
+        iced::widget::canvas(
+            PowerGraphCanvas {
+                cpu_w: if cpu.is_some() {
+                    app.pulse_span.recent(&app.snapshot.cpu_power_history)
+                } else {
+                    &[]
+                },
+                gpu_w: if gpu.is_some() {
+                    app.pulse_span.recent(&app.snapshot.gpu_power_history)
+                } else {
+                    &[]
+                },
+                palette: p,
+                accent_override: t.accent_override,
+                anim_t: app.anim_t,
+                show_halo: false,
+            }
+            .moving(chart_motion(app, rank)),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    };
+
     let inner = column![
-        column![header, legend_row,].spacing(if t.glass { 2 } else { 4 }),
+        column![header, legend.wrap()].spacing(if t.glass { 2 } else { 4 }),
         chart,
     ]
     .spacing(6)
@@ -2841,10 +3015,17 @@ fn render_fans_tile<'a>(
 
     let fans = case_fan_summary(&app.snapshot.fan_rpms, &app.snapshot.lhm_channels);
     let has_fans = fans.count > 0;
-    let rpm_badge = fans.label();
+    let sensors = &app.snapshot.sensors;
+    let rpm_badge = if has_fans && sensors.is_cached_fallback {
+        Cow::Borrowed("Last readings")
+    } else if has_fans && !sensors.lhm_connected && app.snapshot.config.settings.demo_mode {
+        Cow::Borrowed("Demo mode")
+    } else {
+        fans.label()
+    };
 
     let mut head = row![
-        tile_title("Case fans", 14.5, t),
+        tile_title(if has_fans { "Case fans" } else { "Fan curve" }, 14.5, t),
         Space::new().width(Length::Fill),
     ]
     .align_y(Alignment::Center);
@@ -2853,7 +3034,11 @@ fn render_fans_tile<'a>(
     // fan speed as a quiet line instead of a second coloured badge.
     let mut rpm_badge_opt = Some(rpm_badge);
     if !app.edit_tiles_mode {
-        if t.glass {
+        if t.glass
+            || !has_fans
+            || sensors.is_cached_fallback
+            || (!sensors.lhm_connected && app.snapshot.config.settings.demo_mode)
+        {
             if let Some(badge) = rpm_badge_opt.take() {
                 head = head.push(glass_meta(badge, t));
             }
@@ -2880,17 +3065,12 @@ fn render_fans_tile<'a>(
     };
 
     let duty_shown = shown(app, "fan_duty", app.snapshot.fan_duty as f32);
-    let (hero_val, hero_unit, hero_col) = if has_fans {
-        (int_cow_f32(duty_shown), Cow::Borrowed("%"), p.ink)
-    } else {
-        (Cow::Borrowed("—"), Cow::Borrowed(""), p.ink_3)
-    };
     let mut stat_row = row![bento_hero_number(
-        hero_val,
-        hero_unit,
+        int_cow_f32(duty_shown),
+        Cow::Borrowed("%"),
         num_sz,
         unit_sz,
-        hero_col,
+        p.ink,
         p.ink_3,
         t,
     ),]
@@ -2907,21 +3087,23 @@ fn render_fans_tile<'a>(
         );
     }
 
-    const DEFAULT_MINI_CURVE: [(f32, f32); 4] = [
-        (30.0, 25.0),
-        (55.0, 45.0),
-        (75.0, 75.0),
-        (SAFETY_TEMP, 100.0),
-    ];
-    let live_curve_temp = if has_fans {
+    let live_curve_temp = if has_fans && !sensors.is_cached_fallback {
         app.snapshot.fan_temp
     } else {
         None
     };
-    let live_curve_spin =
-        fans.spinning() && app.snapshot.config.appearance.spinning_fans && app.snapshot.fan_duty > 0;
-    let inline_curve = match app.snapshot.config.fan_curves.get(&app.snapshot.effective_curve) {
-        Some(pts) => MiniFanCurveCanvas::from_curve_points(
+    let live_curve_spin = !sensors.is_cached_fallback
+        && fans.spinning()
+        && app.snapshot.config.appearance.spinning_fans
+        && app.snapshot.fan_duty > 0;
+    let mini_curve: Element<'a, Message> = if let Some(pts) = app
+        .snapshot
+        .config
+        .fan_curves
+        .get(&app.snapshot.effective_curve)
+        .filter(|points| points.len() >= 2)
+    {
+        let curve = MiniFanCurveCanvas::from_curve_points(
             pts.as_slice(),
             live_curve_temp,
             duty_shown,
@@ -2931,28 +3113,22 @@ fn render_fans_tile<'a>(
             t.accent_override,
             false,
         )
-        .with_temp_unit(app.snapshot.config.settings.temp_unit),
-        None => MiniFanCurveCanvas::from_slice(
-            &DEFAULT_MINI_CURVE,
-            live_curve_temp,
-            duty_shown,
-            app.anim_t,
-            live_curve_spin,
-            p,
-            t.accent_override,
-            false,
-        )
-        .with_temp_unit(app.snapshot.config.settings.temp_unit),
+        .with_temp_unit(app.snapshot.config.settings.temp_unit);
+        iced::widget::canvas(curve.moving(chart_motion(app, rank)))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        container(glass_meta("No curve selected", t))
+            .center_y(Length::Fill)
+            .into()
     };
-
-    // The curve draws in, then the live operating point lands and rides the duty count-up.
-    let mini_curve = iced::widget::canvas(inline_curve.moving(chart_motion(app, rank)))
-        .width(Length::Fill)
-        .height(Length::Fill);
 
     // Beside the duty reading the curve has room for a useful vertical scale
     // even on a short laptop display.
-    let readings = if t.glass && tile_h < 170.0 {
+    let readings = if !has_fans {
+        column![head, mini_curve]
+    } else if t.glass && tile_h < 170.0 {
         column![
             head,
             row![stat_row, mini_curve]
@@ -2995,20 +3171,14 @@ fn render_hardware_tile<'a>(
     .align_y(Alignment::Center);
 
     if !app.edit_tiles_mode {
-        let demo = app.snapshot.config.settings.demo_mode;
-        let dot_col = if s.lhm_connected {
-            p.ok
-        } else if demo {
-            p.warm
+        let (dot_col, status_txt) = if s.is_cached_fallback {
+            (p.warm, "Last readings")
+        } else if s.lhm_connected {
+            (p.ok, "LHM live")
+        } else if s.online {
+            (p.warm, "Demo mode")
         } else {
-            t.data_primary
-        };
-        let status_txt = if s.lhm_connected {
-            "LHM live"
-        } else if demo {
-            "Demo mode"
-        } else {
-            "Windows telemetry"
+            (t.data_primary, "Windows readings")
         };
         head = head.push(
             row![
@@ -3026,8 +3196,13 @@ fn render_hardware_tile<'a>(
     // The counts tick up with the tile's entrance.
     let k = count_up(app, rank);
     let counted = |n: usize| (n as f32 * k).round() as usize;
-    let hid_count = counted(app.snapshot.hid_devices.len());
-    let orgb_count = counted(app.snapshot.openrgb.controller_count as usize);
+    let hid_count = counted(app.snapshot.hid_devices.iter().filter(|d| d.online).count());
+    let orgb_count =
+        if app.snapshot.openrgb.connected && app.snapshot.config.settings.openrgb_enabled {
+            counted(app.snapshot.openrgb.controller_count as usize)
+        } else {
+            0
+        };
     let zone_count = counted(
         app.snapshot
             .config
@@ -3056,7 +3231,14 @@ fn render_hardware_tile<'a>(
         row![
             stat(hid_count, "USB HID"),
             stat(orgb_count, "OpenRGB"),
-            stat(zone_count, "Zones"),
+            stat(
+                zone_count,
+                if app.snapshot.using_sample_zones {
+                    "Sample zones"
+                } else {
+                    "Zones"
+                }
+            ),
         ]
         .spacing(16)
         .align_y(Alignment::End)
@@ -3410,9 +3592,214 @@ fn format_custom_tile_number(
     }
 }
 
-/// The native sensor fallback supplies CPU and memory usage, but no GPU load.
-fn gpu_load_reading(s: &sensors::SensorSnapshot) -> Option<f32> {
-    (s.online || s.lhm_connected || s.gpu_load > 0.0).then_some(s.gpu_load)
+// Do not draw a half-full meter for a value with no defined scale.
+fn custom_sensor_fraction(value: f32, unit: &str) -> Option<f32> {
+    let fraction = match unit {
+        "%" => value / 100.0,
+        "°C" => (value - 20.0) / 80.0,
+        "RPM" => value / 2500.0,
+        "W" => value / 350.0,
+        _ => return None,
+    };
+    Some(fraction.clamp(0.0, 1.0))
+}
+
+/// The parser represents missing GPU load as zero. A zero is a reading only
+/// when the selected GPU actually supplies a load sensor (or in demo mode).
+pub(crate) fn gpu_load_reading(s: &sensors::SensorSnapshot) -> Option<f32> {
+    if !s.gpu_load.is_finite() || !(s.online || s.lhm_connected) {
+        return None;
+    }
+    if s.lhm_connected && s.gpu_load == 0.0 {
+        let mut integrated = false;
+        let mut discrete = false;
+        for r in &s.readings {
+            match r.hw_kind.as_ref() {
+                "gpu" => {
+                    if r.sensor_type.contains("load") {
+                        return Some(0.0);
+                    }
+                    discrete = true;
+                }
+                "igpu" => integrated |= r.sensor_type.contains("load"),
+                _ => {}
+            }
+        }
+        return (integrated && !discrete).then_some(0.0);
+    }
+    Some(s.gpu_load)
+}
+
+/// Keep the model number and drop the OS-supplied core count and clock suffix.
+fn tile_model(raw: &str) -> &str {
+    let name = short_hw_str(raw);
+    let model = name.split_once(" @ ").map_or(name, |(model, _)| model);
+    if let Some(prefix) = model.strip_suffix("-Core Processor")
+        && let Some((model, cores)) = prefix.rsplit_once(' ')
+        && cores.parse::<u16>().is_ok()
+    {
+        return model.trim();
+    }
+    model.trim_end_matches(" CPU").trim()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReadingSource {
+    Current,
+    Cached,
+    Demo,
+    Missing,
+}
+
+impl ReadingSource {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Cached => Some("Last reading"),
+            Self::Demo => Some("Demo"),
+            _ => None,
+        }
+    }
+}
+
+/// Windows continues to refresh CPU load, memory and networking while LHM
+/// reconnects. Demo mode can substitute download traffic on a quiet adapter.
+fn reading_source(s: &sensors::SensorSnapshot, kind: &OverviewTileKind) -> ReadingSource {
+    use OverviewTileKind::*;
+    use ReadingSource::*;
+    let valid = |v: Option<f32>| v.is_some_and(f32::is_finite);
+    let available = match kind {
+        CpuLoad => s.cpu_load.is_finite(),
+        RamUsage => s.ram_load.is_finite(),
+        NetDown => valid(s.net_down_bps),
+        NetUp => valid(s.net_up_bps),
+        _ if !s.lhm_connected && !s.online => false,
+        CpuTemp => valid(s.cpu_temp),
+        GpuTemp => valid(s.gpu_temp),
+        GpuHotspot => valid(s.gpu_hotspot),
+        LiquidTemp => valid(s.liquid_temp),
+        DriveTemp => valid(s.ssd_temp),
+        GpuLoad => gpu_load_reading(s).is_some(),
+        PowerDraw | CostEfficiency => valid(s.total_power_w),
+        CustomSensor { sensor_id, .. } => s
+            .readings
+            .iter()
+            .any(|r| r.id == *sensor_id && r.value.is_finite()),
+        _ => false,
+    };
+    if !available {
+        Missing
+    } else if matches!(kind, CpuLoad | RamUsage | NetUp) {
+        Current
+    } else if s.is_cached_fallback && !matches!(kind, NetDown) {
+        Cached
+    } else if s.online && !s.lhm_connected {
+        Demo
+    } else {
+        Current
+    }
+}
+
+/// Match the marks at the centre of the live gauges, without a zero-value dial.
+struct SensorMark(GaugeFace, u32);
+
+impl iced::widget::canvas::Program<Message> for SensorMark {
+    type State = (
+        iced::widget::canvas::Cache,
+        std::cell::Cell<Option<(GaugeFace, u32)>>,
+    );
+
+    fn draw(
+        &self,
+        (cache, last): &Self::State,
+        renderer: &iced::Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        let key = Some((self.0, self.1));
+        if last.replace(key) != key {
+            cache.clear();
+        }
+        vec![cache.draw(renderer, bounds.size(), |frame| {
+            crate::canvas_widgets::draw_gauge_face(
+                frame,
+                frame.center(),
+                bounds.width.min(bounds.height) * 2.8,
+                self.0,
+                theme::rgb(self.1),
+            );
+        })]
+    }
+}
+
+fn missing_sensor_tile<'a>(
+    app: &'a AirglowApp,
+    tile: &'a OverviewTile,
+    span: u8,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    use OverviewTileKind::*;
+    let s = &app.snapshot.sensors;
+    let native = matches!(tile.kind, CpuLoad | RamUsage | NetUp | NetDown);
+    let status = if native {
+        "Waiting for data"
+    } else if s.is_cached_fallback {
+        "Reconnecting…"
+    } else if s.lhm_connected {
+        "No reading"
+    } else {
+        "Sensor offline"
+    };
+    let (face, color, detail) = match &tile.kind {
+        CpuTemp | CpuLoad => (
+            GaugeFace::Processor,
+            t.data_primary,
+            tile_model(&s.cpu_name),
+        ),
+        GpuTemp => (GaugeFace::Graphics, t.data_secondary, "Graphics core"),
+        GpuHotspot => (GaugeFace::Graphics, t.data_secondary, "Hottest GPU sensor"),
+        GpuLoad => (GaugeFace::Graphics, t.data_secondary, "Graphics activity"),
+        DriveTemp => (GaugeFace::Meter, t.p.ok, "Storage drive"),
+        LiquidTemp => (GaugeFace::Meter, t.data_primary, "Coolant sensor"),
+        PowerDraw | CostEfficiency => (GaugeFace::Meter, t.p.brass_hi, "Power draw"),
+        CustomSensor { .. } => (GaugeFace::Meter, t.p.brass_hi, "Pinned sensor"),
+        _ => (GaugeFace::Meter, t.data_primary, "Windows"),
+    };
+    let ink = if t.p.is_light { t.p.ink_2 } else { color };
+    let mark = iced::widget::canvas(SensorMark(face, ink))
+        .width(32)
+        .height(32);
+    let detail = column![
+        text(status)
+            .size(15)
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink_2)),
+        text(truncate_str(detail, if span == 1 { 21 } else { 42 }))
+            .size(12.5)
+            .font(font)
+            .color(theme::rgb(t.p.ink_3)),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    let content = row![mark, detail].align_y(Alignment::Center).spacing(13);
+    let title = match &tile.kind {
+        DriveTemp => "Drive temp",
+        CpuTemp if span == 1 && overview_unit_width(app, t) < 245.0 => "CPU temp",
+        GpuTemp if span == 1 && overview_unit_width(app, t) < 245.0 => "GPU temp",
+        kind => kind.label(),
+    };
+    let inner = column![
+        tile_title(
+            truncate_str(title, if span == 1 { 24 } else { 36 }),
+            14.5,
+            t
+        ),
+        container(content)
+            .width(Length::Fill)
+            .center_y(Length::Fill),
+    ];
+    wrap_tile(app, tile, inner.into(), t, font)
 }
 
 fn load_detail(
@@ -3473,7 +3860,12 @@ fn temp_range_parts(
     unit: TempUnit,
 ) -> (Cow<'static, str>, Cow<'static, str>) {
     let Some(sum) = app.cached_hist_summary(slot_idx, samples, app.pulse_span.max_samples()) else {
-        return (Cow::Borrowed("Collecting…"), Cow::Borrowed(""));
+        let label = if app.snapshot.sensors.lhm_connected {
+            "No reading"
+        } else {
+            "Sensors offline"
+        };
+        return (Cow::Borrowed(label), Cow::Borrowed(""));
     };
     let sfx = unit.suffix();
     let min = int_cow_f32(unit.convert(sum.min));
@@ -3498,7 +3890,7 @@ fn throughput_range_parts(
     let (max_n, max_u) = split_throughput(Some(sum.max.max(0.0)));
     let range = if min_u == max_u && min_n == max_n {
         format!("{min_n} {min_u}")
-    } else if min_u == max_u {
+    } else if min_u == max_u || sum.min == 0.0 {
         format!("{min_n}–{max_n} {max_u}")
     } else {
         format!("{min_n}{min_u}–{max_n}{max_u}")
@@ -3520,12 +3912,6 @@ fn extract_sensor_data<'a>(
     let temp_frac = |v: Option<f32>, lo: f32, span: f32| {
         v.map(|v| ((v - lo) / span).clamp(0.0, 1.0)).unwrap_or(0.0)
     };
-    let power_str = |key: &str, raw: Option<f32>| -> Cow<'static, str> {
-        shown_opt(app, key, raw)
-            .map(|w| Cow::Owned(format!("{} W", int_cow_f32(w))))
-            .unwrap_or(Cow::Borrowed("— W"))
-    };
-
     match kind {
         OverviewTileKind::CpuTemp => {
             let v = shown_opt(app, "cpu_temp", s.cpu_temp);
@@ -3618,14 +4004,23 @@ fn extract_sensor_data<'a>(
             }
         }
         OverviewTileKind::CpuLoad => {
-            let watts = shown_opt(app, "cpu_power", s.cpu_power_w);
-            let temp = shown_opt(app, "cpu_temp", s.cpu_temp);
+            // These auxiliary readings can be stale or simulated even when
+            // the load itself is still coming from Windows.
+            let detail = if s.lhm_connected && !s.is_cached_fallback {
+                load_detail(
+                    shown_opt(app, "cpu_power", s.cpu_power_w),
+                    shown_opt(app, "cpu_temp", s.cpu_temp),
+                    unit,
+                )
+            } else {
+                Some(Cow::Borrowed("Windows"))
+            };
             let load = shown(app, "cpu_load", s.cpu_load);
             SensorTileData {
                 title: Cow::Borrowed("CPU load"),
                 lead_sub: Cow::Borrowed(""),
-                trail_sub: Cow::Borrowed(short_hw_str(&s.cpu_name)),
-                right_meta: load_detail(watts, temp, unit),
+                trail_sub: Cow::Borrowed(tile_model(&s.cpu_name)),
+                right_meta: detail,
                 num: int_cow_f32(load),
                 unit: Cow::Borrowed("%"),
                 fraction: (load / 100.0).clamp(0.0, 1.0),
@@ -3722,12 +4117,16 @@ fn extract_sensor_data<'a>(
             let total_raw = s.total_power_w.unwrap_or(0.0);
             let total_shown = shown_opt(app, "total_power", s.total_power_w);
             let total_w = total_shown.unwrap_or(0.0);
-            let cpu_w = power_str("cpu_power", s.cpu_power_w);
-            let gpu_w = power_str("gpu_power", s.gpu_power_w);
+            let components = match (s.cpu_power_w, s.gpu_power_w) {
+                (Some(c), Some(g)) => format!("CPU {c:.0} W · GPU {g:.0} W"),
+                (Some(_), None) => "CPU only".into(),
+                (None, Some(_)) => "GPU only".into(),
+                _ => String::new(),
+            };
             SensorTileData {
                 title: Cow::Borrowed("Estimated power"),
-                lead_sub: Cow::Owned(format!("CPU {cpu_w}")),
-                trail_sub: Cow::Owned(format!(" · GPU {gpu_w}")),
+                lead_sub: Cow::Owned(components),
+                trail_sub: Cow::Borrowed(""),
                 right_meta: total_shown.map(|_| {
                     Cow::Owned(format!(
                         "peak {:.0} W",
@@ -3825,25 +4224,17 @@ fn extract_sensor_data<'a>(
             unit: unit_str,
         } => {
             let reading = s.readings.iter().find(|r| r.id == *sensor_id);
-            let frac_of = |unit: &str, value: f32| match unit {
-                "%" => (value / 100.0).clamp(0.0, 1.0),
-                "°C" => ((value - 20.0) / 80.0).clamp(0.0, 1.0),
-                "RPM" => (value / 2500.0).clamp(0.0, 1.0),
-                "W" => (value / 350.0).clamp(0.0, 1.0),
-                _ => 0.5,
-            };
-            let (num, sub, frac, target) = if let Some(r) = reading {
-                let target = frac_of(&r.unit, r.value);
+            let target = reading.and_then(|r| custom_sensor_fraction(r.value, &r.unit));
+            let (num, sub) = if let Some(r) = reading {
                 (
                     format_custom_tile_number(r.value, &r.unit, unit, entry),
                     truncate_str(&r.hardware, 26),
-                    (target * entry).clamp(0.0, 1.0),
-                    target,
                 )
             } else {
-                (Cow::Borrowed("—"), Cow::Borrowed("Waiting for sensor…"), 0.0, 0.0)
+                (Cow::Borrowed("—"), Cow::Borrowed("Waiting for sensor…"))
             };
-            let display_unit = display_sensor_unit(unit_str.as_str(), unit);
+            let display_unit =
+                display_sensor_unit(reading.map_or(unit_str.as_str(), |r| r.unit.as_ref()), unit);
             SensorTileData {
                 title: Cow::Borrowed(if label.trim().is_empty() {
                     sensor_id.as_str()
@@ -3855,14 +4246,18 @@ fn extract_sensor_data<'a>(
                 right_meta: Some(Cow::Borrowed("LHM")),
                 num,
                 unit: Cow::Borrowed(display_unit),
-                fraction: frac,
-                target_fraction: target,
+                fraction: (target.unwrap_or_default() * entry).clamp(0.0, 1.0),
+                target_fraction: target.unwrap_or_default(),
                 samples: &[],
                 min_v: 0.0,
                 max_v: 100.0,
                 accent: p.brass_hi,
                 value_col: p.ink,
-                default_auto_style: TileStyle::Bar,
+                default_auto_style: if target.is_some() {
+                    TileStyle::Bar
+                } else {
+                    TileStyle::Number
+                },
             }
         }
         _ => SensorTileData {
@@ -3925,13 +4320,40 @@ fn render_sensor_tile<'a>(
 ) -> Element<'a, Message> {
     let p = t.p;
     let mono = theme::mono_font();
+    let source = reading_source(&app.snapshot.sensors, &tile.kind);
+    if source == ReadingSource::Missing {
+        return missing_sensor_tile(app, tile, span, t, font);
+    }
     let mut d = extract_sensor_data(app, &tile.kind, count_up(app, rank), t);
-    d.samples = app.pulse_span.recent(d.samples);
+    d.samples = if source == ReadingSource::Cached {
+        &[]
+    } else {
+        app.pulse_span.recent(d.samples)
+    };
     let accent = tile.accent.map(theme::rgb_arr_to_hex).unwrap_or(d.accent);
     let effective_style = match tile.style {
         TileStyle::Auto => d.default_auto_style,
+        TileStyle::Graph if d.samples.is_empty() => TileStyle::Number,
+        TileStyle::Gauge | TileStyle::Bar
+            if matches!(tile.kind, OverviewTileKind::CustomSensor { .. })
+                && d.default_auto_style == TileStyle::Number =>
+        {
+            TileStyle::Number
+        }
         other => other,
     };
+    if let Some(label) = source.label() {
+        match effective_style {
+            TileStyle::Graph => {
+                d.lead_sub = Cow::Borrowed(label);
+                d.trail_sub = Cow::Borrowed("");
+            }
+            TileStyle::Number if !d.samples.is_empty() => {
+                d.lead_sub = Cow::Borrowed(label);
+            }
+            _ => d.right_meta = Some(Cow::Borrowed(label)),
+        }
+    }
     let spacious = tile_h >= 200.0;
 
     let narrow_tile = span == 1 && overview_unit_width(app, t) < 245.0;
@@ -3995,7 +4417,29 @@ fn render_sensor_tile<'a>(
             .width(Length::FillPortion(6))
             .height(Length::Fill);
 
-            if !d.trail_sub.is_empty() {
+            if matches!(
+                tile.kind,
+                OverviewTileKind::CpuLoad | OverviewTileKind::GpuLoad
+            ) {
+                let full = match tile.kind {
+                    OverviewTileKind::CpuLoad => &app.snapshot.sensors.cpu_name,
+                    _ => &app.snapshot.sensors.gpu_name,
+                };
+                let max_len = if span == 1 { 16 } else { 32 };
+                let name = text(truncate_cow(d.trail_sub, max_len))
+                    .size(if t.glass { 11.5 } else { 11.0 })
+                    .font(font)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .color(theme::rgb(p.ink_3));
+                left_col = left_col.push(
+                    iced::widget::tooltip(
+                        name,
+                        text(full).size(12).font(font),
+                        iced::widget::tooltip::Position::Top,
+                    )
+                    .style(theme::panel_style(t)),
+                );
+            } else if !d.trail_sub.is_empty() {
                 if t.glass {
                     left_col = left_col.push(glass_meta(truncate_cow(d.trail_sub, 22), t));
                 } else {
@@ -4312,7 +4756,8 @@ pub fn view_overview<'a>(
     let cols = overview_columns(app.window_size.width, crate::shell::rail_mode(app));
     let preview = view_preview_setup_banner(app, t, font);
     // Four rows share the space left after the masthead, gutters and setup notice.
-    let available_h = app.window_size.height - if preview.is_some() { 56.0 } else { 0.0 };
+    let has_notice = preview.is_some() || crate::launch_flags().preview;
+    let available_h = app.window_size.height - if has_notice { 56.0 } else { 0.0 };
     let row_h = if t.glass && cols == 4 && available_h < 758.0 {
         // Keep all four rows visible on 720p and 768p screens. Below 132px
         // the controls would crowd the graphs, so let the page scroll.
@@ -4445,6 +4890,24 @@ pub fn view_overview<'a>(
     page.into()
 }
 
+// Compact and theater mode replace the entire window, including its preview
+// banner. Keep the mode visible even when the user turns off simulated data.
+fn preview_hud_status(preview: bool, demo: bool) -> Option<&'static str> {
+    preview.then_some(if demo { "Sample data" } else { "Output off" })
+}
+
+fn hud_fan_duty(app: &AirglowApp) -> String {
+    if crate::launch_flags().preview
+        && app.snapshot.fan_rpm_source == airglow_core::engine::FanRpmSource::None
+    {
+        return "—".into();
+    }
+    format!(
+        "{:.0}%",
+        shown(app, "fan_duty", app.snapshot.fan_duty as f32)
+    )
+}
+
 /// Cinematic full-viewport Theater Rig Mode (`Shift+F11` or button on Living Rig tile).
 pub fn view_theater_rig<'a>(
     app: &'a AirglowApp,
@@ -4519,14 +4982,17 @@ pub fn view_theater_rig<'a>(
     // HUD readings count up as theater opens and glide with each sample.
     let power_str = shown_opt(app, "total_power", s.total_power_w)
         .map(|w| format!("{w:.0} W"))
-        .unwrap_or_else(|| "— W".to_string());
+        .unwrap_or_else(|| "—".to_string());
     let cpu_str = sensors::format_temp(shown_opt(app, "cpu_temp", s.cpu_temp), unit);
     let gpu_str = sensors::format_temp(shown_opt(app, "gpu_temp", s.gpu_temp), unit);
-    let fans_str = format!(
-        "{:.0}%",
-        shown(app, "fan_duty", app.snapshot.fan_duty as f32)
+    let fans_str = hud_fan_duty(app);
+    let preview = preview_hud_status(
+        crate::launch_flags().preview,
+        app.snapshot.config.settings.demo_mode,
     );
-
+    let mode_label = preview.map_or(Cow::Borrowed("Theater"), |detail| {
+        Cow::Owned(format!("Preview · {detail}"))
+    });
     let mut theater_brand = row![].spacing(10).align_y(Alignment::Center);
     if t.is_firefly()
         && let Some(moth) = &app.moth_art
@@ -4540,15 +5006,21 @@ pub fn view_theater_rig<'a>(
     }
     theater_brand = theater_brand.push(
         column![
-            text("Theater")
-                .size(if t.glass { 12 } else { 10 })
-                .font(if t.glass {
+            text(mode_label)
+                .size(if t.glass || preview.is_some() { 12 } else { 10 })
+                .font(if t.glass && preview.is_none() {
                     ui_medium(t)
                 } else {
                     theme::ui_semibold(t.design)
                 })
-                .color(theme::rgb(if t.glass { p.ink_3 } else { p.brass_hi })),
-            text(active_effect_title)
+                .color(theme::rgb(if preview.is_some() {
+                    t.data_primary
+                } else if t.glass {
+                    p.ink_3
+                } else {
+                    p.brass_hi
+                })),
+            text(truncate_str(active_effect_title, 20))
                 .size(if t.glass { 22 } else { 18 })
                 .font(theme::display_semibold(t.design))
                 .color(theme::rgb(p.ink)),
@@ -4612,19 +5084,43 @@ pub fn view_theater_rig<'a>(
         )
     };
 
-    let top_hud = row![
-        theater_brand,
-        Space::new().width(Length::Fill),
+    // Keep the preview indicator and exit controls in view on a short laptop.
+    let narrow = app.window_size.width < 1110.0;
+    let readings = row![
         hud_pill("CPU", cpu_str, cpu_hud),
         hud_pill("GPU", gpu_str, gpu_hud),
         hud_pill("Power", power_str, power_hud),
         hud_pill("Fans", fans_str, fans_hud),
-        Space::new().width(Length::Fill),
-        fullscreen_btn,
-        exit_btn,
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    let top_hud: Element<'a, Message> = if narrow {
+        column![
+            row![
+                theater_brand,
+                Space::new().width(Length::Fill),
+                fullscreen_btn,
+                exit_btn
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+            container(readings).center_x(Length::Fill),
+        ]
+        .spacing(6)
+        .into()
+    } else {
+        row![
+            theater_brand,
+            Space::new().width(Length::Fill),
+            readings,
+            Space::new().width(Length::Fill),
+            fullscreen_btn,
+            exit_btn,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into()
+    };
 
     let stage = iced::widget::canvas(CaseStageCanvas {
         frames: app.stage_frames(),
@@ -4696,35 +5192,59 @@ pub fn view_theater_rig<'a>(
         );
     }
 
-    let bottom_dock = container(
+    let brightness = row![
+        pill_toggle(t, eff.on, Message::TogglePower),
+        text("Brightness")
+            .size(11.5)
+            .font(font)
+            .color(theme::rgb(p.ink_3)),
+        slider(
+            0.0..=100.0,
+            app.snapshot.config.scene.brightness as f32,
+            |v| Message::SetBrightness(v.round() as u8),
+        )
+        .style(theme::slider_style(t))
+        .width(if narrow {
+            Length::Fill
+        } else {
+            Length::Fixed(160.0)
+        }),
+        text(format!("{}%", app.snapshot.config.scene.brightness))
+            .size(12)
+            .font(mono)
+            .color(theme::rgb(p.ink_2))
+            .width(Length::Fixed(36.0)),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    let curves = container(curve_seg)
+        .padding(2)
+        .style(theme::segmented_rail_style(t));
+    let controls: Element<'a, Message> = if narrow {
+        column![
+            row![brightness.width(Length::Fill), curves]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            container(profile_row.wrap().vertical_spacing(6)).center_x(Length::Fill),
+        ]
+        .spacing(8)
+        .into()
+    } else {
         row![
-            pill_toggle(t, eff.on, Message::TogglePower),
-            text("Brightness").size(11.5).font(font).color(theme::rgb(p.ink_3)),
-            slider(
-                0.0..=100.0,
-                app.snapshot.config.scene.brightness as f32,
-                |v| Message::SetBrightness(v.round() as u8)
-            )
-            .style(theme::slider_style(t))
-            .width(Length::Fixed(160.0)),
-            text(format!("{}%", app.snapshot.config.scene.brightness))
-                .size(12)
-                .font(mono)
-                .color(theme::rgb(p.ink_2))
-                .width(Length::Fixed(36.0)),
+            brightness,
             Space::new().width(Length::Fill),
             profile_row,
             Space::new().width(Length::Fill),
-            container(curve_seg)
-                .padding(2)
-                .style(theme::segmented_rail_style(t)),
+            curves,
         ]
         .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .padding([10, 16])
-    .width(Length::Fill)
-    .style(theme::panel_style(t));
+        .align_y(Alignment::Center)
+        .into()
+    };
+    let bottom_dock = container(controls)
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(theme::panel_style(t));
 
     container(
         column![top_hud, stage_frame, bottom_dock]
@@ -4843,14 +5363,27 @@ pub fn view_compact_companion<'a>(
             .style(theme::brand_badge_style(t)),
         );
     }
+    let compact_brand: Element<'a, Message> = match preview_hud_status(
+        crate::launch_flags().preview,
+        app.snapshot.config.settings.demo_mode,
+    ) {
+        Some(detail) => column![
+            text("Preview")
+                .size(14)
+                .font(theme::ui_semibold(t.design))
+                .color(theme::rgb(t.data_primary)),
+            text(detail).size(11).font(font).color(theme::rgb(p.ink_2)),
+        ]
+        .into(),
+        None => text("Airglow")
+            .size(16)
+            .font(theme::display_semibold(t.design))
+            .color(theme::rgb(p.ink))
+            .into(),
+    };
     let header_fg = container(
         compact_hdr_row
-            .push(
-                text("Airglow")
-                    .size(16)
-                    .font(theme::display_semibold(t.design))
-                    .color(theme::rgb(p.ink)),
-            )
+            .push(compact_brand)
             .push(Space::new().width(Length::Fill))
             .push(temp_pill)
             .push(expand_btn)
@@ -5055,10 +5588,7 @@ pub fn view_compact_companion<'a>(
     let sleep_active = app.snapshot.sleep_timer_remaining_s.is_some();
     let bottom_bar = container(
         row![
-            text(format!(
-                "{:.0}%",
-                shown(app, "fan_duty", app.snapshot.fan_duty as f32)
-            ))
+            text(hud_fan_duty(app))
             .size(11.5)
             .font(mono)
             .color(theme::rgb(if t.glass { p.ink_2 } else { t.data_primary }))
@@ -5094,7 +5624,7 @@ pub fn view_compact_companion<'a>(
         .sum();
     let power_str = shown_opt(app, "total_power", s.total_power_w)
         .map(|w| format!("{w:.0} W"))
-        .unwrap_or_else(|| "— W".to_string());
+        .unwrap_or_else(|| "—".to_string());
 
     let compact_footer = container(
         row![
@@ -5253,7 +5783,12 @@ pub fn view_studio<'a>(
     let appr = &app.snapshot.config.appearance;
     let unit = app.snapshot.config.settings.temp_unit;
     let stack_cfg = &app.snapshot.config.scene.studio_stack;
-    let is_live = app.snapshot.config.scene.effect == EffectId::Studio;
+    let connected = !crate::launch_flags().preview
+        && !app.snapshot.using_sample_zones
+        && has_rgb_controller(app);
+    let selected = app.snapshot.config.scene.effect == EffectId::Studio
+        && app.snapshot.effective_scene.effect == EffectId::Studio;
+    let powered = app.snapshot.effective_scene.on;
     let accent_ink = if p.is_light { p.brass } else { p.brass_hi };
     // Glass: chrome icons stay neutral; the accent is kept for the live action and sliders.
     let chrome_icon = if t.glass { p.ink_2 } else { accent_ink };
@@ -5414,7 +5949,7 @@ pub fn view_studio<'a>(
                 button(
                     row![
                         icon_canvas(
-                            if is_live {
+                            if selected {
                                 UiIcon::Check
                             } else {
                                 UiIcon::Lighting
@@ -5422,10 +5957,12 @@ pub fn view_studio<'a>(
                             theme::rgb(t.primary_ink),
                             13.5,
                         ),
-                        text(if is_live {
-                            "Live on lights"
+                        text(if selected {
+                            "Studio selected"
+                        } else if connected && powered {
+                            "Apply Studio"
                         } else {
-                            "Use on my lights"
+                            "Select Studio"
                         })
                         .size(12)
                         .font(medium_or_semibold)
@@ -5436,7 +5973,7 @@ pub fn view_studio<'a>(
                 )
                 .padding([7, 15])
                 .style(theme::btn_primary(t))
-                .on_press(Message::SelectEffect(EffectId::Studio)),
+                .on_press_maybe((!selected).then_some(Message::SelectEffect(EffectId::Studio))),
             ]
             .spacing(8)
             .align_y(Alignment::Center),
@@ -5581,7 +6118,7 @@ pub fn view_studio<'a>(
                 // The hint takes the leftover width (and wraps when narrow) so the move and
                 // delete buttons always stay visible.
                 let action_strip = row![
-                    text("Top draws over bottom")
+                    text("Lower layers draw last")
                         .size(if t.glass { 11.5 } else { 10.0 })
                         .font(font)
                         .color(theme::rgb(p.ink_3))
@@ -5641,6 +6178,7 @@ pub fn view_studio<'a>(
                 LayerKind::Bass => "+ Bass",
             }
         }
+        let layers_full = layer_count >= airglow_core::config::MAX_PRESET_STUDIO_LAYERS;
         let add_chip_row = |kinds: &[LayerKind], pad_cols: usize| {
             let mut r = row![].spacing(5);
             for &kind in kinds {
@@ -5656,7 +6194,7 @@ pub fn view_studio<'a>(
                     .padding([5, 6])
                     .width(Length::Fill)
                     .class(theme::btn_ghost_cls(false))
-                    .on_press(Message::AddLayer(kind)),
+                    .on_press_maybe((!layers_full).then_some(Message::AddLayer(kind))),
                 );
             }
             for _ in 0..pad_cols {
@@ -5709,7 +6247,14 @@ pub fn view_studio<'a>(
             .height(Length::Fill),
             studio_hairline(t),
             column![
-                studio_caption("Visual", t),
+                studio_caption(
+                    if layers_full {
+                        "Layer limit reached"
+                    } else {
+                        "Visual"
+                    },
+                    t
+                ),
                 add_visual,
                 Space::new().height(if t.glass { 6 } else { 2 }),
                 if t.glass {
@@ -5728,6 +6273,12 @@ pub fn view_studio<'a>(
         .height(Length::Fill)
         .into()
     } else {
+        let full = app.snapshot.config.studio_library_full();
+        let target = app
+            .snapshot
+            .config
+            .studio_save_target(&app.studio_save_name);
+        let updating = matches!(target, Ok(Some(_)));
         let mut saved_list = column![].spacing(7);
         for saved in &app.snapshot.config.studio_effects {
             let active = app.snapshot.config.scene.active_studio_effect.as_deref()
@@ -5786,7 +6337,7 @@ pub fn view_studio<'a>(
                         button(text("Dup").size(if t.glass { 11.5 } else { 10.5 }).font(font))
                             .padding([4, 9])
                             .class(theme::btn_ghost_cls(false))
-                            .on_press(Message::DuplicateStudioEffect(saved.id.clone())),
+                            .on_press_maybe((!full).then(|| Message::DuplicateStudioEffect(saved.id.clone()))),
                         button(icon_canvas(UiIcon::Close, theme::rgb(p.hot), 11.0))
                             .padding([4, 8])
                             .class(theme::btn_ghost_cls(false))
@@ -5801,38 +6352,64 @@ pub fn view_studio<'a>(
             );
         }
 
+        let save = button(
+            text(if updating { "Update" } else { "Save" })
+                .size(12)
+                .font(theme::ui_semibold(t.design)),
+        )
+        .padding([7, 11])
+        .style(move |th, st| {
+            if target.is_ok() {
+                theme::btn_primary(t)(th, st)
+            } else {
+                theme::btn_secondary(t, false)(th, st)
+            }
+        })
+        .on_press_maybe(
+            target
+                .ok()
+                .map(|replace| Message::SaveStudioEffect(replace.map(str::to_owned))),
+        );
+        let input = views_palette::watch_text_input(
+            text_input("Effect name", &app.studio_save_name)
+                .size(12.5)
+                .padding(7)
+                .style(theme::text_input_style(t))
+                .on_input(Message::StudioSaveNameChanged)
+                // Enter can create a new entry. Updating an existing effect
+                // requires the explicit Update button for that loaded ID.
+                .on_submit_maybe(
+                    matches!(target, Ok(None)).then_some(Message::SaveStudioEffect(None)),
+                )
+                .width(Length::Fill),
+        );
+        let mut form = column![
+            text(if full {
+                "Library full"
+            } else {
+                "Save this look"
+            })
+            .size(13.5)
+            .font(medium_or_semibold)
+            .color(theme::rgb(t.p.ink)),
+            row![input, save].spacing(6).align_y(Alignment::Center),
+        ]
+        .spacing(6);
+        let hint = match target {
+            Err(_) if full && app.studio_save_name.trim().is_empty() => Some((
+                "Load an effect to update it or remove one to make space.",
+                p.warm,
+            )),
+            Err(reason) if !app.studio_save_name.trim().is_empty() => Some((reason, p.warm)),
+            Ok(Some(_)) if full => Some(("Update replaces the loaded effect.", p.ink_2)),
+            Ok(Some(_)) => Some(("Enter a new name to save a copy.", p.ink_2)),
+            _ => None,
+        };
+        if let Some((note, tint)) = hint {
+            form = form.push(text(note).size(12).font(font).color(theme::rgb(tint)));
+        }
         column![
-            column![
-                text("Save this look")
-                    .size(13.5)
-                    .font(medium_or_semibold)
-                    .color(theme::rgb(t.p.ink)),
-                row![
-                    views_palette::watch_text_input(
-                        text_input("Effect name", &app.studio_save_name)
-                            .style(theme::text_input_style(t))
-                            .on_input(Message::StudioSaveNameChanged)
-                            .on_submit(Message::SaveStudioEffect)
-                            .width(Length::Fill),
-                    ),
-                    button(
-                        row![
-                            icon_canvas(UiIcon::Plus, theme::rgb(t.primary_ink), 12.0),
-                            text("Save")
-                                .size(11.5)
-                                .font(theme::ui_semibold(t.design)),
-                        ]
-                        .spacing(5)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([7, 13])
-                    .style(theme::btn_primary(t))
-                    .on_press(Message::SaveStudioEffect),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            ]
-            .spacing(6),
+            form,
             studio_hairline(t),
             theme::styled_scrollable(
                 container(saved_list)
@@ -5907,7 +6484,11 @@ pub fn view_studio<'a>(
         cpu_temp: app.snapshot.sensors.cpu_temp,
         gpu_temp: app.snapshot.sensors.gpu_temp,
         ambient_rgb: app.snapshot.average_rgb,
-        eyebrow: Some("Live preview"),
+        eyebrow: Some(if app.snapshot.studio_paused {
+            "Paused preview"
+        } else {
+            "Studio preview"
+        }),
         animate_lighting: true,
     })
     .width(Length::Fill)
@@ -5960,24 +6541,32 @@ pub fn view_studio<'a>(
                 .padding(if t.glass { [7, 4] } else { [5, 6] })
                 .width(Length::Fill)
                 .class(theme::card_button_cls(false))
-                .on_press(Message::ApplyHarmony(idx)),
+                .on_press_maybe(
+                    (!stack_cfg.layers.is_empty()).then_some(Message::ApplyHarmony(idx)),
+                ),
             );
         }
         palette_strip = palette_strip.push(r);
     }
 
-    let status_accent = if is_live || app.snapshot.studio_test_beat {
+    let status_accent = if (connected && powered && selected) || app.snapshot.studio_test_beat {
         if p.is_light { p.brass } else { t.pink_rose }
     } else {
         t.data_primary
     };
 
-    let status_label = if is_live {
-        "Live on rig"
-    } else if app.snapshot.studio_test_beat {
+    let status_label = if app.snapshot.studio_test_beat {
         "Test beat active"
+    } else if app.snapshot.using_sample_zones {
+        "Sample layout"
+    } else if !connected {
+        "Preview only"
+    } else if !powered {
+        "Lights off"
+    } else if selected {
+        "Studio active"
     } else {
-        "Real-rig preview"
+        "Preview only"
     };
     // Glass: a status light and a quiet label instead of a tinted badge.
     let status_el: Element<'_, Message> = if t.glass {
@@ -6057,7 +6646,7 @@ pub fn view_studio<'a>(
         ))
         .push(
             column![
-                text("Colour palettes")
+                text(if stack_cfg.layers.is_empty() { "Add a layer to use palettes" } else { "Colour palettes" })
                     .size(13.5)
                     .font(medium_or_semibold)
                     .color(theme::rgb(t.p.ink)),
@@ -7040,6 +7629,115 @@ mod tests {
     }
 
     #[test]
+    fn sensor_tiles_distinguish_mixed_windows_demo_and_cached_readings() {
+        use super::{ReadingSource::*, reading_source};
+        use airglow_core::{config::OverviewTileKind::*, sensors::SensorSnapshot};
+
+        let mut s = SensorSnapshot {
+            cpu_temp: Some(65.0),
+            gpu_power_w: Some(0.0),
+            total_power_w: Some(0.0),
+            net_down_bps: Some(0.0),
+            net_up_bps: Some(0.0),
+            ..Default::default()
+        };
+        // A stopped polling thread can leave old values in a disconnected snapshot.
+        assert_eq!(reading_source(&s, &CpuTemp), Missing);
+        assert_eq!(reading_source(&s, &PowerDraw), Missing);
+        assert_eq!(reading_source(&s, &NetDown), Current);
+        s.online = true;
+        assert_eq!(reading_source(&s, &CpuTemp), Demo);
+        assert_eq!(reading_source(&s, &PowerDraw), Demo);
+        assert_eq!(reading_source(&s, &NetDown), Demo);
+        assert_eq!(reading_source(&s, &CpuLoad), Current);
+        assert_eq!(reading_source(&s, &RamUsage), Current);
+        assert_eq!(reading_source(&s, &NetUp), Current);
+        s.lhm_connected = true;
+        assert_eq!(reading_source(&s, &PowerDraw), Current);
+        assert_eq!(reading_source(&s, &GpuTemp), Missing);
+        assert_eq!(reading_source(&s, &DriveTemp), Missing);
+        s.is_cached_fallback = true;
+        assert_eq!(reading_source(&s, &CpuTemp), Cached);
+        assert_eq!(reading_source(&s, &PowerDraw), Cached);
+        assert_eq!(reading_source(&s, &CostEfficiency), Cached);
+        assert_eq!(reading_source(&s, &NetDown), Current);
+        assert_eq!(reading_source(&s, &RamUsage), Current);
+        assert_eq!(reading_source(&s, &CpuLoad), Current);
+        s.cpu_temp = Some(f32::NAN);
+        assert_eq!(reading_source(&s, &CpuTemp), Missing);
+    }
+
+    #[test]
+    fn a_missing_gpu_sensor_is_not_zero_percent_load() {
+        use super::{ReadingSource::*, gpu_load_reading, reading_source};
+        use airglow_core::{
+            config::OverviewTileKind::*,
+            sensors::{SensorReading, SensorSnapshot},
+        };
+
+        let mut s = SensorSnapshot {
+            online: true,
+            lhm_connected: true,
+            ..Default::default()
+        };
+        let sensor = |id: &str, hw: &'static str, ty: &'static str| SensorReading {
+            id: id.into(),
+            hardware: "Graphics".into(),
+            hw_kind: hw.into(),
+            name: "GPU core".into(),
+            sensor_type: ty.into(),
+            value: 0.0,
+            unit: "%".into(),
+        };
+        let tile = CustomSensor {
+            sensor_id: "discrete".into(),
+            label: "GPU".into(),
+            unit: "%".into(),
+        };
+        assert_eq!(gpu_load_reading(&s), None);
+        s.readings.push(sensor("integrated", "igpu", "load"));
+        assert_eq!(gpu_load_reading(&s), Some(0.0));
+        s.readings.push(sensor("power", "gpu", "power"));
+        assert_eq!(gpu_load_reading(&s), None);
+        assert_eq!(reading_source(&s, &tile), Missing);
+        s.readings.push(sensor("discrete", "gpu", "load"));
+        assert_eq!(gpu_load_reading(&s), Some(0.0));
+        assert_eq!(reading_source(&s, &tile), Current);
+        s.is_cached_fallback = true;
+        assert_eq!(reading_source(&s, &tile), Cached);
+        s.readings.clear();
+        assert_eq!(reading_source(&s, &tile), Missing);
+    }
+
+    #[test]
+    fn custom_meters_need_a_known_scale() {
+        use super::custom_sensor_fraction;
+        assert_eq!(custom_sensor_fraction(0.0, "%"), Some(0.0));
+        assert_eq!(custom_sensor_fraction(60.0, "°C"), Some(0.5));
+        assert_eq!(custom_sensor_fraction(3000.0, "RPM"), Some(1.0));
+        assert_eq!(custom_sensor_fraction(1.2, "V"), None);
+        assert_eq!(custom_sensor_fraction(800.0, "MHz"), None);
+    }
+
+    #[test]
+    fn gauge_model_keeps_the_chip_name_and_drops_windows_suffixes() {
+        use super::tile_model;
+        assert_eq!(
+            tile_model("AMD Ryzen 7 9800X3D 8-Core Processor"),
+            "Ryzen 7 9800X3D"
+        );
+        assert_eq!(
+            tile_model("Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz"),
+            "i7-10700"
+        );
+        assert_eq!(tile_model("NVIDIA GeForce RTX 5080"), "RTX 5080");
+        assert_eq!(
+            tile_model("Unusual-Core Processor"),
+            "Unusual-Core Processor"
+        );
+    }
+
+    #[test]
     fn columns_leave_room_for_the_smallest_instrument() {
         use super::overview_columns;
         assert_eq!(overview_columns(390.0, true), 1);
@@ -7070,6 +7768,15 @@ mod tests {
         assert_eq!(zone_summary(0, false, true), "0 zones enabled");
         assert_eq!(zone_summary(1, false, true), "1 zone enabled");
         assert_eq!(zone_summary(2, false, false), "2 zones · Offline");
+    }
+
+    #[test]
+    fn preview_hud_persists_without_simulated_data_and_is_absent_in_normal_mode() {
+        use super::preview_hud_status;
+        assert_eq!(preview_hud_status(true, true), Some("Sample data"));
+        assert_eq!(preview_hud_status(true, false), Some("Output off"));
+        assert_eq!(preview_hud_status(false, true), None);
+        assert_eq!(preview_hud_status(false, false), None);
     }
 
     #[test]

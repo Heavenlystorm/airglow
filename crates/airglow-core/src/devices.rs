@@ -305,6 +305,9 @@ pub struct DiscoveredDevice {
     pub id: String,
     pub name: String,
     pub kind: String,
+    /// Controller capabilities, independent of whether we could open it.
+    pub rgb_channels: u8,
+    pub fan_ports: u8,
     pub online: bool,
     pub note: String,
 }
@@ -863,6 +866,8 @@ impl HidOutputManager {
                     id: ctrl.id.clone(),
                     name: ctrl.name.clone(),
                     kind: "USB HID".to_string(),
+                    rgb_channels,
+                    fan_ports,
                     online: true,
                     note,
                 });
@@ -893,6 +898,8 @@ impl HidOutputManager {
                         id: id.clone(),
                         name: cand.label.clone(),
                         kind: "USB HID".to_string(),
+                        rgb_channels,
+                        fan_ports,
                         online: true,
                         note,
                     });
@@ -933,6 +940,8 @@ impl HidOutputManager {
                         id: id.clone(),
                         name: cand.label.clone(),
                         kind: "USB HID".to_string(),
+                        rgb_channels,
+                        fan_ports,
                         online: false,
                         note: format!("Busy or inaccessible ({e})"),
                     });

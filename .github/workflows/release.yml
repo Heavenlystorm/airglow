@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', inputs.tag) || github.ref }}
 
       - name: Resolve release tag
         shell: pwsh
@@ -38,7 +38,7 @@ jobs:
           } else {
             $env:REF_NAME
           }
-          if ($tag -notmatch '^v\d+\.\d+\.\d+') {
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$') {
             throw "Invalid release tag '$tag': expected vMAJOR.MINOR.PATCH (with optional pre-release suffix)."
           }
           $ver = $tag -replace '^v', ''
@@ -92,30 +92,17 @@ jobs:
           if (-not (Test-Path -LiteralPath $iscc)) { throw "ISCC.exe not found at $iscc after Inno Setup installation" }
           "ISCC_PATH=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Test installer choices for new and existing users
+        shell: pwsh
+        run: pwsh -NoProfile -File installer/test-ready.ps1 -IsccPath $env:ISCC_PATH
+
       - name: Build full installer, helper pack and release assets
         shell: pwsh
         run: pwsh -NoProfile -File installer/build.ps1 -Version $env:RELEASE_VER -IsccPath $env:ISCC_PATH -NoBuild
 
-      - name: Inspect release assets
+      - name: Verify packaged files and checksums
         shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $ver = $env:RELEASE_VER
-          $required = @(
-            "Airglow.exe",
-            "Airglow-Setup-$ver-windows-x64.exe",
-            "Airglow-Setup-windows-x64.exe",
-            "Airglow-Helper-windows-x64.zip",
-            "Airglow-$ver-windows-x64-portable.zip",
-            "SHA256SUMS.txt"
-          )
-          foreach ($name in $required) {
-            $path = Join-Path "dist" $name
-            if (-not (Test-Path -LiteralPath $path)) { throw "Missing release asset: $path" }
-          }
-          $dist = "dist"
-          Get-ChildItem $dist -File | Format-Table Name, Length -AutoSize
-          Get-Content (Join-Path $dist "SHA256SUMS.txt")
+        run: pwsh -NoProfile -File installer/test-packages.ps1 -Version $env:RELEASE_VER
 
       - name: Smoke-test the installer
         shell: pwsh
@@ -160,7 +147,7 @@ jobs:
           $isPrerelease = $ver.Contains('-')
 
           $ghArgs = @(
-            "release", "create", $tag,
+            "release", "create", $tag, "--verify-tag",
             "dist\Airglow.exe",
             $installer,
             $installerAlias,

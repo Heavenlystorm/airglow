@@ -49,7 +49,12 @@ if (-not $isAdmin) { throw "The smoke test needs an elevated shell (it is meant 
 if (-not (Test-Path -LiteralPath $Installer)) { throw "Installer not found: $Installer" }
 $Installer = (Resolve-Path -LiteralPath $Installer).Path
 
-if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force }
+# Never recursively delete a caller-supplied path. Each smoke run owns its logs.
+if (Test-Path -LiteralPath $WorkDir) {
+    if (Get-ChildItem -LiteralPath $WorkDir -Force | Select-Object -First 1) {
+        throw "The smoke-test log directory must be empty: $WorkDir"
+    }
+}
 New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 $appDir = Join-Path $env:LOCALAPPDATA "Programs\Airglow"
@@ -64,6 +69,7 @@ $startupDir = [Environment]::GetFolderPath("Startup")
 if (-not $startupDir) { $startupDir = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup" }
 $fakeDir = Join-Path $WorkDir "other-copies"
 $installLog = Join-Path $WorkDir "install.log"
+$upgradeLog = Join-Path $WorkDir "upgrade.log"
 $uninstallLog = Join-Path $WorkDir "uninstall.log"
 
 try {
@@ -103,6 +109,12 @@ try {
         Check (Test-Path -LiteralPath (Join-Path $appDir $file)) "$file is installed"
     }
     Check (Test-Path -LiteralPath $startMenu) "Start Menu folder exists"
+    $previewLink = Join-Path $startMenu "Airglow Preview.lnk"
+    Check (Test-Path -LiteralPath $previewLink) "Preview shortcut exists"
+    if (Test-Path -LiteralPath $previewLink) {
+        $preview = $shell.CreateShortcut($previewLink)
+        Check ($preview.TargetPath -eq (Join-Path $appDir "Airglow.exe") -and $preview.Arguments -eq "--preview") "Preview shortcut launches the isolated profile"
+    }
     Check ($null -ne (Get-ScheduledTask -TaskName "Airglow Sensors" -ErrorAction SilentlyContinue)) "task 'Airglow Sensors' is registered"
     Check (Test-Path -LiteralPath $manifestPath) "backend.json exists"
     $manifest = if (Test-Path -LiteralPath $manifestPath) { Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json } else { $null }
@@ -161,6 +173,29 @@ try {
     } finally {
         $tcp.Dispose()
     }
+
+    Write-Host "== App-only upgrade over the managed install =="
+    # Repeat the same application-only path used for updates. A reboot can be
+    # pending after installing the runtime, so leave all managed tools alone.
+    $oldManifestHash = (Get-FileHash -LiteralPath $manifestPath).Hash
+    $oldStartup = Get-ItemPropertyValue -LiteralPath $runKey -Name "Airglow"
+    $taskXml = @{}
+    foreach ($name in @("Airglow Sensors", "Airglow OpenRGB")) {
+        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) {
+            $taskXml[$name] = Export-ScheduledTask -TaskName $name
+        }
+    }
+    $upgrade = Start-Process -FilePath $Installer -WindowStyle Hidden -ArgumentList @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOBACKEND", "/NOLAUNCH", "/LOG=`"$upgradeLog`""
+    ) -Wait -PassThru
+    Check ($upgrade.ExitCode -eq 0) "app-only upgrade returned 0 (got $($upgrade.ExitCode))"
+    Check ((Get-Content -Raw -LiteralPath $upgradeLog) -match 'Managed hardware setup was skipped by request') "upgrade skipped hardware setup"
+    Check ((Get-FileHash -LiteralPath $manifestPath).Hash -eq $oldManifestHash) "backend manifest is unchanged"
+    Check ((Get-ItemPropertyValue -LiteralPath $runKey -Name "Airglow") -eq $oldStartup) "sign-in entry is preserved"
+    foreach ($name in $taskXml.Keys) {
+        Check ((Export-ScheduledTask -TaskName $name) -eq $taskXml[$name]) "task '$name' has not been reconfigured"
+    }
+    Check (Test-Path -LiteralPath $previewLink) "Preview shortcut survives upgrade"
 
     Write-Host "== Silent uninstall =="
     $uninstaller = Join-Path $appDir "unins000.exe"
@@ -231,7 +266,7 @@ try {
             Copy-Item -LiteralPath $src -Destination (Join-Path $WorkDir "helper-$name") -Force
         }
     }
-    foreach ($log in @($installLog, (Join-Path $userDir "setup.log"), $uninstallLog)) {
+    foreach ($log in @($installLog, $upgradeLog, (Join-Path $userDir "setup.log"), $uninstallLog)) {
         if (Test-Path -LiteralPath $log) {
             Write-Host ""
             Write-Host "---- $log ----"

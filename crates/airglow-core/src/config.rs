@@ -587,7 +587,7 @@ pub struct Preset {
     pub zone_overrides: BTreeMap<String, ZoneOverride>,
 }
 
-const MAX_PRESET_STUDIO_LAYERS: usize = 32;
+pub const MAX_PRESET_STUDIO_LAYERS: usize = 32;
 const MAX_SCENE_COLORS: usize = 16;
 
 pub const MAX_CONFIG_ZONES: usize = 128;
@@ -595,6 +595,10 @@ pub const MAX_CONFIG_PRESETS: usize = 64;
 pub const MAX_CONFIG_AUTOMATIONS: usize = 128;
 pub const MAX_CONFIG_STUDIO_EFFECTS: usize = 64;
 pub const MAX_CONFIG_SAVED_LOOKS: usize = 64;
+// The editor limits new pins and workspaces. Larger imported dashboards
+// remain accessible up to the separate storage limits.
+const WORKSPACE_CREATION_LIMIT: usize = 12;
+const PINNED_TILE_LIMIT: usize = 36;
 pub const MAX_CONFIG_WORKSPACES: usize = 16;
 pub const MAX_WORKSPACE_TILES: usize = 64;
 pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -633,13 +637,48 @@ fn normalize_layer_stack(stack: &mut LayerStack) {
     stack.next_id = stack.next_id.max(max_id.saturating_add(1));
 }
 
-fn preset_id_from_name(name: &str) -> String {
+pub(crate) fn preset_id_from_name(name: &str) -> String {
     let slug = slugify_id(name, "");
     if !slug.is_empty() {
         slug
     } else {
         format!("preset-{:016x}", fnv1a_64(name.trim().as_bytes()))
     }
+}
+
+pub fn is_builtin_preset(id: &str) -> bool {
+    matches!(id, "silent" | "balanced" | "gaming" | "night" | "heatmap")
+}
+
+/// Shared validation for the Lighting editor and engine. An exact profile name
+/// can be deliberately updated, including a migrated profile with a legacy ID.
+/// A slug collision alone must never replace a different profile.
+pub fn preset_save_target<'a>(
+    presets: &'a [Preset],
+    name: &str,
+) -> Result<Option<&'a str>, &'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Enter a profile name.");
+    }
+    let mut matching = presets.iter().filter(|p| p.name.eq_ignore_ascii_case(name));
+    if let Some(existing) = matching.next() {
+        if is_builtin_preset(&existing.id) {
+            return Err("Built-in profile. Choose a different name.");
+        }
+        if matching.next().is_some() || presets.iter().filter(|p| p.id == existing.id).count() > 1 {
+            return Err("Multiple profiles match. Choose a unique name.");
+        }
+        return Ok(Some(&existing.id));
+    }
+    let id = preset_id_from_name(name);
+    if is_builtin_preset(&id) || presets.iter().any(|p| p.id == id) {
+        return Err("Too close to another profile. Choose a different name.");
+    }
+    if presets.len() >= MAX_CONFIG_PRESETS {
+        return Err("Profile limit reached. Replace or delete a profile.");
+    }
+    Ok(None)
 }
 
 impl Preset {
@@ -1227,7 +1266,8 @@ impl Default for AppSettings {
             fan_hysteresis_c: 2.0,
             fan_min_duty: MIN_FAN_DUTY,
             energy_price_eur_kwh: 0.3797,
-            demo_mode: true,
+            // Missing temperatures and RPMs must stay missing unless the user opts in.
+            demo_mode: false,
             lights_off_on_sleep: true,
             lights_off_on_lock: false,
             start_with_windows: false,
@@ -1621,6 +1661,14 @@ pub struct OverviewWorkspace {
 }
 
 impl OverviewWorkspace {
+    pub fn can_add_tile(&self) -> bool {
+        self.tiles.len() < PINNED_TILE_LIMIT
+    }
+
+    pub fn tile_limit_message() -> String {
+        format!("Limit of {PINNED_TILE_LIMIT} tiles. Remove a tile or switch workspaces.")
+    }
+
     pub fn default_workspace() -> Self {
         Self {
             id: "default".to_string(),
@@ -2105,6 +2153,168 @@ pub fn normalize_dismissed_zone_ids(ids: &mut Vec<String>) {
 }
 
 impl AppConfig {
+    /// Studio and automation commands can arrive from an older UI snapshot.
+    /// Validate again before changing any persisted selection or collection.
+    pub fn can_add_automation(&self, action: &Action) -> Result<(), &'static str> {
+        if self.automations.len() >= MAX_CONFIG_AUTOMATIONS {
+            return Err("Rule limit reached. Delete a rule to add another.");
+        }
+        match action {
+            Action::ApplyPreset { preset } if !self.presets.iter().any(|p| p.id == *preset) => {
+                Err("Choose an available profile.")
+            }
+            Action::FanCurve { curve } if !self.fan_curves.contains_key(curve) => {
+                Err("Choose an available fan curve.")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn add_automation(&mut self, mut rule: AutomationRule) -> Result<(), &'static str> {
+        self.can_add_automation(&rule.action)?;
+        if let Trigger::AppRunning { exe } = &mut rule.trigger {
+            *exe = crate::automations::normalize_exe_name(exe);
+            if exe.is_empty() {
+                return Err("Enter a process name, such as game.exe.");
+            }
+        }
+        // The UI's tick and sequence counters both restart with the app.
+        let base = rule.id.clone();
+        let mut i = 2;
+        while self.automations.iter().any(|other| other.id == rule.id) {
+            rule.id = format!("{base}-{i}");
+            i += 1;
+        }
+        self.automations.push(rule);
+        Ok(())
+    }
+
+    pub fn add_studio_layer(&mut self, kind: LayerKind) -> Result<&Layer, &'static str> {
+        let stack = &mut self.scene.studio_stack;
+        if stack.layers.len() >= MAX_PRESET_STUDIO_LAYERS {
+            return Err("Layer limit reached. Remove a layer to add another.");
+        }
+        let mut id = stack.next_id;
+        while stack.layers.iter().any(|layer| layer.id == id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        stack.next_id = id.wrapping_add(1).max(1);
+        stack.layers.push(Layer::preset(id, kind));
+        Ok(stack.layers.last().expect("just added a layer"))
+    }
+
+    pub fn studio_library_full(&self) -> bool {
+        self.studio_effects.len() >= MAX_CONFIG_STUDIO_EFFECTS
+    }
+
+    /// Only the explicitly loaded item can be updated. Its ID can differ
+    /// from its display name, especially for imports and duplicates.
+    pub fn studio_save_target(&self, name: &str) -> Result<Option<&str>, &'static str> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Enter an effect name.");
+        }
+        if let Some(item) = self.studio_effects.iter().find(|item| {
+            item.name.trim().eq_ignore_ascii_case(name)
+                && self.scene.active_studio_effect.as_deref() == Some(&item.id)
+        }) {
+            if self
+                .studio_effects
+                .iter()
+                .filter(|other| other.id == item.id)
+                .count()
+                != 1
+            {
+                return Err("Multiple effects share this ID. Choose a new name.");
+            }
+            return Ok(Some(&item.id));
+        }
+        if self
+            .studio_effects
+            .iter()
+            .any(|item| item.name.trim().eq_ignore_ascii_case(name))
+        {
+            return Err("Name in use. Load that effect to update it or choose a new name.");
+        }
+        if self.studio_library_full() {
+            return Err("Library full. Update or remove a saved effect.");
+        }
+        Ok(None)
+    }
+
+    fn new_studio_id(&self, name: &str) -> String {
+        let base = slugify_id(name, "studio");
+        let mut id = base.clone();
+        let mut i = 2;
+        while self.studio_effects.iter().any(|effect| effect.id == id) {
+            id = format!("{base}-{i}");
+            i += 1;
+        }
+        id
+    }
+
+    pub(crate) fn save_studio_effect(
+        &mut self,
+        name: &str,
+        replace: Option<&str>,
+    ) -> Result<(), &'static str> {
+        let name = name.trim();
+        if self.studio_save_target(name)? != replace {
+            return Err("The library changed. Review the effect before saving.");
+        }
+        let id = replace.map_or_else(|| self.new_studio_id(name), str::to_owned);
+        self.scene.studio_stack.name = name.to_owned();
+        let saved = SavedStudioEffect {
+            id: id.clone(),
+            name: name.to_owned(),
+            stack: self.scene.studio_stack.clone(),
+        };
+        if let Some(slot) = self.studio_effects.iter_mut().find(|item| item.id == id) {
+            *slot = saved;
+        } else {
+            self.studio_effects.push(saved);
+        }
+        self.scene.active_studio_effect = Some(id);
+        Ok(())
+    }
+
+    pub(crate) fn duplicate_studio_effect(&mut self, id: &str) -> Result<String, &'static str> {
+        if self.studio_library_full() {
+            return Err("Library full. Remove a saved effect to make a copy.");
+        }
+        let original = self
+            .studio_effects
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or("This effect is no longer in the library.")?;
+        let base = format!("{} copy", original.name.trim());
+        let mut name = base.clone();
+        let mut i = 2;
+        while self
+            .studio_effects
+            .iter()
+            .any(|item| item.name.trim().eq_ignore_ascii_case(&name))
+        {
+            name = format!("{base} {i}");
+            i += 1;
+        }
+        let mut stack = original.stack.clone();
+        stack.name = name.clone();
+        self.studio_effects.push(SavedStudioEffect {
+            id: self.new_studio_id(&name),
+            name: name.clone(),
+            stack,
+        });
+        Ok(name)
+    }
+
+    /// Also count disabled rules. Re-enabling a rule should keep its saved target.
+    pub fn preset_in_use(&self, id: &str) -> bool {
+        self.automations
+            .iter()
+            .any(|rule| matches!(&rule.action, Action::ApplyPreset { preset } if preset == id))
+    }
+
     /// Records a hardware zone ID as dismissed by the user (deduped). Returns whether the list changed.
     pub fn dismiss_zone_id(&mut self, zone_id: &str) -> bool {
         let id = zone_id.trim();
@@ -2364,8 +2574,12 @@ impl AppConfig {
         &mut self.overview_workspaces[idx]
     }
 
-    pub fn add_overview_tile(&mut self, kind: OverviewTileKind) -> String {
+    /// Return the new ID only when the tile actually fits in this workspace.
+    pub fn add_overview_tile(&mut self, kind: OverviewTileKind) -> Option<String> {
         let ws = self.active_workspace_mut();
+        if !ws.can_add_tile() {
+            return None;
+        }
         let prefix = kind.id_prefix();
         let mut n = 1usize;
         let id = loop {
@@ -2375,10 +2589,8 @@ impl AppConfig {
             }
             n += 1;
         };
-        if ws.tiles.len() < 36 {
-            ws.tiles.push(OverviewTile::new(id.clone(), kind));
-        }
-        id
+        ws.tiles.push(OverviewTile::new(id.clone(), kind));
+        Some(id)
     }
 
     pub fn remove_overview_tile(&mut self, id: &str) -> bool {
@@ -2481,11 +2693,19 @@ impl AppConfig {
         }
     }
 
-    pub fn create_workspace(&mut self, name: &str, template_id: Option<&str>) -> String {
-        self.normalize();
-        if self.overview_workspaces.len() >= 12 {
-            return self.active_workspace_id.clone();
+    pub fn can_create_workspace(&self) -> bool {
+        self.overview_workspaces.len() < WORKSPACE_CREATION_LIMIT
+    }
+
+    pub fn workspace_limit_message() -> String {
+        format!("Limit of {WORKSPACE_CREATION_LIMIT} workspaces. Use an existing workspace.")
+    }
+
+    pub fn create_workspace(&mut self, name: &str, template_id: Option<&str>) -> Option<String> {
+        if !self.can_create_workspace() {
+            return None;
         }
+        self.normalize();
         let templates = OverviewWorkspace::starter_templates_slice();
         let matched_template = template_id.and_then(|tid| {
             let needle = tid.trim();
@@ -2524,7 +2744,7 @@ impl AppConfig {
             tiles,
         });
         self.active_workspace_id = id.clone();
-        id
+        Some(id)
     }
 
     pub fn rename_workspace(&mut self, id: &str, name: &str) -> bool {
@@ -2675,7 +2895,8 @@ impl Default for AppConfig {
             saved_looks: default_saved_looks(),
             scene: SceneConfig::default(),
             active_curve: "balanced".to_string(),
-            active_preset: Some("balanced".to_string()),
+            // The first-run magenta gradient differs from the Balanced preset.
+            active_preset: None,
             fan_curves,
             fan_channels: BTreeMap::new(),
             presets,
@@ -4399,6 +4620,17 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
 mod tests {
 
     #[test]
+    fn simulated_sensors_are_opt_in_and_explicit_choices_survive_reload() {
+        let mut cfg = AppConfig::default();
+        assert!(!cfg.settings.demo_mode);
+        cfg.settings.demo_mode = true;
+        let mut reloaded: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        reloaded.normalize();
+        assert!(reloaded.settings.demo_mode);
+    }
+
+    #[test]
     fn conflict_warnings_hide_per_app_case_insensitively() {
         let mut cfg = AppConfig::default();
         assert!(!cfg.is_conflict_warning_hidden("Logitech G HUB"));
@@ -4486,6 +4718,23 @@ mod tests {
         let loaded = store.load_or_default();
         assert_eq!(loaded, cfg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn profile_selection_starts_custom_and_preserves_existing_choices() {
+        let fresh = AppConfig::default();
+        assert_eq!(fresh.scene, SceneConfig::default());
+        assert_eq!(fresh.scene.params.colors, [[255, 47, 180], [47, 91, 255]]);
+        assert_eq!(fresh.active_curve, "balanced");
+        assert!(fresh.active_preset.is_none());
+        let mut existing = fresh;
+        existing.active_preset = Some("balanced".to_owned());
+        let raw = serde_json::to_string(&existing).unwrap();
+        let loaded: AppConfig = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            loaded.normalized().active_preset.as_deref(),
+            Some("balanced")
+        );
     }
 
     #[test]
@@ -4599,12 +4848,12 @@ mod tests {
         assert!(initial_len >= 8);
 
         // Add built-in and custom sensors
-        let net_id = cfg.add_overview_tile(OverviewTileKind::NetUp);
+        let net_id = cfg.add_overview_tile(OverviewTileKind::NetUp).unwrap();
         let custom_id = cfg.add_overview_tile(OverviewTileKind::CustomSensor {
             sensor_id: "/amdcpu/0/temperature/2".to_string(),
             label: "Tctl / Tdie".to_string(),
             unit: "°C".to_string(),
-        });
+        }).unwrap();
         assert_eq!(cfg.active_workspace().tiles.len(), initial_len + 2);
         let custom_tile = cfg
             .active_workspace()
@@ -4664,6 +4913,49 @@ mod tests {
         assert!(cfg.remove_overview_tile(&custom_id));
         assert!(!cfg.remove_overview_tile(&custom_id));
         assert_eq!(cfg.active_workspace().tiles.len(), initial_len + 1);
+    }
+
+    #[test]
+    fn overview_tile_capacity_rejects_without_mutation_and_recovers_after_removal() {
+        let mut cfg = AppConfig::default();
+        for _ in cfg.active_workspace().tiles.len()..36 {
+            assert!(cfg.active_workspace().can_add_tile());
+            assert!(cfg.add_overview_tile(OverviewTileKind::NetUp).is_some());
+        }
+        let full = cfg.active_workspace().clone();
+        assert_eq!(full.tiles.len(), 36);
+        assert!(!full.can_add_tile());
+        assert!(OverviewWorkspace::tile_limit_message().contains("36"));
+        let custom = OverviewTileKind::CustomSensor {
+            sensor_id: "/cpu/0/load/0".into(),
+            label: "Total CPU".into(),
+            unit: "%".into(),
+        };
+        assert_eq!(cfg.add_overview_tile(custom.clone()), None);
+        assert_eq!(cfg.active_workspace(), &full);
+        assert!(cfg.remove_overview_tile(&full.tiles[0].id));
+        let id = cfg.add_overview_tile(custom).unwrap();
+        assert_eq!(cfg.active_workspace().tiles.last().unwrap().id, id);
+    }
+
+    #[test]
+    fn overview_tile_capacity_retains_larger_imported_workspaces() {
+        let mut cfg = AppConfig::default();
+        let tiles = &mut cfg.active_workspace_mut().tiles;
+        for i in tiles.len()..MAX_WORKSPACE_TILES {
+            tiles.push(OverviewTile::new(
+                format!("import-{i}"),
+                OverviewTileKind::NetUp,
+            ));
+        }
+        cfg.normalize();
+        let imported = cfg.active_workspace().clone();
+        assert_eq!(imported.tiles.len(), MAX_WORKSPACE_TILES);
+        assert_eq!(cfg.add_overview_tile(OverviewTileKind::CpuTemp), None);
+        assert_eq!(cfg.active_workspace(), &imported);
+        cfg.create_workspace("New workspace", None).unwrap();
+        assert!(cfg.add_overview_tile(OverviewTileKind::CpuTemp).is_some());
+        assert_eq!(cfg.overview_workspaces[0], imported);
     }
 
     #[test]
@@ -4803,6 +5095,41 @@ mod tests {
     }
 
     #[test]
+    fn workspace_capacity_rejects_without_switching_and_recovers_after_removal() {
+        let mut cfg = AppConfig::default();
+        for i in 1..12 {
+            assert!(cfg.can_create_workspace());
+            cfg.create_workspace(&format!("Layout {i}"), Some("gaming"))
+                .unwrap();
+        }
+        assert_eq!(cfg.overview_workspaces.len(), 12);
+        assert!(!cfg.can_create_workspace());
+        assert!(AppConfig::workspace_limit_message().contains("12"));
+        let full = cfg.clone();
+        assert_eq!(cfg.create_workspace("Overflow", None), None);
+        assert_eq!(cfg, full);
+        assert!(cfg.delete_workspace("default"));
+        let id = cfg.create_workspace("New layout", None).unwrap();
+        assert_eq!(cfg.active_workspace_id, id);
+    }
+
+    #[test]
+    fn workspace_capacity_keeps_larger_imports_accessible() {
+        let mut cfg = AppConfig::default();
+        for i in 1..MAX_CONFIG_WORKSPACES {
+            let mut workspace = OverviewWorkspace::default_workspace();
+            workspace.id = format!("import-{i}");
+            cfg.overview_workspaces.push(workspace);
+        }
+        cfg.normalize();
+        assert_eq!(cfg.overview_workspaces.len(), MAX_CONFIG_WORKSPACES);
+        assert!(cfg.switch_workspace("import-15"));
+        let imported = cfg.clone();
+        assert_eq!(cfg.create_workspace("Overflow", Some("gaming")), None);
+        assert_eq!(cfg, imported);
+    }
+
+    #[test]
     fn workspace_lifecycle_templates_reset_and_normalization() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.overview_workspaces.len(), 1);
@@ -4817,7 +5144,9 @@ mod tests {
         assert_eq!(names, vec!["Gaming", "Quiet Studio", "Thermal Lab"]);
 
         // Create workspace from template
-        let gaming_id = cfg.create_workspace("Night Gaming", Some("gaming"));
+        let gaming_id = cfg
+            .create_workspace("Night Gaming", Some("gaming"))
+            .unwrap();
         assert_eq!(cfg.active_workspace_id, gaming_id);
         assert_eq!(cfg.active_workspace().name, "Night Gaming");
         assert!(
@@ -5723,6 +6052,147 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].2, "first");
         assert!((SAFETY_TEMP - 95.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn editor_studio_updates_only_the_loaded_effect_and_uses_unique_copy_ids() {
+        let mut cfg = AppConfig::default();
+        let defaults = cfg.studio_effects.clone();
+        assert!(cfg.save_studio_effect("", None).is_err());
+        assert!(cfg.save_studio_effect("Aurora Drift", None).is_err());
+        assert!(
+            cfg.save_studio_effect("Aurora Drift", Some("aurora-drift"))
+                .is_err()
+        );
+        assert_eq!(cfg.studio_effects, defaults);
+
+        cfg.save_studio_effect("Aurora-Drift", None).unwrap();
+        assert_ne!(
+            cfg.scene.active_studio_effect.as_deref(),
+            Some("aurora-drift")
+        );
+        assert_eq!(&cfg.studio_effects[..defaults.len()], &defaults);
+        assert_eq!(cfg.scene.studio_stack.name, "Aurora-Drift");
+        // A stale new-save request cannot turn into an implicit update.
+        assert!(cfg.save_studio_effect("Aurora-Drift", None).is_err());
+
+        let ember = cfg
+            .studio_effects
+            .iter()
+            .find(|item| item.id == "ember-coals")
+            .unwrap();
+        cfg.scene.studio_stack = ember.stack.clone();
+        cfg.scene.active_studio_effect = Some(ember.id.clone());
+        cfg.scene.studio_stack.master_speed = 88;
+        let count = cfg.studio_effects.len();
+        assert_eq!(cfg.studio_save_target(" Ember "), Ok(Some("ember-coals")));
+        assert!(cfg.save_studio_effect("Ember", Some("wrong-id")).is_err());
+        cfg.save_studio_effect(" Ember ", Some("ember-coals"))
+            .unwrap();
+        assert_eq!(cfg.studio_effects.len(), count);
+        assert_eq!(
+            cfg.studio_effects
+                .iter()
+                .find(|item| item.id == "ember-coals")
+                .unwrap()
+                .stack
+                .master_speed,
+            88
+        );
+        assert_eq!(
+            cfg.duplicate_studio_effect("ember-coals").unwrap(),
+            "Ember copy"
+        );
+        assert_eq!(
+            cfg.duplicate_studio_effect("ember-coals").unwrap(),
+            "Ember copy 2"
+        );
+        assert_ne!(
+            cfg.studio_effects[count].id,
+            cfg.studio_effects[count + 1].id
+        );
+        assert_eq!(
+            cfg.scene.active_studio_effect.as_deref(),
+            Some("ember-coals")
+        );
+    }
+
+    #[test]
+    fn editor_studio_effect_and_layer_limits_survive_reload_and_allow_updates() {
+        let mut cfg = AppConfig::default();
+        cfg.scene.studio_stack.next_id = u64::MAX;
+        while cfg.scene.studio_stack.layers.len() < MAX_PRESET_STUDIO_LAYERS {
+            cfg.add_studio_layer(LayerKind::Solid).unwrap();
+        }
+        let before = cfg.scene.studio_stack.clone();
+        assert!(cfg.add_studio_layer(LayerKind::Plasma).is_err());
+        assert_eq!(cfg.scene.studio_stack, before);
+        let ids = before
+            .layers
+            .iter()
+            .map(|layer| layer.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), MAX_PRESET_STUDIO_LAYERS);
+
+        while !cfg.studio_library_full() {
+            cfg.save_studio_effect(&format!("Custom {}", cfg.studio_effects.len()), None)
+                .unwrap();
+        }
+        let active = cfg.scene.active_studio_effect.clone();
+        let name = cfg.scene.studio_stack.name.clone();
+        let library = cfg.studio_effects.clone();
+        assert!(cfg.save_studio_effect("Overflow", None).is_err());
+        assert!(cfg.duplicate_studio_effect("ember-coals").is_err());
+        assert_eq!(cfg.scene.active_studio_effect, active);
+        assert_eq!(cfg.scene.studio_stack.name, name);
+        assert_eq!(cfg.studio_effects, library);
+        cfg.scene.studio_stack.master_speed = 92;
+        cfg.save_studio_effect(&name, active.as_deref()).unwrap();
+
+        let mut reloaded: AppConfig =
+            serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        reloaded.normalize();
+        assert_eq!(reloaded.studio_effects.len(), MAX_CONFIG_STUDIO_EFFECTS);
+        let last = reloaded.studio_effects.last().unwrap();
+        assert_eq!(last.name, name);
+        assert_eq!(last.stack.master_speed, 92);
+        assert_eq!(last.stack.layers.len(), MAX_PRESET_STUDIO_LAYERS);
+    }
+
+    #[test]
+    fn editor_automations_guard_capacity_stale_targets_and_reused_ids() {
+        let mut cfg = AppConfig::default();
+        let mut rule = AutomationRule {
+            id: "rule-1-1".into(),
+            enabled: true,
+            trigger: Trigger::Locked,
+            action: Action::ApplyPreset {
+                preset: "deleted".into(),
+            },
+        };
+        assert!(cfg.add_automation(rule.clone()).is_err());
+        rule.action = Action::FanCurve {
+            curve: "deleted".into(),
+        };
+        assert!(cfg.add_automation(rule.clone()).is_err());
+        rule.action = Action::LightsOff;
+        rule.trigger = Trigger::AppRunning { exe: "\"\"".into() };
+        assert!(cfg.add_automation(rule.clone()).is_err());
+        rule.trigger = Trigger::AppRunning { exe: "game".into() };
+        cfg.add_automation(rule.clone()).unwrap();
+        cfg.add_automation(rule.clone()).unwrap();
+        let last = cfg.automations.last().unwrap();
+        assert_ne!(last.id, rule.id);
+        assert!(matches!(&last.trigger, Trigger::AppRunning { exe } if exe == "game.exe"));
+        while cfg.automations.len() < MAX_CONFIG_AUTOMATIONS {
+            rule.id = format!("custom-{}", cfg.automations.len());
+            cfg.add_automation(rule.clone()).unwrap();
+        }
+        let saved = cfg.automations.clone();
+        assert!(cfg.can_add_automation(&rule.action).is_err());
+        assert!(cfg.add_automation(rule).is_err());
+        cfg.normalize();
+        assert_eq!(cfg.automations, saved);
     }
 
     #[test]

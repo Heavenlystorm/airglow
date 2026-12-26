@@ -1,9 +1,8 @@
 # Airglow full install guide
 
-Airglow 3.0 adds a one-click full install for Windows 10 (1809 or newer) and
-Windows 11, 64-bit. The installer sets up Airglow together with the three backends that
-Airglow uses for sensors, fan control and lighting, so you no longer have to start
-LibreHardwareMonitor or OpenRGB by hand.
+Airglow runs on 64-bit Windows 10 (1809 or newer) and Windows 11. You can install
+the app for your account without administrator rights. Sign in with a Windows
+administrator account if you want setup to manage sensors, fan control and OpenRGB.
 
 This guide covers what the installer does, what starts at sign-in, the portable/in-app
 setup, repair and uninstall, and what to do when something goes wrong. For the download
@@ -13,7 +12,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.2.1 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.3.0 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -37,10 +36,10 @@ All files are on the [latest release page](https://github.com/Heavenlystorm/airg
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.2.1-windows-x64.exe` | Versioned copy of the same 3.2.1 full installer. |
+| `Airglow-Setup-3.3.0-windows-x64.exe` | Versioned copy of the same 3.3.0 full installer. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.2.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.3.0-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
 
 To check a download in PowerShell:
@@ -51,29 +50,30 @@ Get-FileHash .\Airglow-Setup-windows-x64.exe -Algorithm SHA256
 
 Compare the result with the line for that file in `SHA256SUMS.txt`. Releases also include GitHub Actions build provenance attestations you can verify with `gh attestation verify .\Airglow-Setup-windows-x64.exe --owner Heavenlystorm`. The setup helper also checks the bundled payloads against the hashes pinned in `payload.lock.json` (compiled into `AirglowSetup.exe`) before it installs anything.
 
-Airglow is not code-signed yet, so Windows SmartScreen may warn about an unrecognized
-app. The release binaries are built by GitHub Actions from the MIT-licensed repository;
-verify the hash or attestation above, then choose **More info → Run anyway** if you trust the download.
-See [the Windows warning note](https://airglowrgb.com/download/#windows-warning).
+Airglow is unsigned. If Windows SmartScreen shows a warning, check the file against
+the matching release and verify its provenance. Stop if the checksum differs or the
+source is uncertain. See [Verify your download](https://airglowrgb.com/download/#windows-warning).
 
 ## What the installer does
 
-1. **Installs Airglow per user.** The app goes into `%LOCALAPPDATA%\Programs\Airglow`
-   with a Start Menu folder (**Airglow**, **Full install guide**, **Uninstall Airglow**).
-   This part does not need administrator rights. To keep setup streamlined, the installer
-   skips the Welcome, folder and Tasks pages (showing only the single **Ready to Install →
-   Install** screen): on a fresh install it enables starting Airglow in the tray at sign-in
-   automatically (you can toggle that anytime under **Settings → General**, or pass
-   `/NOAUTOSTART` to the installer; pass `/DESKTOPICON` if you want a desktop shortcut). On
-   upgrades where you previously turned off autostart in Settings, your choice is kept. The
-   installer also places `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md`
-   and `licenses\` in the app folder.
-2. **Asks for administrator rights once.** After copying the app, the installer launches
-   `AirglowSetup.exe`, which shows a single UAC prompt for the backend setup: installing
-   the PawnIO driver, unpacking the managed backend into `%ProgramFiles%`, and
-   registering the sign-in tasks. If you decline, Airglow is still installed; the finish
-   page tells you to open **Settings → Sensors and devices** and click **Install
-   everything** (or **Repair full install**, if shown) when you are ready.
+1. **Installs Airglow for your account.** The app goes into
+   `%LOCALAPPDATA%\Programs\Airglow`. Its Start Menu folder contains Airglow,
+   this guide and the uninstaller. You can request a desktop shortcut. On a
+   fresh install, the tray app starts at sign-in by default. Change this on the
+   confirmation screen or under **Settings → General**. Upgrades preserve your
+   existing sign-in choice. The installer also includes the README, license and
+   third-party notices.
+2. **Sets up the optional hardware tools.** On **Ready to Install**, leave
+   **Set up sensors, fan control and OpenRGB** selected to run the steps below.
+   This requires a Windows administrator account. Clear the checkbox to keep
+   using your own tools or leave existing services unchanged. You can add the
+   managed tools later in **Settings → Sensors and devices**.
+
+   The installer remembers this checkbox on future upgrades, including silent
+   runs. To change it, run the full installer again and review **Ready to Install**.
+   Pass `/NOBACKEND` to skip hardware setup for one run while keeping the saved
+   choice. For unattended installs, pass it on each run that should skip hardware.
+   `/NOAUTOSTART` skips adding a sign-in entry and `/DESKTOPICON` creates a shortcut.
 3. **Installs PawnIO 2.2.0** if it is missing or older than the bundled version. If
    PawnIO is already installed at 2.2.0 or newer, that step is skipped.
 4. **Unpacks LibreHardwareMonitor 0.9.6** into
@@ -106,19 +106,24 @@ The installer's finish page lists anything setup wants you to know, such as an e
 turned off or a backend that did not start, and only says everything is running when
 there is nothing to report.
 
-When you install 3.2.1 over Airglow 1.x, the old "Airglow 1.x" entry in **Installed
-apps** and the old app's start-with-Windows entry are removed, because they only point at
-the old copy. The old files in `%LOCALAPPDATA%\Airglow` are left in place, and the 1.x
-`Airglow - OpenRGB` sign-in task is turned off like any other copy's entry.
+Before upgrading, choose **Quit Airglow** in the system tray. Closing the window
+can leave Airglow running. Quitting lets the app save pending changes and hand
+back fan control. If setup reports a running copy, quit it from the tray and retry.
+
+When upgrading from Airglow 1.x, setup checks that the old copy has closed. Setup leaves
+its registration intact until it can proceed. After the upgrade, setup removes
+the old **Installed apps** and startup entries but leaves the old files in
+`%LOCALAPPDATA%\Airglow`. If you selected hardware setup, it also turns off the
+1.x `Airglow - OpenRGB` sign-in task.
 
 The helper and payloads are installed into the app folder as `AirglowSetup.exe` and
 `backend\payload\`, which is what lets the installed app re-run setup and repair without
 downloading anything when the bundled helper matches the app version. (After an app
 update, the card may fetch the matching helper pack for the new version.)
 
-If the backend setup fails for another reason, the installer's finish page points you to
-`%LOCALAPPDATA%\Airglow\setup.log` and tells you to use **Install everything** or
-**Repair full install** in the app under **Settings → Sensors and devices**. When backend
+If hardware setup fails, check `%LOCALAPPDATA%\Airglow\setup.log` and retry under
+**Settings → Sensors and devices** using a Windows administrator account.
+If the helper could not start, run the full installer again. When backend
 setup completes cleanly with no notes, the installer skips the finish page and launches
 Airglow automatically (pass `/NOLAUNCH` to skip auto-launch). When there are setup notes,
 an error, or PawnIO or the Visual C++ runtime requests a restart, the finish page is shown
@@ -157,33 +162,77 @@ Scheduler.
 You do not need to open Task Scheduler to use Airglow. The tasks are visible there under
 the names `Airglow Sensors` and `Airglow OpenRGB` if you want to check or restart them.
 
-Other copies of LibreHardwareMonitor or OpenRGB that were set to start with Windows are
-turned off during setup, so only the managed copies start. The list of what was turned
+Hardware setup disables other LibreHardwareMonitor and OpenRGB startup entries
+so only the managed copies start. The list of what was turned
 off is kept in `%ProgramFiles%\Airglow\Backend\backend.json`
 (`disabled_autostarts`), and the uninstaller turns each entry back on.
 
 ## Installing step by step
 
-1. Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.2.1-windows-x64.exe`) and
-   run it. If SmartScreen warns, verify the SHA-256 or build provenance and choose **More
-   info → Run anyway**. If Airglow is already running, the installer stops it before
-   replacing files, so you do not need to close it first.
-2. Click **Install** on the Ready to Install screen (Welcome, folder and Tasks pages are
-   skipped; sign-in autostart is enabled by default on fresh installs and can be changed
-   under **Settings → General**).
-3. Approve the UAC prompt for the backend setup. If setup needs to install PawnIO or the
-   Visual C++ runtime, those installers run silently. If you decline the prompt, the app is
-   installed but the backend is not; you can run **Install everything** from the app later.
-4. Wait for setup to finish. It verifies the payload hashes, installs the driver and
-   backends, registers the tasks and checks both loopback servers.
-5. If setup says a restart is needed for PawnIO or the Visual C++ runtime, restart Windows.
-6. Otherwise, Airglow launches automatically when setup finishes cleanly (or open it from
-   the Start Menu or the tray). Sensors and OpenRGB-supported devices should appear without
-   extra setup, and on the **Fans** page you can click **Enable Airglow curve** to switch
-   motherboard fan headers from BIOS Auto while leaving AIO pumps safely on Auto.
+1. Download `Airglow-Setup-windows-x64.exe` and verify the checksum before running it.
+2. Review **Ready to Install**. Select the hardware option for the managed
+   tools. Leave it unchecked if you already run your own copies or use a standard
+   Windows account. Choose your sign-in and shortcut preferences. Save any changes
+   in open RGB utilities before clicking **Install**. The helper may stop them
+   and disable duplicate sign-in entries.
+3. For managed hardware, approve the Windows prompt. Declining leaves the desktop
+   app installed. Use **Settings → Sensors and devices** to finish setup later.
+4. Restart Windows if requested. Otherwise open Airglow from the Start Menu or
+   tray if setup has not already launched it.
 
-You can change the LHM and OpenRGB endpoints under **Settings → Sensors and devices**.
-The managed backend uses the default `http://127.0.0.1:8085` and `127.0.0.1:6742`.
+### Your first session
+
+On a new profile, pick **Lighting**, **Fans** or **Sensors**. The guide shows what
+Airglow can reach. Use **Rescan** after connecting a controller. You can leave with
+**Esc** and return through **Ctrl + K → Setup guide**.
+
+- In **Lighting**, use the sample rig to try effects. When Airglow detects your
+  controller, review the mapped zones in **Devices** before editing a zone.
+- In **Fans**, check your temperature source and the available controls. Opening
+  this page leaves the current fan modes in place.
+- In **Devices**, search the sensor list and use **Pin** to add a reading to
+  Overview. Cached readings mean Airglow is trying to reconnect. Simulated readings
+  are labeled. New regular profiles start with simulation off.
+
+To explore the app alongside an existing install, choose **Airglow Preview**
+in the Start menu or open `Preview.cmd` in the extracted portable folder. From
+a terminal, run `.\Airglow.exe --preview`.
+This opens a separate sample profile under `%APPDATA%\Airglow-rs\Preview`. The
+preview disables device output, system setup, global hotkeys and automatic updates.
+Close it and run Airglow normally to connect real devices.
+
+### Restore a backup or undo an import
+
+Open **Settings → Backup and diagnostics**. Choose **Browse…** to select a rig
+backup or an Airglow config file. Choose **Restore…** and review the file and
+effect on your setup. A restore can immediately change lighting, fan curves and
+enabled automations. Use only a backup you trust and check that its controls
+match this PC.
+
+Airglow saves a recovery copy before applying a manual restore or importing
+1.x settings. Choose **Restore previous setup…** to recover it. The file is
+`%APPDATA%\Airglow-rs\airglow-rig-before-import.json`. Each import replaces
+that copy. Export a separate backup if you want to keep several versions.
+
+Restoring a rig or manually importing 1.x settings keeps this PC’s sensor and
+OpenRGB server addresses and whether OpenRGB is enabled. It also keeps sign-in
+and tray behavior, hotkeys, the local API setting, window position and update
+preferences. Check the fan assignments after importing.
+The preview stores its exports separately in `%APPDATA%\Airglow-rs\Preview`.
+
+### Use your own services
+
+Open **Settings → Sensors and devices**. The managed defaults are
+`http://127.0.0.1:8085` for LibreHardwareMonitor and `127.0.0.1:6742` for OpenRGB.
+Editing an address leaves the running connection alone until you choose **Apply**
+or press **Enter** in that field. Use **Revert** to restore the saved value or
+**Use local address** to fill in the default, then **Apply**.
+
+Only use a trusted destination. If you configured LibreHardwareMonitor credentials,
+Airglow uses them at the new address. Saved fan modes can apply to matching channels.
+Finish or cancel auto-tune before switching. Airglow requests automatic control on
+the previous server and checks the new readings before sending fan targets.
+If the previous server cannot confirm the handover, check fan control on that system.
 
 ## Portable Airglow and in-app setup
 
@@ -198,20 +247,19 @@ backend:
 | **Repair full install** | A backend install or manifest exists. | Reinstalls the managed copies and restarts the sign-in tasks. |
 | **Update backend** | A backend is installed and its helper is older than the running Airglow version. | Updates the managed copies to the current bundled versions and restarts the sign-in tasks. |
 
-The **Full install** card also has **Check again** to refresh the state, and shows a
-headline such as **Not set up yet**, **Partially set up**, **Backend update available**,
-**Restart Windows to finish**, **Installed — sensors offline**, **Installed — OpenRGB
-offline** or **Full install ready**. On the **Fans** page, when LibreHardwareMonitor is
-not connected, the one-click button is **Set up automatically**; it starts the same
-setup, and the **Sensors & devices** button next to it jumps to this card.
+Use **Check again** after a restart or a connection change. Open **Show details**
+to see the components and setup result. To remove the managed tools while keeping
+Airglow installed, choose **Show details → Remove backend… → Confirm removal**.
+Cancel or press **Esc** to leave them in place.
 
-The shared flow is:
+On the **Fans** page, **Set up automatically** uses the same helper. The setup
+process works as follows.
 
 1. Click **Install everything** (or **Repair full install** / **Update backend**).
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.2.1`), falling back to the latest release if that tag is not
+   own version (`v3.3.0`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks the helper pack to `%LOCALAPPDATA%\Airglow\helper-pack\extracted` and
@@ -232,21 +280,37 @@ download.
 For a machine without internet access, download `Airglow-Helper-windows-x64.zip` and
 `SHA256SUMS.txt` on another PC, copy them over, verify the hash, then unzip the pack.
 The pack contains `AirglowSetup.exe`, a `payload/` folder, `LICENSE`,
-`THIRD_PARTY_NOTICES.md`, `licenses/` and this guide. From a prompt in the unpacked
-folder:
+`THIRD_PARTY_NOTICES.md`, `licenses/` and this guide. Open PowerShell in the unpacked
+folder.
+
+**Optional package check.** Use the extracted helper `AirglowSetup.exe` for this
+check. Only its `--install` command supports `--dry-run`. The check verifies and
+extracts the payloads without changing drivers, scheduled tasks or running processes.
+Never pass `--dry-run` to an installer or uninstaller. Older builds may ignore the
+flag and proceed with installation or removal.
+This example sets all four output paths explicitly so it also works with older helpers
+that would otherwise write to the installed backend and setup files.
 
 ```powershell
-# Optional dry run: verify payloads and extract them + config/manifest into a temp folder
-# (does not install PawnIO or touch tasks, running processes or Program Files)
-.\AirglowSetup.exe --install --dry-run --no-elevate --backend-dir "$env:TEMP\airglow-dry-run"
-
-# Real install of the managed backend and sign-in tasks (prompts for UAC once if not already elevated)
-.\AirglowSetup.exe --install
+$check = Join-Path $env:TEMP ("airglow-check-" + [guid]::NewGuid())
+.\AirglowSetup.exe --install --dry-run --no-elevate `
+    --backend-dir "$check\backend" --log-file "$check\setup.log" `
+    --result-file "$check\setup-result.json" --summary-file "$check\summary.txt"
 ```
 
-Pass `--backend-dir` to a temporary directory when testing with `--dry-run`; without it,
-`--dry-run` still extracts LibreHardwareMonitor and OpenRGB and writes `backend.json`
-into the default `--backend-dir` (`%ProgramFiles%\Airglow\Backend`).
+In this build, `--install --dry-run` puts any omitted outputs in a fresh temporary
+folder and prints that folder's path. Look for the extracted files in `backend\`,
+the log in `setup.log`, the result in `setup-result.json` and a short report in
+`summary.txt`. The folder stays available for inspection after the check.
+Dry runs ignore `AIRGLOW_BACKEND_DIR` and reject output paths inside
+`%ProgramFiles%\Airglow`. Use a separate scratch folder for any overrides.
+
+**Install the managed backend.** The following command installs the components
+and registers the sign-in tasks. Windows asks for administrator permission if needed.
+
+```powershell
+.\AirglowSetup.exe --install
+```
 
 The helper finds `payload\` next to `AirglowSetup.exe` automatically; pass
 `--payload-dir <folder>` if the payloads are somewhere else. Use `--components lhm` or
@@ -276,20 +340,14 @@ task on disk, removing that component's task only when its executable is absent.
 
 ### From Airglow
 
-**Settings → Sensors and devices** → **Full install** shows the managed backend state:
-the headline (**Not set up yet**, **Partially set up**, **Full install ready**, **Backend
-update available**, **Restart Windows to finish**, **Installed — sensors offline** or
-**Installed — OpenRGB offline**), four status rows (**Sensors & fan control** covering
-LibreHardwareMonitor and PawnIO, **OpenRGB bridge**, **Sign-in tasks**, and **Setup
-helper**), the backend folder path, and (after a run or on error) the setup result, any
-warnings, and the setup log path on errors. **Check again** reloads it and triggers a
-hardware rescan. **Devices** shows the live sensors and OpenRGB controllers once the
-backends are reachable.
+**Settings → Sensors and devices** shows the managed setup status and the current
+connections separately. Open **Show details** for the installed components, sign-in
+tasks, helper and setup result. **Check again** reloads the status and triggers a
+hardware rescan. Look in **Devices** for live readings and controllers.
 
-If the backend is missing, click **Install everything**; if a backend is already
-installed, **Repair full install** reinstalls the managed copies and restarts the tasks;
-when the installed helper is older than the app, use **Update backend**. All of them are
-safe to re-run.
+If the backend is missing, choose **Install everything**. To reinstall managed copies
+and restart their tasks, choose **Repair full install**. If the installed helper is
+older than Airglow, choose **Update backend**.
 
 ### From the command line
 
@@ -356,12 +414,17 @@ It also turns back on any start-with-Windows entries of other LibreHardwareMonit
 OpenRGB copies that setup turned off. An entry you changed yourself in the meantime is
 left as you set it, and one that no longer exists is skipped.
 
-Because the sign-in tasks and the managed backend are machine-wide, the uninstaller asks
-for administrator rights once (UAC) before deleting app files. If you decline that prompt
+If there are managed tools or tasks to remove, the uninstaller asks for administrator
+rights (UAC) before deleting app files. If you decline that prompt
 or the elevated cleanup fails, the uninstaller lets you retry or aborts cleanly without
 removing Airglow or its uninstaller (`unins000.exe`), so you can try again later. You can
 also remove the backend directly from an elevated prompt with
 `AirglowSetup.exe --uninstall`.
+
+If `AirglowSetup.exe` is missing while the managed backend remains, silent
+uninstall stops. In the interactive uninstaller, choose **Cancel**. Run the
+full installer with `/NOBACKEND` to restore the helper, then uninstall again.
+Choosing **OK** removes only the app and leaves the managed tools and tasks.
 
 By default the uninstaller **leaves the PawnIO driver installed**. Other hardware tools
 can share PawnIO, so removing it is a separate decision. The uninstaller does not ask
@@ -420,9 +483,9 @@ still missing after the reboot, re-run setup.
 
 ### SmartScreen or "Windows protected your PC"
 
-`Airglow.exe`, the installer and the helper are not code-signed yet. Verify the file's
-SHA-256 against `SHA256SUMS.txt`, then choose **More info → Run anyway**. Do not bypass
-the warning for a file whose hash you have not checked.
+Airglow's executables are unsigned. Match the filename and SHA-256 to the same
+release's `SHA256SUMS.txt`. Verify its build provenance where available. If either
+check fails, leave the file closed and obtain a fresh copy from the release page.
 
 ### I already run LibreHardwareMonitor or OpenRGB myself
 
@@ -556,9 +619,10 @@ Later versions can be installed from **Settings → Updates and about**. The in-
 replaces `Airglow.exe` only. After a self-update, **Settings → Sensors and devices** →
 **Full install** shows **Update backend**: it downloads the helper pack for the app's own
 release (falling back to the latest release), verifies its SHA-256, and refreshes the
-managed backend to the current bundled versions. Running the new installer also
-refreshes everything. If the network is unavailable, Airglow falls back to an existing
-helper so it can still repair an install, and the helper pack keeps a fixed name so each
+managed backend to the current bundled versions. Running the new installer with
+hardware setup selected also refreshes the managed tools. If the network is
+unavailable, Airglow falls back to an existing helper so it can still repair
+an install, and the helper pack keeps a fixed name so each
 release can publish a new pack at the same URL.
 
 ## Advanced: helper command line
@@ -573,7 +637,7 @@ Airglow downloads.
 | `--uninstall --remove-pawnio` | Also uninstall the PawnIO driver. |
 | `--status` | Print and write a JSON status snapshot; does not change anything. |
 | `--stop-app` | Stop Airglow processes in the app folder (used by the installer before updating files). |
-| `--install --dry-run` | Verify payloads, extract LHM/OpenRGB and write `LibreHardwareMonitor.config` + `backend.json` into `--backend-dir` without installing PawnIO or touching tasks, processes or ports. Pass `--backend-dir "$env:TEMP\airglow-dry-run"` to avoid overwriting `%ProgramFiles%\Airglow\Backend`. |
+| `--install --dry-run` | Verify and extract payloads in a new temporary folder. The [package check](#manual-and-offline-setup) shows how to override the backend, log, result and summary paths. Other commands reject `--dry-run`. |
 | `--no-elevate` | Stay in the current token; useful for dry runs and tests. |
 | `--components lhm,openrgb` | Install only the selected backends (default: both). `--skip-lhm` / `--skip-openrgb` also work. PawnIO is still installed if needed, because both backends use it. Omitting a component preserves an already-installed component and its sign-in task, removing the task only when that component's executable is absent. |
 | `--backend-dir DIR` | Override the managed backend folder (default: `%ProgramFiles%\Airglow\Backend`). In elevated non-dry-run installs/uninstalls, this path is restricted to subfolders under `%ProgramFiles%\Airglow`. Set `AIRGLOW_BACKEND_DIR` to the same folder so Airglow finds it. |
@@ -620,4 +684,4 @@ hardware tools may rely on it. You can remove PawnIO separately as described und
 
 ---
 
-**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.2.1](https://github.com/Heavenlystorm/airglow/releases/tag/v3.2.1) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)
+**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.3.0](https://github.com/Heavenlystorm/airglow/releases/tag/v3.3.0) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)

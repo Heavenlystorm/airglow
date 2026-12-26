@@ -2571,6 +2571,9 @@ fn known_desktop_dir() -> Option<PathBuf> {
     result
 }
 
+/// Single recovery bundle kept in the active profile before a manual import.
+pub const RIG_RECOVERY_FILE: &str = "airglow-rig-before-import.json";
+
 fn preferred_backup_dir() -> PathBuf {
     #[cfg(windows)]
     if let Some(desktop) = known_desktop_dir()
@@ -2596,6 +2599,46 @@ pub fn export_rig_bundle(cfg: &AppConfig) -> Result<PathBuf> {
 
 /// Exports the full `AppConfig` as a timestamped `airglow-rig-backup-*.json` bundle into `dir`.
 pub fn export_rig_bundle_to_dir(cfg: &AppConfig, dir: &Path) -> Result<PathBuf> {
+    let (stamp, created) = local_timestamp_compact();
+    export_rig_bundle_at(cfg, dir, &stamp, &created)
+}
+
+fn export_rig_bundle_at(
+    cfg: &AppConfig,
+    dir: &Path,
+    stamp: &str,
+    created: &str,
+) -> Result<PathBuf> {
+    fs::create_dir_all(dir).context("create rig backup directory")?;
+    let bytes = rig_bundle_bytes(cfg, created)?;
+    for index in 0..10_000 {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("-{index}")
+        };
+        let path = dir.join(format!("airglow-rig-backup-{stamp}{suffix}.json"));
+        match write_rig_bundle(&path, &bytes, false) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).context("save rig backup"),
+        }
+    }
+    bail!("Too many rig backups with the same timestamp. Try again in a moment.")
+}
+
+fn ensure_config_restorable(cfg: &AppConfig) -> Result<()> {
+    // ConfigStore saves pretty JSON, which may exceed the read limit even when
+    // an imported file used compact JSON. Non-finite floats also encode as null.
+    let bytes = serde_json::to_vec_pretty(cfg)?;
+    if bytes.len() as u64 > crate::config::MAX_CONFIG_FILE_BYTES {
+        bail!("Settings would exceed the 4 MiB config limit.");
+    }
+    serde_json::from_slice::<AppConfig>(&bytes).context("settings could not be reloaded")?;
+    Ok(())
+}
+
+fn rig_bundle_bytes(cfg: &AppConfig, created: &str) -> Result<Vec<u8>> {
     #[derive(Serialize)]
     struct RigBundleRef<'a> {
         format: &'static str,
@@ -2605,28 +2648,102 @@ pub fn export_rig_bundle_to_dir(cfg: &AppConfig, dir: &Path) -> Result<PathBuf> 
         config: &'a AppConfig,
     }
 
-    fs::create_dir_all(dir).context("create rig backup directory")?;
-    let (stamp, created_iso) = local_timestamp_compact();
+    ensure_config_restorable(cfg)?;
     let bundle = RigBundleRef {
         format: "airglow-rig-bundle",
         version: 1,
         app_version: env!("CARGO_PKG_VERSION"),
-        created: &created_iso,
+        created,
         config: cfg,
     };
-    let path = dir.join(format!("airglow-rig-backup-{stamp}.json"));
-    let tmp = path.with_extension("json.tmp");
-    let file = fs::File::create(&tmp).context("create temp rig backup")?;
-    let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-    serde_json::to_writer_pretty(&mut writer, &bundle).context("serialize rig backup")?;
-    let file = writer
-        .into_inner()
-        .map_err(|e| e.into_error())
-        .context("flush temp rig backup")?;
-    file.sync_all().context("sync temp rig backup")?;
+    let mut bytes = serde_json::to_vec_pretty(&bundle).context("serialize rig backup")?;
+    if bytes.len() as u64 > MAX_RIG_BUNDLE_BYTES {
+        bytes = serde_json::to_vec(&bundle).context("serialize compact rig backup")?;
+    }
+    if bytes.len() as u64 > MAX_RIG_BUNDLE_BYTES {
+        bail!("Rig backup would exceed the 4 MiB restore limit.");
+    }
+    Ok(bytes)
+}
+
+fn write_rig_bundle(path: &Path, bytes: &[u8], replace: bool) -> std::io::Result<()> {
+    // Skip occupied names before creating a reservation. Repeatedly creating and
+    // deleting the same .tmp while another exporter opens it can return Windows
+    // ERROR_ACCESS_DENIED instead of AlreadyExists during the pending deletion.
+    if !replace && path.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let tmp = if replace {
+        path.with_extension(format!("json.{}.tmp", std::process::id()))
+    } else {
+        path.with_extension("json.tmp")
+    };
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&tmp) {
+        Ok(file) => file,
+        // A writer may have published the file since the first check. Only
+        // skip a failed reservation if there really is a completed backup.
+        Err(_) if !replace && path.try_exists()? => {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        Err(error) => return Err(error),
+    };
+    let written = (|| {
+        // The atomic create_new reservation is ours. Recheck under it because
+        // a competing writer could have finished before we acquired it.
+        if !replace && path.try_exists()? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
     drop(file);
-    rename_durable_with_retry(&tmp, &path).context("save rig backup")?;
-    Ok(path)
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    rename_durable_with_retry(&tmp, path)
+}
+
+/// Persist an already validated import before the engine applies any live changes.
+/// The current snapshot includes edits still waiting for the background config writer.
+pub(crate) fn save_import_with_recovery(
+    writer: &mut crate::config::ConfigWriter,
+    current: &AppConfig,
+    imported: &AppConfig,
+) -> Result<()> {
+    ensure_config_restorable(imported)?;
+    let dir = writer.store().dir();
+    let path = dir.join(RIG_RECOVERY_FILE);
+    let backup = || -> Result<Option<Vec<u8>>> {
+        fs::create_dir_all(dir)?;
+        // Keep the previous recovery bytes until the config write succeeds. The user
+        // may be restoring this very file, so a failed save must not erase the source.
+        let previous = if path.try_exists()? {
+            Some(read_rig_bytes(&path)?)
+        } else {
+            None
+        };
+        let bytes = rig_bundle_bytes(current, &local_timestamp_compact().1)?;
+        write_rig_bundle(&path, &bytes, true)?;
+        Ok(previous)
+    };
+    let previous =
+        backup().with_context(|| format!("could not save recovery copy {}", path.display()))?;
+    if let Err(error) = writer.save_sync(imported) {
+        if let Some(previous) = previous {
+            write_rig_bundle(&path, &previous, true)
+                .context("saving settings and restoring the earlier recovery copy both failed")?;
+        }
+        return Err(error).context("could not save imported settings");
+    }
+    Ok(())
 }
 
 /// Maximum size (4 MiB) accepted when importing a rig backup bundle or raw config JSON.
@@ -2635,6 +2752,18 @@ pub const MAX_RIG_BUNDLE_BYTES: u64 = 4 * 1024 * 1024;
 /// Imports an `AppConfig` from either an `airglow-rig-bundle` backup JSON or a raw `config.json`,
 /// enforcing a 4 MiB size cap and normalizing all fields before returning.
 pub fn import_rig_bundle(path: &Path) -> Result<AppConfig> {
+    let raw = read_rig_bytes(path)?;
+    let mut val: Value = serde_json::from_slice(&raw).context("parse rig backup JSON")?;
+    let mut cfg: AppConfig = if let Some(inner) = val.get_mut("config").map(Value::take) {
+        serde_json::from_value(inner).context("decode rig backup config payload")?
+    } else {
+        serde_json::from_value(val).context("decode raw Airglow config JSON")?
+    };
+    cfg.normalize();
+    Ok(cfg)
+}
+
+fn read_rig_bytes(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
 
     let file =
@@ -2659,14 +2788,7 @@ pub fn import_rig_bundle(path: &Path) -> Result<AppConfig> {
             path.display()
         );
     }
-    let mut val: Value = serde_json::from_slice(&raw).context("parse rig backup JSON")?;
-    let mut cfg: AppConfig = if let Some(inner) = val.get_mut("config").map(Value::take) {
-        serde_json::from_value(inner).context("decode rig backup config payload")?
-    } else {
-        serde_json::from_value(val).context("decode raw Airglow config JSON")?
-    };
-    cfg.normalize();
-    Ok(cfg)
+    Ok(raw)
 }
 
 #[cfg(windows)]
@@ -2718,9 +2840,9 @@ pub fn open_url(url: &str) -> Result<()> {
     }
 }
 
-/// Opens Airglow's `%APPDATA%\Airglow-rs` config folder in Windows Explorer.
+/// Opens the active profile's data folder, including its import recovery file.
 pub fn open_config_folder() -> Result<()> {
-    let dir = default_data_dir();
+    let dir = crate::engine::active_profile_dir();
     fs::create_dir_all(&dir).context("ensure config folder exists")?;
     #[cfg(windows)]
     {
@@ -3164,6 +3286,105 @@ mod tests {
     }
 
     #[test]
+    fn rig_bundle_rejects_unrestorable_snapshots() {
+        let mut cfg = AppConfig::default();
+        cfg.settings.energy_price_eur_kwh = f32::NAN;
+        assert!(rig_bundle_bytes(&cfg, "2026-01-01").is_err());
+        cfg.settings.energy_price_eur_kwh = 0.4;
+        cfg.settings.lhm_url = "x".repeat(crate::config::MAX_CONFIG_FILE_BYTES as usize);
+        assert!(
+            rig_bundle_bytes(&cfg, "2026-01-01")
+                .unwrap_err()
+                .to_string()
+                .contains("4 MiB")
+        );
+    }
+
+    fn rig_test_dir(name: &str) -> PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("airglow_rig_{name}_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn existing_rig_backup_is_skipped_before_opening_a_reservation() {
+        let dir = rig_test_dir("occupied");
+        let path = dir.join("existing.json");
+        fs::write(&path, b"preserve").unwrap();
+        // An unavailable temp path must not interfere with skipping a complete export.
+        fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        let err = write_rig_bundle(&path, b"new data", false).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(path).unwrap(), b"preserve");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rig_bundle_same_second_exports_do_not_truncate_other_writers() {
+        let dir = rig_test_dir("concurrent");
+        let stamp = "20261225-180523";
+        let created = "2026-12-25T18:05:23";
+        let original = dir.join(format!("airglow-rig-backup-{stamp}.json"));
+        let reserved = dir.join(format!("airglow-rig-backup-{stamp}-1.json.tmp"));
+        fs::write(&original, b"existing backup").unwrap();
+        fs::write(&reserved, b"in progress").unwrap();
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let writers = [17, 26, 42, 75].map(|brightness| {
+                let (dir, barrier) = (&dir, &barrier);
+                scope.spawn(move || {
+                    let mut cfg = AppConfig::default();
+                    cfg.scene.brightness = brightness;
+                    barrier.wait();
+                    let path = export_rig_bundle_at(&cfg, dir, stamp, created).unwrap();
+                    (path, brightness)
+                })
+            });
+            let mut paths = BTreeSet::new();
+            for worker in writers {
+                let (path, brightness) = worker.join().unwrap();
+                assert_eq!(
+                    import_rig_bundle(&path).unwrap().scene.brightness,
+                    brightness
+                );
+                assert!(paths.insert(path));
+            }
+        });
+        assert_eq!(fs::read(&original).unwrap(), b"existing backup");
+        assert_eq!(fs::read(&reserved).unwrap(), b"in progress");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 6);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rig_bundle_failed_config_write_keeps_previous_recovery_source() {
+        let dir = rig_test_dir("failed_save");
+        // A directory in place of config.json reliably blocks the final rename.
+        fs::create_dir(dir.join("config.json")).unwrap();
+        let mut writer = crate::config::ConfigStore::new(&dir).into_writer();
+        let mut saved = AppConfig::default();
+        saved.scene.brightness = 23;
+        let recovery = dir.join(RIG_RECOVERY_FILE);
+        let source = serde_json::to_vec(&saved).unwrap();
+        fs::write(&recovery, &source).unwrap();
+        let result = save_import_with_recovery(&mut writer, &AppConfig::default(), &saved);
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("save imported settings")
+        );
+        assert_eq!(fs::read(&recovery).unwrap(), source);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rig_bundle_export_and_import_roundtrip_and_raw_fallback() {
         let dir = std::env::temp_dir().join(format!(
             "airglow_bundle_test_{}",
@@ -3176,7 +3397,9 @@ mod tests {
             update_channel: crate::config::UpdateChannel::Beta,
             ..AppConfig::default()
         };
-        let ws_id = cfg.create_workspace("Studio Backup", Some("quiet-studio"));
+        let ws_id = cfg
+            .create_workspace("Studio Backup", Some("quiet-studio"))
+            .unwrap();
         cfg.add_overview_tile(crate::config::OverviewTileKind::NetUp);
 
         let exported = export_rig_bundle_to_dir(&cfg, &dir).expect("export rig bundle");

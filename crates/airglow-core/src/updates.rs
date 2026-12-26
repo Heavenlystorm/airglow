@@ -51,6 +51,17 @@ pub enum UpdateStatus {
     Error(String),
 }
 
+impl UpdateStatus {
+    /// An in-flight check or download belongs to its original release channel.
+    /// Keep a staged release available until the user restarts.
+    pub fn can_check_or_change_channel(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::UpToDate { .. } | Self::Available { .. } | Self::Error(_)
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct GitHubAsset {
     name: String,

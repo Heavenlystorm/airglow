@@ -9,7 +9,8 @@ use airglow_setup::install::{
 use airglow_setup::log::Log;
 use airglow_setup::paths::{
     current_exe_dir, default_backend_dir, default_log_file, default_log_file_for_sid,
-    default_result_file_for_sid, default_user, user_airglow_dir, validate_elevated_output_file,
+    default_result_file_for_sid, default_user, prepare_dry_run_outputs, user_airglow_dir,
+    validate_elevated_output_file,
 };
 use airglow_setup::result::SetupResult;
 use airglow_setup::tasks::{TaskQueryState, task_query_state};
@@ -28,13 +29,21 @@ fn run() -> i32 {
     harden_dll_search_order();
     attach_parent_console();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let args = match Args::parse(raw_args) {
+    let mut args = match Args::parse(raw_args) {
         Ok(args) => args,
         Err(e) => {
             eprintln!("AirglowSetup: {e}\n\n{}", Args::help_text());
             return 2;
         }
     };
+    match prepare_dry_run_outputs(&mut args) {
+        Ok(Some(root)) => println!("Dry-run output folder: {}", root.display()),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("AirglowSetup: could not prepare dry run: {e:#}");
+            return 1;
+        }
+    }
     match args.mode {
         Mode::Help => {
             print!("{}", Args::help_text());

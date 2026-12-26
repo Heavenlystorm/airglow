@@ -30,7 +30,7 @@
   &nbsp;·&nbsp;
   <a href="https://airglowrgb.com/">Website</a>
   &nbsp;·&nbsp;
-  <a href="docs/RELEASE_NOTES_v3.2.1.md">Release Notes</a>
+  <a href="docs/RELEASE_NOTES_v3.3.0.md">Release Notes</a>
   &nbsp;·&nbsp;
   <a href="docs/FULL_INSTALL.md">Full Install</a>
   &nbsp;·&nbsp;
@@ -41,9 +41,9 @@
 
 <br />
 
-<img src="docs/screenshots/overview.png" alt="Airglow 3.2.0 Overview in Aurora with four sample lighting zones, profile previews and CPU and GPU charts" width="100%" />
+<img src="docs/screenshots/setup-guide.png" alt="Airglow setup guide with a sample PC, a choice of lighting, fans or sensors and connection checks" width="100%" />
 
-<sub>Airglow 3.2.0 in Aurora with the Gradient effect on a sample rig. The sensor readings are simulated.</sub>
+<sub>Airglow 3.3.0 on a PC with no controllers connected. Use Ctrl + K to open the setup guide again.</sub>
 
 </div>
 
@@ -63,7 +63,18 @@ Airglow is a Windows app for RGB lighting and fan control. It runs from the tray
 
 ---
 
-## What's new in 3.2.1
+## What's new in 3.3.0
+
+**Start with lighting, fans or sensors.** The new setup guide checks which controllers and services are available and suggests what to do next. To explore with hardware output off, choose **Airglow Preview** in the Start menu or open `Preview.cmd` from the portable ZIP.
+
+- Search all sensor readings and see which ones are pinned to your dashboard. Airglow labels simulated and cached data and distinguishes missing readings from zero.
+- Preview a lighting effect on the selected zones, edit profiles and review changes before replacing a saved Studio effect or tuned fan curve.
+- Restore a rig with a recovery copy of your previous setup. Server addresses and the OpenRGB connection preference stay local.
+- Choose optional hardware setup, startup and desktop shortcuts during installation. Upgrades keep your sign-in preference.
+
+[Release notes for 3.3.0](docs/RELEASE_NOTES_v3.3.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+
+### 3.2.1
 
 **Maximized windows now fit the Overview on startup.** With Auto scaling, repeated Windows resize events could make the bottom row scroll out of view on 1440p displays. Airglow now measures the usable window area as it opens.
 
@@ -188,9 +199,9 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 
 - Fan control per channel through LibreHardwareMonitor, set to Curve, Steady or Auto. The full installer (or **Install everything**) sets up LibreHardwareMonitor and PawnIO for you.
 - Curves can follow the CPU, the GPU, the coolant or the hotter of CPU and GPU, with 0 to 8 °C of hysteresis.
-- Auto-tune, which stops at 85 °C or when a sensor is lost and always restores your curve.
+- Auto-tune checks live readings, excludes pumps from the sweep and stops on sensor loss or a thermal limit. Review the proposed curve before applying it.
 - A 20 % anti-stall minimum by default (configurable down to 0 % for Zero-RPM fan stop), full speed above 95 °C, fans that hold their speed if sensors disappear, and hub fans set to a safe speed when Airglow exits.
-- Over 220 sensors you can search and pin to the Overview.
+- Search the readings exposed by your hardware and pin them to Overview. The list is paginated so every result is reachable.
 - A thermal recorder with CSV export.
 
 ### Hardware
@@ -236,12 +247,23 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 
 ## Getting started
 
-1. **Recommended: run the full installer.** Download `Airglow-Setup-windows-x64.exe` (or `Airglow-Setup-3.2.1-windows-x64.exe`) from the [latest release](https://github.com/Heavenlystorm/airglow/releases/latest). It installs Airglow for your account in `%LOCALAPPDATA%\Programs\Airglow` with a Start Menu folder and a Full install guide shortcut, skips the Welcome, folder and Tasks pages (going straight to Ready to Install), enables starting with Windows by default (toggleable in **Settings → General**, or pass `/NOAUTOSTART` / `/DESKTOPICON` to the installer), then asks for administrator rights once (UAC) to install PawnIO 2.2.0 and unpack LibreHardwareMonitor 0.9.6 and OpenRGB 1.1 into `%ProgramFiles%\Airglow\Backend` (plus Microsoft's Visual C++ runtime 14.52.37025 if OpenRGB needs it). It also registers the `Airglow Sensors` and `Airglow OpenRGB` tasks so the backends start when you sign in, and launches Airglow automatically when setup finishes cleanly. Some systems need a reboot before PawnIO or the Visual C++ runtime works. The [Full install guide](docs/FULL_INSTALL.md) covers the details.
-2. **Or use the portable exe (or Scoop).** Download `Airglow.exe` (also available as `Airglow-3.2.1-windows-x64-portable.zip`) and run it from any folder, or install via [Scoop](https://github.com/Heavenlystorm/scoop-airglow): `scoop bucket add airglow https://github.com/Heavenlystorm/scoop-airglow` then `scoop install airglow` (which avoids browser Mark-of-the-Web SmartScreen prompts). Direct USB lighting works right away. To add sensors, fan control and OpenRGB lighting, open **Settings → Sensors and devices** → **Full install** and click **Install everything** (on the **Fans** page, when the sensor backend isn't connected, the same action is **Set up automatically**): Airglow downloads the ~51 MB helper pack for its release (or the latest release as fallback), verifies its SHA-256, and runs the same elevated setup. Airglow itself needs no runtime; **Install everything** installs Microsoft's Visual C++ runtime if OpenRGB needs it. Settings are kept in `%APPDATA%\Airglow-rs\config.json`, and settings from Airglow 1.x are moved over the first time it starts.
-3. **No manual backend setup.** You no longer need to start [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) as Administrator with its web server on, or start [OpenRGB](https://openrgb.org/) with its SDK server on; the installer and **Install everything** do both. If you prefer your own copies, point Airglow at them under **Settings → Sensors and devices** (LHM on port 8085; optional HTTP Basic Auth can be configured via `%APPDATA%\Airglow-rs\lhm-auth.json`; OpenRGB SDK on port 6742).
-4. **Updates and uninstall.** Later versions can be installed from **Settings → Updates and about**. To remove Airglow, use **Start Menu → Airglow → Uninstall Airglow** (or Settings → Apps → Installed apps → Airglow → Uninstall); it removes the app, both sign-in tasks and the managed backend, and leaves the PawnIO driver installed by default because other tools can share it (see [Uninstall](docs/FULL_INSTALL.md#uninstall)). Windows may warn you on first run because the executables aren't signed yet; the website explains [why](https://airglowrgb.com/download/#windows-warning).
+Choose a [Windows download](https://airglowrgb.com/download/) and verify its SHA-256 against `SHA256SUMS.txt` from the same [GitHub release](https://github.com/Heavenlystorm/airglow/releases/latest). Published builds also have GitHub Actions provenance. Airglow is unsigned. If the hash differs or you cannot verify the source, stop before running it.
 
-`SHA256SUMS.txt` on the release page covers every download if you want to check it, and releases include GitHub Actions build provenance attestations you can verify with `gh attestation verify <file> --owner Heavenlystorm`.
+| What you want | Where to start |
+| --- | --- |
+| Lighting, sensors and fan control | Run `Airglow-Setup-windows-x64.exe`. Full hardware setup needs an administrator account. It installs PawnIO, LibreHardwareMonitor, OpenRGB and any required Visual C++ runtime. |
+| Direct USB lighting or your own sensor and RGB services | Run `Airglow.exe` or extract the portable zip. You can add the managed tools later in **Settings → Sensors and devices**. |
+| Package management | Use the [Scoop bucket](https://github.com/Heavenlystorm/scoop-airglow) for the portable app. |
+
+### Your first session
+
+- **Try it alongside your installed app.** Choose **Airglow Preview** in the Start menu, open `Preview.cmd` from the extracted portable ZIP or run `.\Airglow.exe --preview`. Changes stay in `%APPDATA%\Airglow-rs\Preview`. The preview starts with simulated temperatures and power. It disables hardware output, the local API, setup, updates and global hotkeys. Close the window to quit.
+- **Install only what you need.** On **Ready to Install**, keep hardware setup selected for the managed services. Clear it to keep using your existing tools. On a fresh install you can also choose whether to start Airglow in the tray at sign-in and create a desktop shortcut. Upgrades keep your sign-in preference.
+- **Choose a goal.** On a new profile, pick **Lighting**, **Fans** or **Sensors**. The guide checks your connections and suggests a next step. **Go to Overview** skips it. Reopen it with **Ctrl + K → Setup guide** or `.\Airglow.exe --setup-guide`.
+- **Check the data.** **Devices** lists controllers, zones and sensor readings. Search by device, sensor or unit, then choose **Pin**. New regular profiles use Windows readings until hardware sensors connect. To opt in to simulated readings, use **Settings → General**.
+- **Recover an import.** In **Settings → Backup and diagnostics**, review the selected file before restoring. Airglow saves your current rig locally first. Choose **Restore previous setup…** to bring it back. Each import replaces the previous recovery copy. Export a separate backup for longer-term storage.
+
+The installer puts the app in `%LOCALAPPDATA%\Programs\Airglow`. Your normal profile is `%APPDATA%\Airglow-rs\config.json`. Airglow imports supported 1.x settings on first launch. See the [full install guide](docs/FULL_INSTALL.md) for administrator permissions, server addresses, recovery, upgrades and removal.
 
 ---
 
@@ -249,6 +271,7 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 
 | Shortcut | Action |
 | --- | --- |
+| `Esc` / `Ctrl+Enter` | Cancel / confirm the dialog for a saved change or import |
 | `1` – `7` / `Ctrl+1` – `Ctrl+7` | Switch pages |
 | `Ctrl +` / `Ctrl -` | Make the interface bigger / smaller |
 | `Ctrl + 0` | Reset the interface scale to Auto |
@@ -256,11 +279,12 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 | `Shift + F11` | Theater mode |
 | `Ctrl + M` | Compact window |
 | `Ctrl + K` | Command palette |
+| `←` / `→` / `Enter` | Choose a goal and follow the suggested action in the setup guide |
 | `Ctrl + B` | Show the full sidebar in narrow windows, or fold it to icons |
 | `?` / `Ctrl + /` | List of shortcuts |
 | `↑` / `↓` / `Enter` | Move through and run command palette items |
 | `Ctrl + Z` / `Ctrl + Y` | Undo / redo in Studio |
-| `Esc` | Close the open overlay |
+| `Esc` | Cancel a confirmation, close an overlay or leave the setup guide |
 
 ---
 
@@ -345,18 +369,26 @@ You need Rust 1.90 or newer (edition 2024, through `rustup`) and the MSVC toolch
 
 ```powershell
 # Lint, with warnings as errors
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Tests
-cargo test --workspace
+cargo test --locked --workspace
+
+# Check installer choices on a simulated Inno Setup form
+pwsh -NoProfile -File installer/test-ready.ps1
 
 # Release build (no console window)
-cargo build --release -p airglow-ui
+cargo build --locked --release -p airglow-ui -p airglow-setup
+
+# After a full installer build, verify the versions, checksums and archive contents
+pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.3.0
 ```
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.
 
 The release assets (full installer, helper pack, portable zip and `SHA256SUMS.txt`) are built by [`installer/build.ps1`](installer/build.ps1), which also builds `AirglowSetup.exe` (`cargo build --release -p airglow-setup`). It needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.7+ for the installer and downloads the payloads pinned in `crates/airglow-setup/payload.lock.json` into `dist\installer\stage`.
+
+The [Ready page checks](installer/test-ready.ps1) use the same Inno compiler and run without installing Airglow. Use `-IsccPath` if the compiler is outside its usual location. Reserve `installer/smoke-test.ps1` for a disposable Windows runner because it performs a real install and uninstall.
 
 ### Localhost API
 
@@ -366,7 +398,7 @@ Requests have to use a loopback `Host` header, can't include an `Origin` header 
 
 ### Running without hardware
 
-Set `AIRGLOW_NO_HARDWARE=1` (any value except `0` works) to start Airglow without USB, OpenRGB or the localhost API. That's useful for tests and screenshots, and for running a second copy next to the installed one.
+Use `.\target\release\airglow-ui.exe --preview` for an isolated interactive session. For screenshot automation, `AIRGLOW_NO_HARDWARE=1` disables hardware writes and the localhost API while retaining read-only sensor polling. Set a distinct `AIRGLOW_INSTANCE_TAG` and point `APPDATA` and `LOCALAPPDATA` at temporary folders before running a second copy with that flag.
 
 ---
 
