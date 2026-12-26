@@ -206,7 +206,9 @@ try {
     }
     Check (Test-Path -LiteralPath $launcher -PathType Leaf) "private OpenRGB launcher is installed"
     $profilePath = Join-Path $backendRoot "Backend\OpenRGBProfile\OpenRGB\OpenRGB.json"
-    $profileJson = Get-Content -Raw -LiteralPath $profilePath | ConvertFrom-Json
+    # OpenRGB lists separate detector names that can differ only by case,
+    # such as "GAMING OC" and "Gaming OC". Preserve both keys.
+    $profileJson = Get-Content -Raw -LiteralPath $profilePath | ConvertFrom-Json -AsHashtable
     Check ($profileJson.Server.default_host -eq '127.0.0.1') "private server listens on loopback"
     Check ($profileJson.Detectors.detectors.'NZXT RGB & Fan Controller 2024' -eq $false) "native controller does not get a second driver"
     Check ($profileJson.Detectors.detectors.'ASUS Aura Motherboard' -eq $false) "native Aura lighting stays with Airglow"
