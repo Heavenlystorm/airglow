@@ -1,171 +1,46 @@
-<div align="center">
-
-<img src="docs/assets/airglow-mark.svg" alt="Airglow logo" width="84" height="84" />
-
-<h1>Airglow</h1>
-
-<p><strong>Your lights, your fans, your kind of setup — rebuilt from the ground up in native Rust.</strong></p>
-
-<p>Open-source lighting, fan curves and hardware monitoring for Windows and Linux. Choose one installer, then arrange your PC and desk in a native Rust desktop app.</p>
-
-<p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest">
-    <img src="https://img.shields.io/github/v/release/Heavenlystorm/airglow?style=flat-square&label=Release&color=FFC38B&labelColor=221D30" alt="Latest Release" />
-  </a>
-  <a href="https://github.com/Heavenlystorm/airglow/actions/workflows/ci.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/Heavenlystorm/airglow/ci.yml?branch=main&style=flat-square&label=CI&color=A5DECE&labelColor=221D30" alt="CI Status" />
-  </a>
-  <a href="https://github.com/Heavenlystorm/airglow/releases">
-    <img src="https://img.shields.io/github/downloads/Heavenlystorm/airglow/total?style=flat-square&label=Downloads&color=F48FB1&labelColor=221D30" alt="Total Downloads" />
-  </a>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-6BCBF7?style=flat-square&labelColor=221D30" alt="Windows 10 / 11 x64" />
-  <img src="https://img.shields.io/badge/Rust-Iced%200.14%20(wgpu)-E2D4DF?style=flat-square&labelColor=221D30" alt="Rust Iced 0.14 wgpu" />
-  <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/Heavenlystorm/airglow?style=flat-square&label=License&color=A5DECE&labelColor=221D30" alt="MIT License" />
+<p align="center">
+  <a name="airglow"></a>
+  <a href="https://airglowrgb.com/">
+    <picture>
+      <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/airglow.svg" />
+      <img src="docs/assets/airglow.webp" alt="Airglow" width="100%" />
+    </picture>
   </a>
 </p>
 
-<p>
-  <a href="https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe"><strong>Windows stable</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://airglowrgb.com/">Website</a>
-  &nbsp;·&nbsp;
-  <a href="https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1"><strong>Linux stable</strong></a>
-  &nbsp;·&nbsp;
-  <a href="#install-airglow-341">Choose an installer</a>
-  &nbsp;·&nbsp;
-  <a href="docs/FULL_INSTALL.md">Windows setup</a>
-  &nbsp;·&nbsp;
-  <a href="docs/LINUX.md">Linux setup</a>
-  &nbsp;·&nbsp;
-  <a href="#keyboard-shortcuts">Shortcuts</a>
-  &nbsp;·&nbsp;
-  <a href="#building-from-source-windows">Build from Source</a>
+<p align="center">
+  <strong>RGB lighting, fan curves and hardware monitoring for Windows and Linux.</strong><br />
+  Free and open source. No account needed.
 </p>
 
-<br />
-
-<img src="docs/screenshots/setup-guide.png" alt="Airglow setup guide with a sample PC, a choice of lighting, fans or sensors and connection checks" width="100%" />
-
-<sub>Airglow 3.3.0 on a PC with no controllers connected. Use Ctrl + K to open the setup guide again.</sub>
-
-</div>
-
-<br />
-
-<div align="center">
-
-| Cold start | Lighting running | Idle in the tray | Download |
-| :---: | :---: | :---: | :---: |
-| **`~600–700 ms`** | **`~1% CPU`** *(236 LEDs at 30 FPS)* | **`~0.23% CPU`** | **`~59 MB setup`** / **`~24 MB .exe`** |
-
-</div>
-
-<br />
-
-Airglow controls supported NZXT and ASUS Aura devices over USB and discovers other lights through the included OpenRGB service. Windows uses the bundled LibreHardwareMonitor tools. Linux reads sensors exposed by the kernel. Airglow is free, MIT licensed and works without an account.
+<p align="center">
+  <a href="#install-airglow-341"><strong>Download</strong></a> ·
+  <a href="https://airglowrgb.com/supported-hardware/">Hardware</a> ·
+  <a href="https://airglowrgb.com/#light">Try the lights</a> ·
+  <a href="#screenshots">App tour</a>
+</p>
 
 ## Install Airglow 3.4.1
 
-**Already using Airglow?** Open **Settings → Updates**, select **Stable** and choose **Check for updates**. Windows updates replace the app. Linux offers the same package type you installed.
+Each installer includes the hardware tools. On Windows, keep **Hardware setup** selected to let Airglow manage them.
 
-For a first installation, open **one full installer** from the table. The hardware tools and runtime libraries are included. Keep hardware setup selected on Windows.
-
-| Your computer | Open this file |
+| System | Download |
 | --- | --- |
-| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Download Windows setup (.exe)](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.1/Airglow-Setup-3.4.1-windows-x64.exe) |
-| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Download the Debian package (.deb)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
-| [Fedora x86-64](docs/LINUX.md) | [Download the Fedora package (.rpm)](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.1/Airglow-Setup-3.4.1-windows-x64.exe) |
+| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Debian .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
+| [Fedora x86-64](docs/LINUX.md) | [Fedora .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
 
-The packages are unsigned. Each release has its own checksums and hardware notes. See [Windows 3.4.1](docs/RELEASE_NOTES_v3.4.1.md) or [Linux 3.4.1](docs/RELEASE_NOTES_linux-v3.4.1.md).
+**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v3.4.1.md) and [Linux](docs/RELEASE_NOTES_linux-v3.4.1.md) release notes for hardware requirements.
 
-Open **Airglow Preview** to try 17 layouts without changing your hardware. Choose a tower, compact case, laptop, handheld, keyboard or desk. Assign individual zones to mounts, rotate or nudge them, and cancel an arrangement without losing your earlier positions.
+**Updating?** Open **Settings → Updates → Stable → Check for updates**. Windows replaces the app. Linux offers the package type you installed.
 
----
+**Try it first.** Open **Airglow Preview** to arrange lights across 17 layouts without changing your hardware.
 
-## What's new in 3.4.1
-
-**Quieter app startup on the five-port NZXT Control Hub** (`1e71:2022`). Airglow checks the hub’s live reports and skips fan detection when the fans are already configured. If the reports are missing or unclear, Airglow runs detection once.
-
-A timely first temperature reading lets Airglow start directly on your saved fan curve. Heat or missing readings can still raise fan speeds for safety. Fans may also spin up on a cold start, USB reconnect or wake from sleep.
-
-### 3.4.0
-
-- Install the native Linux app on Ubuntu, Debian or Fedora. Linux reads motherboard fan speeds and controls supported USB hubs.
-- Windows accepts padded USB reports from NZXT hubs, preventing the repeated fan detection that caused speed surges in beta 1.
-- A live temperature can still raise fan speeds when another sensor disappears. Airglow waits for missing readings before it lets the affected curve slow down.
-- USB fan tests stop if a hub or monitored port changes. A lighting error on a shared controller no longer blocks cooling commands.
-- Auto-Tune stops if a header refuses a speed change. Fan assignments stay with the sensor server they came from.
-- Airglow keeps device assignments across reordering and respects dismissed OpenRGB zones.
-
-### 3.3.0
-
-**Start with lighting, fans or sensors.** The new setup guide checks which controllers and services are available and suggests what to do next. The 3.3.0 installer adds **Airglow Preview** to the Start menu. After an in-app update, run `.\Airglow.exe --preview` in the app folder to explore with hardware output off.
-
-- Search all sensor readings and see which ones are pinned to your dashboard. Airglow labels simulated and cached data and distinguishes missing readings from zero.
-- Apply an effect to one zone or the whole rig, edit profiles and review changes before replacing a saved Studio effect or tuned fan curve.
-- Restore a rig with a recovery copy of your previous setup. Server addresses and the OpenRGB connection preference stay local.
-- Choose optional hardware setup, startup and desktop shortcuts during installation. Upgrades keep your sign-in preference.
-
-[Release notes for 3.3.0](docs/RELEASE_NOTES_v3.3.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
-
-### 3.2.1
-
-**Maximized windows now fit the Overview on startup.** With Auto scaling, repeated Windows resize events could make the bottom row scroll out of view on 1440p displays. Airglow now measures the usable window area as it opens.
-
-[Release notes for 3.2.1](docs/RELEASE_NOTES_v3.2.1.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
-
-### 3.2.0
-
-**Aurora has a new Overview.** A ribbon above your workspace follows the colours of your lights. The rig preview has continuous LED rings, and you can see each profile’s effect before switching. Choose **Aurora** in **Settings → Appearance** and set **Rig style** to **Living** to get the look shown above.
-
-- Compare CPU and GPU readings in mint and lilac. Choose **1 min**, **5 min** or **10 min** on the power tile to change the charts and their displayed ranges together.
-- The default layout fits at 1280 × 720. Your active profile stays in the quick picks even with a long list of profiles.
-- The case-fan reading excludes identified pumps. Missing readings are easier to distinguish from zero, and pausing the lighting preview saves work.
-
-[Release notes for 3.2.0](docs/RELEASE_NOTES_v3.2.0.md)
-
-<details>
-<summary>Earlier releases</summary>
-
-<br />
-
-| Version | Main change |
-| --- | --- |
-| [3.1.2](docs/RELEASE_NOTES_v3.1.2.md) | Configurable minimum fan speed and zero-RPM support on compatible controllers |
-| [3.1.1](docs/RELEASE_NOTES_v3.1.1.md) | Fan handover, thermal sensor selection, sleep and resume, accessibility and installer fixes |
-| [3.1.0](docs/RELEASE_NOTES_v3.1.0.md) | 3.4x core / 321x tab-switch perf overhaul, auto software rendering fallback, and setup/UI hardening |
-| [3.0.3](docs/RELEASE_NOTES_v3.0.3.md) | Command Palette UTF-8 fix, NZXT/LHM/OpenRGB hardening, updater & setup rollback security |
-| [3.0.2](docs/RELEASE_NOTES_v3.0.2.md) | Fix DX12 cross-adapter leak (#21), HID/LHM/OpenRGB hardening and UI/setup fixes |
-| [3.0.1](docs/RELEASE_NOTES_v3.0.1.md) | Visual C++ runtime install, competing autostart preservation, streamlined installer and one-click fan curve banner |
-| [3.0.0](docs/RELEASE_NOTES_v3.0.0.md) | One-click full installer and managed LibreHardwareMonitor, PawnIO and OpenRGB backend tasks |
-| [2.10.0](docs/RELEASE_NOTES_v2.10.0.md) | Clean-machine install, auto zones, fan safety and HiDPI fixes |
-| [2.9.5](docs/RELEASE_NOTES_v2.9.5.md) | No window flash when opening maximized from the tray |
-| [2.9.4](docs/RELEASE_NOTES_v2.9.4.md) | Only one window opens from the tray |
-| [2.9.3](docs/RELEASE_NOTES_v2.9.3.md) | Dismiss button per app on the other RGB software warning |
-| [2.9.2](docs/RELEASE_NOTES_v2.9.2.md) | Far fewer OpenRGB updates when lights move slowly |
-| [2.9.1](docs/RELEASE_NOTES_v2.9.1.md) | The window no longer trails behind the mouse when you drag it |
-| [2.9.0](docs/RELEASE_NOTES_v2.9.0.md) | About half the memory in the tray, Eco mode keeps every tab at 15 FPS |
-| [2.8.0](docs/RELEASE_NOTES_v2.8.0.md) | Fan auto-tune on the Fans page |
-| [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience moved to its own thread; a config with one bad setting is repaired instead of reset |
-| [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Softer, diffused LEDs on the lighting canvas, smoother animation, more fan and config safety checks |
-| [2.6.2](docs/RELEASE_NOTES_v2.6.2.md) | Fans keep their speed when sensors drop out; the 90 °C override also covers hub fans |
-| [2.6.1](docs/RELEASE_NOTES_v2.6.1.md) | Correct colour order on NZXT hubs; zones matched by id |
-| [2.6.0](docs/RELEASE_NOTES_v2.6.0.md) | Four long Lighting Journeys and the localhost API |
-| [2.5.1](docs/RELEASE_NOTES_v2.5.1.md), [2.5.0](docs/RELEASE_NOTES_v2.5.0.md) | Aurora design, Geist font, animations |
-| [2.4.0](docs/RELEASE_NOTES_v2.4.0.md) | Nightlight design and the grouped sidebar |
-| [2.3.0](docs/RELEASE_NOTES_v2.3.0.md) | Lower GPU, CPU and memory use |
-| [2.2.0](docs/RELEASE_NOTES_v2.2.0.md) to [2.2.3](docs/RELEASE_NOTES_v2.2.3.md) | Low-GPU Overview, tray fixes, global hotkeys, updater fixes |
-| [2.1.0](docs/RELEASE_NOTES_v2.1.0.md) | HiDPI scaling, drag-and-drop Overview, Theater mode, built-in updater |
-| [2.0.0](docs/RELEASE_NOTES_v2.0.0.md) | Rewritten in Rust |
-
-</details>
-
----
+[Windows setup](docs/FULL_INSTALL.md) · [Linux setup](docs/LINUX.md) · [Portable Windows](https://airglowrgb.com/download/#portable) · [Keyboard shortcuts](#keyboard-shortcuts) · [Build from source](#building-from-source-windows)
 
 ## Screenshots
 
-These views use the same sample rig and simulated readings throughout. To try the design, open **Settings → Appearance**, choose **Aurora** and set **Rig style** to **Living**. Airglow keeps your current design when you upgrade.
+These screenshots show a sample rig with simulated readings. To try the design, open **Settings → Appearance**, choose **Aurora** and set **Rig style** to **Living**. Airglow keeps your current design when you upgrade.
 
 ### Lighting
 
@@ -175,9 +50,12 @@ Pick a zone above the preview or apply an effect to the whole rig. You can mix c
 
 ### Fans
 
-<a href="docs/screenshots/fans.png"><img src="docs/screenshots/fans.png" alt="Fan curve editor with live readings, fan and pump channels, auto-tune and recording controls" width="100%" /></a>
+<a href="docs/screenshots/fans.png"><img src="docs/screenshots/fans.png" alt="Fan curve editor with simulated readings, fan and pump channels, auto-tune and recording controls" width="100%" /></a>
 
 Drag a point to change the curve, double-click to add a point or right-click to remove one. Choose the CPU, GPU, coolant or the hotter of CPU and GPU as the temperature source. The thermal recorder exports temperatures and fan speeds to CSV.
+
+<details>
+<summary><strong>See Studio, Devices, Automations, Appearance and Compact mode</strong></summary>
 
 <table>
   <tr>
@@ -219,9 +97,112 @@ Drag a point to change the curve, double-click to add a point or right-click to 
   </tr>
 </table>
 
----
+
+</details>
+
+<p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="Airflow through a PC fan. Try the interactive fan curve." width="100%" /></a></p>
+
+## What's new in 3.4.1
+
+**Quieter app startup on the five-port NZXT Control Hub** (`1e71:2022`). Airglow checks the hub’s live reports and skips fan detection when the fans are already configured. If the reports are missing or unclear, Airglow runs detection once.
+
+A timely first temperature reading lets Airglow start directly on your saved fan curve. Heat or missing readings can still raise fan speeds for safety. Fans may also spin up on a cold start, USB reconnect or wake from sleep.
+
+<details>
+<summary><strong>Previous releases and changes</strong></summary>
+
+### 3.4.0
+
+- Install the native Linux app on Ubuntu, Debian or Fedora. Linux reads motherboard fan speeds and controls supported USB hubs.
+- Windows accepts padded USB reports from NZXT hubs, preventing the repeated fan detection that caused speed surges in beta 1.
+- A live temperature can still raise fan speeds when another sensor disappears. Airglow waits for missing readings before it lets the affected curve slow down.
+- USB fan tests stop if a hub or monitored port changes. A lighting error on a shared controller no longer blocks cooling commands.
+- Auto-Tune stops if a header refuses a speed change. Fan assignments stay with the sensor server they came from.
+- Airglow keeps device assignments across reordering and respects dismissed OpenRGB zones.
+
+### 3.3.0
+
+**Start with lighting, fans or sensors.** The new setup guide checks which controllers and services are available and suggests what to do next. The 3.3.0 installer adds **Airglow Preview** to the Start menu. After an in-app update, run `.\Airglow.exe --preview` in the app folder to explore with hardware output off.
+
+- Search all sensor readings and see which ones are pinned to your dashboard. Airglow labels simulated and cached data and distinguishes missing readings from zero.
+- Apply an effect to one zone or the whole rig, edit profiles and review changes before replacing a saved Studio effect or tuned fan curve.
+- Restore a rig with a recovery copy of your previous setup. Server addresses and the OpenRGB connection preference stay local.
+- Choose optional hardware setup, startup and desktop shortcuts during installation. Upgrades keep your sign-in preference.
+
+[Release notes for 3.3.0](docs/RELEASE_NOTES_v3.3.0.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+
+### 3.2.1
+
+**Maximized windows now fit the Overview on startup.** With Auto scaling, repeated Windows resize events could make the bottom row scroll out of view on 1440p displays. Airglow now measures the usable window area as it opens.
+
+[Release notes for 3.2.1](docs/RELEASE_NOTES_v3.2.1.md) · [Full install guide](docs/FULL_INSTALL.md) · [Download](https://github.com/Heavenlystorm/airglow/releases/latest)
+
+### 3.2.0
+
+**Aurora has a new Overview.** A ribbon above your workspace follows the colours of your lights. The rig preview has continuous LED rings, and you can see each profile’s effect before switching. Choose **Aurora** in **Settings → Appearance** and set **Rig style** to **Living** to get the look in the [gallery](#screenshots).
+
+- Compare CPU and GPU readings in mint and lilac. Choose **1 min**, **5 min** or **10 min** on the power tile to change the charts and their displayed ranges together.
+- The default layout fits at 1280 × 720. Your active profile stays in the quick picks even with a long list of profiles.
+- The case-fan reading excludes identified pumps. Missing readings are easier to distinguish from zero, and pausing the lighting preview saves work.
+
+[Release notes for 3.2.0](docs/RELEASE_NOTES_v3.2.0.md)
+
+#### 3.1 and earlier
+
+| Version | Main change |
+| --- | --- |
+| [3.1.2](docs/RELEASE_NOTES_v3.1.2.md) | Configurable minimum fan speed and zero-RPM support on compatible controllers |
+| [3.1.1](docs/RELEASE_NOTES_v3.1.1.md) | Fan handover, thermal sensor selection, sleep and resume, accessibility and installer fixes |
+| [3.1.0](docs/RELEASE_NOTES_v3.1.0.md) | 3.4x core / 321x tab-switch perf overhaul, auto software rendering fallback, and setup/UI hardening |
+| [3.0.3](docs/RELEASE_NOTES_v3.0.3.md) | Command Palette UTF-8 fix, NZXT/LHM/OpenRGB hardening, updater & setup rollback security |
+| [3.0.2](docs/RELEASE_NOTES_v3.0.2.md) | Fix DX12 cross-adapter leak (#21), HID/LHM/OpenRGB hardening and UI/setup fixes |
+| [3.0.1](docs/RELEASE_NOTES_v3.0.1.md) | Visual C++ runtime install, competing autostart preservation, streamlined installer and one-click fan curve banner |
+| [3.0.0](docs/RELEASE_NOTES_v3.0.0.md) | One-click full installer and managed LibreHardwareMonitor, PawnIO and OpenRGB backend tasks |
+| [2.10.0](docs/RELEASE_NOTES_v2.10.0.md) | Clean-machine install, auto zones, fan safety and HiDPI fixes |
+| [2.9.5](docs/RELEASE_NOTES_v2.9.5.md) | No window flash when opening maximized from the tray |
+| [2.9.4](docs/RELEASE_NOTES_v2.9.4.md) | Only one window opens from the tray |
+| [2.9.3](docs/RELEASE_NOTES_v2.9.3.md) | Dismiss button per app on the other RGB software warning |
+| [2.9.2](docs/RELEASE_NOTES_v2.9.2.md) | Far fewer OpenRGB updates when lights move slowly |
+| [2.9.1](docs/RELEASE_NOTES_v2.9.1.md) | The window no longer trails behind the mouse when you drag it |
+| [2.9.0](docs/RELEASE_NOTES_v2.9.0.md) | About half the memory in the tray, Eco mode keeps every tab at 15 FPS |
+| [2.8.0](docs/RELEASE_NOTES_v2.8.0.md) | Fan auto-tune on the Fans page |
+| [2.7.1](docs/RELEASE_NOTES_v2.7.1.md) | Screen ambience moved to its own thread; a config with one bad setting is repaired instead of reset |
+| [2.7.0](docs/RELEASE_NOTES_v2.7.0.md) | Softer, diffused LEDs on the lighting canvas, smoother animation, more fan and config safety checks |
+| [2.6.2](docs/RELEASE_NOTES_v2.6.2.md) | Fans keep their speed when sensors drop out; the 90 °C override also covers hub fans |
+| [2.6.1](docs/RELEASE_NOTES_v2.6.1.md) | Correct colour order on NZXT hubs; zones matched by id |
+| [2.6.0](docs/RELEASE_NOTES_v2.6.0.md) | Four long Lighting Journeys and the localhost API |
+| [2.5.1](docs/RELEASE_NOTES_v2.5.1.md), [2.5.0](docs/RELEASE_NOTES_v2.5.0.md) | Aurora design, Geist font, animations |
+| [2.4.0](docs/RELEASE_NOTES_v2.4.0.md) | Nightlight design and the grouped sidebar |
+| [2.3.0](docs/RELEASE_NOTES_v2.3.0.md) | Lower GPU, CPU and memory use |
+| [2.2.0](docs/RELEASE_NOTES_v2.2.0.md) to [2.2.3](docs/RELEASE_NOTES_v2.2.3.md) | Low-GPU Overview, tray fixes, global hotkeys, updater fixes |
+| [2.1.0](docs/RELEASE_NOTES_v2.1.0.md) | HiDPI scaling, drag-and-drop Overview, Theater mode, built-in updater |
+| [2.0.0](docs/RELEASE_NOTES_v2.0.0.md) | Rewritten in Rust |
+
+</details>
+
+<details>
+<summary><strong>Performance and release files</strong></summary>
+
+The original Windows measurements below are estimates for one setup. Hardware, effects and the number of connected LEDs affect the results.
+
+| Measurement | Estimate |
+| --- | --- |
+| Cold start | 600–700 ms |
+| Lighting with 236 LEDs at 30 FPS | 1% CPU |
+| Idle in the tray | 0.23% CPU |
+| Windows installer | 59 MB |
+| Standalone executable | 24 MB |
+
+[Latest Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) · [Linux packages](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1) · [Release history](https://github.com/Heavenlystorm/airglow/releases)
+
+</details>
 
 ## Features
+
+Airglow controls supported NZXT and ASUS Aura devices over USB. The included OpenRGB service connects other compatible lights. Windows uses LibreHardwareMonitor for sensors and fan headers. Linux reads kernel sensors and controls supported USB hubs. Motherboard fan speeds are read-only on Linux. [Check your model](https://airglowrgb.com/supported-hardware/) or read the [Linux guide](docs/LINUX.md).
+
+<details>
+<summary><strong>Lighting effects, fan controls and supported devices</strong></summary>
 
 ### Lighting
 
@@ -245,7 +226,9 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 - Compatible devices exposed by an OpenRGB SDK server. Both desktop installers include one. An existing local server can stay in use.
 - A check for other RGB software that would conflict.
 
-### Everything else
+<a name="everything-else"></a>
+
+### Workspace and controls
 
 - Overview tiles you can drag, resize from 1×1 to 4×3 and spread over several workspaces. View the last 1, 5 or 10 minutes of sensor history.
 - Tray menu, global hotkeys (`Ctrl+Alt+Shift+L / P / A`), Theater mode (`Shift+F11`) and a command palette (`Ctrl+K`).
@@ -253,8 +236,10 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 - Rig backups as JSON, automatic import from Airglow 1.x, and a config file that gets repaired instead of reset when one setting can't be read.
 - A localhost API for your own scripts (see [below](#localhost-api)).
 
+</details>
+
 <details>
-<summary>All 15 designs</summary>
+<summary><strong>All 15 designs</strong></summary>
 
 <br />
 
@@ -290,6 +275,10 @@ Choose a [Windows download](https://airglowrgb.com/download/) and verify its SHA
 | Direct USB lighting or your own sensor and RGB services | Use the same installer. Clear hardware setup if you want to keep all services under your own management. |
 
 ### Your first session
+
+<img src="docs/screenshots/setup-guide.png" alt="Airglow setup guide with a sample PC, a choice of lighting, fans or sensors and connection checks" width="100%" />
+
+<sub>Airglow 3.3.0 on a PC with no controllers connected. Use Ctrl + K to open the setup guide again.</sub>
 
 - **Try it alongside your installed app.** Choose **Airglow Preview** in the Start menu, open `Preview.cmd` from the extracted portable ZIP or run `.\Airglow.exe --preview`. Changes stay in `%APPDATA%\Airglow-rs\Preview`. The preview starts with simulated temperatures and power. It disables hardware output, the local API, setup, updates and global hotkeys. Close the window to quit.
 - **Install only what you need.** On **Ready to Install**, keep hardware setup selected for the managed services. Clear it to keep using your existing tools. On a fresh install you can also choose whether to start Airglow in the tray at sign-in and create a desktop shortcut. Upgrades keep your sign-in preference.
@@ -400,6 +389,8 @@ crates/
 
 ## Building from source (Windows)
 
+[Windows CI](https://github.com/Heavenlystorm/airglow/actions/workflows/ci.yml) · [Linux CI](https://github.com/Heavenlystorm/airglow/actions/workflows/linux.yml) · [Linux build instructions](docs/LINUX.md)
+
 You need Rust 1.90 or newer (edition 2024, through `rustup`) and the MSVC toolchain.
 
 ```powershell
@@ -437,6 +428,8 @@ Use `.\target\release\airglow-ui.exe --preview` for an isolated interactive sess
 
 ---
 
+<p><a href="https://airglowrgb.com/supported-hardware/"><img src="docs/assets/connect.webp" width="100%" alt="Two four-pin leads and the Airglow horizon. Look up your hardware." /></a></p>
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
@@ -461,5 +454,7 @@ The bundled backends keep their own licenses: LibreHardwareMonitor 0.9.6 (MPL-2.
     <a href="THIRD_PARTY_NOTICES.md">Third-Party Notices</a>
     &nbsp;·&nbsp;
     <a href="LICENSE">MIT License</a>
+    &nbsp;·&nbsp;
+    <a href="https://www.reddit.com/r/AirglowRGB/">r/AirglowRGB</a>
   </sub>
 </div>
