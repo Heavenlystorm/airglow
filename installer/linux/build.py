@@ -12,8 +12,6 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from PIL import Image
-
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OUT = ROOT / "dist/linux"
@@ -237,6 +235,9 @@ exec /opt/airglow/airglow-ui "$@"
     meta = HERE / f"{APPID}.metainfo.xml"
     run("appstreamcli", "validate", "--no-net", meta)
     copy(meta, share / "metainfo" / meta.name)
+    # Catalog checks load usb_rules on a clean runner without image libraries.
+    from PIL import Image
+
     icon = Image.open(ROOT / "airglow.ico").convert("RGBA")
     for size in (32, 48, 64, 128, 256):
         target = share / f"icons/hicolor/{size}x{size}/apps/{APPID}.png"

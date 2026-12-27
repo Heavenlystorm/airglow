@@ -51,6 +51,6 @@ jobs:
       - name: Verify the offline pilot and its generated matrix
         run: python3 -B -m unittest discover -s tools/hardware -p "test_*.py"
       - name: Check OpenRGB pins and trial filters offline
-        run: python3 -B -m unittest discover -s tools/openrgb-trial -p "test_*.py"
+        run: python3 -BS -m unittest discover -s tools/openrgb-trial -p "test_*.py"
       - name: Validate the shareable report fixture without saving it
         run: python3 -B tools/hardware/report.py validate tools/hardware/fixture.json
