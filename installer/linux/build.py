@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -67,7 +68,142 @@ def sha(path: Path) -> str:
     return digest.hexdigest()
 
 
-def usb_rules(raw: str, native: str) -> tuple[str, str]:
+def hid_matches(vid: str, pid: str, interface: int | None) -> list[str]:
+    # USB device and USB interface attributes live on *different* ancestors.
+    # A udev rule's ATTRS predicates must all match the same ancestor.
+    # Use a private, per-event property and a second rule, never PROGRAM/RUN.
+    marker = f"{vid}:{pid}"
+    number = "" if interface is None else f'ATTRS{{bInterfaceNumber}}=="{interface:02x}", '
+    return [
+        f'SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="{vid}", ATTRS{{idProduct}}=="{pid}", '
+        f'ENV{{.AIRGLOW_HID}}="{marker}"',
+        f'SUBSYSTEM=="hidraw", ENV{{.AIRGLOW_HID}}=="{marker}", ATTRS{{bInterfaceClass}}=="03", '
+        f'ATTRS{{bInterfaceProtocol}}=="00", {number}TAG+="uaccess"',
+    ]
+
+
+# Privileged changes need an independent packaging check. An accidental
+# addition to the application catalog must not grant an extra hidraw node.
+# Values are (route, interface, number of addressable ports).
+HID_GRANTS = {
+    "03F0:028E": ("battery-query", 2, 0), "03F0:048E": ("battery-query", 2, 0),
+    "0CF2:A106": ("fixed-color", 1, 4), "1E71:201D": ("fixed-color", 0, 4),
+    "1038:1870": ("volatile-zones", 3, 3),
+    "041E:3247": ("profile-light-switch", 4, 0),
+    "258A:2024": ("battery-query", 2, 0), "264A:2329": ("status-query", 0, 0),
+    **{key: ("passive-telemetry", None, 0)
+       for key in ("0C70:F00E", "0C70:F010", "0C70:F012", "3904:F001")},
+    **{"264A:" + pid: ("direct-color", 0, 5) for pid in ("232C", "232D", "232E", "233A")},
+    **{"1E71:" + pid: ("status-query", 1, 0) for pid in ("3008", "300C", "300E", "3014")},
+}
+NO_GRANT = {
+    "lianli-fan-snapshot": 0, "identity-only": 0, "hwmon": 0, "headset-sysfs": 0, "openrazer-battery": 0,
+    "eruption-battery-broadcast": 0, "openrazer-static": 1, "openrazer-scroll-color": 1,
+}
+
+
+def catalog(name: str):
+    return json.loads((ROOT / "hardware" / (name + ".json")).read_text(encoding="utf-8"))
+
+
+def probe_catalog() -> dict[str, dict]:
+    probes = {}
+    for family, vendor, detector in (("logitech", "046D", "Logitech HID++ 2.0"),
+                                     ("keychron", "3434", "Keychron RGB QMK/ZMK Keyboard")):
+        registry = catalog(family)
+        if (registry["schema"] != f"airglow.{family}.v1" or registry["vendor_id"] != vendor
+                or registry["detector"] != detector or registry["openrgb_revision"] != UPSTREAM["openrgb-src"][1]
+                or not registry["devices"]):
+            raise ValueError("Unexpected USB bridge registry or revision")
+        for device in registry["devices"]:
+            product = vendor + ":" + device["product_id"]
+            if product in probes:
+                raise ValueError("Duplicate bridge product")
+            requirement = ("Requires a positive Keychron RGB firmware handshake and a nonempty LED layout."
+                           if family == "keychron" else device["note"])
+            probes[product] = dict(id=product, model=device["model"], detector=detector, requirement=requirement,
+                                   path="openrgb-feature-probe", hidraw=False, linux_access="optional-per-product")
+    return probes
+
+
+def unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate USB receipt field")
+    return obj
+
+
+def usb_review(text: str) -> tuple[dict[str, int | None], set[str]]:
+    review = json.loads(text, object_pairs_hook=unique_fields)
+    if (not isinstance(review, dict)
+            or set(review) != {"schema", "app_version", "platform", "physical_tests_inferred", "devices"}
+            or review["schema"] != "airglow.usb-review.v1" or review["app_version"] != VERSION
+            or review["platform"] != "linux" or review["physical_tests_inferred"] is not False
+            or not isinstance(review["devices"], list) or not 1 <= len(review["devices"]) <= 512):
+        raise ValueError("Invalid USB profile receipt")
+    probes = probe_catalog()
+    seen, direct, optional = set(), {}, set()
+    for row in review["devices"]:
+        product = row.get("id") if isinstance(row, dict) else None
+        if (not isinstance(product, str) or not re.fullmatch(r"[A-F0-9]{4}:[A-F0-9]{4}", product)
+                or product in seen or set(product.split(":")) & {"0000", "FFFF"}):
+            raise ValueError("Invalid or duplicate USB product")
+        seen.add(product)
+        if type(row.get("hidraw")) is not bool:
+            raise ValueError("Invalid USB permission flag")
+        if product in probes:
+            if row != probes[product]:
+                raise ValueError("USB probe differs from its reviewed bridge registry")
+            optional.add(product.lower())
+            continue
+        if (set(row) != {"id", "model", "path", "interface", "ports", "hidraw", "local_lhm", "charge"}
+                or not isinstance(row["model"], str) or not row["model"].strip()
+                or not isinstance(row["path"], str)
+                or row["interface"] is not None and type(row["interface"]) is not int
+                or type(row["ports"]) is not int or type(row["local_lhm"]) is not bool
+                or type(row["charge"]) is not bool):
+            raise ValueError("Unexpected USB device metadata")
+        route, number, ports = row["path"], row["interface"], row["ports"]
+        if product in HID_GRANTS:
+            if not row["hidraw"] or (route, number, ports) != HID_GRANTS[product]:
+                raise ValueError("Unauthorized USB interface or route")
+            direct[product.lower()] = number
+        elif route == "lianli-fan-snapshot":
+            if product != "0416:7395" or number != 1 or ports != 0 or row["hidraw"]:
+                raise ValueError("Invalid local Lian Li daemon profile")
+        elif (row["hidraw"] or NO_GRANT.get(route) != ports
+              or number != (0 if product == "1532:0F3C" and route == "hwmon" else None)):
+            raise ValueError("Unexpected route for a device without a HID grant")
+    if set(direct) != {key.lower() for key in HID_GRANTS} or optional != {key.lower() for key in probes}:
+        raise ValueError("Missing or unexpected USB profile catalog")
+    return direct, optional
+
+
+def install_usb_rules(tree: Path, raw: str, native: str, hidraw: str, review: str):
+    direct, optional = usb_review(review)
+    if sorted(native.splitlines()) != sorted(row["id"].lower() for row in catalog("native")):
+        raise ValueError("Native USB permissions differ from the reviewed product registry")
+    rules, ids = usb_rules(raw, native, hidraw, direct)
+    if optional.intersection(ids.splitlines()):
+        raise ValueError("Optional probe overlaps an installed rule. Recheck the backend pin.")
+    opt = tree / "opt/airglow"
+    write(opt / "usb-ids", ids)
+    write(opt / "hidraw-only-ids", "".join(pair + "\n" for pair in sorted(direct)))
+    write(opt / "usb-review.json", review.strip() + "\n")
+    write(tree / "usr/lib/udev/rules.d" / RULES, rules)
+    # Off the udev search path. These templates stay inert until the owner
+    # explicitly enables one per-product link under /run for this boot.
+    for pair in sorted(optional):
+        vid, pid = pair.split(":")
+        match = hid_matches(vid, pid, None)
+        body = [f"# Optional OpenRGB probe for {pair}. Review with airglow --usb-setup {pair}."]
+        body.extend('ACTION=="add|change", ' + line for line in match)
+        write(opt / "optional-usb" / f"70-airglow-{vid}-{pid}.rules", "\n".join(body) + "\n")
+    return ids
+
+
+def usb_rules(raw: str, native: str, hidraw: str | None = None,
+              interfaces: dict[str, int | None] | None = None) -> tuple[str, str]:
     # Only the upstream USB match form with both literal IDs is accepted. Never
     # ship its generic i2c-*, /dev/port, serial, LED class, or wildcard matches.
     pattern = re.compile(
@@ -77,6 +213,8 @@ def usb_rules(raw: str, native: str) -> tuple[str, str]:
     )
     pairs = {tuple(x.lower() for x in match.groups()) for line in raw.splitlines()
              if (match := pattern.fullmatch(line.strip()))}
+    if any(v in {"0000", "ffff"} or p in {"0000", "ffff"} for v, p in pairs):
+        raise ValueError("Placeholder ID in upstream USB list")
     if len(pairs) < 1000:
         raise ValueError(f"Unexpected OpenRGB device list ({len(pairs)} USB pairs)")
     # Keep hardware detection and permissions on a single catalog. The binary
@@ -85,21 +223,44 @@ def usb_rules(raw: str, native: str) -> tuple[str, str]:
     if not ids or len(ids) != len(set(ids)) or len(ids) > 1024:
         raise ValueError("Invalid native USB catalog")
     for entry in ids:
-        if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{4}", entry) or "0000" in entry:
+        if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{4}", entry) or set(entry.split(":")) & {"0000", "ffff"}:
             raise ValueError(f"Invalid native USB product {entry}")
         pairs.add(tuple(entry.split(":")))
+    # Extra opt-in direct controller sessions require only
+    # their exact hidraw nodes. Never grant the raw USB device for these additions.
+    extra: set[tuple[str, str]] = set()
+    if hidraw is not None:
+        candidates = hidraw.splitlines()
+        if not candidates or len(candidates) > 256 or len(set(candidates)) != len(candidates):
+            raise ValueError("Invalid hidraw catalog")
+        for entry in candidates:
+            if not re.fullmatch(r"[a-f0-9]{4}:[a-f0-9]{4}", entry):
+                raise ValueError("Invalid hidraw product")
+            vid, pid = entry.split(":")
+            if {vid, pid} & {"0000", "ffff"} or (vid, pid) in pairs:
+                raise ValueError("Unexpected or overlapping hidraw product")
+            extra.add((vid, pid))
+        if (interfaces is None or set(candidates) != set(interfaces)
+                or interfaces != {key.lower(): grant[1] for key, grant in HID_GRANTS.items()}
+                or any(n is not None and type(n) is not int for n in interfaces.values())):
+            raise ValueError("The HID-only list differs from the USB review")
+    elif interfaces is not None:
+        raise ValueError("Missing HID-only list")
     lines = [
         '# Airglow. Exact USB products from the pinned bridge and direct drivers.',
         'ACTION!="add|change", GOTO="airglow_end"',
         'SUBSYSTEM!="hidraw|usb", GOTO="airglow_end"',
     ]
-    for vendor, product in sorted(pairs):
+    for vendor, product in sorted(pairs | extra):
+        if (vendor, product) in extra:
+            lines.extend(hid_matches(vendor, product, interfaces[f"{vendor}:{product}"]))
+            continue
         lines.append(f'SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="{vendor}", '
                      f'ATTRS{{idProduct}}=="{product}", TAG+="uaccess"')
         lines.append(f'SUBSYSTEM=="usb", ENV{{DEVTYPE}}=="usb_device", ATTR{{idVendor}}=="{vendor}", '
                      f'ATTR{{idProduct}}=="{product}", TAG+="uaccess"')
     lines.append('LABEL="airglow_end"')
-    return "\n".join(lines) + "\n", "".join(f"{v}:{p}\n" for v, p in sorted(pairs))
+    return "\n".join(lines) + "\n", "".join(f"{v}:{p}\n" for v, p in sorted(pairs | extra))
 
 
 def dependencies(binary: Path) -> dict[str, Path]:
@@ -224,9 +385,9 @@ exec /opt/airglow/airglow-ui "$@"
         if not any('idVendor}=="1e71"' in line and f'idProduct}}=="{product}"' in line
                    and "sixchannel" in line for line in raw.splitlines()):
             raise RuntimeError(f"Hybrid controller {product} is missing the SDK RGB path")
-    rules, ids = usb_rules(raw, output(app, "--print-native-usb-ids"))
-    write(tree / "usr/lib/udev/rules.d" / RULES, rules)
-    write(opt / "usb-ids", ids)
+    hidraw = output(app, "--print-hidraw-ids")
+    ids = install_usb_rules(tree, raw, output(app, "--print-native-usb-ids"), hidraw,
+                            output(app, "--print-usb-review"))
     print(f"Bundling {len(ids.splitlines())} distinct USB IDs and {len(libs)} shared libraries")
     share = tree / "usr/share"
     for desktop in HERE.glob("*.desktop"):
@@ -259,6 +420,24 @@ def set_format(tree: Path, kind: str):
           for p in sorted(opt.rglob("*")) if p.is_file() and p != opt / "SHA256SUMS"))
 
 
+def refresh_script() -> str:
+    # Removal runs after /opt has gone. Preserve the exact HID-only scope in
+    # the script itself, independent of the installed rule or user settings.
+    script = (HERE / "refresh-usb.sh").read_text(encoding="utf-8")
+    marker = "        *) continue ;; # @HID_SCOPES@"
+    if script.count(marker) != 1 or not HID_GRANTS:
+        raise ValueError("Missing or ambiguous USB refresh scopes")
+    branches = []
+    for pair, (_, interface, _) in sorted(HID_GRANTS.items()):
+        if (not re.fullmatch(r"[0-9A-F]{4}:[0-9A-F]{4}", pair)
+                or set(pair.split(":")) & {"0000", "FFFF"}
+                or interface is not None and (type(interface) is not int or not 0 <= interface <= 255)):
+            raise ValueError("Invalid USB refresh scope")
+        scope = "any" if interface is None else f"{interface:02x}"
+        branches.append(f"        {pair.lower()}) scope={scope} ;;")
+    return script.replace(marker, "\n".join(branches))
+
+
 def build_deb(tree: Path, root: Path) -> Path:
     set_format(tree, "deb")
     control = tree / "DEBIAN"
@@ -276,7 +455,7 @@ Description: Desktop RGB lighting, PC layout and cooling monitor
  Includes Airglow, OpenRGB, device permissions and the application runtime.
  Use Airglow Preview to explore the controls without writing to hardware.
 """)
-    refresh = (HERE / "refresh-usb.sh").read_text()
+    refresh = refresh_script()
     write(control / "postinst", refresh, 0o755)
     # On a real removal refresh devices while we still know their exact IDs.
     write(control / "prerm", """#!/bin/sh
@@ -297,7 +476,7 @@ def build_rpm(tree: Path, root: Path) -> Path:
     set_format(tree, "rpm")
     top = root / "rpmbuild"
     top.mkdir()
-    refresh = (HERE / "refresh-usb.sh").read_text().replace("%", "%%")
+    refresh = refresh_script().replace("%", "%%")
     spec = top / "airglow.spec"
     # RPM handles the install tree as prebuilt data. Do not let brp-strip modify
     # the binaries or generate dependencies on private shared objects.

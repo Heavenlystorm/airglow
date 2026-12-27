@@ -4195,6 +4195,42 @@ const SENSOR_ROW_H: f32 = 54.0;
 const SENSOR_ROW_STRIDE: f32 = SENSOR_ROW_H + 1.0;
 
 impl GlassSensorList<'_> {
+    // Character counts alone can let a wide device name wrap into the
+    // subtitle on smaller windows. Measure the bounded visible prefix in
+    // its actual font, with space for the ellipsis.
+    fn fit_label(label: String, width: f32, font: iced::Font, size: f32) -> String {
+        use iced::advanced::text::{Paragraph, Renderer};
+        let label = label.replace(['\n', '\r', '\t'], " ");
+        let fits = |content: &str| {
+            let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(iced::advanced::Text {
+                content,
+                bounds: iced::Size::new(f32::INFINITY, size * 2.0),
+                size: iced::Pixels(size),
+                line_height: iced::widget::text::LineHeight::default(),
+                font,
+                align_x: iced::widget::text::Alignment::Left,
+                align_y: iced::alignment::Vertical::Top,
+                shaping: iced::widget::text::Shaping::Auto,
+                wrapping: iced::widget::text::Wrapping::None,
+            });
+            paragraph.min_width() <= width - 2.0
+        };
+        let mut hi = label.chars().count();
+        if (hi as f32 * size <= width - 2.0 && label.is_ascii()) || fits(&label) {
+            return label;
+        }
+        let mut lo = 1;
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(&truncate_str(&label, mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        truncate_str(&label, lo).into_owned()
+    }
+
     #[inline]
     fn pin_btn_rect(bounds: iced::Rectangle, idx: usize) -> iced::Rectangle {
         let row_y = bounds.y + idx as f32 * SENSOR_ROW_STRIDE;
@@ -4421,7 +4457,7 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
             let name_txt = truncate_str(row.name, name_chars).into_owned();
             renderer.fill_text(
                 iced::advanced::Text {
-                    content: name_txt,
+                    content: Self::fit_label(name_txt, text_w, self.row_name_f, 13.0),
                     bounds: iced::Size::new(text_w, 18.0),
                     size: iced::Pixels(13.0),
                     line_height: iced::widget::text::LineHeight::default(),
@@ -4443,7 +4479,7 @@ impl iced::advanced::Widget<Message, Theme, iced::Renderer> for GlassSensorList<
             };
             renderer.fill_text(
                 iced::advanced::Text {
-                    content: sub_txt,
+                    content: Self::fit_label(sub_txt, text_w, self.font, 11.0),
                     bounds: iced::Size::new(text_w, 16.0),
                     size: iced::Pixels(11.0),
                     line_height: iced::widget::text::LineHeight::default(),
@@ -4919,10 +4955,13 @@ pub fn view_devices<'a>(
     };
 
     let preview = crate::launch_flags().preview;
-    let usb_online = app.snapshot.hid_devices.iter().filter(|d| d.online).count();
-    let usb_busy = app.snapshot.hid_devices.len() - usb_online;
+    let direct = app.snapshot.hid_devices.iter().filter(|d| d.online).count();
+    let usb_busy = app.snapshot.hid_devices.len() - direct;
+    let additional = app.snapshot.usb_controllers.len();
+    let usb_online = direct + additional;
     let (usb_label, usb_detail) = match (usb_online, usb_busy) {
         _ if preview => ("Preview", "USB off"),
+        _ if additional > 0 => ("Detected", "See device details"),
         (0, 0) => ("None found", "Direct USB"),
         (0, _) => ("Unavailable", "Check other RGB apps"),
         (_, 0) => ("Connected", "Direct USB"),
@@ -5011,7 +5050,7 @@ pub fn view_devices<'a>(
     // Connected USB HID / OpenRGB controller cards
     let row_pad: [u16; 2] = if t.glass { [12, 2] } else { [12, 12] };
     let mut hw_rows = 0usize;
-    if app.snapshot.hid_devices.is_empty() && app.snapshot.openrgb.controllers.is_empty() {
+    if additional == 0 && app.snapshot.hid_devices.is_empty() && app.snapshot.openrgb.controllers.is_empty() {
         hw_scroll_col = list_push(
             t,
             hw_scroll_col,
@@ -5050,6 +5089,14 @@ pub fn view_devices<'a>(
         );
         hw_rows += 1;
     } else {
+        if !preview && !app.engine_dead {
+            for controller in app.snapshot.usb_controllers.iter() {
+                hw_scroll_col = list_push(t, hw_scroll_col, hw_rows,
+                    container(crate::usb_ui::view(app, controller, t, font))
+                        .padding(row_pad).width(Length::Fill).style(list_row_style(t)));
+                hw_rows += 1;
+            }
+        }
         for dev in app.snapshot.hid_devices.iter() {
             let health_col = if dev.online { p.ok } else { p.warm };
             let channel = crate::channel_ui::for_native(&app.snapshot.led_setup, &dev.id);

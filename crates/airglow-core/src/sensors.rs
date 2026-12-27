@@ -2276,6 +2276,7 @@ fn sensor_unit(sensor_type: &str) -> &'static str {
         "voltage" => "V",
         "throughput" => "B/s",
         "flow" => "L/h",
+        "conductivity" => "µS/cm",
         "current" => "A",
         "frequency" => "Hz",
         _ => "",

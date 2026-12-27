@@ -1,0 +1,88 @@
+{
+  "schema": "airglow.keychron.v1",
+  "vendor_id": "3434",
+  "usage_page": "FF60",
+  "usage": "0061",
+  "detector": "Keychron RGB QMK/ZMK Keyboard",
+  "openrgb_revision": "8e16de27858cf2be6af54a33ce003df74cb9fd3e",
+  "devices": [
+    {
+      "product_id": "0107",
+      "model": "Keychron Q1 V2 ANSI knob",
+      "upstream_id": "KEYCHRON_Q1V2_ANSI_0107_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0111",
+      "model": "Keychron Q2 ANSI knob",
+      "upstream_id": "KEYCHRON_Q2_ANSI_0111_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0121",
+      "model": "Keychron Q3 ANSI knob",
+      "upstream_id": "KEYCHRON_Q3_ANSI_0121_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0130",
+      "model": "Keychron Q0",
+      "upstream_id": "KEYCHRON_Q0_PID",
+      "layout_patch": false
+    },
+    {
+      "product_id": "0163",
+      "model": "Keychron Q6 ISO knob",
+      "upstream_id": "KEYCHRON_Q6_ANSI_0163_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "01D1",
+      "model": "Keychron Q12 ANSI knob",
+      "upstream_id": "KEYCHRON_Q12_ANSI_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0280",
+      "model": "Keychron K8 Pro ANSI RGB",
+      "upstream_id": "KEYCHRON_K8_PRO_RGB_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0311",
+      "model": "Keychron V1 ANSI knob",
+      "upstream_id": "KEYCHRON_V1_ANSI_0311_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0321",
+      "model": "Keychron V2 ANSI knob",
+      "upstream_id": "KEYCHRON_V2_ANSI_0321_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0331",
+      "model": "Keychron V3 ANSI knob",
+      "upstream_id": "KEYCHRON_V3_ANSI_0331_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0340",
+      "model": "Keychron V4 ANSI",
+      "upstream_id": "KEYCHRON_V4_ANSI_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0351",
+      "model": "Keychron V5 ANSI knob",
+      "upstream_id": "KEYCHRON_V5_ANSI_0351_PID",
+      "layout_patch": true
+    },
+    {
+      "product_id": "0361",
+      "model": "Keychron V6 ANSI knob",
+      "upstream_id": "KEYCHRON_V6_ANSI_0361_PID",
+      "layout_patch": true
+    }
+  ]
+}

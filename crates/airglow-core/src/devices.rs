@@ -1126,6 +1126,21 @@ impl OpenHidController {
     }
 }
 
+// Both C backends in hidapi 2.6.7 mutate a process-global error buffer
+// during discovery and open. The crate's context lock only covers new().
+// Serialize *all* discovery and open paths, including standalone probes.
+// Normal handle I/O, initialization and fan feedback never take this lock.
+static HID_DISCOVERY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+type DiscoveryGuard = std::sync::MutexGuard<'static, ()>;
+
+pub(crate) fn try_hid_discovery() -> Option<DiscoveryGuard> {
+    match HID_DISCOVERY.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 pub struct HidOutputManager {
     api: Option<hidapi::HidApi>,
     controllers: Vec<OpenHidController>,
@@ -1171,6 +1186,11 @@ impl HidOutputManager {
     /// Detailed topology of all HID controllers seen in the latest `rescan()`.
     pub fn controller_specs(&self) -> &[HidControllerSpec] {
         &self.last_specs
+    }
+
+    /// Reuse this scan's OS metadata. No extra open or report on discovery.
+    pub(crate) fn usb_candidates(&self) -> Vec<crate::lighting_usb::Target> {
+        crate::lighting_usb::discover(self.api.as_ref())
     }
 
     /// Exact paths for local OpenRGB HID locations that omit USB IDs, most
@@ -1296,7 +1316,21 @@ impl HidOutputManager {
         previous
     }
 
+    /// The cooling worker must never wait on a peripheral's OS discovery.
+    pub(crate) fn try_rescan(&mut self, resume: bool) -> Option<Vec<DiscoveredDevice>> {
+        let guard = try_hid_discovery()?;
+        let mode = if resume { ScanMode::Resume }
+            else if self.ever_found_controller { ScanMode::Normal }
+            else { ScanMode::Startup };
+        Some(self.enumerate_guarded(mode, guard))
+    }
+
     fn enumerate_controllers(&mut self, mode: ScanMode) -> Vec<DiscoveredDevice> {
+        let guard = HID_DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        self.enumerate_guarded(mode, guard)
+    }
+
+    fn enumerate_guarded(&mut self, mode: ScanMode, guard: DiscoveryGuard) -> Vec<DiscoveredDevice> {
         // Resend the fan duty after every rescan (about once a minute), as 2.8.0 did. A hub can
         // fall back to its own curve after sleep/resume or a firmware reset while its handle
         // stays valid, and a single 64-byte write per scan is cheap.
@@ -1435,6 +1469,9 @@ impl HidOutputManager {
         let mut discovered = Vec::new();
         let mut specs = Vec::new();
         let mut any_offline = false;
+        // Defer hardware initialization until every global open has finished.
+        // None is a surviving handle, Some(history) denotes a freshly opened one.
+        let mut initialization = Vec::with_capacity(candidates.len());
 
         for ((cand, id), identity) in candidates.into_iter().zip(assigned_ids).zip(&id_inputs) {
             // Keep the old path-qualified prefix available after an unplug
@@ -1455,7 +1492,7 @@ impl HidOutputManager {
             });
             if let Some(mut ctrl) = previous.take_if(|ctrl| !ctrl.needs_reopen()) {
                 ctrl.id = id;
-                ctrl.after_scan(mode, false);
+                initialization.push(None);
                 let note = controller_online_note(ctrl.family);
                 discovered.push(DiscoveredDevice {
                     id: ctrl.id.clone(),
@@ -1515,7 +1552,7 @@ impl HidOutputManager {
                         is_nzxt,
                         is_asus_aura,
                     });
-                    let mut ctrl = OpenHidController {
+                    let ctrl = OpenHidController {
                         id,
                         path: cand.path,
                         physical_id,
@@ -1537,7 +1574,7 @@ impl HidOutputManager {
                         telemetry_retry_at: None,
                         fan: FanOutput::default(),
                     };
-                    ctrl.after_open(mode, history);
+                    initialization.push(Some(history));
                     self.controllers.push(ctrl);
                 }
                 Err(e) => {
@@ -1568,6 +1605,14 @@ impl HidOutputManager {
             }
         }
 
+        drop(guard);
+        debug_assert_eq!(self.controllers.len(), initialization.len());
+        for (controller, action) in self.controllers.iter_mut().zip(initialization) {
+            match action {
+                None => controller.after_scan(mode, false),
+                Some(history) => controller.after_open(mode, history),
+            }
+        }
         if !self.controllers.is_empty() || any_offline {
             self.ever_found_controller = true;
         }
@@ -2002,6 +2047,14 @@ mod tests {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::VecDeque;
+
+    #[test]
+    fn busy_hid_discovery_defers_the_scan_without_waiting_on_the_cooling_thread() {
+        let _busy = HID_DISCOVERY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut manager=HidOutputManager::new();
+        assert!(manager.try_rescan(false).is_none());
+        assert!(manager.try_rescan(true).is_none());
+    }
 
     #[derive(Default)]
     pub(super) struct FakeDevice {

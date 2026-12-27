@@ -18,6 +18,7 @@ pub mod ipc;
 pub mod journeys;
 pub mod lhm_control;
 pub mod lighting_setup;
+pub mod lighting_usb;
 #[cfg(target_os = "linux")]
 pub mod linux_bridge;
 pub mod migrate;

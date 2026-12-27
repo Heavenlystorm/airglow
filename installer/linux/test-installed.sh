@@ -52,6 +52,17 @@ for p in 2011 2019 201f 2022; do grep -qx "1e71:$p" usb-ids; done
 native=$(airglow --print-native-usb-ids)
 test -n "$native"
 while read -r pair; do grep -Fxq "$pair" usb-ids; done <<< "$native"
+cmp <(airglow --print-hidraw-ids | LC_ALL=C sort) hidraw-only-ids
+cmp <(airglow --print-usb-review) usb-review.json
+for file in optional-usb/70-airglow-*.rules; do
+    test -f "$file"
+    pair=${file#optional-usb/70-airglow-}
+    pair=${pair%.rules}
+    ! grep -Fxq "${pair/-/:}" usb-ids || exit 1
+    airglow --usb-setup "${pair/-/:}" | grep -F "/opt/airglow/$file" >/dev/null
+done
+if airglow --usb-setup '0000:ffff'; then exit 1; fi
+while read -r pair; do grep -Fxq "$pair" usb-ids; done < hidraw-only-ids
 
 cd "$HOME"
 export XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-x11}

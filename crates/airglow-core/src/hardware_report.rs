@@ -3,6 +3,7 @@
 
 use crate::devices::DiscoveredDevice;
 use crate::engine::{self, EngineSnapshot};
+use crate::lighting_usb::{Capability, Controller};
 use crate::openrgb::{OpenRgbControllerMeta, OpenRgbModeStatus};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -87,6 +88,7 @@ impl Backend {
 #[derive(Debug, Clone)]
 pub struct ReportDevice {
     pub included: bool,
+    usb_features: Option<&'static [Feature]>,
     entry: Entry,
 }
 
@@ -125,6 +127,7 @@ impl ReportDevice {
     fn new(backend: Backend, hardware_id: Option<String>) -> Self {
         Self {
             included: false,
+            usb_features: None,
             entry: Entry {
                 model: hardware_id.as_deref().and_then(identity::model),
                 hardware_id,
@@ -144,6 +147,33 @@ impl ReportDevice {
                 seconds: BTreeMap::new(),
             },
         }
+    }
+
+    // The existing v1 format has no field for a session source. Report only
+    // the same non-unique product ID an owner can enter manually. Never
+    // transmit the session key, status, endpoint, live data or inferred success.
+    fn from_usb(device: &Controller) -> Self {
+        use Feature::*;
+        let mut row = Self::new(Backend::Unknown, Some(device.id()));
+        row.usb_features = Some(match device.capability {
+            Capability::Identify | Capability::Bridge => &[Detection],
+            Capability::ProfileSwitch => &[Detection, Wake, Reconnect, Restore],
+            Capability::FanSnapshot => &[Detection, Rpm, Reconnect],
+            Capability::RivalZones | Capability::NzxtHeaders | Capability::SlFans | Capability::SwafanEx =>
+                &[Detection, StaticColor, Zones, Wake, Reconnect, Restore],
+            Capability::Chroma if device.has_charge() => &[Detection, StaticColor, Sensors, Wake, Reconnect, Restore],
+            Capability::Chroma | Capability::WindowsLighting => &[Detection, StaticColor, Wake, Reconnect, Restore],
+            _ if matches!(device.usb, (0x3904, 0xf001) | (0x1532, 0x0f3c)) =>
+                &[Detection, Rpm, Wake, Reconnect],
+            _ if matches!(device.usb, (0x0c70, 0xf00e) | (0x1e71, 0x3008 | 0x300c | 0x300e | 0x3014)
+                    | (0x0b05, 0x1988 | 0x1aa2) | (0x1044,0x7a4d) | (0x264a,0x2329)) => &[Detection, Rpm, Sensors, Wake, Reconnect],
+            _ => &[Detection, Sensors, Wake, Reconnect],
+        });
+        row
+    }
+
+    pub fn usb_features(&self) -> Option<&'static [Feature]> {
+        self.usb_features
     }
 
     fn from_hid(device: &DiscoveredDevice) -> Self {
@@ -194,7 +224,7 @@ impl ReportDevice {
 
     pub fn label(&self) -> String {
         let d = &self.entry;
-        let backend = d.backend.label();
+        let backend = if self.usb_features.is_some() { "USB product ID" } else { d.backend.label() };
         match (d.model, &d.hardware_id) {
             (Some(model), Some(id)) => format!("{model} · {id} · {backend}"),
             (_, Some(id)) => format!("{id} · {backend}"),
@@ -224,6 +254,9 @@ impl ReportDevice {
     }
 
     pub fn set_result(&mut self, feature: Feature, outcome: Outcome) {
+        if self.usb_features.is_some_and(|available| !available.contains(&feature)) {
+            return;
+        }
         if self.is_kraken_telemetry()
             && !matches!(
                 feature,
@@ -304,6 +337,15 @@ impl HardwareReport {
                     .take(MAX_DEVICES - report.devices.len())
                     .filter_map(ReportDevice::from_sdk),
             );
+        }
+        for usb in snapshot.usb_controllers.iter() {
+            if report.devices.len() == MAX_DEVICES { break; }
+            let id=usb.id();
+            // The product-ID-only report cannot distinguish identical devices.
+            // Keep the SDK row when its richer local metadata is available.
+            if !report.devices.iter().any(|d| d.entry.hardware_id.as_ref()==Some(&id)) {
+                report.devices.push(ReportDevice::from_usb(usb));
+            }
         }
         let sensors = &snapshot.sensors;
         if report.devices.len() < MAX_DEVICES && sensors.has_live_sensors() {

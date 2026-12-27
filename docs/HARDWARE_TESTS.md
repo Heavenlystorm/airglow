@@ -17,6 +17,10 @@ Airglow exports product IDs and matching catalog labels where available, platfor
 
 **Kraken X3.** A local sensor provider can identify a `1E71:2007` or `1E71:2014` cooler. Each matched unit gets a separate, unchecked row. You can report detection and whether the pump RPM and coolant temperature readings worked. Live values, control settings and the unit’s private identifier stay out of the report. Report lighting through the lighting entry separately.
 
+### Experimental USB controllers
+
+[USB controller entries](USB_EXPANSION.md) share the USB vendor and product ID and the checks you choose. Live values, colours, serial numbers, device paths and daemon identifiers stay out of these entries. Mark detection separately from the result of an actual lighting or sensor check. A compatible ID or a successful USB transfer alone cannot confirm the lights changed. Leave untested capabilities open. If a separate OpenRGB entry exists, report its results on that entry.
+
 ## What to record
 
 Use one platform, build and test date per report. You can also use this checklist without the app.

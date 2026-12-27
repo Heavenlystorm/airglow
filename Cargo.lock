@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-core"
-version = "3.5.0"
+version = "3.6.0"
 dependencies = [
  "airglow-setup",
  "anyhow",
@@ -53,13 +53,15 @@ dependencies = [
  "serde_path_to_error",
  "sysinfo",
  "tokio",
+ "windows 0.61.3",
+ "windows-future",
  "x11rb",
  "zbus",
 ]
 
 [[package]]
 name = "airglow-setup"
-version = "3.5.0"
+version = "3.6.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -71,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "airglow-ui"
-version = "3.5.0"
+version = "3.6.0"
 dependencies = [
  "airglow-core",
  "anyhow",

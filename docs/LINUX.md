@@ -10,7 +10,7 @@ Airglow 3.5.0 includes a native Linux desktop app. Pick **one installer** for yo
 Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Compare the SHA-256 of your download with `SHA256SUMS` on the [Linux 3.5.0 release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.5.0). Do not bypass a signature requirement on a managed PC.
 
 1. Open the file with your desktop's software installer. Choose **Install** and approve the system prompt. If it opens as an archive, use **Open With** to select your software installer.
-2. Launch **Airglow** from the applications menu as your normal desktop user. The installer includes the runtime libraries, OpenRGB bridge and USB access rules. The app reads available sensors from Linux. There are no separate drivers, accounts or commands to set up.
+2. Launch **Airglow** from the applications menu as your normal desktop user. The installer includes the runtime libraries, OpenRGB bridge and USB access rules. The app reads available sensors from Linux. The optional USB profiles below can require a matching kernel driver, a running user service or a separate permission step.
 3. Choose **Lighting**, **Fans** or **Sensors**. **Devices** shows what was detected. Use **Ctrl + K → Setup guide** to return at any time.
 
 To explore first, launch **Airglow Preview**. It has a separate profile with a sample PC and simulated readings. It never writes to devices, starts a bridge or changes your real setup.
@@ -29,6 +29,12 @@ Open **Lighting** and arrange the zones. Choose a case, desk or portable layout,
 | Sleep and wake | With logind, Airglow requests a short delay to park fans before sleep. After waking it waits for fresh temperature data before lowering the handover setting. |
 
 Airglow uses product-specific [USB access rules](https://openrgb.org/udev.html) for the active desktop session. A recognized USB ID alone does not establish support. The installer does not grant system-wide access to raw I/O or motherboard SMBus devices. Some internal RGB controllers, DIMMs and GPUs will therefore be unavailable. Never run Airglow as root.
+
+### Additional USB profiles
+
+Open **Devices → USB controllers** to check [exact interfaces, firmware and supported actions](USB_EXPANSION.md). A sensor reading does not imply lighting or fan control. Keep any software responsible for cooling in place. The optional OpenRazer, Eruption and Lian Li integrations use an existing session. Airglow does not start those services.
+
+The default rules include selected, interface-specific HID permissions. The package also carries 33 inactive [Keychron](USB_KEYCHRON.md) and [Logitech](USB_LOGITECH_TESTS.md) templates in `/opt/airglow/optional-usb`. Use `airglow --usb-setup 046D:C09A` with your own exact product ID to read the instructions, scope, risks and removal steps. This command makes no changes. The permission applies to all matching units for the active desktop user until reboot. A receiver can use a different USB ID and already have access. The existing OpenRGB detector still needs a compatible protocol.
 
 ## Set up the lights on an output
 

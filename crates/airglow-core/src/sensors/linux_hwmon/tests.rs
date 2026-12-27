@@ -761,3 +761,203 @@ fn kraken_x3_is_a_read_only_projection_of_the_kernel_owner() {
     assert_eq!(fs::read_to_string(inputs[0].join("pwm1")).unwrap(),"111\n");
     assert_eq!(fs::read_to_string(inputs[0].join("pwm1_enable")).unwrap(),"2\n");
 }
+
+#[cfg(target_os = "linux")]
+mod usb {
+    use super::*;
+    fn usb_fixture_chip(
+        f: &Fixture,
+        n: u32,
+        pair: &str,
+        name: &str,
+        attrs: &[(&str, &str)],
+    ) -> PathBuf {
+        let path = f.0.join(format!("devices/pci/usb/0003:{pair}.{n:04X}"));
+        let chip = f.chip(n, name, attrs);
+        fs::create_dir_all(&path).unwrap();
+        std::os::unix::fs::symlink(path, chip.join("device")).unwrap();
+        chip
+    }
+
+    fn show_usb(service: &mut crate::lighting_usb::Service, sensors: SensorSnapshot) {
+        let snapshot = std::sync::Arc::new(sensors);
+        let env = crate::lighting_usb::Environment {
+            lhm_local: false,
+            blocked: false,
+            lights_on: false,
+            sdk_pending: false,
+            peer: None,
+            sensors_fresh: true,
+            sdk: &[],
+            conflicts: &[],
+            sensors: &snapshot,
+        };
+        assert!(service.tick(env, std::time::Instant::now()).is_none());
+    }
+
+    #[test]
+    fn usb_high_flow_hwmon_shows_physical_units_never_fan_duty_or_rpm() {
+        use crate::lighting_usb::{Capability, Service, Status};
+        let f = Fixture::new();
+        let attrs = [
+            ("fan1_input", "2065"),
+            ("fan2_input", "8683"),
+            ("fan3_input", "177"),
+            ("fan1_label", "Flow [dL/h]"),
+            ("fan3_label", "Conductivity [nS/cm]"),
+            ("temp1_input", "29100"),
+            ("temp2_input", "30500"),
+            ("pwm1", "125"),
+            ("power1_input", "99999999"),
+        ];
+        let chip = usb_fixture_chip(&f, 1, "0C70:F012", "highflownext", &attrs);
+        usb_fixture_chip(&f, 2, "0C70:F011", "highflownext", &attrs);
+        let mut sampler = f.sampler();
+        let mut service = Service::default();
+        let sample = sampler.sample();
+        assert!(sample.lhm_fan_channels.is_empty());
+        assert!(
+            sample
+                .readings
+                .iter()
+                .all(|r| r.sensor_type != "fan" && r.sensor_type != "power")
+        );
+        assert_eq!(sample.liquid_temp, None);
+        show_usb(&mut service, sample);
+        assert_eq!(service.snapshot.len(), 1);
+        let row = &service.snapshot[0];
+        assert_eq!(row.capability, Capability::Kernel);
+        assert_eq!(row.status, Status::Monitoring);
+        let key = row.key;
+        for (label, unit, expected) in [
+            ("Coolant", "°C", 29.1),
+            ("External", "°C", 30.5),
+            ("Flow", "L/h", 206.5),
+            ("Water quality", "%", 86.83),
+            ("Conductivity", "µS/cm", 17.7),
+        ] {
+            assert!(
+                row.readings.iter().any(|r| r.label == label
+                    && r.unit == unit
+                    && (r.value - expected).abs() < 0.001),
+                "{row:?}"
+            );
+        }
+        write(
+            &chip,
+            &[
+                ("fan1_fault", "1"),
+                ("fan2_input", "10001"),
+                ("fan3_input", "65535"),
+                ("temp2_fault", "1"),
+            ],
+        );
+        show_usb(&mut service, sampler.sample());
+        assert_eq!(service.snapshot[0].key, key);
+        assert_eq!(service.snapshot[0].readings.len(), 1);
+        assert_eq!(service.snapshot[0].readings[0].label, "Coolant");
+        assert_eq!(fs::read_to_string(chip.join("pwm1")).unwrap(), "125\n");
+        fs::remove_file(chip.join("device")).unwrap();
+        show_usb(&mut service, sampler.sample());
+        assert!(service.snapshot.is_empty());
+    }
+
+    #[test]
+    fn usb_read_only_kernel_projection_keeps_physical_peers_and_exact_limits() {
+        use crate::lighting_usb::{Capability, Service};
+        let f = Fixture::new();
+        let attrs = [
+            ("temp1_input", "31900"),
+            ("fan1_input", "1512"),
+            ("fan2_input", "902"),
+            ("fan3_input", "700"),
+            ("fan6_input", "650"),
+            ("fan8_input", "940"),
+            ("fan9_input", "810"),
+            ("fan10_input", "725"),
+            ("fan11_input", "231"),
+            ("pwm1", "60"),
+            ("pwm1_enable", "2"),
+        ];
+        let mut chips = vec![];
+        for (n, (pair, name)) in [
+            ("3904:F001", "arctic_fan"),
+            ("3904:F001", "arctic_fan"),
+            ("1532:0F3C", "razer_pwm_pc_fan_controller"),
+            ("0B05:1988", "rog_ryujin"),
+            ("0B05:1AA2", "rog_ryujin"),
+            ("1E71:3008", "z53"),
+            ("1E71:300E", "kraken2023"),
+            ("1E71:300C", "kraken2023elite"),
+            ("0C70:F00E", "d5next"),
+            ("0C70:F010", "farbwerk360"),
+            ("1E71:3014", "kraken2023"),
+            ("0B05:1AA3", "rog_ryujin"),
+            ("1044:7A4D", "waterforce"),
+            ("1044:7A46", "waterforce"),
+            ("264A:2329", "thermaltakepsu"),
+            ("264A:232C", "thermaltakepsu"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            chips.push(usb_fixture_chip(&f, n as u32, pair, name, &attrs));
+        }
+        let mut sampler = f.sampler();
+        let mut service = Service::default();
+        let first = sampler.sample();
+        assert!(first.lhm_fan_channels.is_empty());
+        assert!(first.kraken_x3("").is_empty());
+        // The Razer driver itself is named razer_pwm_pc_fan_controller.
+        assert!(first.readings.iter().all(|r| {
+            r.sensor_type != "control" && !r.id.rsplit('/').next().unwrap().starts_with("pwm")
+        }));
+        show_usb(&mut service, first);
+        assert_eq!(service.snapshot.len(), 12, "{:?}", service.snapshot);
+        let fans: Vec<_> = service
+            .snapshot
+            .iter()
+            .filter(|r| r.id() == "3904:F001")
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(fans.len(), 2);
+        assert_ne!(fans[0], fans[1]);
+        for row in service.snapshot.iter() {
+            assert_eq!(row.capability, Capability::Kernel);
+            let labels: Vec<_> = row.readings.iter().map(|r| r.label).collect();
+            match row.usb {
+                (0x3904, _) => assert_eq!(
+                    labels,
+                    [
+                        "Fan 1", "Fan 2", "Fan 3", "Fan 6", "Fan 8", "Fan 9", "Fan 10"
+                    ]
+                ),
+                (0x1532, _) => assert_eq!(labels, ["Fan 1", "Fan 2", "Fan 3", "Fan 6", "Fan 8"]),
+                (0x0b05, 0x1988) => assert!(labels.contains(&"External fan 4")),
+                (0x0b05, 0x1aa2) => assert!(labels.contains(&"Internal fan") && labels.len() == 3),
+                (0x0c70, 0xf010) => assert_eq!(labels, ["Sensor 1"]),
+                (0x264a, 0x2329) => assert!(labels.contains(&"PSU") && labels.contains(&"Fan") && labels.len() == 2),
+                (0x1044, 0x7a4d) => {
+                    assert_eq!(row.readings.iter().find(|r| r.label == "Fan").unwrap().value, 1512.);
+                    assert_eq!(row.readings.iter().find(|r| r.label == "Pump").unwrap().value, 902.);
+                    assert_eq!(row.readings.iter().find(|r| r.label == "Coolant").unwrap().value, 31.9);
+                }
+                _ => assert!(
+                    labels.contains(&"Coolant") && labels.contains(&"Pump") && labels.len() == 3
+                ),
+            }
+        }
+        fs::remove_file(chips[0].join("device")).unwrap();
+        show_usb(&mut service, sampler.sample());
+        assert_eq!(service.snapshot.len(), 11);
+        assert!(service.snapshot.iter().any(|r| r.key == fans[1]));
+        let mut stale = sampler.sample();
+        stale.is_cached_fallback = true;
+        show_usb(&mut service, stale);
+        assert!(service.snapshot.is_empty());
+        for chip in chips {
+            assert_eq!(fs::read_to_string(chip.join("pwm1")).unwrap(), "60\n");
+            assert_eq!(fs::read_to_string(chip.join("pwm1_enable")).unwrap(), "2\n");
+        }
+    }
+}

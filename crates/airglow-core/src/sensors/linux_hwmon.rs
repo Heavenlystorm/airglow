@@ -460,6 +460,7 @@ impl Scan {
         };
         let location = device_key(root, dir);
         let x3 = super::kraken::kernel_pid(&driver, &location);
+        let controller = crate::lighting_usb::hwmon::identity(&driver, &location);
         let mut id = format!("/linux/hwmon/{driver}/{location}");
         let mut suffix = location.rsplit('/').next().unwrap_or(&location);
         if !self.chips.insert(id.clone()) {
@@ -485,6 +486,19 @@ impl Scan {
             let Some(value) = ch.value(source, attr) else {
                 continue;
             };
+            // The Linux driver uses the three fan slots for flow, quality and
+            // conductivity. Do not rank them as tachometers or invent a power
+            // reading from a missing external temperature probe.
+            if driver == "highflownext" && matches!(ch.sensor_type, "fan" | "power") {
+                if controller == Some((0x0c70, 0xf012))
+                    && let Some((name, kind, value)) = crate::lighting_usb::hwmon::high_flow(attr, value)
+                {
+                    self.readings.push(reading(
+                        format!("{id}/{attr}"), &hardware, hw_kind, name.into(), kind, value,
+                    ));
+                }
+                continue;
+            }
             let normalized = label.as_deref().map(key).unwrap_or_default();
             let i = self.readings.len();
             match ch.sensor_type {

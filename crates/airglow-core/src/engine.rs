@@ -38,6 +38,7 @@ use crate::lhm_control::{DEFAULT_DROP_FAILSAFE_DUTY, DrivenLhmChannels, LhmFanCo
 use crate::migrate;
 use crate::openrgb::{OpenRgbClient, OpenRgbControllerMeta, OpenRgbStatus, OpenRgbZoneRoutes};
 use crate::lighting_setup::{self, Bridge, Change, Inventory, LightCheck};
+use crate::lighting_usb;
 mod channel_frame;
 mod channel_worker;
 use crate::sensors::{SensorPoller, SensorSnapshot};
@@ -213,6 +214,7 @@ pub struct EngineSnapshot {
     pub update_status: UpdateStatus,
     pub update_last_error: Option<String>,
     pub hid_devices: Arc<Vec<DiscoveredDevice>>,
+    pub usb_controllers: Arc<Vec<lighting_usb::Controller>>,
     pub openrgb: OpenRgbStatus,
     /// Discovery details stay in-process. Reports expose only reviewed fields.
     pub openrgb_meta: Arc<Vec<OpenRgbControllerMeta>>,
@@ -312,6 +314,7 @@ pub enum EngineCommand {
     ToggleZone(String),
     IdentifyZone(String),
     LightingSetup(lighting_setup::Action),
+    UsbController(lighting_usb::Action),
     UpdateZone(ZoneConfig),
     UpdateZoneLayout { zone_id: String, x: f32, y: f32 },
     EditLayout(geometry::LayoutEdit),
@@ -1582,6 +1585,8 @@ impl Drop for HwShutdownGuard {
 
 struct HwStatusReport {
     hid_devices: Vec<DiscoveredDevice>,
+    usb_targets: Arc<Vec<lighting_usb::Target>>,
+    usb_peer: Option<crate::owned_bridge::Peer>,
     hid_specs: Vec<HidControllerSpec>,
     hid_fan_port_rpms: Vec<(u8, u16)>,
     hub_generation: u64,
@@ -1897,6 +1902,7 @@ fn build_initial_snapshot_with_geoms(
         update_status: UpdateStatus::Idle,
         update_last_error: None,
         hid_devices: Arc::new(Vec::new()),
+        usb_controllers: Arc::default(),
         openrgb: OpenRgbStatus {
             starting: true,
             connected: false,
@@ -4423,6 +4429,8 @@ fn run_engine_inner(
 
     let hw_status = Arc::new(Mutex::new(HwStatusReport {
         hid_devices: Vec::new(),
+        usb_targets: Arc::default(),
+        usb_peer: None,
         hid_specs: Vec::new(),
         hid_fan_port_rpms: Vec::new(),
         hub_generation: 0,
@@ -4472,6 +4480,7 @@ fn run_engine_inner(
                 };
                 let mut openrgb_meta: Arc<Vec<OpenRgbControllerMeta>> = Arc::default();
                 let mut hid_devices: Vec<DiscoveredDevice> = Vec::new();
+                let mut usb_targets = Arc::new(Vec::new());
                 let mut hid_specs: Vec<HidControllerSpec> = Vec::new();
                 let mut cached_hid_vid_pids: Vec<(u16, u16)> = Vec::new();
                 let mut cur_frames: Option<Arc<Vec<ZoneFrame>>> = None;
@@ -4495,6 +4504,8 @@ fn run_engine_inner(
                 let mut last_zone_meta_gen = 0u64;
                 let mut last_openrgb_cfg_gen = 0u64;
                 let mut last_rescan_gen = 0u64;
+                let mut hid_rescan_acked = 0u64;
+                let mut resume_scan_pending = false;
                 let mut last_blackout_gen = 0u64;
                 let mut last_suspend_fan_gen = 0u64;
                 let mut last_resume_gen = 0u64;
@@ -4733,6 +4744,7 @@ fn run_engine_inner(
                             st.openrgb.controllers.clear();
                             st.openrgb.controller_count = 0;
                             st.openrgb_probe_in_flight = false;
+                            st.usb_peer = None;
                         }
                         let (lock, cvar) = &*desired;
                         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -4792,20 +4804,33 @@ fn run_engine_inner(
                         next_openrgb_scan = now + Duration::from_millis(40);
                     }
 
-                    if do_hid_scan {
-                        // Dev/preview runs (`AIRGLOW_NO_HARDWARE=1`) never open HID or OpenRGB, so
-                        // they cannot fight a running Airglow for the user's LEDs and fans.
-                        let (next_hid, next_specs, next_vid_pids) = if no_hardware {
-                            (Vec::new(), Vec::new(), Vec::new())
+                    resume_scan_pending |= did_resume;
+                    let scan = if !do_hid_scan {
+                        None
+                    } else if no_hardware {
+                        Some(Vec::new())
+                    } else {
+                        hid_mgr.try_rescan(resume_scan_pending)
+                    };
+                    if do_hid_scan && scan.is_none() {
+                        // A session worker is opening a device. Preserve existing
+                        // handles and fan deadlines and retry discovery shortly.
+                        next_hid_scan = now + Duration::from_millis(150);
+                        if force_rescan || did_resume {
+                            usb_targets = Arc::default();
+                            scan_dirty = true;
+                        }
+                    }
+                    let do_hid_scan = scan.is_some();
+                    if let Some(next_hid) = scan {
+                        // Revoke keys even if a rescan sees identical paths.
+                        scan_dirty |= hid_rescan_acked != last_rescan_gen || resume_scan_pending;
+                        hid_rescan_acked = last_rescan_gen;
+                        resume_scan_pending = false;
+                        let (next_specs, next_vid_pids) = if no_hardware {
+                            (Vec::new(), Vec::new())
                         } else {
-                            let devs = if did_resume {
-                                hid_mgr.rescan_after_resume()
-                            } else {
-                                hid_mgr.rescan()
-                            };
-                            let specs = hid_mgr.controller_specs().to_vec();
-                            let vid_pids = hid_mgr.active_vid_pids();
-                            (devs, specs, vid_pids)
+                            (hid_mgr.controller_specs().to_vec(), hid_mgr.active_vid_pids())
                         };
                         if !channel_worker.busy() && openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths()) {
                             openrgb_meta = Arc::new(openrgb_client.controller_meta().to_vec());
@@ -4815,6 +4840,11 @@ fn run_engine_inner(
                         if next_vid_pids != cached_hid_vid_pids {
                             cached_hid_vid_pids = next_vid_pids;
                             routes_dirty = true;
+                        }
+                        let candidates = if no_hardware { Vec::new() } else { hid_mgr.usb_candidates() };
+                        if candidates != *usb_targets {
+                            usb_targets = Arc::new(candidates);
+                            scan_dirty = true;
                         }
                         if next_hid != hid_devices || next_specs != hid_specs || !did_initial_scan {
                             hid_devices = next_hid;
@@ -5130,6 +5160,12 @@ fn run_engine_inner(
                         if scan_dirty {
                             let probe_in_flight = openrgb_client.is_probe_in_flight();
                             st.hid_devices = hid_devices.clone();
+                            st.usb_targets = Arc::clone(&usb_targets);
+                            st.usb_peer = if cur_orgb_en && openrgb_status.connected && !probe_in_flight {
+                                crate::owned_bridge::Peer::from_connection(openrgb_client.endpoints(), bridge_pid)
+                            } else {
+                                None
+                            };
                             st.hid_specs = hid_specs.clone();
                             st.openrgb = openrgb_status.clone();
                             st.openrgb_meta = Arc::clone(&openrgb_meta);
@@ -5137,7 +5173,7 @@ fn run_engine_inner(
                             st.led_change = channel_worker.change.clone();
                             st.led_ticket = channel_worker.ticket;
                             st.bridge = channel_worker.bridge;
-                            st.rescan_gen_acked = last_rescan_gen;
+                            st.rescan_gen_acked = hid_rescan_acked;
                             st.scan_gen = scan_gen;
                             last_published_probe_in_flight = probe_in_flight;
                         }
@@ -5206,6 +5242,9 @@ fn run_engine_inner(
         controllers: Vec::new(),
     };
     let mut openrgb_meta: Arc<Vec<OpenRgbControllerMeta>> = Arc::default();
+    let mut usb_service = lighting_usb::Service::default();
+    let mut usb_sdk_pending = false;
+    let mut usb_peer = None;
     let mut led_setup = Arc::new(Inventory::build(&config, &[], &[], Bridge::Offline, Change::Idle, preview_mode()));
     let mut led_ticket = 0u64;
     let mut led_check: Option<Arc<LightCheck>> = None;
@@ -5545,6 +5584,7 @@ fn run_engine_inner(
             maybe_config_changed = true;
             match cmd {
                 EngineCommand::Shutdown => {
+                    usb_service.clear();
                     shutdown = true;
                     break;
                 }
@@ -6378,6 +6418,12 @@ fn run_engine_inner(
                         dirty_save = true;
                     }
                 }
+                EngineCommand::UsbController(action) => {
+                    if let Some(message) = usb_service.command(action) {
+                        last_notice = Some(message.into());
+                    }
+                    force_ui_publish = true;
+                }
                 EngineCommand::LightingSetup(action) => {
                     let allowed = !system_suspended && !system_shutting_down && !hw_worker_dead_notified
                         && backend_setup.is_none() && trial.is_none();
@@ -6514,6 +6560,7 @@ fn run_engine_inner(
                         force_ui_publish = true;
                         continue;
                     }
+                    usb_service.clear();
                     if config.clear_dismissed_zone_ids() {
                         zone_meta_gen = zone_meta_gen.wrapping_add(1);
                         dirty_save = trial.is_none();
@@ -7114,6 +7161,8 @@ fn run_engine_inner(
                         let _ = ready.send(Err("Hardware setup is unavailable while cooling is paused.".into()));
                     } else if fan_tune.as_ref().is_some_and(FanTune::is_running) {
                         let _ = ready.send(Err("Stop fan auto-tune before changing hardware setup.".into()));
+                    } else if !usb_service.prepare_setup() {
+                        let _ = ready.send(Err("USB controls are stopping. Wait for them to close, then retry hardware setup.".into()));
                     } else {
                         let (lock, cvar) = &*shared_cfg;
                         let mut cfg = lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -7124,6 +7173,7 @@ fn run_engine_inner(
                     }
                 }
                 EngineCommand::RescanHardware => {
+                    usb_service.clear();
                     lhm_auth = migrate::load_lhm_auth_header_from(config_writer.store().dir());
                     {
                         let (lock, cvar) = &*hw_desired;
@@ -7320,6 +7370,7 @@ fn run_engine_inner(
                     });
                 }
                 EngineCommand::SystemSuspend => {
+                    usb_service.clear();
                     system_suspended = true;
                     if let Some(tune) = fan_tune.as_mut()
                         && tune.is_running()
@@ -7382,6 +7433,7 @@ fn run_engine_inner(
                     );
                 }
                 EngineCommand::SystemResume => {
+                    usb_service.clear();
                     // A queued wake must never undo a terminal shutdown handover.
                     if system_shutting_down {
                         continue;
@@ -7415,6 +7467,7 @@ fn run_engine_inner(
                     );
                 }
                 EngineCommand::SystemShutdown => {
+                    usb_service.clear();
                     system_shutting_down = true;
                     system_suspended_lights_off = true;
                     pending_crossfade = None;
@@ -7858,6 +7911,7 @@ fn run_engine_inner(
             }
             if !hw_worker_dead_notified {
                 hw_worker_dead_notified = true;
+                usb_service.clear();
                 openrgb_meta = Arc::default();
                 led_setup = Arc::default();
                 led_check = None;
@@ -7902,6 +7956,7 @@ fn run_engine_inner(
             if st.scan_gen != last_seen_scan_gen {
                 last_seen_scan_gen = st.scan_gen;
                 hid_devices = st.hid_devices.clone();
+                let usb_targets = Arc::clone(&st.usb_targets);
                 hid_specs = st.hid_specs.clone();
                 let next_status = st.openrgb.clone();
                 let next_meta = Arc::clone(&st.openrgb_meta);
@@ -7915,9 +7970,14 @@ fn run_engine_inner(
                 };
                 let rescan_gen_acked = st.rescan_gen_acked;
                 let probe_in_flight = st.openrgb_probe_in_flight;
+                usb_sdk_pending = probe_in_flight;
+                usb_peer = st.usb_peer;
                 // Route previews, layout merging and user-facing descriptions
                 // must never hold the hardware worker's RPM publication lock.
                 drop(st);
+                if !system_suspended && !system_shutting_down {
+                    usb_service.discover(&usb_targets);
+                }
                 if hid_devices != *hid_devices_arc {
                     hid_devices_arc = Arc::new(hid_devices.clone());
                 }
@@ -8627,6 +8687,27 @@ fn run_engine_inner(
             force_ui_publish = true;
             force_render = true;
         }
+        if system_shutting_down || system_suspended || hw_worker_dead_notified || hardware_output_disabled() {
+            usb_service.clear();
+        } else if config.settings.demo_mode {
+            usb_service.pause();
+        } else if let Some(message) = usb_service.tick(lighting_usb::Environment {
+            lhm_local: crate::sensors::lhm_is_local(&config.settings.lhm_url),
+            sensors_fresh: !unavailable,
+            blocked: backend_setup.is_some() || led_setup.change.pending() || trial.is_some()
+                || led_check.is_some() || explicit_rediscover_pending.is_some() || workstation_locked,
+            lights_on: effective_scene.on && effective_scene.brightness > 0,
+            peer: usb_peer.filter(|_| config.settings.openrgb_enabled && openrgb_status.connected),
+            sdk_pending: config.settings.openrgb_enabled && (usb_sdk_pending || openrgb_status.starting
+                || (openrgb_status.connected && openrgb_meta.len() != openrgb_status.controller_count as usize)),
+            sdk: &openrgb_meta,
+            conflicts: &conflicts_arc,
+            sensors: &sensors_arc,
+        }, now) {
+            last_notice = Some(message.to_owned());
+            force_ui_publish = true;
+        }
+
         let active_identify = match &identify_target {
             Some((zid, until)) if *until > now => Some(zid.clone()),
             Some(_) => {
@@ -8816,8 +8897,8 @@ fn run_engine_inner(
             cooling_last_error = next_cooling_err.map(str::to_string);
         }
         let using_sample_zones = geometry::is_sample_case_zones(&config.zones);
-        let has_real_hardware =
-            compute_has_real_hardware(&hid_devices, &openrgb_status, &sensors);
+        let has_real_hardware = !usb_service.snapshot.is_empty()
+            || compute_has_real_hardware(&hid_devices, &openrgb_status, &sensors);
 
         let active_frames = frame_pool.active_slice();
         let should_publish_ui = if !sent_first_snapshot || force_ui_publish {
@@ -8830,6 +8911,7 @@ fn run_engine_inner(
                     || (render_studio_preview && !studio_paused)
                     || idle_secs != prev.idle_secs);
             ui_frames_changed
+                || !Arc::ptr_eq(&prev.usb_controllers, &usb_service.snapshot)
                 || non_frame_state_changed(
                     &prev,
                     &NonFrameState {
@@ -9064,6 +9146,7 @@ fn run_engine_inner(
                 update_status: update_status.clone(),
                 update_last_error: update_last_error.clone(),
                 hid_devices: Arc::clone(&hid_devices_arc),
+                usb_controllers: Arc::clone(&usb_service.snapshot),
                 openrgb: openrgb_status.clone(),
                 openrgb_meta: Arc::clone(&openrgb_meta),
                 led_setup: Arc::clone(&led_setup),

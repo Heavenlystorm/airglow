@@ -42,17 +42,23 @@ impl Peer {
 
     /// This can read system tables and must run off the UI and cooling loops.
     pub fn verify(self) -> bool {
+        self.verified_pid().is_some()
+    }
+
+    /// Identify just the verified private server for this live connection.
+    /// Other OpenRGB processes can still control the same HID interface.
+    pub(crate) fn verified_pid(self) -> Option<u32> {
         #[cfg(windows)]
         {
-            windows::verify(self.local, self.server).is_some()
+            windows::verify(self.local, self.server)
         }
         #[cfg(target_os = "linux")]
         {
-            linux::verify(self.child, self.local, self.server).is_some()
+            linux::verify(self.child, self.local, self.server).map(|()| self.child)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            false
+            None
         }
     }
 }
@@ -90,7 +96,7 @@ mod windows {
             && same(Path::new(&args[n + 1]), profile)
     }
 
-    pub(super) fn verify(local: SocketAddrV4, server: SocketAddrV4) -> Option<()> {
+    pub(super) fn verify(local: SocketAddrV4, server: SocketAddrV4) -> Option<u32> {
         let pid = server_pid(local, server)?;
         let backend = paths::validate_elevated_backend_dir(&paths::default_backend_dir()).ok()?;
         let file = paths::backend_manifest_path(&backend);
@@ -120,7 +126,7 @@ mod windows {
         // does not need to read an elevated process's command line. Existing
         // helpers must still prove the exact executable and profile arguments.
         if airglow_setup::managed_socket::private_session(pid, &backend, &manifest)? {
-            return (server_pid(local, server)? == pid).then_some(());
+            return (server_pid(local, server)? == pid).then_some(pid);
         }
         let mut system = System::new();
         let process_id = Pid::from_u32(pid);
@@ -135,7 +141,7 @@ mod windows {
         if !same(process.exe()?, &exe) || !private_arguments(process.cmd(), &exe, &profile) {
             return None;
         }
-        (server_pid(local, server)? == pid).then_some(())
+        (server_pid(local, server)? == pid).then_some(pid)
     }
 
     #[cfg(test)]

@@ -414,3 +414,34 @@ fn cli_fixture_matches_selected_json_on_both_platforms() {
     expected["devices"][0]["backend_version"] = json!(APP_VERSION);
     assert_eq!(parsed(&report), expected);
 }
+
+#[test]
+fn additional_usb_reports_keep_product_and_explicit_outcomes_only() {
+    use crate::lighting_usb::{Reading, Status};
+    let mut device=Controller::fixture((0x264a,0x232e));
+    device.name="PRIVATE SERIAL";
+    device.status=Status::Failed("secret endpoint");
+    device.readings=vec![Reading{label:"Personal",unit:"rpm",value:1234.0}].into();
+    let mut state=snapshot();
+    state.usb_controllers=Arc::new(vec![device.clone(),device,Controller::fixture((0x3904,0xf001)),
+        Controller::fixture((0x0c70,0xf00f))]);
+    let mut report=HardwareReport::from_snapshot(&state,&[]);
+    assert_eq!(report.devices.len(),4);
+    assert_eq!(report.selected_count(),0);
+    for row in &mut report.devices[1..] {
+        assert!(row.label().contains("USB product ID"));
+        assert_eq!(row.result(Feature::Detection),Outcome::Untested);
+        row.included=true;
+        row.set_result(Feature::Rpm,Outcome::Works);
+        row.set_result(Feature::FanControl,Outcome::Works);
+        row.set_result(Feature::StaticColor,Outcome::Partial);
+        row.set_result(Feature::LiveEffects,Outcome::Works);
+    }
+    assert_eq!(parsed(&report)["devices"],json!([
+        {"hardware_id":"264A:232E","backend":"unknown","backend_version":null,"model":null,"results":{"static_color":"partial"}},
+        {"hardware_id":"3904:F001","backend":"unknown","backend_version":null,"model":null,"results":{"rpm":"works"}},
+        {"hardware_id":"0C70:F00F","backend":"unknown","backend_version":null,"model":null,"results":{}}
+    ]));
+    Arc::make_mut(&mut state.config).settings.demo_mode = true;
+    assert!(HardwareReport::from_snapshot(&state,&[]).devices.is_empty());
+}

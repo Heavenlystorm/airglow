@@ -503,6 +503,20 @@ fn outcomes<'a>(
         rows.width(Length::Fill)
     };
     use Feature::*;
+    if let Some(features) = state.draft.devices[index].usb_features() {
+        return card(
+            t,
+            column![
+                heading,
+                text("Record only what you tested. This entry shares the USB product ID and your observations. Device names, colours and live readings stay private.")
+                    .size(12.5)
+                    .font(font)
+                    .color(theme::rgb(t.p.ink_2)),
+                group("USB checks", features),
+            ]
+            .spacing(14),
+        );
+    }
     if state.draft.devices[index].is_kraken_telemetry() {
         return card(
             t,

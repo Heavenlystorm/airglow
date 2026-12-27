@@ -58,6 +58,7 @@ def add_app_sources(tar, prefix, root):
                  "THIRD_PARTY_NOTICES.md", "installer/public-guides.txt",
                  *(f"docs/{p.name}" for p in guides["public_guides"](root)),
                  "hardware/build/native.rs", "hardware/build/components.rs", "hardware/build/validate.rs",
+                 "hardware/build/bridge_usb.rs", "hardware/keychron.json", "hardware/logitech.json",
                  "hardware/native.json", "hardware/profiles.json",
                  "hardware/components.json", "hardware/evidence.json",
                  "hardware/pilot/scenarios.json", "hardware/pilot/runs.json",

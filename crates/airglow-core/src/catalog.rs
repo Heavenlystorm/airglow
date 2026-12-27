@@ -4,6 +4,17 @@ pub mod evidence;
 #[cfg(test)]
 mod tests;
 
+/// Exact product verified against a wildcard detector. No entry claims
+/// matching firmware or a successful physical lighting test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BridgeUsb {
+    pub vid: u16,
+    pub pid: u16,
+    pub model: &'static str,
+    pub detector: &'static str,
+    pub requirement: &'static str,
+}
+
 include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
 /// Read the same records checked at build time. Null IDs and historical records

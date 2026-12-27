@@ -1,0 +1,206 @@
+{
+  "schema": "airglow.logitech.v1",
+  "vendor_id": "046D",
+  "detector": "Logitech HID++ 2.0",
+  "openrgb_revision": "8e16de27858cf2be6af54a33ce003df74cb9fd3e",
+  "devices": [
+    {
+      "product_id": "C095",
+      "model": "Logitech G502 X PLUS",
+      "source": "https://github.com/Ahmedxsaad/g502-hub/blob/main/docs/protocol.md#L755-L765",
+      "lighting": [
+        "8071"
+      ],
+      "note": "Wired C095 or confirmed model 4099 behind a receiver. Check the RGB cluster at runtime."
+    },
+    {
+      "product_id": "C096",
+      "model": "Logitech G705",
+      "source": "https://github.com/AprilNEA/OpenLogi/issues/886#issuecomment-5428204596",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Lighting reported on paired model 409D. Direct USB lighting still needs confirmation."
+    },
+    {
+      "product_id": "C09A",
+      "model": "Logitech PRO 2 LIGHTSPEED",
+      "source": "https://github.com/opigod/pro2-linux/blob/main/docs/protocol.md",
+      "lighting": [
+        "8071"
+      ],
+      "note": "Wired model. Keep the two Superlight mouse IDs separate."
+    },
+    {
+      "product_id": "C32B",
+      "model": "Logitech G910 Orion Spark",
+      "source": "https://github.com/MatMoul/g810-led/blob/master/src/classes/Keyboard.h#L47-L60",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "Driver mapping. Confirm a lighting zone on this Spark revision. Extra media keys can be reported."
+    },
+    {
+      "product_id": "C330",
+      "model": "Logitech G410 Atlas Spectrum",
+      "source": "https://github.com/libratbag/libratbag/issues/1646",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "An owner confirmed lighting. Check zones at runtime. The bridge limits indicator keys."
+    },
+    {
+      "product_id": "C331",
+      "model": "Logitech G810 Orion Spectrum",
+      "source": "https://github.com/MatMoul/g810-led/blob/master/src/classes/Keyboard.h#L47-L60",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "Driver mapping. Confirm a lighting zone and the detected keyboard layout."
+    },
+    {
+      "product_id": "C335",
+      "model": "Logitech G910 Orion Spectrum",
+      "source": "https://github.com/hex-dump/perihub/blob/main/docs/protocols/logitech-g910.md",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "Two lighting zones and per-key data reported. Resolve feature indices on this device."
+    },
+    {
+      "product_id": "C337",
+      "model": "Logitech G810 Orion Spectrum",
+      "source": "https://github.com/MatMoul/g810-led/issues/67",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "An owner reports per-key lighting with a Nordic layout gap. Check zones at runtime."
+    },
+    {
+      "product_id": "C339",
+      "model": "Logitech PRO mechanical keyboard family",
+      "source": "https://github.com/hex-dump/perihub/blob/main/docs/protocols/logitech-pro-kda.md",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "Shared USB ID. The independent feature report covers the PRO K/DA variant."
+    },
+    {
+      "product_id": "C33C",
+      "model": "Logitech G512 / G513 RGB",
+      "source": "https://github.com/MatMoul/g810-led/issues/114#issuecomment-913052078",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "Shared ID. G512 Carbon color confirmed. Verify zones and layout on this variant."
+    },
+    {
+      "product_id": "C342",
+      "model": "Logitech G512 SE",
+      "source": "https://github.com/MatMoul/g810-led/issues/138#issuecomment-560009277",
+      "lighting": [
+        "8070",
+        "8080"
+      ],
+      "note": "An owner confirmed a fixed color. Verify zones on the SE variant."
+    },
+    {
+      "product_id": "C347",
+      "model": "Logitech G715",
+      "source": "https://github.com/libratbag/piper/issues/1123#issuecomment-5382353635",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Wired feature list observed. Confirm usable zones on this connection."
+    },
+    {
+      "product_id": "C348",
+      "model": "Logitech G713",
+      "source": "https://github.com/AprilNEA/OpenLogi/issues/886#issuecomment-5428204596",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Direct USB feature report. Verify key and edge lighting separately."
+    },
+    {
+      "product_id": "C351",
+      "model": "Logitech PRO X 60 LIGHTSPEED",
+      "source": "https://github.com/Gearbench/gearbench/blob/bd7c411cee66094345ba203466e5b5102e53ab1c/gearbench/keyboard.py#L403-L438",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "ID conflict with a G700 receiver listing. Require a positive PRO X 60 identity and lighting response."
+    },
+    {
+      "product_id": "C352",
+      "model": "Logitech PRO X TKL LIGHTSPEED",
+      "source": "https://github.com/pwr-Solaar/Solaar/issues/3155",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "USB model C352 and paired model 40B0. Exclude the RAPID variant."
+    },
+    {
+      "product_id": "C356",
+      "model": "Logitech G915 X LIGHTSPEED",
+      "source": "https://github.com/TheMorpheus407/g915x-heatmap/blob/main/PROTOCOL.md",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Full-size model. Feature indices can vary by transport."
+    },
+    {
+      "product_id": "C357",
+      "model": "Logitech G915 X LIGHTSPEED TKL",
+      "source": "https://github.com/OpenMouse-Project/keyboard-protocol/blob/main/docs/logitech-support.md",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Paired model 40B6 exercised through a C547 receiver. Direct USB cable lighting remains unverified."
+    },
+    {
+      "product_id": "C358",
+      "model": "Logitech G515 TKL",
+      "source": "https://github.com/hex-dump/perihub/issues/574",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Wired 95-key lighting report. Distinct from G515 LIGHTSPEED TKL C355."
+    },
+    {
+      "product_id": "C359",
+      "model": "Logitech G915 X",
+      "source": "https://github.com/hex-dump/perihub/issues/476",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Wired full-size model. Require the device lighting response."
+    },
+    {
+      "product_id": "C35B",
+      "model": "Logitech PRO X TKL RAPID",
+      "source": "https://github.com/gabriellaines/rigdeck/blob/main/docs/protocols/logitech-pro-x-tkl-rapid.md",
+      "lighting": [
+        "8071",
+        "8081"
+      ],
+      "note": "Lighting features observed on USB. Analog key controls are outside this mapping."
+    }
+  ]
+}

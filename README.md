@@ -404,6 +404,10 @@ crates/
 
 ---
 
+## USB controller work in this source tree
+
+[USB controls and readings](docs/USB_EXPANSION.md) lists the experimental lighting, monitoring and identification profiles in Devices. It also explains the optional Linux access rules for Keychron and Logitech. Hardware checks are still pending. The 3.5.0 downloads above predate this work.
+
 ## Building from source (Windows)
 
 [Windows CI](https://github.com/Heavenlystorm/airglow/actions/workflows/ci.yml) · [Linux CI](https://github.com/Heavenlystorm/airglow/actions/workflows/linux.yml) · [Linux build instructions](docs/LINUX.md)

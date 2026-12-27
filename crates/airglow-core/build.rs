@@ -1,4 +1,6 @@
 //! Compile reviewed hardware data into read-only slices. No HID calls or network access.
+#[path = "../../hardware/build/bridge_usb.rs"]
+mod bridge_usb;
 #[path = "../../hardware/build/components.rs"]
 mod components;
 #[path = "src/catalog/evidence.rs"]
@@ -53,6 +55,7 @@ fn main() {
         output.push_str(" },\n");
     }
     output.push_str("];\n");
+    bridge_usb::emit(&mut output);
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     fs::write(out.join("catalog.rs"), output).expect("write static hardware catalog");
 }

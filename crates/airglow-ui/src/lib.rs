@@ -33,6 +33,7 @@ pub mod views_palette;
 pub mod views_system;
 pub mod channel_ui;
 pub mod report_ui;
+pub mod usb_ui;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -561,6 +562,7 @@ pub enum Message {
     ShowChannelSetup,
     ChannelSetup(channel_ui::Action),
     HardwareReport(report_ui::Action),
+    Usb(usb_ui::Action),
     Noop,
     CancelReview,
     ConfirmReview,
@@ -1050,6 +1052,7 @@ pub struct AirglowApp {
     pub setup_guide: Option<SetupGoal>,
     pub(crate) channel_setup: Option<channel_ui::State>,
     pub(crate) report: Option<report_ui::State>,
+    pub(crate) usb_draft: Option<usb_ui::Draft>,
     pub pulse_span: PulseSpan,
 
     // Navigation shell (sidebar / rail, profile switcher) and Nightlight's live accent
@@ -1862,6 +1865,7 @@ impl AirglowApp {
             tab: initial_tab,
             setup_guide,
             channel_setup: None,
+            usb_draft: None,
             report: None,
             pulse_span,
             profile_menu_open: launch.profile_menu,
@@ -2131,6 +2135,7 @@ impl AirglowApp {
             tab: Tab::Overview,
             setup_guide: None,
             channel_setup: None,
+            usb_draft: None,
             report: None,
             pulse_span,
             profile_menu_open: false,
@@ -2777,6 +2782,7 @@ impl AirglowApp {
     /// dashboard tab, settings section, or overview editor (e.g. via Command Palette).
     fn exit_overlay_modes_for_nav(&mut self) -> Task<Message> {
         if self.tab != Tab::Devices {
+            self.usb_draft = None;
             self.report = None;
             channel_ui::close(self);
         }
@@ -3134,6 +3140,7 @@ impl AirglowApp {
         let prev_motion_pref = self.snapshot.config.appearance.motion;
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
+        usb_ui::refresh(self);
         if let Some(state) = self.channel_setup.as_mut() {
             state.refresh(&self.snapshot);
         }
@@ -4659,6 +4666,8 @@ impl AirglowApp {
                     self.pending_profile_delete = None;
                 } else if self.confirm_zone_reset {
                     self.confirm_zone_reset = false;
+                } else if self.tab == Tab::Devices && self.usb_draft.is_some() {
+                    self.usb_draft = None;
                 } else if self.tab == Tab::Devices && self.channel_setup.is_some() {
                     return channel_ui::update(self, channel_ui::Action::Back);
                 } else if self.tab == Tab::Devices && self.report.is_some() {
@@ -6146,15 +6155,24 @@ impl AirglowApp {
                 self.report = None;
                 Task::batch([nav, channel_ui::update(self, channel_ui::Action::Open)])
             }
-            Message::ChannelSetup(action) => channel_ui::update(self, action),
-            Message::HardwareReport(action) => report_ui::update(self, action),
+            Message::Usb(action) => usb_ui::update(self, action),
+            Message::ChannelSetup(action) => {
+                self.usb_draft = None;
+                channel_ui::update(self, action)
+            }
+            Message::HardwareReport(action) => {
+                self.usb_draft = None;
+                report_ui::update(self, action)
+            }
             Message::RescanHardware => {
+                self.usb_draft = None;
                 if self.send_engine(EngineCommand::RescanHardware) {
                     self.show_toast("Rescanning hardware & sensors…", 0xa5dece);
                 }
                 Task::none()
             }
             Message::RediscoverZones => {
+                self.usb_draft = None;
                 if self.send_engine(EngineCommand::RediscoverZones) {
                     self.show_toast("Rediscovering hardware zones…", 0xa5dece);
                 }
@@ -7856,6 +7874,7 @@ fn preview_blocks(message: &Message) -> bool {
             | Message::ToggleIpcServer(_)
             | Message::ToggleOpenRgb(_)
             | Message::RescanHardware
+            | Message::Usb(_)
             | Message::IdentifyZone(_)
             | Message::RediscoverZones
             | Message::ApplyEndpoint(_)
