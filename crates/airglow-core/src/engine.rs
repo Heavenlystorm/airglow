@@ -37,6 +37,9 @@ use crate::ipc::{
 use crate::lhm_control::{DEFAULT_DROP_FAILSAFE_DUTY, DrivenLhmChannels, LhmFanController};
 use crate::migrate;
 use crate::openrgb::{OpenRgbClient, OpenRgbControllerMeta, OpenRgbStatus, OpenRgbZoneRoutes};
+use crate::lighting_setup::{self, Bridge, Change, Inventory, LightCheck};
+mod channel_frame;
+mod channel_worker;
 use crate::sensors::{SensorPoller, SensorSnapshot};
 use crate::system::{self, ConflictingApp};
 use crate::updates::{self, UpdateStatus};
@@ -211,6 +214,10 @@ pub struct EngineSnapshot {
     pub update_last_error: Option<String>,
     pub hid_devices: Arc<Vec<DiscoveredDevice>>,
     pub openrgb: OpenRgbStatus,
+    /// Discovery details stay in-process. Reports expose only reviewed fields.
+    pub openrgb_meta: Arc<Vec<OpenRgbControllerMeta>>,
+    pub led_setup: Arc<Inventory>,
+    pub checking_leds: Option<String>,
     pub using_sample_zones: bool,
     pub has_real_hardware: bool,
     pub ipc_mode: IpcLightingMode,
@@ -304,6 +311,7 @@ pub enum EngineCommand {
     SetStartWithWindows(bool),
     ToggleZone(String),
     IdentifyZone(String),
+    LightingSetup(lighting_setup::Action),
     UpdateZone(ZoneConfig),
     UpdateZoneLayout { zone_id: String, x: f32, y: f32 },
     EditLayout(geometry::LayoutEdit),
@@ -1168,6 +1176,7 @@ fn all_hubs_measured(hubs: &[(String, u8)], rpms: &[(u8, u16)]) -> bool {
 #[cfg_attr(test, derive(Default))]
 struct HwDesiredState {
     frames: Option<Arc<Vec<ZoneFrame>>>,
+    frame_check: Option<channel_frame::Request>,
     zone_orders: Vec<ColorOrder>,
     zone_ids: Vec<String>,
     dismissed_zone_ids: Vec<String>,
@@ -1183,6 +1192,7 @@ struct HwDesiredState {
     openrgb_host: String,
     openrgb_port: u16,
     openrgb_cfg_gen: u64,
+    resize: Option<channel_worker::Submission>,
     rescan_gen: u64,
     led_paused: bool,
     blackout_gen: u64,
@@ -1502,6 +1512,9 @@ mod emergency_tests {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // Winsock can inherit nonblocking mode from the listener.
+                // Keep accept bounded, then wait for the full loopback request.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut line = String::new();
                 BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -1574,8 +1587,11 @@ struct HwStatusReport {
     hub_generation: u64,
     hubs_measured: bool,
     openrgb: OpenRgbStatus,
-    openrgb_meta: Vec<OpenRgbControllerMeta>,
+    openrgb_meta: Arc<Vec<OpenRgbControllerMeta>>,
     openrgb_probe_in_flight: bool,
+    bridge: Bridge,
+    led_change: Change,
+    led_ticket: u64,
     rescan_gen_acked: u64,
     fan_rpms: Vec<(String, u16)>,
     scan_gen: u64,
@@ -1646,7 +1662,7 @@ impl EngineHandle {
         let loaded_from_corrupt = outcome.loaded_from_corrupt;
         let initial_notice = outcome.notice;
         let initial_geoms: Vec<ZoneGeometry> =
-            config.zones.iter().map(ZoneGeometry::from_layout).collect();
+            config.zones.iter().map(|z| ZoneGeometry::from_accessory(z, config.accessories.get(&z.id))).collect();
         let initial = build_initial_snapshot_with_geoms(
             &config,
             &initial_geoms,
@@ -1733,6 +1749,8 @@ impl EngineHandle {
     /// Wait up to `timeout` for USB fan handover, optional LED blackout and any
     /// outstanding LHM fan release. Read-only polling need not finish first.
     /// An unconfirmed USB or LHM handover, stopped engine or timeout returns `false`.
+    /// A successful handover only confirms cooling. SDK blackout is best-effort
+    /// and can be skipped if a channel change cannot release its stream in time.
     pub fn suspend_sync(&self, timeout: Duration) -> bool {
         if !self.is_alive() {
             return false;
@@ -1789,7 +1807,7 @@ fn build_initial_snapshot(
     last_notice: Option<String>,
     loaded_from_corrupt_config: bool,
 ) -> EngineSnapshot {
-    let geoms: Vec<ZoneGeometry> = config.zones.iter().map(ZoneGeometry::from_layout).collect();
+    let geoms: Vec<ZoneGeometry> = config.zones.iter().map(|z| ZoneGeometry::from_accessory(z, config.accessories.get(&z.id))).collect();
     build_initial_snapshot_with_geoms(
         config,
         &geoms,
@@ -1886,6 +1904,9 @@ fn build_initial_snapshot_with_geoms(
             message: "Scanning…".to_string(),
             controllers: Vec::new(),
         },
+        openrgb_meta: Arc::default(),
+        led_setup: Arc::new(Inventory::build(config, &[], &[], Bridge::Offline, Change::Idle, preview_mode())),
+        checking_leds: None,
         using_sample_zones: geometry::is_sample_case_zones(&config.zones),
         has_real_hardware: false,
         ipc_mode: IpcLightingMode::Normal,
@@ -2346,15 +2367,11 @@ struct ZoneDiscoveryChange {
     total_count: usize,
 }
 
-/// Synthesizes real hardware zones from discovered native HID + OpenRGB controllers and merges
-/// them into `zones`:
-/// - When `explicit == false` (automatic background discovery): uses
-///   [`geometry::merge_discovered_zones_auto`], replacing untouched sample zones on fresh installs
-///   and appending only brand-new controllers on existing configs (never re-adding intentionally
-///   omitted sibling channels or persisted `dismissed_zone_ids`).
-/// - When `explicit == true` (user-triggered **Rediscover zones**): uses
-///   [`geometry::merge_discovered_zones`] to restore any missing/dismissed hardware zones while
-///   still avoiding duplicate OpenRGB controllers.
+/// Merge detected hardware while preserving existing physical OpenRGB routes.
+/// Background discovery replaces untouched samples or appends new controllers
+/// without bringing back omitted channels. Explicit rediscovery can restore
+/// missing outputs. Both paths check legacy aliases and identical controllers
+/// through [`geometry::merge_hardware_zones`] before changing the layout.
 fn apply_discovered_hardware_zones(
     zones: &mut Vec<ZoneConfig>,
     hid_specs: &[HidControllerSpec],
@@ -2362,19 +2379,11 @@ fn apply_discovered_hardware_zones(
     dismissed_zone_ids: &[String],
     explicit: bool,
 ) -> Option<ZoneDiscoveryChange> {
-    let discovered = geometry::discover_hardware_zones(
-        hid_specs, openrgb_meta, zones, dismissed_zone_ids,
-    );
-    if discovered.is_empty() {
-        return None;
-    }
     let was_sample = geometry::is_sample_case_zones(zones);
     let prev_len = zones.len();
-    let merged = if explicit {
-        geometry::merge_discovered_zones(zones, &discovered)
-    } else {
-        geometry::merge_discovered_zones_auto(zones, &discovered, dismissed_zone_ids)
-    };
+    let merged = geometry::merge_hardware_zones(
+        zones, hid_specs, openrgb_meta, dismissed_zone_ids, explicit,
+    );
     if merged == *zones {
         return None;
     }
@@ -4045,6 +4054,7 @@ fn run_engine_inner(
     let hw_desired = Arc::new((
         Mutex::new(HwDesiredState {
             frames: None,
+            frame_check: None,
             zone_orders: initial_zone_orders,
             zone_ids: initial_zone_ids,
             dismissed_zone_ids: config.dismissed_zone_ids.clone(),
@@ -4061,6 +4071,7 @@ fn run_engine_inner(
             openrgb_host: config.settings.openrgb_host.clone(),
             openrgb_port: config.settings.openrgb_port,
             openrgb_cfg_gen: 1,
+            resize: None,
             rescan_gen: 1,
             led_paused: false,
             blackout_gen: 0,
@@ -4423,8 +4434,11 @@ fn run_engine_inner(
             message: "Scanning…".to_string(),
             controllers: Vec::new(),
         },
-        openrgb_meta: Vec::new(),
+        openrgb_meta: Arc::default(),
         openrgb_probe_in_flight: false,
+        bridge: Bridge::Offline,
+        led_change: Change::Idle,
+        led_ticket: 0,
         rescan_gen_acked: 0,
         fan_rpms: Vec::new(),
         scan_gen: 0,
@@ -4448,6 +4462,7 @@ fn run_engine_inner(
                 #[cfg(target_os = "linux")]
                 let mut bridge = crate::linux_bridge::BundledBridge::default();
                 let mut openrgb_client = OpenRgbClient::new();
+                let mut channel_worker = channel_worker::Worker::default();
                 let mut openrgb_status = OpenRgbStatus {
                     starting: true,
                     connected: false,
@@ -4455,11 +4470,13 @@ fn run_engine_inner(
                     message: "Scanning…".to_string(),
                     controllers: Vec::new(),
                 };
-                let mut openrgb_meta: Vec<OpenRgbControllerMeta> = Vec::new();
+                let mut openrgb_meta: Arc<Vec<OpenRgbControllerMeta>> = Arc::default();
                 let mut hid_devices: Vec<DiscoveredDevice> = Vec::new();
                 let mut hid_specs: Vec<HidControllerSpec> = Vec::new();
                 let mut cached_hid_vid_pids: Vec<(u16, u16)> = Vec::new();
                 let mut cur_frames: Option<Arc<Vec<ZoneFrame>>> = None;
+                let mut test_buffer = channel_frame::Buffer::default();
+                let mut frame_check = None;
                 let mut cur_zone_orders: Vec<ColorOrder> = Vec::new();
                 let mut cur_zone_ids: Vec<String> = Vec::new();
                 let mut cur_dismissed_zone_ids: Vec<String> = Vec::new();
@@ -4512,27 +4529,7 @@ fn run_engine_inner(
                         *dirty = false;
                     }
                     if routes.has_openrgb_zones {
-                        let empty_pos = Arc::new(Vec::new());
-                        let empty_rings = Arc::new(Vec::new());
-                        let black_frames: Vec<ZoneFrame> = zone_ids
-                            .iter()
-                            .map(|zid| ZoneFrame {
-                                zone_id: zid.clone(),
-                                zone_name: String::new(),
-                                enabled: true,
-                                layout: ZoneLayout::Strip {
-                                    leds: 64,
-                                    x: 0.5,
-                                    y: 0.5,
-                                    angle: 0.0,
-                                    length: 0.3,
-                                    reverse: false,
-                                },
-                                canvas_pos: Arc::clone(&empty_pos),
-                                fan_rings: Arc::clone(&empty_rings),
-                                colors: vec![[0, 0, 0]; 64],
-                            })
-                            .collect();
+                        let black_frames = channel_frame::blackout(client.controller_meta(), routes, zone_ids);
                         client.push_routed_plan_with_orders(routes, &black_frames, &[]);
                     } else if legacy_openrgb_frame_allowed(zone_ids, dismissed_ids) {
                         let skip_mask = client.build_skip_mask_with_dismissed(
@@ -4558,6 +4555,7 @@ fn run_engine_inner(
                         fan_power,
                         rescan_gen,
                         openrgb_cfg_changed,
+                        mut channel_submission,
                         blackout_gen,
                         blackout_ack_gen,
                         suspend_fan_gen,
@@ -4576,6 +4574,7 @@ fn run_engine_inner(
                             && guard.zone_meta_gen == last_zone_meta_gen
                             && guard.rescan_gen == last_rescan_gen
                             && guard.openrgb_cfg_gen == last_openrgb_cfg_gen
+                            && guard.resize.is_none()
                             && guard.blackout_gen == last_blackout_gen
                             && guard.suspend_fan_gen == last_suspend_fan_gen
                             && guard.resume_gen == last_resume_gen
@@ -4599,7 +4598,7 @@ fn run_engine_inner(
                             if hid_mgr.has_fan_ports() {
                                 next_wakeup = next_wakeup.min(next_fan_rpm_poll);
                             }
-                            if openrgb_client.is_probe_in_flight() {
+                            if openrgb_client.is_probe_in_flight() || channel_worker.waiting() {
                                 next_wakeup =
                                     next_wakeup.min(Instant::now() + Duration::from_millis(40));
                             }
@@ -4614,6 +4613,7 @@ fn run_engine_inner(
                         let has_frame = guard.frame_gen != last_frame_gen;
                         if has_frame {
                             cur_frames = guard.frames.take();
+                            frame_check = guard.frame_check.take();
                         }
                         if guard.zone_meta_gen != last_zone_meta_gen {
                             last_zone_meta_gen = guard.zone_meta_gen;
@@ -4638,6 +4638,7 @@ fn run_engine_inner(
                             guard.fan_power,
                             guard.rescan_gen,
                             openrgb_cfg_changed,
+                            guard.resize.take(),
                             guard.blackout_gen,
                             guard.blackout_ack_gen,
                             guard.suspend_fan_gen,
@@ -4674,6 +4675,14 @@ fn run_engine_inner(
                         }
                     }
 
+                    // Fan handover above takes priority. Cancel active or queued
+                    // setup without waiting for a blocked owner check or SDK read.
+                    let parked_setup = (fan_power != FanPower::Running || did_suspend_fan)
+                        && channel_worker.park(&mut openrgb_client, channel_submission.take());
+                    if parked_setup {
+                        routes_dirty = true;
+                        scan_dirty = true;
+                    }
                     // Execute suspend/shutdown LED blackout FIRST so synchronous sleep callers
                     // (`EngineHandle::suspend_sync`) finish in milliseconds without waiting for
                     // periodic HID or OpenRGB scans.
@@ -4682,7 +4691,11 @@ fn run_engine_inner(
                         last_blackout_gen = blackout_gen;
                         if !no_hardware {
                             hid_mgr.blackout();
-                            if cur_orgb_en && openrgb_status.has_controllers() {
+                            if cur_orgb_en && (openrgb_status.has_controllers() || parked_setup)
+                                && channel_worker.reclaim_blackout(
+                                    &mut openrgb_client, &desired, Some((blackout_gen, resume_gen)),
+                                )
+                            {
                                 blackout_openrgb(
                                     &mut openrgb_client,
                                     &mut cached_openrgb_routes,
@@ -4691,6 +4704,9 @@ fn run_engine_inner(
                                     &cur_dismissed_zone_ids,
                                     &cached_hid_vid_pids,
                                 );
+                            } else if cur_orgb_en && parked_setup {
+                                // This is a separate outcome from the USB fan handover.
+                                eprintln!("airglow-hw: OpenRGB blackout skipped during channel setup. The previous lighting may remain visible.");
                             }
                         }
                     }
@@ -4704,6 +4720,20 @@ fn run_engine_inner(
                     // A fan handover must survive later frame notifications, forced
                     // rescans and queued retries. Leave LEDs as-is if blackout was off.
                     if fan_power != FanPower::Running {
+                        if parked_setup {
+                            openrgb_client.disconnect();
+                            let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
+                            scan_gen = scan_gen.wrapping_add(1);
+                            st.scan_gen = scan_gen;
+                            st.led_change = channel_worker.change.clone();
+                            st.led_ticket = channel_worker.ticket;
+                            st.bridge = Bridge::Offline;
+                            st.openrgb_meta = Arc::default();
+                            st.openrgb.connected = false;
+                            st.openrgb.controllers.clear();
+                            st.openrgb.controller_count = 0;
+                            st.openrgb_probe_in_flight = false;
+                        }
                         let (lock, cvar) = &*desired;
                         let guard = lock.lock().unwrap_or_else(|p| p.into_inner());
                         let _parked = cvar.wait_while(guard, |g| {
@@ -4733,10 +4763,34 @@ fn run_engine_inner(
                     }
                     let do_hid_scan =
                         force_rescan || did_resume || (!did_blackout && now >= next_hid_scan);
-                    let do_openrgb_scan = force_rescan
+                    let was_busy = channel_worker.busy();
+                    let interrupt_setup = force_rescan || openrgb_cfg_changed || did_resume
+                        || did_blackout || did_suspend_fan || cur_led_paused || no_hardware || !cur_orgb_en;
+                    if let Some(result) = channel_worker.poll(&mut openrgb_client, interrupt_setup) {
+                        openrgb_status = result;
+                        openrgb_meta = Arc::new(openrgb_client.controller_meta().to_vec());
+                        next_openrgb_scan = Instant::now() + sdk_rescan_interval(&openrgb_status);
+                        routes_dirty = true;
+                        scan_dirty = true;
+                    }
+                    if was_busy && !channel_worker.busy() {
+                        openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths());
+                        openrgb_meta = Arc::new(openrgb_client.controller_meta().to_vec());
+                        routes_dirty = true;
+                        scan_dirty = true;
+                    }
+                    if let Some(job) = channel_submission {
+                        channel_worker.begin(job, &mut openrgb_client, Arc::clone(&desired), interrupt_setup);
+                        scan_dirty = true;
+                    }
+                    let deferred = channel_worker.take_rescan();
+                    let do_openrgb_scan = !channel_worker.busy() && (deferred || force_rescan
                         || openrgb_cfg_changed
                         || did_resume
-                        || (!did_blackout && now >= next_openrgb_scan);
+                        || (!did_blackout && now >= next_openrgb_scan));
+                    if channel_worker.busy() {
+                        next_openrgb_scan = now + Duration::from_millis(40);
+                    }
 
                     if do_hid_scan {
                         // Dev/preview runs (`AIRGLOW_NO_HARDWARE=1`) never open HID or OpenRGB, so
@@ -4753,8 +4807,8 @@ fn run_engine_inner(
                             let vid_pids = hid_mgr.active_vid_pids();
                             (devs, specs, vid_pids)
                         };
-                        if openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths()) {
-                            openrgb_meta = openrgb_client.controller_meta().to_vec();
+                        if !channel_worker.busy() && openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths()) {
+                            openrgb_meta = Arc::new(openrgb_client.controller_meta().to_vec());
                             routes_dirty = true;
                             scan_dirty = true;
                         }
@@ -4779,16 +4833,17 @@ fn run_engine_inner(
                     if cur_orgb_en
                         && !no_hardware
                         && !force_rescan
+                        && !channel_worker.busy()
                         && !openrgb_cfg_changed
                         && let Some(probed) = openrgb_client.check_probe_ready()
                     {
                         #[cfg(target_os = "linux")]
                         let probed = bridge.observe(probed, Instant::now());
                         let next_meta = openrgb_client.controller_meta().to_vec();
-                        if probed != openrgb_status || next_meta != openrgb_meta || !did_initial_scan
+                        if probed != openrgb_status || next_meta != *openrgb_meta || !did_initial_scan
                         {
                             openrgb_status = probed;
-                            openrgb_meta = next_meta;
+                            openrgb_meta = Arc::new(next_meta);
                             routes_dirty = true;
                             scan_dirty = true;
                         }
@@ -4799,8 +4854,9 @@ fn run_engine_inner(
                         if force_rescan || openrgb_cfg_changed || did_resume {
                             sdk_retried = false;
                         }
-                        if force_rescan || openrgb_cfg_changed {
+                        if deferred || force_rescan || openrgb_cfg_changed {
                             openrgb_client.disconnect();
+                            openrgb_client.set_native_rgb_paths(hid_mgr.active_rgb_paths());
                         }
                         #[cfg(target_os = "linux")]
                         bridge.reconcile(
@@ -4844,11 +4900,11 @@ fn run_engine_inner(
                             let next_status = bridge.observe(next_status, Instant::now());
                             let next_meta = openrgb_client.controller_meta().to_vec();
                             if next_status != openrgb_status
-                                || next_meta != openrgb_meta
+                                || next_meta != *openrgb_meta
                                 || !did_initial_scan
                             {
                                 openrgb_status = next_status;
-                                openrgb_meta = next_meta;
+                                openrgb_meta = Arc::new(next_meta);
                                 routes_dirty = true;
                                 scan_dirty = true;
                             }
@@ -4867,7 +4923,7 @@ fn run_engine_inner(
                                 || !did_initial_scan
                             {
                                 openrgb_status = next_orgb;
-                                openrgb_meta.clear();
+                                openrgb_meta = Arc::default();
                                 routes_dirty = true;
                                 scan_dirty = true;
                             }
@@ -4875,7 +4931,15 @@ fn run_engine_inner(
                         }
                     }
 
-                    if cur_orgb_en && openrgb_status.has_controllers() && routes_dirty {
+                    #[cfg(target_os = "linux")]
+                    let bridge_pid = bridge.owned_pid();
+                    #[cfg(not(target_os = "linux"))]
+                    let bridge_pid = None;
+                    if (scan_dirty || channel_worker.waiting())
+                        && channel_worker.check_owner(&openrgb_client, bridge_pid) {
+                        scan_dirty = true;
+                    }
+                    if !channel_worker.busy() && cur_orgb_en && openrgb_status.has_controllers() && routes_dirty {
                         cached_openrgb_routes = filter_openrgb_routes_for_hid(
                             openrgb_client.build_routes_for_zones_with_dismissed(
                                 &cur_zone_ids,
@@ -4980,13 +5044,17 @@ fn run_engine_inner(
                             && !no_hardware
                             && !cur_led_paused
                         {
+                            let (usb_frames, sdk_frames) = test_buffer.render(
+                                frames, frame_check.take(), scan_gen, Instant::now(),
+                                &openrgb_meta, &cached_openrgb_routes,
+                            );
                             hid_mgr.write_zone_frames_with_meta_and_dismissed(
-                                frames,
+                                usb_frames,
                                 &cur_zone_orders,
                                 &cur_zone_ids,
                                 &cur_dismissed_zone_ids,
                             );
-                            if cur_orgb_en && openrgb_status.has_controllers() {
+                            if !channel_worker.busy() && cur_orgb_en && openrgb_status.has_controllers() {
                                 if routes_dirty {
                                     cached_openrgb_routes = filter_openrgb_routes_for_hid(
                                         openrgb_client.build_routes_for_zones_with_dismissed(
@@ -5000,7 +5068,7 @@ fn run_engine_inner(
                                 if cached_openrgb_routes.has_openrgb_zones {
                                     openrgb_client.push_routed_plan_with_orders(
                                         &cached_openrgb_routes,
-                                        frames,
+                                        sdk_frames,
                                         &cur_zone_orders,
                                     );
                                 } else if legacy_openrgb_frame_allowed(
@@ -5022,12 +5090,19 @@ fn run_engine_inner(
                                         &skip_mask,
                                     );
                                 }
+                                if openrgb_client.is_connected() && openrgb_meta.iter().zip(openrgb_client.controller_meta())
+                                    .any(|(old,new)| old.link.mode != new.link.mode) {
+                                    openrgb_meta = Arc::new(openrgb_client.controller_meta().to_vec());
+                                    scan_gen = scan_gen.wrapping_add(1);
+                                    scan_dirty = true;
+                                }
                                 if !openrgb_client.is_connected() {
+                                    channel_worker.check_owner(&openrgb_client, None);
                                     openrgb_status.connected = false;
                                     openrgb_status.controller_count = 0;
                                     openrgb_status.controllers.clear();
                                     openrgb_status.message = "OpenRGB disconnected".to_string();
-                                    openrgb_meta.clear();
+                                    openrgb_meta = Arc::default();
                                     // The SDK server can invalidate controller indexes at
                                     // any time. Re-probe once now, then use normal backoff.
                                     next_openrgb_scan = Instant::now() + sdk_disconnect_delay(&mut sdk_retried);
@@ -5057,8 +5132,11 @@ fn run_engine_inner(
                             st.hid_devices = hid_devices.clone();
                             st.hid_specs = hid_specs.clone();
                             st.openrgb = openrgb_status.clone();
-                            st.openrgb_meta = openrgb_meta.clone();
-                            st.openrgb_probe_in_flight = probe_in_flight;
+                            st.openrgb_meta = Arc::clone(&openrgb_meta);
+                            st.openrgb_probe_in_flight = probe_in_flight || channel_worker.busy();
+                            st.led_change = channel_worker.change.clone();
+                            st.led_ticket = channel_worker.ticket;
+                            st.bridge = channel_worker.bridge;
                             st.rescan_gen_acked = last_rescan_gen;
                             st.scan_gen = scan_gen;
                             last_published_probe_in_flight = probe_in_flight;
@@ -5084,7 +5162,11 @@ fn run_engine_inner(
                         |duty| hid_mgr.handover_fans(duty, Duration::from_millis(25)),
                     );
                     hid_mgr.blackout();
-                    if cur_orgb_en && openrgb_client.is_connected() {
+                    let parked_setup = channel_worker.park(&mut openrgb_client, None);
+                    if parked_setup {
+                        routes_dirty = true;
+                    }
+                    if cur_orgb_en && channel_worker.reclaim_blackout(&mut openrgb_client, &desired, None) {
                         blackout_openrgb(
                             &mut openrgb_client,
                             &mut cached_openrgb_routes,
@@ -5093,6 +5175,8 @@ fn run_engine_inner(
                             &cur_dismissed_zone_ids,
                             &cached_hid_vid_pids,
                         );
+                    } else if cur_orgb_en && parked_setup {
+                        eprintln!("airglow-hw: OpenRGB unavailable for blackout during shutdown. The previous lighting may remain visible.");
                     }
                 }
                 openrgb_client.disconnect();
@@ -5121,7 +5205,12 @@ fn run_engine_inner(
         message: "Scanning…".to_string(),
         controllers: Vec::new(),
     };
-    let mut openrgb_meta: Vec<OpenRgbControllerMeta> = Vec::new();
+    let mut openrgb_meta: Arc<Vec<OpenRgbControllerMeta>> = Arc::default();
+    let mut led_setup = Arc::new(Inventory::build(&config, &[], &[], Bridge::Offline, Change::Idle, preview_mode()));
+    let mut led_ticket = 0u64;
+    let mut led_check: Option<Arc<LightCheck>> = None;
+    let mut pushed_led_check = false;
+    let mut refresh_sdk_frame = false;
     let mut explicit_rediscover_pending: Option<u64> = None;
     let mut hw_fan_rpms: Vec<(String, u16)> = Vec::new();
     let mut hub_generation = 0u64;
@@ -5286,7 +5375,7 @@ fn run_engine_inner(
     let mut prev_scene_sig: Option<SceneCrossfadeSig> = None;
 
     let mut cached_geoms: Vec<ZoneGeometry> = initial_geoms
-        .unwrap_or_else(|| config.zones.iter().map(ZoneGeometry::from_layout).collect());
+        .unwrap_or_else(|| config.zones.iter().map(|z| ZoneGeometry::from_accessory(z, config.accessories.get(&z.id))).collect());
     let mut frame_pool = FramePool::new(&config.zones, &cached_geoms);
     let mut studio_preview_pool: Option<FramePool> = None;
     let empty_frames_arc: Arc<Vec<ZoneFrame>> = Arc::new(Vec::new());
@@ -6289,13 +6378,74 @@ fn run_engine_inner(
                         dirty_save = true;
                     }
                 }
+                EngineCommand::LightingSetup(action) => {
+                    let allowed = !system_suspended && !system_shutting_down && !hw_worker_dead_notified
+                        && backend_setup.is_none() && trial.is_none();
+                    let outcome = if matches!(action, lighting_setup::Action::StopCheck) {
+                        Ok(lighting_setup::Effect::Stop)
+                    } else if !allowed {
+                        Err("Finish the current trial or hardware operation first.".to_owned())
+                    } else {
+                        lighting_setup::apply(action, &mut config, &led_setup, &hid_specs, &openrgb_meta, cmd_now)
+                    };
+                    match outcome {
+                        Ok(lighting_setup::Effect::Resize(request)) => {
+                            let (lock, cvar) = &*hw_desired;
+                            let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            if hw.resize.is_some() || hw_worker.is_none() || hardware_output_disabled()
+                                || hw.shutdown || !hw.openrgb_enabled || hw.led_paused
+                            {
+                                last_notice = Some("The managed lighting service is unavailable. Rescan first.".into());
+                            } else {
+                                led_check = None;
+                                Arc::make_mut(&mut led_setup).change = Change::Applying {
+                                    id: request.controller.zone_id(request.zone_index),
+                                    count: request.led_count,
+                                };
+                                led_ticket = led_ticket.wrapping_add(1);
+                                hw.resize = Some(channel_worker::Submission::from_request(led_ticket, *request, &hw));
+                                cvar.notify_one();
+                            }
+                        }
+                        Ok(lighting_setup::Effect::Updated(message)) => {
+                            // A late probe must not undo the user's newer choice to
+                            // leave a channel unused or restore a single sibling.
+                            explicit_rediscover_pending = None;
+                            led_check = None;
+                            identify_target = None;
+                            zones_dirty = true;
+                            zone_meta_gen = zone_meta_gen.wrapping_add(1);
+                            led_setup = Arc::new(Inventory::build(&config, &hid_specs, &openrgb_meta,
+                                led_setup.bridge, led_setup.change.clone(), preview_mode()));
+                            last_notice = Some(message.into());
+                            dirty_save = true;
+                            maybe_config_changed = true;
+                        }
+                        Ok(lighting_setup::Effect::Check(check)) => {
+                            if !effective_scene_arc.on || effective_scene_arc.brightness == 0 {
+                                last_notice = Some("Turn on lighting before testing a channel.".into());
+                            } else {
+                                led_check = Some(Arc::new(check));
+                                identify_target = None;
+                            }
+                        }
+                        Ok(lighting_setup::Effect::Stop) => led_check = None,
+                        Err(message) => last_notice = Some(message),
+                    }
+                    force_ui_publish = true;
+                    force_render = true;
+                }
                 EngineCommand::IdentifyZone(zid) => {
+                    led_check = None;
                     identify_target =
                         Some((zid, Instant::now() + Duration::from_secs_f32(IDENTIFY_SECS)));
                 }
                 EngineCommand::UpdateZone(mut updated) => {
                     if let Some(slot) = config.zones.iter_mut().find(|z| z.id == updated.id) {
                         updated.layout.normalize();
+                        if config.accessories.get(&updated.id).is_some_and(|v| !v.matches(&updated)) {
+                            config.accessories.remove(&updated.id);
+                        }
                         *slot = updated;
                         zones_dirty = true;
                         zone_meta_gen = zone_meta_gen.wrapping_add(1);
@@ -6314,10 +6464,11 @@ fn run_engine_inner(
                         // Reuse the frame buffers, just as a drag on the canvas does.
                         if !zones_dirty && cached_geoms.len() == config.zones.len() {
                             if let Some(i) = single {
-                                cached_geoms[i] = ZoneGeometry::from_layout(&config.zones[i]);
+                                let zone = &config.zones[i];
+                                cached_geoms[i] = ZoneGeometry::from_accessory(zone, config.accessories.get(&zone.id));
                             } else {
                                 for (geom, z) in cached_geoms.iter_mut().zip(&config.zones) {
-                                    *geom = ZoneGeometry::from_layout(z);
+                                    *geom = ZoneGeometry::from_accessory(z, config.accessories.get(&z.id));
                                 }
                             }
                             zone_layout_moved = true;
@@ -6341,7 +6492,7 @@ fn run_engine_inner(
                             z.layout.set_center(cx, cy);
                             if !zones_dirty && idx < cached_geoms.len() {
                                 // Rebuild just this zone so a dragged layout matches a fresh load exactly.
-                                cached_geoms[idx] = ZoneGeometry::from_layout(z);
+                                cached_geoms[idx] = ZoneGeometry::from_accessory(z, config.accessories.get(&z.id));
                                 zone_layout_moved = true;
                             } else {
                                 zones_dirty = true;
@@ -6358,6 +6509,11 @@ fn run_engine_inner(
                     }
                 }
                 EngineCommand::RediscoverZones => {
+                    if led_setup.change.pending() {
+                        last_notice = Some("Wait for OpenRGB to finish the current change.".into());
+                        force_ui_publish = true;
+                        continue;
+                    }
                     if config.clear_dismissed_zone_ids() {
                         zone_meta_gen = zone_meta_gen.wrapping_add(1);
                         dirty_save = trial.is_none();
@@ -6414,10 +6570,18 @@ fn run_engine_inner(
                 }
                 EngineCommand::RemoveZone(zid) => {
                     if let Some(pos) = config.zones.iter().position(|z| z.id == zid) {
-                        let removed = config.remove_layout_zone(pos);
-                        config.dismiss_zone_id(&removed.id);
+                        let removed = match lighting_setup::remove_zone(
+                            &mut config, pos, &hid_specs, &openrgb_meta, &led_setup.change,
+                        ) {
+                            Ok(removed) => removed,
+                            Err(reason) => {
+                                last_notice = Some(reason);
+                                force_ui_publish = true;
+                                continue;
+                            }
+                        };
+                        led_check = None;
                         explicit_rediscover_pending = None;
-                        config.scene.zone_overrides.remove(&removed.id);
                         zone_effect_elapsed.remove(&removed.id);
                         zone_effect_kinds.remove(&removed.id);
                         if identify_target
@@ -6529,6 +6693,11 @@ fn run_engine_inner(
                     }
                 }
                 EngineCommand::ImportPythonSettings | EngineCommand::ImportRigBundle(_) => {
+                    if led_setup.change.pending() {
+                        last_notice = Some("Wait for the OpenRGB change to finish before importing settings.".into());
+                        force_ui_publish = true;
+                        continue;
+                    }
                     let legacy_dir;
                     let source = if let EngineCommand::ImportRigBundle(ref path) = cmd {
                         SettingsImport::Rig(path)
@@ -6570,6 +6739,12 @@ fn run_engine_inner(
                         fan_hysteresis.reset();
                     }
                     config = imported;
+                    explicit_rediscover_pending = None;
+                    led_check = None;
+                    identify_target = None;
+                    led_setup = Arc::new(Inventory::build(
+                        &config, &hid_specs, &openrgb_meta, led_setup.bridge, Change::Idle, preview_mode(),
+                    ));
                     trial = None;
                     snoozed_light_rule = None;
                     snoozed_fan_rule = None;
@@ -6931,6 +7106,8 @@ fn run_engine_inner(
                     }
                     if matches!(update_status, UpdateStatus::Restarting) {
                         let _ = ready.send(Err("Run hardware setup after Airglow restarts.".into()));
+                    } else if led_setup.change.pending() {
+                        let _ = ready.send(Err("Wait for the LED count change to finish before running hardware setup.".into()));
                     } else if system_shutting_down || system_suspended || backend_setup.is_some()
                         || sensor_worker.as_ref().is_none_or(|worker| worker.is_finished())
                     {
@@ -7681,6 +7858,9 @@ fn run_engine_inner(
             }
             if !hw_worker_dead_notified {
                 hw_worker_dead_notified = true;
+                openrgb_meta = Arc::default();
+                led_setup = Arc::default();
+                led_check = None;
                 fan_rpms_computed_once = false;
                 hw_fan_rpms.clear();
                 if let Some(run) = fan_tune.as_mut().filter(|run| run.is_running()) {
@@ -7723,6 +7903,21 @@ fn run_engine_inner(
                 last_seen_scan_gen = st.scan_gen;
                 hid_devices = st.hid_devices.clone();
                 hid_specs = st.hid_specs.clone();
+                let next_status = st.openrgb.clone();
+                let next_meta = Arc::clone(&st.openrgb_meta);
+                let bridge = st.bridge;
+                let observed = if st.led_ticket == led_ticket {
+                    st.led_change.clone()
+                } else {
+                    // A publication before a queued request reached the worker
+                    // cannot erase a pending change or allow a second request.
+                    led_setup.change.clone()
+                };
+                let rescan_gen_acked = st.rescan_gen_acked;
+                let probe_in_flight = st.openrgb_probe_in_flight;
+                // Route previews, layout merging and user-facing descriptions
+                // must never hold the hardware worker's RPM publication lock.
+                drop(st);
                 if hid_devices != *hid_devices_arc {
                     hid_devices_arc = Arc::new(hid_devices.clone());
                 }
@@ -7747,8 +7942,27 @@ fn run_engine_inner(
                 }
                 prev_hid_online = cur_hid_online;
 
-                openrgb_status = st.openrgb.clone();
-                openrgb_meta = st.openrgb_meta.clone();
+                // The SDK stream belongs exclusively to a setup job while
+                // pending. Redeliver the latest scene once on return or on
+                // reconnect, even for static colors and a stopped LED test.
+                refresh_sdk_frame |= next_status.connected && (!openrgb_status.connected
+                    || next_meta.first().map(|m| m.link.session_id)
+                        != openrgb_meta.first().map(|m| m.link.session_id));
+                openrgb_status = next_status;
+                openrgb_meta = next_meta;
+                let inventory = Inventory::build(&config, &hid_specs, &openrgb_meta, bridge, observed, preview_mode());
+                if *led_setup != inventory {
+                    if led_setup.change != inventory.change {
+                        refresh_sdk_frame |= led_setup.change.pending() && !inventory.change.pending();
+                        match &inventory.change {
+                            Change::Verified { count, .. } => last_notice = Some(format!("OpenRGB reports {count} LEDs. Check the lights before saving the layout.")),
+                            Change::Failed { message, .. } => last_notice = Some(message.clone()),
+                            _ => {}
+                        }
+                    }
+                    led_setup = Arc::new(inventory);
+                }
+                force_ui_publish = true;
                 {
                     let next_vendors = collect_active_lit_vendors(&hid_specs, &openrgb_meta);
                     let (lock, _) = &*shared_cfg;
@@ -7775,9 +7989,9 @@ fn run_engine_inner(
 
                 let explicit = advance_explicit_rediscover(
                     &mut explicit_rediscover_pending,
-                    st.rescan_gen_acked,
+                    rescan_gen_acked,
                     config.settings.openrgb_enabled,
-                    st.openrgb_probe_in_flight,
+                    probe_in_flight,
                 );
                 if let Some(change) = apply_discovered_hardware_zones(
                     &mut config.zones,
@@ -7815,6 +8029,11 @@ fn run_engine_inner(
             }
         }
 
+        if zones_dirty {
+            config.accessories.retain(|id, layout| config.zones.iter().any(|z| &z.id == id && layout.matches(z)));
+            led_setup = Arc::new(Inventory::build(&config, &hid_specs, &openrgb_meta,
+                led_setup.bridge, led_setup.change.clone(), preview_mode()));
+        }
         if maybe_config_changed {
             let (watched_changed, became_non_empty) = sync_watched_exes_and_prune_running(
                 &config,
@@ -8394,6 +8613,20 @@ fn run_engine_inner(
             dirty_save = true;
         }
 
+        if led_check.as_ref().is_some_and(|check| {
+            now.saturating_duration_since(check.start) >= lighting_setup::CHECK_DURATION
+                || led_setup.resolve(&check.target).map_or(true, |c| {
+                    c.dismissed || c.blocked.is_some() || c.layout_id() != &check.layout_id
+                })
+                || !config.zones.iter().any(|z| z.id == check.layout_id && z.enabled)
+                || zones_dirty || zone_layout_moved || trial.is_some()
+                || !effective_scene.on || effective_scene.brightness == 0 || system_suspended
+                || system_shutting_down || backend_setup.is_some() || led_setup.change.pending()
+        }) {
+            led_check = None;
+            force_ui_publish = true;
+            force_render = true;
+        }
         let active_identify = match &identify_target {
             Some((zid, until)) if *until > now => Some(zid.clone()),
             Some(_) => {
@@ -8520,7 +8753,7 @@ fn run_engine_inner(
             force_render = true;
         }
         if zones_dirty || cached_geoms.len() != config.zones.len() {
-            cached_geoms = config.zones.iter().map(ZoneGeometry::from_layout).collect();
+            cached_geoms = config.zones.iter().map(|z| ZoneGeometry::from_accessory(z, config.accessories.get(&z.id))).collect();
             frame_pool.rebuild(&config.zones, &cached_geoms);
             if let Some(pool) = studio_preview_pool.as_mut() {
                 pool.rebuild(&config.zones, &cached_geoms);
@@ -8542,6 +8775,7 @@ fn run_engine_inner(
             || crossfader.has_pending()
             || fast_scene
             || active_identify.is_some()
+            || led_check.is_some()
             || need_screen
             || need_audio
             || effective_dirty
@@ -8681,14 +8915,24 @@ fn run_engine_inner(
                 }
             }
         } else {
-            let hw_changed = !frames_colors_equal(&last_hw_colors, active_frames);
+            // The six-second test travels through the same validated routes as
+            // the normal frame. Keep the saved scene and its geometry untouched.
+            let hw_changed = led_check.is_some() || pushed_led_check
+                || !frames_colors_equal(&last_hw_colors, active_frames);
+            pushed_led_check = led_check.is_some();
             let hw_zone_meta_dirty = last_hw_zone_meta_gen != zone_meta_gen;
             let keepalive_due = now.duration_since(last_hw_push) >= HW_KEEPALIVE_INTERVAL;
-            if hw_changed || keepalive_due || hw_zone_meta_dirty {
+            if hw_changed || keepalive_due || hw_zone_meta_dirty || refresh_sdk_frame {
+                refresh_sdk_frame = false;
                 {
                     let (lock, cvar) = &*hw_desired;
                     let mut hw = lock.lock().unwrap_or_else(|p| p.into_inner());
                     hw.frames = Some(frame_pool.active_arc());
+                    hw.frame_check = led_check.as_ref().map(|check| channel_frame::Request {
+                        check: Arc::clone(check),
+                        brightness: effective_scene.brightness,
+                        scan: last_seen_scan_gen,
+                    });
                     if hw.zone_meta_gen != zone_meta_gen {
                         hw.zone_orders.clear();
                         hw.zone_orders
@@ -8821,6 +9065,9 @@ fn run_engine_inner(
                 update_last_error: update_last_error.clone(),
                 hid_devices: Arc::clone(&hid_devices_arc),
                 openrgb: openrgb_status.clone(),
+                openrgb_meta: Arc::clone(&openrgb_meta),
+                led_setup: Arc::clone(&led_setup),
+                checking_leds: led_check.as_ref().map(|test| test.target.id.clone()),
                 using_sample_zones,
                 has_real_hardware,
                 ipc_mode: ipc_state.mode,
@@ -8833,6 +9080,7 @@ fn run_engine_inner(
 
         let animated = crossfade_active
             || active_identify.is_some()
+            || led_check.is_some()
             || studio_test_beat
             || (render_studio_preview && !studio_paused)
             || fast_scene;
@@ -9003,6 +9251,7 @@ mod tests {
             spec(3, 5, 6, false),
         ];
         let sdk = |pid, remote_sdk| OpenRgbControllerMeta {
+            link: Default::default(),
             index: 0,
             device_type: 0,
             name: "PRIVATE name".into(),
@@ -10866,6 +11115,7 @@ mod tests {
         let orgb_meta = vec![
             // Duplicate of active native ASUS Aura HID -> must be deduplicated
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 0,
                 device_type: 0,
                 name: "ASUS AURA LED Controller".to_string(),
@@ -10878,6 +11128,7 @@ mod tests {
                 location_key: "loc-1234".to_string(),
                 led_count: 40,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "ARGB 1".to_string(),
                     zone_type: OpenRgbZoneType::Linear,
@@ -10897,6 +11148,7 @@ mod tests {
             },
             // Distinct OpenRGB peripheral -> must be synthesized
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 1,
                 device_type: 5,
                 name: "Keychron K2 HE".to_string(),
@@ -10909,6 +11161,7 @@ mod tests {
                 location_key: "kb001".to_string(),
                 led_count: 84,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "Keyboard".to_string(),
                     zone_type: OpenRgbZoneType::Matrix,
@@ -10961,6 +11214,7 @@ mod tests {
 
         let mut orgb_with_ram = orgb_meta;
         orgb_with_ram.push(OpenRgbControllerMeta {
+            link: Default::default(),
             index: 2,
             device_type: 1,
             name: "Corsair Dominator".to_string(),
@@ -10973,6 +11227,7 @@ mod tests {
             location_key: "i2c-smbus-slot-0".to_string(),
             led_count: 12,
             zones: vec![OpenRgbZoneInfo {
+                setup: Default::default(),
                 index: 0,
                 name: "RAM".to_string(),
                 zone_type: OpenRgbZoneType::Linear,
@@ -11114,6 +11369,7 @@ mod tests {
             is_asus_aura: true,
         }];
         let orgb_meta = vec![OpenRgbControllerMeta {
+            link: Default::default(),
             index: 0,
             device_type: 1,
             name: "Gigabyte GeForce RTX 5080 Gaming OC".to_string(),
@@ -11127,6 +11383,7 @@ mod tests {
             led_count: 32,
             zones: (0..4)
                 .map(|idx| OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: idx,
                     name: format!("Zone {idx}"),
                     zone_type: OpenRgbZoneType::Linear,
@@ -12278,6 +12535,7 @@ mod tests {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let _ = stream.set_nonblocking(false);
                         if let Ok(n) = stream.read(&mut buf)
@@ -13839,6 +14097,7 @@ mod tests {
     #[test]
     fn rediscover_zones_retains_explicit_mode_across_in_flight_openrgb_probe() {
         let openrgb_meta = vec![OpenRgbControllerMeta {
+            link: Default::default(),
             index: 0,
             device_type: 0,
             name: "ASUS ROG STRIX B650E".to_string(),
@@ -13851,6 +14110,7 @@ mod tests {
             location_key: "hid-vid_0b05-pid_19af".to_string(),
             led_count: 20,
             zones: vec![crate::openrgb::OpenRgbZoneInfo {
+                setup: Default::default(),
                 index: 0,
                 name: "Addressable 1".to_string(),
                 zone_type: crate::openrgb::OpenRgbZoneType::Linear,
@@ -14099,6 +14359,7 @@ mod tests {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                         let mut buf = [0u8; 4096];
                         if let Ok(n) = stream.read(&mut buf) {
@@ -14538,6 +14799,7 @@ mod tests {
         let hw_desired = Arc::new((
             Mutex::new(HwDesiredState {
                 frames: None,
+                frame_check: None,
                 zone_orders: Vec::new(),
                 zone_ids: Vec::new(),
                 dismissed_zone_ids: Vec::new(),
@@ -14553,6 +14815,7 @@ mod tests {
                 openrgb_host: String::new(),
                 openrgb_port: 6742,
                 openrgb_cfg_gen: 0,
+                resize: None,
                 rescan_gen: 0,
                 led_paused: false,
                 blackout_gen: 0,

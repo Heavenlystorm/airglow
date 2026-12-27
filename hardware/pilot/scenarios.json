@@ -1,0 +1,196 @@
+{
+  "schema_version": 1,
+  "platforms": [
+    "windows",
+    "linux"
+  ],
+  "scenarios": [
+    {
+      "group": "A",
+      "hardware_id": "1E71:2022",
+      "model": "NZXT Control Hub",
+      "route": "Native USB",
+      "limits": "Baseline. Windows test documented.",
+      "checks": "Check five RGB channels, one shared target, per-port tachometers and handoff.",
+      "reference": "https://airglowrgb.com/supported-hardware/#usb",
+      "family": "nzxt-control-hub",
+      "risk": "high"
+    },
+    {
+      "group": "A",
+      "hardware_id": "0B05:19AF",
+      "model": "ASUS Aura USB",
+      "route": "Native USB",
+      "limits": "Baseline. Windows test documented.",
+      "checks": "Match the correct HID usage. Validate the board’s actual ARGB channels separately from motherboard fans.",
+      "reference": "https://airglowrgb.com/supported-hardware/#usb",
+      "family": "asus-aura",
+      "risk": "medium"
+    },
+    {
+      "group": "A",
+      "hardware_id": "1E71:2011",
+      "model": "NZXT RGB & Fan Controller",
+      "route": "Native fan control and OpenRGB lighting",
+      "limits": "Experimental. Native RGB is absent.",
+      "checks": "Check three RPM paths and a shared target. Validate the six-channel lighting path separately.",
+      "reference": "https://airglowrgb.com/supported-hardware/#usb",
+      "family": "nzxt-split-backend",
+      "risk": "high"
+    },
+    {
+      "group": "A",
+      "hardware_id": "1E71:2020",
+      "model": "NZXT RGB & Fan Controller",
+      "route": "Native USB",
+      "limits": "Experimental. Same display name, different protocol.",
+      "checks": "Compare with 2011. Check six native lighting channels and three fan ports. Confirm no duplicate SDK writes.",
+      "reference": "https://airglowrgb.com/supported-hardware/#usb",
+      "family": "nzxt-six-channel",
+      "risk": "high"
+    },
+    {
+      "group": "B",
+      "hardware_id": "1B1C:0C0B",
+      "model": "Corsair Lighting Node Pro",
+      "route": "OpenRGB lighting",
+      "limits": "Shared USB pair. Confirm the exact model and keep fan speed separate.",
+      "checks": "Start with a fresh profile. Test zero LEDs, correct channel count, first and last light, motion and persistence. Use LL120 if available.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/CorsairLightingNodeController/CorsairLightingNodeControllerDetect.cpp#L45",
+      "family": "corsair-lighting-node",
+      "risk": "medium"
+    },
+    {
+      "group": "B",
+      "hardware_id": "1B1C:0C1A",
+      "model": "Corsair Lighting Node Core",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Keep speed separate.",
+      "checks": "Check sequential occupied ports with SP120 RGB Elite if available. Confirm that configured LEDs survive a restart.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/CorsairLightingNodeController/CorsairLightingNodeControllerDetect.cpp#L44",
+      "family": "corsair-lighting-node",
+      "risk": "medium"
+    },
+    {
+      "group": "B",
+      "hardware_id": "1532:0F1F",
+      "model": "Razer Chroma Addressable RGB Controller",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Validate independent headers.",
+      "checks": "Check at least two channels. Change one channel length and verify the other remains mapped.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/RazerController/RazerControllerDetect.cpp#L464",
+      "family": "razer-argb",
+      "risk": "medium"
+    },
+    {
+      "group": "B",
+      "hardware_id": "16D2:1F01",
+      "model": "Nollie 8CH",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Avoid guessing LED counts.",
+      "checks": "Check empty and occupied channels and the sequence after hotplug. Check first and last LED.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NollieController/NollieControllerDetect.cpp#L37",
+      "family": "nollie",
+      "risk": "medium"
+    },
+    {
+      "group": "C",
+      "hardware_id": "046D:C336",
+      "model": "Logitech G213",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Do not promise individual keys.",
+      "checks": "Check zone count, color order, motion, idle, resume and return to existing settings.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/LogitechController/LogitechControllerDetect.cpp#L1530",
+      "family": "logitech-g213",
+      "risk": "low"
+    },
+    {
+      "group": "C",
+      "hardware_id": "046D:C08B",
+      "model": "Logitech G502 HERO",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Keep other G502 versions separate.",
+      "checks": "Check logo versus indicator zones and restore the prior mode. Limit the result to this ID.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/LogitechController/LogitechControllerDetect.cpp#L1754",
+      "family": "logitech-g502",
+      "risk": "low"
+    },
+    {
+      "group": "C",
+      "hardware_id": "1E71:2007",
+      "model": "NZXT Kraken X3 family",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. No pump or fan claim.",
+      "checks": "Identify revision, check ring and logo outputs and verify that the cooling owner is unchanged.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp#L123",
+      "family": "kraken-x3",
+      "risk": "high"
+    },
+    {
+      "group": "C",
+      "hardware_id": "1E71:2014",
+      "model": "NZXT Kraken X3 RGB family",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. No pump or fan claim.",
+      "checks": "Identify revision and check each zone. Never transfer evidence from 2007.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp#L124",
+      "family": "kraken-x3",
+      "risk": "high"
+    },
+    {
+      "group": "C",
+      "hardware_id": "10DE:2786:1458:40E6",
+      "model": "Gigabyte RTX 4070 Aero OC",
+      "route": "OpenRGB lighting",
+      "limits": "Candidate. Exact subsystem required.",
+      "checks": "Check all four PCI fields and the edition. Check default OS access and live motion. Leave GPU cooling alone.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/GigabyteRGBFusion2GPUController/GigabyteRGBFusion2GPUControllerDetect.cpp#L144",
+      "family": "gigabyte-gpu",
+      "risk": "high"
+    },
+    {
+      "group": "D",
+      "hardware_id": "1E71:3014",
+      "model": "NZXT Kraken 2024 Plus",
+      "route": "Separate development backend",
+      "limits": "Newer source only. Keep out of current claims.",
+      "checks": "Check product identity and detector changes on a separate build. Preserve the active cooling owner.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/be4e3c0f38e12f425b4c9a89775046df6ddb4f0f/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp#L66",
+      "family": "kraken-plus",
+      "risk": "high"
+    },
+    {
+      "group": "D",
+      "hardware_id": "1B1C:1BB6",
+      "model": "Corsair K70 PRO MINI WIRELESS Black",
+      "route": "Separate development backend",
+      "limits": "Newer source only. Keep out of current claims.",
+      "checks": "Test every actual transport separately, including wake. Record receiver and keyboard identity.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/be4e3c0f38e12f425b4c9a89775046df6ddb4f0f/Controllers/CorsairPeripheralV2Controller/CorsairPeripheralV2ControllerDetect.cpp#L103",
+      "family": "corsair-k70",
+      "risk": "medium"
+    },
+    {
+      "group": "Hold",
+      "hardware_id": "0CF2:A102",
+      "model": "Lian Li UNI Hub SL Infinity",
+      "route": "OpenRGB warning",
+      "limits": "Upstream marks Direct mode problematic.",
+      "checks": "Review upstream caveat. Require model-specific evidence of stable streaming before promotion.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/LianLiController/LianLiControllerDetect.cpp#L335",
+      "family": "lian-li-sl-infinity",
+      "risk": "high"
+    },
+    {
+      "group": "Hold",
+      "hardware_id": "0416:C345",
+      "model": "Keyboard with a reused USB pair",
+      "route": "Identity test",
+      "limits": "Shared by 18 entries in the directory.",
+      "checks": "Record exact model, firmware, interface and mode. Never promote another keyboard from this ID alone.",
+      "reference": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/WitmodKeyboardController/WitmodKeyboardControllerDetect.cpp#L43",
+      "family": "unresolved",
+      "risk": "high"
+    }
+  ]
+}

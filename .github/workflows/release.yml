@@ -33,6 +33,17 @@ jobs:
           persist-credentials: false
       - name: Test release routing and publication safeguards offline
         run: python3 -BI installer/test_release.py
+      # Older tags can still be dispatched with their original release plan.
+      # Require the catalog checks on every tag that builds the new tables.
+      - name: Verify the hardware catalog, source archive and report workflow
+        if: hashFiles('hardware/**', 'crates/airglow-core/build.rs') != ''
+        env:
+          AIRGLOW_NO_HARDWARE: "1"
+        run: |
+          python3 -BI hardware/build/check_sources.py
+          python3 -B -m unittest discover -s tools/hardware -p "test_*.py"
+          python3 -B tools/hardware/report.py validate tools/hardware/fixture.json
+          python3 -B -m unittest discover -s tools/openrgb-trial -p "test_*.py"
       - name: Require matching source, tags and platform notes
         id: pair
         env:

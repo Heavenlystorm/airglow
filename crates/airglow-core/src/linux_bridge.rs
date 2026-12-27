@@ -96,6 +96,12 @@ fn port_available() -> bool {
 }
 
 impl BundledBridge {
+    /// A process hint only. Check both the running executable and the exact
+    /// socket before authorizing a change. The bridge loop reaps this child.
+    pub(crate) fn owned_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
+    }
+
     fn child_action(
         &self,
         owned_running: bool,

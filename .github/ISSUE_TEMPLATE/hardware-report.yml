@@ -1,0 +1,64 @@
+name: Hardware observation or request
+description: Help check one device on Windows or Linux, including missing features and failures.
+title: "[Hardware] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Describe what you have already observed. Leave cooling and access settings alone.
+        Remove serials, device paths, usernames, addresses, tokens, logs and private links.
+        The report from Devices → Hardware report is optional. Read [the testing guide](https://github.com/Heavenlystorm/airglow/blob/main/docs/HARDWARE_TESTS.md) before sharing.
+        For a general question use [the hardware discussion](https://github.com/Heavenlystorm/airglow/discussions/18).
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Which platform did you use?
+      options:
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Date, OS build, Airglow version and backend
+      description: Give the test day as YYYY-MM-DD. Include the OpenRGB server version if known. Write unknown where needed.
+    validations:
+      required: true
+  - type: textarea
+    id: product
+    attributes:
+      label: Which product and connection?
+      description: |
+        Give the exact model and edition, revision, firmware, transport and USB interface if known.
+        Only share a product ID such as VID:PID or VEN:DEV:SUBVEN:SUBDEV. Leave out unique identifiers.
+        For lights, describe the controller, attached parts, port order and whether branches repeat the same signal.
+    validations:
+      required: true
+  - type: textarea
+    id: observations
+    attributes:
+      label: What did you try and what happened?
+      description: |
+        Give repeatable steps, expected behavior, what worked, what failed and how often.
+        Distinguish detection, solid colours, live motion, zones, RPM, shared or independent fan targets, sensors and LCD.
+        For wake, reconnect or restoring control after exit, give any observed delay or timeout.
+        If you want a feature you have not tried, say requested. Leave other functions untested.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Optional reviewed JSON from Airglow
+      description: |
+        Choose only the relevant device. Check Review report before copying and check the paste again here.
+        Omit the report if the remaining combination of hardware and software could identify you.
+      render: json
+  - type: checkboxes
+    id: permissions
+    attributes:
+      label: Privacy and follow-up
+      options:
+        - label: I checked this public issue for identifying details and consent to local review of my redacted observations for compatibility statistics.
+          required: true
+        - label: I have this device and can answer follow-up questions here.

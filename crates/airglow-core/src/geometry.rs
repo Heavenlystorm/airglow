@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use crate::config::{ColorOrder, MAX_CONFIG_ZONES, ZoneConfig};
 
+mod discovery;
 mod layout;
+pub(crate) use discovery::merge_hardware_zones;
 pub use layout::{LayoutEdit, LayoutRect, LayoutSnapshot, PcLayout, PcPreset, PlacementEdit, ZoneMount};
 
 pub const CANVAS_W: f32 = 1.6;
@@ -243,6 +245,21 @@ pub struct ZoneGeometry {
 
 impl ZoneGeometry {
     pub fn from_layout(zone: &ZoneConfig) -> Self {
+        Self::mapped(zone, None)
+    }
+
+    pub(crate) fn from_accessory(
+        zone: &ZoneConfig,
+        accessory: Option<&crate::lighting_setup::AccessoryLayout>,
+    ) -> Self {
+        let map = accessory.filter(|a| a.matches(zone)).and_then(|a| a.physical_map());
+        Self::mapped(zone, map)
+    }
+
+    /// Build in wire order. The effect samples the documented location for
+    /// each signal position. Reversing the zone then reverses the whole chain
+    /// once, just as it does for the generic case drawing.
+    fn mapped(zone: &ZoneConfig, map: Option<crate::catalog::PhysicalLayout>) -> Self {
         let mut canvas_pos: Vec<[f32; 2]>;
         let mut local: Vec<f32>;
         let mut fan_index: Vec<usize>;
@@ -276,8 +293,14 @@ impl ZoneGeometry {
                 let step = 2.0 * PI * inv_per;
                 for (i, slot) in ring_off.iter_mut().take(per_fan).enumerate() {
                     let t = i as f32 * inv_per;
-                    let (s, c) = (-PI * 0.5 + i as f32 * step).sin_cos();
-                    *slot = ([r * c, r * s], t);
+                    if let Some([px, py]) = map.and_then(|m| m.point(i)) {
+                        let ox = (px - 0.5) * size;
+                        let oy = (py - 0.5) * size;
+                        *slot = ([dx * ox - dy * oy, dy * ox + dx * oy], t);
+                    } else {
+                        let (s, c) = (-PI * 0.5 + i as f32 * step).sin_cos();
+                        *slot = ([r * c, r * s], t);
+                    }
                 }
 
                 let half_span = (fan_count as f32 - 1.0) * 0.5;
@@ -319,13 +342,20 @@ impl ZoneGeometry {
                     0.0
                 };
                 for i in 0..led_count {
-                    let t = if led_count > 1 {
-                        i as f32 * inv_span
-                    } else {
-                        0.5
-                    };
+                    // Preserve one pitch between units in a chain. A splitter
+                    // has only one independently addressable copy of the map.
+                    let mapped = map.and_then(|m| {
+                        let width = m.order.len();
+                        let offset = i.checked_rem(width)?;
+                        let [px, py] = m.point(offset)?;
+                        let span = (width - 1) as f32;
+                        Some(((i - offset) as f32 + px * span, (py - 0.5) * span))
+                    });
+                    let (along, across) = mapped.unwrap_or((i as f32, 0.0));
+                    let t = if led_count > 1 { along * inv_span } else { 0.5 };
                     let off = (t - 0.5) * *length;
-                    canvas_pos.push([*x + dx * off, *y + dy * off]);
+                    let side = across * inv_span * *length;
+                    canvas_pos.push([*x + dx * off - dy * side, *y + dy * off + dx * side]);
                     local.push(t);
                 }
                 if *reverse {
@@ -571,27 +601,18 @@ pub(crate) fn discover_hardware_zones(
             format!(" #{index}")
         };
         for ch in 1..=spec.rgb_channels.min(8) {
-            let (name, layout) = if spec.is_nzxt && ch <= 3 {
-                let (fans, leds_per_fan, label) = match ch {
-                    1 => (3, 12, "Front fans"),
-                    2 => (2, 12, "Top fans"),
-                    _ => (1, 16, "Rear fan"),
-                };
-                (format!("NZXT{suffix} Channel {ch} ({label})"), ZoneLayout::Fans {
-                    fans, leds_per_fan, x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y,
-                    angle: 0.0, size: DEFAULT_FAN_SIZE, reverse: false,
-                })
+            // A header cannot tell us the case position, number of fans or
+            // splitter wiring. Preserve the legacy initial frame lengths for
+            // existing hardware, without inventing fan rings or mounts.
+            let name = if spec.is_nzxt {
+                format!("NZXT{suffix} Channel {ch}")
             } else {
-                let name = if spec.is_nzxt {
-                    format!("NZXT{suffix} Channel {ch}")
-                } else {
-                    format!("ASUS Aura{suffix} ARGB {ch}")
-                };
-                (name, ZoneLayout::Strip {
-                    leds: if spec.is_nzxt { 20 } else { 24 },
-                    x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y, angle: 0.0,
-                    length: DEFAULT_ZONE_LENGTH, reverse: false,
-                })
+                format!("ASUS Aura{suffix} ARGB {ch}")
+            };
+            let layout = ZoneLayout::Strip {
+                leds: if spec.is_nzxt { [36,24,16].get(ch as usize - 1).copied().unwrap_or(20) } else { 24 },
+                x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y, angle: 0.0,
+                length: DEFAULT_ZONE_LENGTH, reverse: false,
             };
             zones.push(ZoneConfig {
                 id: format!("{prefix}{ch}"),
@@ -607,7 +628,7 @@ pub(crate) fn discover_hardware_zones(
     // Positions are assigned together after filtering and merging, without cycling slots.
     let (cx, cy) = (DEFAULT_CANVAS_X, DEFAULT_CANVAS_Y);
     for ctrl in openrgb_controllers {
-        if ctrl.matches_native_hid(&native_vid_pids) {
+        if ctrl.link.native_owned || ctrl.matches_native_hid(&native_vid_pids) {
             continue;
         }
         let non_empty_zones: Vec<&crate::openrgb::OpenRgbZoneInfo> =
@@ -744,6 +765,13 @@ fn openrgb_zone_already_covered(
     if existing_zones == 0 {
         return false;
     }
+    // The caller already skipped identical ids. When the saved output on this
+    // exact unit went dark, the number of active zones can stay the same even
+    // though another output now has LEDs. A manual scan may add that sibling.
+    let prefix_known = zone_controller_prefix(&z.id).is_some_and(|p| existing_prefixes.contains(&p));
+    if include_siblings && prefix_known {
+        return false;
+    }
     let (discovered_zones, discovered_ctrls) = openrgb_slug_stats(discovered, slug);
     if existing_zones >= discovered_zones {
         return true;
@@ -752,12 +780,9 @@ fn openrgb_zone_already_covered(
         if !include_siblings {
             return true;
         }
-        let prefix_known = zone_controller_prefix(&z.id)
-            .is_some_and(|p| existing_prefixes.contains(&p));
-        if !prefix_known
-            && existing
-                .iter()
-                .any(|cur| openrgb_slug_and_zone(&cur.id) == Some((slug, z_suffix)))
+        if existing
+            .iter()
+            .any(|cur| openrgb_slug_and_zone(&cur.id) == Some((slug, z_suffix)))
         {
             return true;
         }
@@ -770,6 +795,7 @@ fn merge_zones_impl(
     discovered: &[ZoneConfig],
     dismissed: &[String],
     auto_new_controllers_only: bool,
+    linked_prefixes: &[&str],
 ) -> Vec<ZoneConfig> {
     if discovered.is_empty() {
         return existing.to_vec();
@@ -791,6 +817,7 @@ fn merge_zones_impl(
     let existing_prefixes: Vec<&str> = existing
         .iter()
         .filter_map(|cur| zone_controller_prefix(&cur.id))
+        .chain(linked_prefixes.iter().copied())
         .collect();
     let mut added_prefixes: Vec<&str> = Vec::new();
 
@@ -842,7 +869,7 @@ pub fn merge_discovered_zones(
     existing: &[ZoneConfig],
     discovered: &[ZoneConfig],
 ) -> Vec<ZoneConfig> {
-    merge_zones_impl(existing, discovered, &[], false)
+    merge_zones_impl(existing, discovered, &[], false, &[])
 }
 
 /// Automatic background hardware zone merge:
@@ -865,12 +892,47 @@ where
         .into_iter()
         .map(|s| s.as_ref().to_string())
         .collect();
-    merge_zones_impl(existing, discovered, &dismissed, true)
+    merge_zones_impl(existing, discovered, &dismissed, true, &[])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_coordinates_follow_wire_order_rotation_and_reverse() {
+        let map = crate::catalog::PhysicalLayout {
+            order: &[2, 0, 1],
+            coordinates: &[[500, 500], [1000, 1000], [0, 0]],
+            source: "fixture",
+        };
+        let mut zone = sample_case_zones().remove(0);
+        zone.layout = ZoneLayout::Fans {
+            fans: 2, leds_per_fan: 3, x: 0.8, y: 0.5, angle: 90.0, size: 0.2, reverse: false,
+        };
+        let first = ZoneGeometry::mapped(&zone, Some(map));
+        assert_eq!(first.fan_index, [0, 0, 0, 1, 1, 1]);
+        assert_eq!(first.canvas_pos[1], first.fan_rings[0].0);
+        assert_eq!(first.canvas_pos[4], first.fan_rings[1].0);
+        assert!((first.canvas_pos[0][0] - 0.9).abs() < 0.0001);
+        assert!((first.canvas_pos[0][1] - 0.286).abs() < 0.0001);
+        assert!((first.norm_pos[0][0] - 0.9 / CANVAS_W).abs() < 0.0001);
+        if let ZoneLayout::Fans { reverse, .. } = &mut zone.layout { *reverse = true; }
+        let reversed = ZoneGeometry::mapped(&zone, Some(map));
+        assert!(first.canvas_pos.iter().eq(reversed.canvas_pos.iter().rev()));
+        assert!(first.fan_index.iter().eq(reversed.fan_index.iter().rev()));
+        // A chain of two mapped strips still has one pitch between units.
+        zone.layout = ZoneLayout::Strip {
+            leds: 6, x: 0.8, y: 0.5, angle: 0.0, length: 1.0, reverse: false,
+        };
+        let strip = ZoneGeometry::mapped(&zone, Some(map));
+        for (i,p) in strip.canvas_pos.iter().enumerate() {
+            assert!((p[0] - (0.3 + i as f32 * 0.2)).abs() < 0.0001);
+            assert!((p[1] - (0.3 + (i % 3) as f32 * 0.2)).abs() < 0.0001);
+        }
+        assert!(map.point(3).is_none());
+        assert_eq!(ZoneGeometry::from_accessory(&zone,None).canvas_pos,ZoneGeometry::from_layout(&zone).canvas_pos);
+    }
 
     #[test]
     fn sample_case_builds_normalized_leds() {
@@ -1114,6 +1176,7 @@ mod tests {
         let orgb = vec![
             // Duplicate of the native ASUS Aura HID controller -> MUST be skipped!
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 0,
                 device_type: 0,
                 name: "ASUS AURA LED Controller".to_string(),
@@ -1126,6 +1189,7 @@ mod tests {
                 location_key: "loc-1234".to_string(),
                 led_count: 40,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "ARGB 1".to_string(),
                     zone_type: OpenRgbZoneType::Linear,
@@ -1145,6 +1209,7 @@ mod tests {
             },
             // Distinct OpenRGB keyboard matrix -> MUST be included!
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 1,
                 device_type: 5,
                 name: "Keychron K2 HE".to_string(),
@@ -1157,6 +1222,7 @@ mod tests {
                 location_key: "abc123".to_string(),
                 led_count: 84,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "Keyboard".to_string(),
                     zone_type: OpenRgbZoneType::Matrix,
@@ -1344,6 +1410,7 @@ mod tests {
 
         let orgb = vec![
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 0,
                 device_type: 1,
                 name: "NZXT RGB & Fan Controller".to_string(),
@@ -1356,6 +1423,7 @@ mod tests {
                 location_key: "hid-vid-1e71-pid-2011-7-9999".to_string(),
                 led_count: 24,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "Channel 1".to_string(),
                     zone_type: OpenRgbZoneType::Linear,
@@ -1374,6 +1442,7 @@ mod tests {
                 remote_sdk: false,
             },
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 1,
                 device_type: 0,
                 name: "ASUS AURA LED Controller".to_string(),
@@ -1386,6 +1455,7 @@ mod tests {
                 location_key: "hid-vid-0b05-pid-19af".to_string(),
                 led_count: 40,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "ARGB 1".to_string(),
                     zone_type: OpenRgbZoneType::Linear,
@@ -1404,6 +1474,7 @@ mod tests {
                 remote_sdk: false,
             },
             OpenRgbControllerMeta {
+                link: Default::default(),
                 index: 2,
                 device_type: 1,
                 name: "ASUS ROG Aura Terminal Addressable".to_string(),
@@ -1416,6 +1487,7 @@ mod tests {
                 location_key: "hid-vid-0b05-pid-1889".to_string(),
                 led_count: 20,
                 zones: vec![OpenRgbZoneInfo {
+                    setup: Default::default(),
                     index: 0,
                     name: "Channel 1".to_string(),
                     zone_type: OpenRgbZoneType::Linear,

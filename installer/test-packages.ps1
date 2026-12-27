@@ -1,7 +1,6 @@
 # Verify a full installer/build.ps1 output without launching or extracting anything.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)]
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$')]
     [string]$Version,
     [string]$Dist = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist')
@@ -10,6 +9,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'packaging.ps1')
+$Version = Resolve-AirglowPackageVersion $repo $Version
 
 function Assert-AirglowProductVersion([string]$Path, [string]$ExpectedVersion) {
     # The PE string preserves prerelease labels. Inno pads it with trailing spaces.
@@ -79,6 +80,10 @@ $common = @{
     'FULL_INSTALL.md' = Get-ExpectedFile 'docs/FULL_INSTALL.md'
     'THIRD_PARTY_NOTICES.md' = Get-ExpectedFile 'THIRD_PARTY_NOTICES.md'
     'LICENSE' = Get-ExpectedFile 'LICENSE'
+}
+foreach ($guide in (Get-AirglowPublicGuides $repo)) {
+    $relative = "docs/$($guide.Name)"
+    $common[$relative] = Get-ExpectedFile $relative
 }
 foreach ($license in Get-ChildItem -LiteralPath (Join-Path $repo 'licenses') -Recurse -File) {
     $relative = [IO.Path]::GetRelativePath($repo, $license.FullName).Replace('\', '/')

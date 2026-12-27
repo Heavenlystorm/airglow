@@ -5052,6 +5052,19 @@ pub fn view_devices<'a>(
     } else {
         for dev in app.snapshot.hid_devices.iter() {
             let health_col = if dev.online { p.ok } else { p.warm };
+            let channel = crate::channel_ui::for_native(&app.snapshot.led_setup, &dev.id);
+            let name = channel.map(|ch|ch.controller.as_str()).unwrap_or(dev.name.as_str());
+            let action: Element<'_, Message> = if let Some(ch) = channel.filter(|_|dev.online) {
+                button(text("LEDs").size(11.5).font(font)).padding([5,10])
+                    .class(quiet_btn_cls(false))
+                    .on_press(Message::ChannelSetup(crate::channel_ui::Action::OpenAt(ch.target.clone())))
+                    .into()
+            } else {
+                text(if dev.online { "Healthy" } else { "Busy" })
+                    .size(if t.glass { 12.0 } else { 11.5 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(if t.glass { p.ink_2 } else { health_col })).into()
+            };
             hw_scroll_col = list_push(
                 t,
                 hw_scroll_col,
@@ -5061,7 +5074,7 @@ pub fn view_devices<'a>(
                         icon_badge(t, UiIcon::Devices, health_col, 16.0, 7),
                         column![
                             row![
-                                text(&dev.name)
+                                text(name)
                                     .size(13.5)
                                     .font(theme::ui_semibold(t.design)),
                                 tag(t, "USB HID", 9.5, mono, t.data_primary, [2, 7], Some(t.data_primary)),
@@ -5076,10 +5089,7 @@ pub fn view_devices<'a>(
                         .spacing(if t.glass { 3 } else { 2 })
                         .width(Length::Fill),
                         status_dot(health_col, if t.glass { 6.0 } else { 7.5 }),
-                        text(if dev.online { "Healthy" } else { "Busy" })
-                            .size(if t.glass { 12.0 } else { 11.5 })
-                            .font(if t.glass { font } else { mono })
-                            .color(theme::rgb(if t.glass { p.ink_2 } else { health_col })),
+                        action,
                     ]
                     .spacing(if t.glass { 12 } else { 10 })
                     .align_y(Alignment::Center),
@@ -5091,6 +5101,32 @@ pub fn view_devices<'a>(
             hw_rows += 1;
         }
         for ctrl in &app.snapshot.openrgb.controllers {
+            let (detail, status, ready) = crate::channel_ui::controller_summary(&app.snapshot, ctrl);
+            let tint = if ready { p.ok } else { p.warm };
+            let channel = crate::channel_ui::for_sdk(&app.snapshot.led_setup, ctrl.index);
+            let name = channel.map(|ch|ch.controller.as_str()).or_else(|| {
+                app.snapshot.openrgb_meta.iter().find(|m| m.index == ctrl.index)
+                    .and_then(|m|m.network_lighting()).map(|lan|lan.provider.label())
+            }).unwrap_or(ctrl.name.as_str());
+            let short_name = match name.rsplit_once(" #") {
+                Some((model, number)) if number.parse::<usize>().is_ok() =>
+                    format!("{} #{number}",truncate_str(model,22)),
+                _ => truncate_str(name,26).into(),
+            };
+            let action: Element<'_, Message> = if let Some(ch) = channel.filter(|ch|ch.blocked.is_none()) {
+                let caption = if ch.paused() { "Review" }
+                    else if ch.needs_setup() && ch.external_editor { "Steps" }
+                    else if ch.needs_setup() { "Set up" } else { "LEDs" };
+                button(text(caption).size(11.5).font(font))
+                    .padding([5,10]).class(quiet_btn_cls(false))
+                    .on_press(Message::ChannelSetup(crate::channel_ui::Action::OpenAt(ch.target.clone())))
+                    .into()
+            } else {
+                text(status)
+                    .size(if t.glass { 12.0 } else { 11.5 })
+                    .font(if t.glass { font } else { mono })
+                    .color(theme::rgb(if t.glass { p.ink_2 } else { tint })).into()
+            };
             hw_scroll_col = list_push(
                 t,
                 hw_scroll_col,
@@ -5100,25 +5136,22 @@ pub fn view_devices<'a>(
                         icon_badge(t, UiIcon::Lighting, t.data_secondary, 15.0, 6),
                         column![
                             row![
-                                text(truncate_str(&ctrl.name, 26))
+                                text(short_name)
                                     .size(13)
                                     .font(theme::ui_semibold(t.design)),
                                 tag(t, "OpenRGB TCP", 9.5, mono, t.data_secondary, [2, 7], Some(t.data_secondary)),
                             ]
                             .spacing(8)
                             .align_y(Alignment::Center),
-                            text(format!("Controller index #{}", ctrl.index))
+                            text(detail)
                                 .size(if t.glass { 12.0 } else { 11.0 })
                                 .font(if t.glass { font } else { mono })
                                 .color(theme::rgb(p.ink_3)),
                         ]
                         .spacing(if t.glass { 3 } else { 2 })
                         .width(Length::Fill),
-                        status_dot(p.ok, if t.glass { 6.0 } else { 7.0 }),
-                        text("Online")
-                            .size(if t.glass { 12.0 } else { 11.5 })
-                            .font(if t.glass { font } else { mono })
-                            .color(theme::rgb(if t.glass { p.ink_2 } else { p.ok })),
+                        status_dot(tint, if t.glass { 6.0 } else { 7.0 }),
+                        action,
                     ]
                     .spacing(if t.glass { 12 } else { 10 })
                     .align_y(Alignment::Center),
@@ -5130,7 +5163,23 @@ pub fn view_devices<'a>(
             hw_rows += 1;
         }
     }
-    let _ = hw_rows;
+    if !preview && !app.engine_dead {
+        for reading in s.kraken_x3(&app.snapshot.config.settings.lhm_url) {
+            let liquid = reading.coolant_c.map(|v|unit.format_temp(v)).unwrap_or_else(||"Unavailable".into());
+            let pump = reading.pump_rpm.map(|v|format!("{v} RPM")).unwrap_or_else(||"Unavailable".into());
+            let tint = if reading.pump_rpm == Some(0) { p.warm } else { t.data_primary };
+            hw_scroll_col = list_push(t, hw_scroll_col, hw_rows, container(row![
+                icon_badge(t, UiIcon::Fans, tint, 16.0, 7),
+                column![
+                    text(format!("NZXT Kraken X3 · 1E71:{:04X}",reading.pid)).size(13.5).font(theme::ui_semibold(t.design)),
+                    text(format!("Pump {pump}   ·   Coolant {liquid}")).size(12.5).font(font).color(theme::rgb(tint)),
+                    text(format!("Readings from {}",reading.source.label())).size(12.0).font(font).color(theme::rgb(p.ink_2)),
+                ].spacing(3).width(Length::Fill)
+            ].spacing(10).align_y(Alignment::Center))
+            .padding(row_pad).width(Length::Fill).style(list_row_style(t)));
+            hw_rows += 1;
+        }
+    }
 
     let mut zones_heading = row![
         text("Zones and colour order")
@@ -5251,7 +5300,7 @@ pub fn view_devices<'a>(
                 Message::EditZoneLighting(z.id.clone())
             }),
             button(
-                text(if expanded { "Close" } else { "Setup" })
+                text(if expanded { "Close" } else { "Geometry" })
                     .size(11)
                     .font(font),
             )
@@ -5294,7 +5343,7 @@ pub fn view_devices<'a>(
         };
         let mut zone_col = column![header_row].spacing(if t.glass { 12 } else { 9 });
         if expanded && !confirming {
-            zone_col = zone_col.push(zone_setup_editor(z, t, font));
+            zone_col = zone_col.push(zone_setup_editor(app,z,t,font));
         }
 
         if t.glass {
@@ -5346,6 +5395,7 @@ pub fn view_devices<'a>(
             ]
             .spacing(8)
             .align_y(Alignment::Center),
+            crate::channel_ui::entry_points(t, preview),
             theme::styled_scrollable(
                 container(hw_scroll_col)
                     .padding(iced::Padding {
@@ -5770,12 +5820,15 @@ pub fn view_devices<'a>(
 }
 
 fn zone_setup_editor<'a>(
+    app: &'a AirglowApp,
     z: &'a ZoneConfig,
     t: DesignTokens,
     font: iced::Font,
 ) -> Element<'a, Message> {
     let (cx, cy) = z.layout.center();
     let cur_leds = z.layout.total_leds().max(1);
+    let managed = app.snapshot.config.accessories.contains_key(&z.id);
+    let setup = crate::channel_ui::for_layout(&app.snapshot.led_setup, &z.id);
 
     let to_fans = {
         let mut c = z.clone();
@@ -5826,17 +5879,17 @@ fn zone_setup_editor<'a>(
                     .padding([4, 10])
                     .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Fans { .. })
                     ))
-                    .on_press(Message::UpdateZone(to_fans)),
+                    .on_press_maybe((!matches!(z.layout, ZoneLayout::Fans {..})).then_some(Message::UpdateZone(to_fans))),
                 button(text("Strip").size(11).font(font))
                     .padding([4, 10])
                     .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Strip { .. })
                     ))
-                    .on_press(Message::UpdateZone(to_strip)),
+                    .on_press_maybe((!matches!(z.layout, ZoneLayout::Strip {..})).then_some(Message::UpdateZone(to_strip))),
                 button(text("Matrix").size(11).font(font))
                     .padding([4, 10])
                     .class(theme::segmented_pill_cls(matches!(z.layout, ZoneLayout::Matrix { .. })
                     ))
-                    .on_press(Message::UpdateZone(to_matrix)),
+                    .on_press_maybe((!matches!(z.layout, ZoneLayout::Matrix {..})).then_some(Message::UpdateZone(to_matrix))),
             ]
             .spacing(2),
         )
@@ -5845,6 +5898,18 @@ fn zone_setup_editor<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    let mut shape_row = if managed {
+        row![text(format!("Saved layout · {cur_leds} positions")).size(12).font(font)]
+            .spacing(8).align_y(Alignment::Center)
+    } else { shape_row };
+    if let Some(ch) = setup {
+        shape_row = shape_row.push(button(text("Edit LEDs").size(11.5).font(font))
+            .padding([5,10]).class(quiet_btn_cls(false))
+            .on_press(Message::ChannelSetup(crate::channel_ui::Action::OpenAt(ch.target.clone()))));
+    } else if managed {
+        shape_row = shape_row.push(text("Reconnect to edit LED counts.").size(11.5).font(font));
+    }
 
     let controls: Element<'_, Message> = match &z.layout {
         ZoneLayout::Fans {
@@ -5864,7 +5929,9 @@ fn zone_setup_editor<'a>(
                 *r = !*reverse;
             }
             let angle_deg = normalize_angle_deg(*angle);
-            column![
+            let counts: Element<'_, Message> = if managed {
+                Space::new().height(0).into()
+            } else {
                 row![
                     labeled_slider(
                         t,
@@ -5899,7 +5966,10 @@ fn zone_setup_editor<'a>(
                         }
                     ),
                 ]
-                .spacing(14),
+                .spacing(14).into()
+            };
+            column![
+                counts,
                 row![
                     labeled_slider(
                         t,
@@ -5958,9 +6028,10 @@ fn zone_setup_editor<'a>(
                 *r = !*reverse;
             }
             let angle_deg = normalize_angle_deg(*angle);
-            column![
-                row![
-                    labeled_slider(
+            let length_control: Element<'_, Message> = if managed {
+                Space::new().width(0).into()
+            } else {
+                labeled_slider(
                         t,
                         font,
                         "LED count",
@@ -5975,7 +6046,11 @@ fn zone_setup_editor<'a>(
                             }
                             Message::UpdateZone(c)
                         }
-                    ),
+                    )
+            };
+            column![
+                row![
+                    length_control,
                     labeled_slider(
                         t,
                         font,
@@ -8269,18 +8344,22 @@ fn view_settings_updates<'a>(
     let mut highlights = column![].spacing(list_gap(t, 9));
     for (h_idx, (title, desc, col)) in [
         (
-            "Auto HiDPI widescreen scaling and tactile chrome",
-            "Automatic 1.25× at 1440p and 1.50× at 4K, Ctrl +/-/0 zoom, and milled hardware controls.",
+            "Set up lighting by channel",
+            "In Devices, select a fan or strip, check how the signal travels and test the first and last LEDs.",
             p.brass_hi,
         ),
         (
-            "60 FPS bento grid with live drag and resize",
-            "Grab any Overview tile header to reorder or drag corners to resize 1×1 through 4×3.",
+            "Review a hardware report",
+            "Mark what worked or failed. Review the report before copying it. Nothing is sent automatically.",
             t.data_primary,
         ),
         (
-            "Collision-free widescreen rig and cooling cockpit",
-            "De-duplicated RGB callout pills, 164px HSV color wheel, and thermal regime fan curves.",
+            "Kraken X3 readings",
+            if cfg!(target_os = "linux") {
+                "Check Devices for coolant temperature and pump speed when the kernel exposes them."
+            } else {
+                "Check Devices for coolant temperature and pump speed when LibreHardwareMonitor exposes them locally."
+            },
             t.pink_rose,
         ),
         if cfg!(target_os = "linux") {

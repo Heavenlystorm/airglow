@@ -4,16 +4,18 @@
 ; setup requires an administrator account. AirglowSetup.exe requests elevation
 ; to install PawnIO, unpack the managed tools and register their sign-in tasks.
 
+#ifndef StageDir
+  #define StageDir AddBackslash(SourcePath) + "..\dist\installer\stage"
+#endif
+
+; build.ps1 verifies both binaries against Cargo.toml. A direct compiler run
+; uses the same staged app's text version (including beta) and numeric version.
 #ifndef AppVersion
-  #define AppVersion "3.4.1"
+  #define AppVersion GetFileProductVersion(StageDir + "\Airglow.exe")
 #endif
 
 #ifndef NumericVersion
-  #define NumericVersion "3.4.1.0"
-#endif
-
-#ifndef StageDir
-  #define StageDir "..\dist\installer\stage"
+  #define NumericVersion GetVersionNumbersString(StageDir + "\Airglow.exe")
 #endif
 
 #define AppName "Airglow"
@@ -69,6 +71,7 @@ Source: "{#StageDir}\airglow.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\FULL_INSTALL.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StageDir}\docs\*.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "{#StageDir}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 #ifndef NoBackend

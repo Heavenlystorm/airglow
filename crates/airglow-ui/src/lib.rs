@@ -31,6 +31,8 @@ pub mod views;
 pub mod views_lighting;
 pub mod views_palette;
 pub mod views_system;
+pub mod channel_ui;
+pub mod report_ui;
 
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -556,6 +558,9 @@ impl DeviceAction {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    ShowChannelSetup,
+    ChannelSetup(channel_ui::Action),
+    HardwareReport(report_ui::Action),
     Noop,
     CancelReview,
     ConfirmReview,
@@ -1043,6 +1048,8 @@ pub struct AirglowApp {
     pub tab: Tab,
     /// A temporary Overview page. Never persists over a user's saved workspace.
     pub setup_guide: Option<SetupGoal>,
+    pub(crate) channel_setup: Option<channel_ui::State>,
+    pub(crate) report: Option<report_ui::State>,
     pub pulse_span: PulseSpan,
 
     // Navigation shell (sidebar / rail, profile switcher) and Nightlight's live accent
@@ -1854,6 +1861,8 @@ impl AirglowApp {
             text_input_click_guard: false,
             tab: initial_tab,
             setup_guide,
+            channel_setup: None,
+            report: None,
             pulse_span,
             profile_menu_open: launch.profile_menu,
             sidebar_peek: launch.sidebar_peek,
@@ -1962,6 +1971,26 @@ impl AirglowApp {
         let mut load_setup_task = probe_setup_backend(&app.snapshot.config.settings);
         if launch.arrange && app.tab == Tab::Lighting {
             load_setup_task = Task::batch([load_setup_task, app.update(Message::ToggleArrange)]);
+        }
+        // Development captures may open a subview but may never submit a
+        // change, bypass Preview or interact with a running controller.
+        if app.tab == Tab::Devices
+            && dev_snapshot::requested_path().is_some()
+            && airglow_core::engine::hardware_output_disabled()
+        {
+            let open = match std::env::var("AIRGLOW_DEV_PANEL").as_deref() {
+                Ok("report") => Some(Message::HardwareReport(report_ui::Action::Open)),
+                Ok("channels") => Some(Message::ChannelSetup(channel_ui::Action::Open)),
+                _ => None,
+            };
+            if let Some(message) = open {
+                load_setup_task = Task::batch([load_setup_task, app.update(message)]);
+            } else if let Ok(name) = std::env::var("AIRGLOW_DEV_PANEL")
+                && matches!(name.as_str(), "report-draft" | "report-review")
+            {
+                let draft = report_ui::dev_draft(&mut app, name == "report-review");
+                load_setup_task = Task::batch([load_setup_task, draft]);
+            }
         }
         let startup_task = if start_in_background {
             app.sync_ui_live_preview();
@@ -2101,6 +2130,8 @@ impl AirglowApp {
             text_input_click_guard: false,
             tab: Tab::Overview,
             setup_guide: None,
+            channel_setup: None,
+            report: None,
             pulse_span,
             profile_menu_open: false,
             sidebar_peek: false,
@@ -2745,6 +2776,10 @@ impl AirglowApp {
     /// Exits compact mini-window and fullscreen Theater Rig overlay when navigating to a full
     /// dashboard tab, settings section, or overview editor (e.g. via Command Palette).
     fn exit_overlay_modes_for_nav(&mut self) -> Task<Message> {
+        if self.tab != Tab::Devices {
+            self.report = None;
+            channel_ui::close(self);
+        }
         if self.arrange_mode && self.tab != Tab::Lighting {
             self.finish_arranging(false);
         }
@@ -3099,6 +3134,9 @@ impl AirglowApp {
         let prev_motion_pref = self.snapshot.config.appearance.motion;
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
+        if let Some(state) = self.channel_setup.as_mut() {
+            state.refresh(&self.snapshot);
+        }
         if self.snapshot.config.update_channel != previous_channel {
             self.show_toast(
                 format!(
@@ -3964,6 +4002,8 @@ impl AirglowApp {
             }
             Message::WindowClosed(id) => {
                 if self.clear_closed_main_window_state(id) {
+                    self.report = None;
+                    channel_ui::close(self);
                     self.start_maximized = self.is_maximized;
                 }
                 Task::none()
@@ -4068,6 +4108,8 @@ impl AirglowApp {
                 {
                     return window::close(id);
                 }
+                self.report = None;
+                channel_ui::close(self);
                 self.flush_window_state();
                 self.start_maximized = self.is_maximized;
                 if self.snapshot.config.settings.minimize_to_tray_on_close && !launch_flags().preview {
@@ -4617,6 +4659,10 @@ impl AirglowApp {
                     self.pending_profile_delete = None;
                 } else if self.confirm_zone_reset {
                     self.confirm_zone_reset = false;
+                } else if self.tab == Tab::Devices && self.channel_setup.is_some() {
+                    return channel_ui::update(self, channel_ui::Action::Back);
+                } else if self.tab == Tab::Devices && self.report.is_some() {
+                    return report_ui::update(self, report_ui::Action::Back);
                 } else if self.setup_guide.is_some() {
                     return self.update(Message::SelectTab(Tab::Overview));
                 } else if prev_text_input_focused {
@@ -6095,6 +6141,13 @@ impl AirglowApp {
                 self.send_engine(EngineCommand::UpdateZone(cfg));
                 Task::none()
             }
+            Message::ShowChannelSetup => {
+                let nav = self.update(Message::SelectTab(Tab::Devices));
+                self.report = None;
+                Task::batch([nav, channel_ui::update(self, channel_ui::Action::Open)])
+            }
+            Message::ChannelSetup(action) => channel_ui::update(self, action),
+            Message::HardwareReport(action) => report_ui::update(self, action),
             Message::RescanHardware => {
                 if self.send_engine(EngineCommand::RescanHardware) {
                     self.show_toast("Rescanning hardware & sensors…", 0xa5dece);
@@ -6891,6 +6944,8 @@ impl AirglowApp {
             Tab::Studio => views::view_studio(self, t, font),
             Tab::Fans => views_system::view_fans(self, t, font),
             Tab::Automations => views_system::view_automations(self, t, font),
+            Tab::Devices if self.report.is_some() => report_ui::view(self, t, font),
+            Tab::Devices if self.channel_setup.is_some() => channel_ui::view(self, t, font),
             Tab::Devices => views_system::view_devices(self, t, font),
             Tab::Settings => views_system::view_settings(self, t, font),
         };

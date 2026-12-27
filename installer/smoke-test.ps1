@@ -4,7 +4,8 @@
 # PawnIO and the managed backend and adds fake LibreHardwareMonitor/OpenRGB autostarts.
 #
 # Hosted runners have no interactive desktop, so sign-in tasks cannot show tray apps
-# there. Port checks are reported but do not fail the run; a real-PC test covers them.
+# there. Port availability is informational. A running managed OpenRGB child
+# must have a protected, readable receipt matching its process generation.
 
 param(
     [Parameter(Mandatory = $true)][string]$Installer,
@@ -28,6 +29,66 @@ function Check([bool]$Condition, [string]$What) {
     }
 }
 function Note([string]$What) { Write-Host "  note  $What" }
+
+function Test-AirglowProfilePermissions {
+    param([Security.AccessControl.FileSystemSecurity]$Acl)
+    # Compare SIDs so the checks work on localized installations too.
+    $administrators = @('S-1-5-18', 'S-1-5-32-544')
+    $sidType = [Security.Principal.SecurityIdentifier]
+    if (!$Acl.AreAccessRulesProtected -or $Acl.GetOwner($sidType).Value -notin $administrators) {
+        return $false
+    }
+    $userAccess = 0
+    foreach ($rule in $Acl.GetAccessRules($true, $true, $sidType)) {
+        if ($rule.IsInherited -or $rule.AccessControlType -ne 'Allow') { return $false }
+        $sid = $rule.IdentityReference.Value
+        if ($sid -in $administrators) { continue }
+        # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE is the maximum for Users.
+        $mask = [int]$rule.FileSystemRights
+        if ($sid -ne 'S-1-5-32-545' -or ($mask -band (-bnot 0x1200a9)) -ne 0) { return $false }
+        if (($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -eq 0) {
+            $userAccess = $userAccess -bor $mask
+        }
+    }
+    return ($userAccess -band 0x120089) -eq 0x120089
+}
+
+function Test-AirglowSessionRecord {
+    param([byte[]]$Bytes, [uint32]$ServerId, [long]$Birth)
+    if (!$ServerId -or $Birth -le 0 -or !$Bytes -or $Bytes.Length -gt 128) { return $false }
+    # Match the exact bytes emitted by openrgb/server.rs, including its lone LF.
+    $expected = "airglow-openrgb-profile-v1 $ServerId $Birth`n"
+    return [string]::Equals([Text.Encoding]::ASCII.GetString($Bytes), $expected, [StringComparison]::Ordinal)
+}
+
+function Confirm-AirglowOpenRgbSession {
+    param([string]$Backend, [bool]$SdkAccepted)
+    $profile = Join-Path $Backend 'OpenRGBProfile'
+    $expected = Join-Path $Backend 'OpenRGB\OpenRGB.exe'
+    foreach ($path in @($profile, (Join-Path $profile 'OpenRGB'))) {
+        Check (Test-AirglowProfilePermissions (Get-Acl -LiteralPath $path)) "private profile permissions on $path"
+    }
+    $children = @(Get-Process -Name OpenRGB -ErrorAction SilentlyContinue |
+        Where-Object { !$_.HasExited -and $_.Path -eq $expected })
+    if ($children.Count -eq 0 -and !$SdkAccepted) {
+        Note "no managed server running on this runner, skipping the child receipt check"
+        return
+    }
+    Check ($children.Count -eq 1) "one managed OpenRGB process is running"
+    if ($children.Count -ne 1) { return }
+    $child = $children[0]
+    $receipt = Join-Path $profile 'AirglowOpenRGB.session'
+    $file = Get-Item -LiteralPath $receipt -ErrorAction SilentlyContinue
+    $regular = $null -ne $file -and !$file.PSIsContainer -and !$file.LinkType -and
+        !($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $file.Length -le 128
+    Check $regular "managed OpenRGB has a regular session receipt"
+    if (!$regular) { return }
+    Check (Test-AirglowProfilePermissions (Get-Acl -LiteralPath $receipt)) "receipt gives Users read access without write access"
+    # Process.StartTime retains the full Windows FILETIME precision.
+    $birth = $child.StartTime.ToFileTimeUtc()
+    $valid = Test-AirglowSessionRecord ([IO.File]::ReadAllBytes($receipt)) $child.Id $birth
+    Check $valid "receipt matches both the managed OpenRGB PID and creation time"
+}
 
 # Phase 2 removes unins000.exe before flushing the result to the log. When the
 # process exits too quickly to capture its handle, wait for the actual result.
@@ -155,6 +216,16 @@ try {
         Check ($payloadHash -eq $pin.sha256) "$($pin.asset) matches the pinned SHA-256"
     }
     Check (Test-Path -LiteralPath $startMenu) "Start Menu folder exists"
+    . (Join-Path $PSScriptRoot 'packaging.ps1')
+    $guideFiles = @(Get-AirglowPublicGuides (Split-Path -Parent $PSScriptRoot))
+    $guideDir = Join-Path $appDir 'docs'
+    $installedGuides = @(Get-ChildItem -LiteralPath $guideDir -Recurse -Force -File)
+    Check ($installedGuides.Count -eq $guideFiles.Count) "only the public guides are installed in docs"
+    foreach ($guide in $guideFiles) {
+        $sourceHash = (Get-FileHash -LiteralPath $guide.FullName -Algorithm SHA256).Hash
+        $installedHash = (Get-FileHash -LiteralPath (Join-Path $guideDir $guide.Name) -Algorithm SHA256).Hash
+        Check ($sourceHash -eq $installedHash) "$($guide.Name) matches its public source"
+    }
     $previewLink = Join-Path $startMenu "Airglow Preview.lnk"
     Check (Test-Path -LiteralPath $previewLink) "Preview shortcut exists"
     if (Test-Path -LiteralPath $previewLink) {
@@ -164,6 +235,8 @@ try {
     Check ($null -ne (Get-ScheduledTask -TaskName "Airglow Sensors" -ErrorAction SilentlyContinue)) "task 'Airglow Sensors' is registered"
     Check (Test-Path -LiteralPath $manifestPath) "backend.json exists"
     $manifest = if (Test-Path -LiteralPath $manifestPath) { Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json } else { $null }
+    Check ($manifest.openrgb_session_required -is [bool] -and $manifest.openrgb_session_required) "new launcher requires a protected session receipt"
+    Check ($null -eq $manifest.legacy_openrgb_helper_version) "fresh setup has no legacy launcher exception"
     $resultPath = Join-Path $userDir "setup-result.json"
     $result = if (Test-Path -LiteralPath $resultPath) { Get-Content -Raw -LiteralPath $resultPath | ConvertFrom-Json } else { $null }
     Check ($null -ne $result -and $result.ok) "setup-result.json reports success"
@@ -237,14 +310,21 @@ try {
     } catch {
         Note "LibreHardwareMonitor did not answer on 127.0.0.1:8085: $($_.Exception.Message)"
     }
+    $sdkAccepted = $false
     $tcp = New-Object Net.Sockets.TcpClient
     try {
         $tcp.Connect("127.0.0.1", 6742)
+        $sdkAccepted = $true
         Note "OpenRGB SDK server accepted a connection on 127.0.0.1:6742"
     } catch {
         Note "OpenRGB SDK server did not accept a connection on 127.0.0.1:6742"
     } finally {
         $tcp.Dispose()
+    }
+    try {
+        Confirm-AirglowOpenRgbSession -Backend (Join-Path $backendRoot "Backend") -SdkAccepted $sdkAccepted
+    } catch {
+        Check $false "could not verify managed OpenRGB permissions and session ($($_.Exception.Message))"
     }
 
     Write-Host "== App-only upgrade over the managed install =="

@@ -73,7 +73,7 @@ fn run() -> std::io::Result<bool> {
     if !server::port_is_free() {
         return Ok(true);
     }
-    Ok(server::command(backend)?.status()?.success())
+    Ok(server::start(backend)?.wait()?.success())
 }
 
 fn main() -> std::process::ExitCode {

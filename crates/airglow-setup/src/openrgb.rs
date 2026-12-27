@@ -43,15 +43,11 @@ fn ensure_protected_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn protected_directory_acl(path: &Path) -> io::Result<bool> {
+pub(crate) fn protected_directory_acl(path: &Path) -> io::Result<bool> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Security::{
-        ACCESS_ALLOWED_ACE, ACE_HEADER, DACL_SECURITY_INFORMATION, GetAce, GetFileSecurityW,
-        GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
-        IsWellKnownSid, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, WinBuiltinAdministratorsSid,
-        WinBuiltinUsersSid, WinLocalSystemSid,
+        DACL_SECURITY_INFORMATION, GetFileSecurityW, OWNER_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let flags = DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION;
     let mut length = 0;
@@ -68,6 +64,58 @@ fn protected_directory_acl(path: &Path) -> io::Result<bool> {
         if GetFileSecurityW(wide.as_ptr(), flags, sd, length, &mut length) == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(protected_descriptor(sd))
+    }
+}
+
+/// Check the descriptor of the already verified file handle. Looking the
+/// receipt up again by name could inspect a different publication.
+#[cfg(windows)]
+pub(crate) fn protected_file_acl(file: &fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{LocalFree, NO_ERROR},
+        Security::{
+            Authorization::{GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        },
+    };
+    let mut sd = std::ptr::null_mut();
+    // SAFETY: the live file handle permits READ_CONTROL. GetSecurityInfo
+    // allocates one descriptor, released after inspecting its contained SIDs.
+    unsafe {
+        let result = GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        );
+        if result != NO_ERROR || sd.is_null() {
+            return false;
+        }
+        let valid = protected_descriptor(sd);
+        LocalFree(sd);
+        valid
+    }
+}
+
+/// # Safety
+/// `sd` must be a live security descriptor returned by Windows.
+#[cfg(windows)]
+unsafe fn protected_descriptor(sd: windows_sys::Win32::Security::PSECURITY_DESCRIPTOR) -> bool {
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, GetAce, GetSecurityDescriptorControl,
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, IsWellKnownSid, SE_DACL_PROTECTED,
+        WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalSystemSid,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
+    // SAFETY: the caller holds the backing allocation. GetAce indexes only
+    // the ACL returned by GetSecurityDescriptorDacl while it remains live.
+    unsafe {
         let mut owner = std::ptr::null_mut();
         let mut dacl = std::ptr::null_mut();
         let (mut control, mut revision, mut defaulted, mut present) = (0, 0, 0, 0);
@@ -81,18 +129,18 @@ fn protected_directory_acl(path: &Path) -> io::Result<bool> {
             || present == 0
             || dacl.is_null()
         {
-            return Ok(false);
+            return false;
         }
         for i in 0..u32::from((*dacl).AceCount) {
             let mut raw = std::ptr::null_mut();
             if GetAce(dacl, i, &mut raw) == 0 || raw.is_null() {
-                return Ok(false);
+                return false;
             }
             let header = &*raw.cast::<ACE_HEADER>();
             // Only ordinary access-allowed ACEs can match our profile ACL.
             if header.AceType != 0 || usize::from(header.AceSize) < size_of::<ACCESS_ALLOWED_ACE>()
             {
-                return Ok(false);
+                return false;
             }
             let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
             let sid = std::ptr::addr_of_mut!((*ace).SidStart).cast();
@@ -101,26 +149,18 @@ fn protected_directory_acl(path: &Path) -> io::Result<bool> {
                 && (IsWellKnownSid(sid, WinBuiltinUsersSid) == 0
                     || (*ace).Mask & !(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE) != 0)
             {
-                return Ok(false);
+                return false;
             }
         }
     }
-    Ok(true)
+    true
 }
 
 /// The Windows binary groups several fan-only native hubs with RGB-capable
 /// hubs. Keep that detector enabled on Windows and let the SDK exclude actual
 /// native RGB owners. The bundled Linux build splits the fan-only devices out.
-pub const NATIVE_DETECTORS: &[&str] = &[
-    "ASUS Aura Addressable",
-    "ASUS Aura Motherboard",
-    "NZXT Hue 2",
-    "NZXT Hue 2 Ambient",
-    #[cfg(target_os = "linux")]
-    "NZXT RGB & Fan Controller",
-    "NZXT RGB & Fan Controller 2024",
-    "NZXT Smart Device V2",
-];
+pub const NATIVE_DETECTORS: &[&str] =
+    include!(concat!(env!("OUT_DIR"), "/native_detectors.rs"));
 
 fn object(value: &mut Value) -> &mut Map<String, Value> {
     if !value.is_object() {
@@ -264,6 +304,38 @@ fn create_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
+/// Publish a complete new profile without replacing a file another process
+/// created in the meantime. On Windows, unlinking a temporary hard link can
+/// leave the final name inaccessible until another reader closes its handle.
+#[cfg(windows)]
+fn install_new_settings(temporary: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+
+    fn name(path: &Path) -> io::Result<Vec<u16>> {
+        let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+        if wide.contains(&0) {
+            return Err(io::Error::from(ErrorKind::InvalidInput));
+        }
+        wide.push(0);
+        Ok(wide)
+    }
+    let from = name(temporary)?;
+    let to = name(path)?;
+    // Both names are in the same checked directory. The buffers are
+    // NUL-terminated and live through the synchronous no-replace move.
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_new_settings(temporary: &Path, path: &Path) -> io::Result<()> {
+    fs::hard_link(temporary, path)?;
+    fs::remove_file(temporary)
+}
+
 fn repair_settings(dir: &Path) -> io::Result<()> {
     server::check_path(dir)?;
     let path = dir.join(SETTINGS);
@@ -294,11 +366,12 @@ fn repair_settings(dir: &Path) -> io::Result<()> {
             create_private_file(&dir.join(format!("OpenRGB-{nonce}.json.bak")), raw)?;
             fs::rename(&temporary, &path)
         } else {
-            // Publish only if the destination is still free.
-            fs::hard_link(&temporary, &path)
+            install_new_settings(&temporary, &path)
         }
     })();
-    let _ = fs::remove_file(&temporary);
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
     result
 }
 
@@ -306,6 +379,52 @@ fn repair_settings(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn profile_and_receipt_permissions_require_a_protected_administrative_owner() {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+        };
+        // All descriptors live in memory. Do not edit the machine's ACLs.
+        let accepts = |sddl: &str| {
+            let wide: Vec<_> = sddl.encode_utf16().chain([0]).collect();
+            let mut sd = std::ptr::null_mut();
+            // SAFETY: the conversion allocates the descriptor. Keep it
+            // alive through the access checks and free it exactly once.
+            unsafe {
+                assert_ne!(
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        wide.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut sd,
+                        std::ptr::null_mut(),
+                    ),
+                    0,
+                    "{sddl}"
+                );
+                let accepted = protected_descriptor(sd);
+                LocalFree(sd);
+                accepted
+            }
+        };
+        for policy in [PROFILE_ACL, server::SESSION_ACL] {
+            assert!(accepts(policy));
+            assert!(accepts(&policy.replace("O:BA", "O:SY")));
+            assert!(!accepts(&policy.replace("O:BA", "O:BU")));
+            assert!(!accepts(&policy.replace("D:P", "D:")));
+            assert!(!accepts(&policy.replace("0x1200a9", "FA")));
+            assert!(!accepts(&policy.replace("0x1200a9", "0x1200ab")));
+            assert!(!accepts(&policy.replace("0x1200a9", "WD")));
+            assert!(!accepts(&policy.replace(";;;BU)", ";;;WD)")));
+        }
+        for invalid in ["D:P(A;;FA;;;BA)", "O:BA", "O:BAD:P(D;;GA;;;BU)"] {
+            assert!(!accepts(invalid), "{invalid}");
+        }
+    }
 
     struct Scratch(PathBuf);
 
@@ -386,6 +505,34 @@ mod tests {
         repair_settings(&dir).unwrap();
         assert_eq!(fs::read(path).unwrap(), saved);
         assert_eq!(backups(&dir), vec![raw]);
+    }
+
+    #[test]
+    fn first_publication_never_replaces_a_competing_profile() {
+        let scratch = Scratch::new();
+        let dir = scratch.profile();
+        let temp = dir.join("private.tmp");
+        let target = dir.join(SETTINGS);
+        create_private_file(&temp, b"proposed").unwrap();
+        fs::write(&target, b"keep existing").unwrap();
+        assert!(install_new_settings(&temp, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep existing");
+        assert_eq!(fs::read(&temp).unwrap(), b"proposed");
+    }
+
+    #[test]
+    fn a_reader_of_the_staged_profile_cannot_block_reopening_the_final_name() {
+        let scratch = Scratch::new();
+        let dir = scratch.profile();
+        let temp = dir.join("private.tmp");
+        let target = dir.join(SETTINGS);
+        create_private_file(&temp, b"initial").unwrap();
+        let reader = fs::File::open(&temp).unwrap();
+        install_new_settings(&temp, &target).unwrap();
+        assert!(!temp.exists());
+        fs::write(&target, b"saved").unwrap();
+        assert_eq!(read_existing(&target).unwrap().unwrap(), b"saved");
+        drop(reader);
     }
 
     #[test]

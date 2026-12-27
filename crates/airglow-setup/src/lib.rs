@@ -15,6 +15,8 @@ pub mod config_xml;
 pub mod install;
 pub mod log;
 pub mod manifest;
+#[cfg(windows)]
+pub mod managed_socket;
 pub mod openrgb;
 pub mod paths;
 pub mod pawnio;

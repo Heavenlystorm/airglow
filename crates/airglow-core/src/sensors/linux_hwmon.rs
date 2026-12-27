@@ -459,6 +459,7 @@ impl Scan {
             dir
         };
         let location = device_key(root, dir);
+        let x3 = super::kraken::kernel_pid(&driver, &location);
         let mut id = format!("/linux/hwmon/{driver}/{location}");
         let mut suffix = location.rsplit('/').next().unwrap_or(&location);
         if !self.chips.insert(id.clone()) {
@@ -467,7 +468,10 @@ impl Scan {
             id.push_str(suffix);
         }
         let label = attribute(&dir.join("label")).unwrap_or(name);
-        let hardware: Arc<str> = format!("{label} ({suffix})").into();
+        let hardware: Arc<str> = match x3 {
+            Some(pid) => format!("NZXT Kraken X3 (1E71:{pid:04X})"),
+            None => format!("{label} ({suffix})"),
+        }.into();
         let cpu_start = self.cpu.indices.len();
         for attr in &attrs {
             let Some(ch) = Channel::parse(attr) else {
@@ -515,14 +519,20 @@ impl Scan {
                 }
                 _ => {}
             }
-            let mut display = label.unwrap_or_else(|| format!("{} {}", ch.title, ch.index));
+            // Keep the labels display-only. The policy above still sees the
+            // original kernel label for temperature selection and alarms.
+            let mut display = match (x3, attr.as_str()) {
+                (Some(_), "fan1_input") => "Pump".to_owned(),
+                (Some(_), "temp1_input") => "Coolant".to_owned(),
+                _ => label.unwrap_or_else(|| format!("{} {}", ch.title, ch.index)),
+            };
             if ch.average {
                 display.push_str(" (average)");
             }
             self.readings.push(reading(
                 format!("{id}/{attr}"),
                 &hardware,
-                hw_kind,
+                if x3.is_some() { "cooler" } else { hw_kind },
                 display,
                 ch.sensor_type,
                 value,

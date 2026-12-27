@@ -4,6 +4,7 @@
 
 pub mod automations;
 pub mod autotune;
+pub mod catalog;
 pub mod config;
 pub mod cooling;
 pub mod devices;
@@ -11,14 +12,17 @@ pub mod effects;
 pub mod engine;
 pub mod fans;
 pub mod geometry;
+pub mod hardware_report;
 pub mod inputs;
 pub mod ipc;
 pub mod journeys;
 pub mod lhm_control;
+pub mod lighting_setup;
 #[cfg(target_os = "linux")]
 pub mod linux_bridge;
 pub mod migrate;
 pub mod openrgb;
+mod owned_bridge;
 pub mod sensors;
 pub mod setup;
 pub mod system;

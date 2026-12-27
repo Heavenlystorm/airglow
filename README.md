@@ -14,25 +14,25 @@
 </p>
 
 <p align="center">
-  <a href="#install-airglow-341"><strong>Download</strong></a> ·
+  <a href="#install-airglow-350"><strong>Download</strong></a> ·
   <a href="https://airglowrgb.com/supported-hardware/">Hardware</a> ·
   <a href="https://airglowrgb.com/#light">Try the lights</a> ·
   <a href="#screenshots">App tour</a>
 </p>
 
-## Install Airglow 3.4.1
+## Install Airglow 3.5.0
 
 Each installer includes the hardware tools. On Windows, keep **Hardware setup** selected to let Airglow manage them.
 
 | System | Download |
 | --- | --- |
-| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.1/Airglow-Setup-3.4.1-windows-x64.exe) |
-| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Debian .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
-| [Fedora x86-64](docs/LINUX.md) | [Fedora .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/download/v3.5.0/Airglow-Setup-3.5.0-windows-x64.exe) |
+| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Debian .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.deb) |
+| [Fedora x86-64](docs/LINUX.md) | [Fedora .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.rpm) |
 
-**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v3.4.1.md) and [Linux](docs/RELEASE_NOTES_linux-v3.4.1.md) release notes for hardware requirements.
+**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v3.5.0.md) and [Linux](docs/RELEASE_NOTES_linux-v3.5.0.md) release notes for hardware requirements.
 
-**Updating?** Open **Settings → Updates → Stable → Check for updates**. Windows replaces the app. Linux offers the package type you installed.
+**Updating?** Open **Settings → Updates** and choose **Check for updates**. **Stable** is the default. Choose **Beta** to include prereleases, even after installing a beta manually. Windows replaces the app. Linux offers the package type you installed.
 
 **Try it first.** Open **Airglow Preview** to arrange lights across 17 layouts without changing your hardware.
 
@@ -102,14 +102,22 @@ Drag a point to change the curve, double-click to add a point or right-click to 
 
 <p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="Airflow through a PC fan. Try the interactive fan curve." width="100%" /></a></p>
 
-## What's new in 3.4.1
+## What's new in 3.5.0
+
+**Set up the lights connected to your controller.** In **Devices → Set up LEDs**, pick one of 81 fan and strip profiles or enter a custom count. Preview series and mirrored wiring, then run a six-second light check. Use **Airglow Preview → Devices → Try LED setup** to explore on a sample PC.
+
+Airglow can change LED counts on [five controller models](docs/LIGHTING_CHANNELS.md) when it manages the lighting service and can verify the profile. Physical checks are still pending. If an active output is missing from the layout, the whole controller can keep its last color until you restore that output.
+
+Check Kraken X3 sensor readings in **Devices**. To share a result or request a device, choose **Hardware report** and review the exact text before copying it.
+
+<details>
+<summary><strong>Previous releases and changes</strong></summary>
+
+### 3.4.1
 
 **Quieter app startup on the five-port NZXT Control Hub** (`1e71:2022`). Airglow checks the hub’s live reports and skips fan detection when the fans are already configured. If the reports are missing or unclear, Airglow runs detection once.
 
 A timely first temperature reading lets Airglow start directly on your saved fan curve. Heat or missing readings can still raise fan speeds for safety. Fans may also spin up on a cold start, USB reconnect or wake from sleep.
-
-<details>
-<summary><strong>Previous releases and changes</strong></summary>
 
 ### 3.4.0
 
@@ -193,7 +201,7 @@ The original Windows measurements below are estimates for one setup. Hardware, e
 | Windows installer | 59 MB |
 | Standalone executable | 24 MB |
 
-[Latest Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) · [Linux packages](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1) · [Release history](https://github.com/Heavenlystorm/airglow/releases)
+[Latest Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) · [Linux packages](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.5.0) · [Release history](https://github.com/Heavenlystorm/airglow/releases)
 
 </details>
 
@@ -226,13 +234,22 @@ Airglow controls supported NZXT and ASUS Aura devices over USB. The included Ope
 - Compatible devices exposed by an OpenRGB SDK server. Both desktop installers include one. An existing local server can stay in use.
 - A check for other RGB software that would conflict.
 
+### Lighting channels and device testing
+
+Look up your model or USB ID in the [hardware finder](https://airglowrgb.com/supported-hardware/#finder). Check lighting, fan control and speed readings separately.
+
+- [Set up LEDs](docs/LIGHTING_CHANNELS.md) walks through a detected but empty output, series and mirrored wiring, checking the light order, undoing a change and preserving the layout after a restart.
+- [Kraken X3 readings](docs/KRAKEN_TELEMETRY.md) come from the existing sensor provider. [Govee and DDP](docs/OPENRGB_NETWORK_LIGHTING.md) use the configured lighting server.
+- [Report a device](docs/HARDWARE_TESTS.md) from **Devices → Hardware report**. Choose what to share and inspect the exact text before copying. The report stays on your computer unless you share it.
+- [Contribute hardware data](docs/HARDWARE_CATALOG.md) for a component, alias, hardware revision or test. See the [OpenRGB trial](docs/OPENRGB_TRIAL.md), [profile ownership](docs/BRIDGE_OWNERSHIP.md) and [protocol tests](docs/OPENRGB_ZONE_PROTOCOL.md) for the controls that protect existing setups.
+
 <a name="everything-else"></a>
 
 ### Workspace and controls
 
 - Overview tiles you can drag, resize from 1×1 to 4×3 and spread over several workspaces. View the last 1, 5 or 10 minutes of sensor history.
 - Tray menu, global hotkeys (`Ctrl+Alt+Shift+L / P / A`), Theater mode (`Shift+F11`) and a command palette (`Ctrl+K`).
-- Updates from GitHub releases (Stable or Beta), checked against `SHA256SUMS.txt` before they install.
+- Windows checks the downloaded app against `SHA256SUMS.txt` before installation. On Linux, compare your downloaded package with `SHA256SUMS` from the same release, then open it in your software installer.
 - Rig backups as JSON, automatic import from Airglow 1.x, and a config file that gets repaired instead of reset when one setting can't be read.
 - A localhost API for your own scripts (see [below](#localhost-api)).
 
@@ -406,15 +423,16 @@ pwsh -NoProfile -File installer/test-ready.ps1
 # Release build (no console window)
 cargo build --locked --release -p airglow-ui -p airglow-setup
 
-# After a full installer build, verify the versions, checksums and archive contents
-pwsh -NoProfile -File installer/test-packages.ps1 -Version 3.4.1
+# Package the release binaries and verify versions, checksums and archive contents
+pwsh -NoProfile -File installer/build.ps1 -NoBuild
+pwsh -NoProfile -File installer/test-packages.ps1
 ```
 
 The program ends up at `target/release/airglow-ui.exe`. Rename it to `Airglow.exe` if you like. Settings live in `%APPDATA%\Airglow-rs\config.json`.
 
 The release assets (full installer, helper pack, portable zip and `SHA256SUMS.txt`) are built by [`installer/build.ps1`](installer/build.ps1), which also builds `AirglowSetup.exe` (`cargo build --release -p airglow-setup`). It needs [Inno Setup](https://jrsoftware.org/isdl.php) 6.7+ for the installer and downloads the payloads pinned in `crates/airglow-setup/payload.lock.json` into `dist\installer\stage`.
 
-The [Ready page checks](installer/test-ready.ps1) use the same Inno compiler and run without installing Airglow. Use `-IsccPath` if the compiler is outside its usual location. Reserve `installer/smoke-test.ps1` for a disposable Windows runner because it performs a real install and uninstall.
+Windows packaging and verification read the workspace version from `Cargo.toml`. An explicit `-Version` must match, including any beta suffix. The [Ready page checks](installer/test-ready.ps1) use the same Inno compiler and run without installing Airglow. Use `-IsccPath` if the compiler is outside its usual location. Reserve `installer/smoke-test.ps1` for a disposable Windows runner because it performs a real install and uninstall.
 
 ### Localhost API
 

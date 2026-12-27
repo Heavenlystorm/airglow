@@ -2111,6 +2111,10 @@ pub struct AppConfig {
     pub inactive_fan_channels: BTreeMap<String, BTreeMap<String, FanChannelMode>>,
     pub presets: Vec<Preset>,
     pub zones: Vec<ZoneConfig>,
+    /// Confirmed local accessory layouts. Never replay these as device writes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "crate::lighting_setup::read_accessories")]
+    pub accessories: BTreeMap<String, crate::lighting_setup::AccessoryLayout>,
     /// Physical case and optional desk. LED positions remain on each zone so manual
     /// adjustments survive a restart and older files keep their original stage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2425,6 +2429,7 @@ impl AppConfig {
         }
 
         self.zones.truncate(MAX_CONFIG_ZONES);
+        self.accessories.retain(|id, layout| self.zones.iter().any(|z| &z.id == id && layout.matches(z)));
         self.zone_mounts.retain(|id, _| self.zones.iter().any(|z| &z.id == id));
         self.zone_hints.retain(|id, _| self.zones.iter().any(|z| &z.id == id));
         self.presets.truncate(MAX_CONFIG_PRESETS);
@@ -2927,6 +2932,7 @@ impl Default for AppConfig {
             inactive_fan_channels: BTreeMap::new(),
             presets,
             zones: crate::geometry::sample_case_zones(),
+            accessories: BTreeMap::new(),
             pc_layout: None,
             zone_mounts: BTreeMap::new(),
             zone_hints: BTreeMap::new(),

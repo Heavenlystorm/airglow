@@ -1,13 +1,13 @@
 # Airglow for Linux
 
-Airglow 3.4.1 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
+Airglow 3.5.0 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
 
 | Your desktop | File to open |
 | --- | --- |
-| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.deb) |
-| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.4.1/Airglow-Setup-3.4.1-linux-x86_64.rpm) |
+| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.deb) |
+| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.rpm) |
 
-Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Use a file from a trusted source and check its SHA-256 against the matching build. Do not bypass a signature requirement on a managed PC.
+Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Compare the SHA-256 of your download with `SHA256SUMS` on the [Linux 3.5.0 release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.5.0). Do not bypass a signature requirement on a managed PC.
 
 1. Open the file with your desktop's software installer. Choose **Install** and approve the system prompt. If it opens as an archive, use **Open With** to select your software installer.
 2. Launch **Airglow** from the applications menu as your normal desktop user. The installer includes the runtime libraries, OpenRGB bridge and USB access rules. The app reads available sensors from Linux. There are no separate drivers, accounts or commands to set up.
@@ -30,6 +30,14 @@ Open **Lighting** and arrange the zones. Choose a case, desk or portable layout,
 
 Airglow uses product-specific [USB access rules](https://openrgb.org/udev.html) for the active desktop session. A recognized USB ID alone does not establish support. The installer does not grant system-wide access to raw I/O or motherboard SMBus devices. Some internal RGB controllers, DIMMs and GPUs will therefore be unavailable. Never run Airglow as root.
 
+## Set up the lights on an output
+
+In **Devices**, choose **LEDs** or **Set up** beside the controller. Check the physical output and choose the attached part or enter a custom count. Parts that repeat the same signal use **Mirrored**. Choose **In series** when the signal continues through successive parts.
+
+Airglow offers count changes only on selected controllers when it can verify its own local server and profile. If you run OpenRGB separately, set the count there and rescan. Check both ends of the strip or fan chain before saving the local layout. Check again after restarting. Airglow never sends the saved count automatically.
+
+**Devices → Hardware report** lets you review and copy selected observations. Nothing is sent to GitHub automatically. Include the test date and steps if you choose to share it. The [hardware finder](https://airglowrgb.com/supported-hardware/?platform=linux#finder) lists Linux evidence separately.
+
 ## If a device is missing
 
 - Check **Settings → Sensors and devices**. If the connection is still starting, let the first scan finish. Close other lighting apps that are controlling the same device, then select **Rescan**. For a USB device, reconnect it if needed. If access is still pending, sign out and back in.
@@ -44,8 +52,10 @@ On the five-port NZXT Control Hub (`1e71:2022`), Airglow checks live reports at 
 
 ## Upgrades and removal
 
-The update checker only offers Linux installers of the same type you installed. Choose **Stable** for normal updates. The optional **Beta** channel also offers prereleases. The [Linux release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.4.1) includes the matching `SHA256SUMS` file.
+The update checker only offers Linux installers of the same type you installed. Choose **Stable** for normal updates. Select **Beta** to include prereleases, even after installing a beta manually. Choose **Release notes** in Updates to find the matching `SHA256SUMS` file. Compare the package checksum before opening the installer.
 
 Quit Airglow and open the newer installer of the same type. To remove it, use your desktop's software manager. Your settings stay in `~/.config/airglow/` or the corresponding XDG configuration directory, including the private `OpenRGB/` and `Preview/` subfolders. The app lives in `/opt/airglow`. Licenses and source versions are in `/usr/share/licenses/airglow` on all three systems. Desktops that keep local documentation also include this guide in `/usr/share/doc/airglow`.
+
+The same documentation directory includes [lighting setup](LIGHTING_CHANNELS.md), [hardware reports](HARDWARE_TESTS.md) and [Kraken readings](KRAKEN_TELEMETRY.md). Some distributions omit optional documentation.
 
 The separate Linux sources archive is for maintainers. It contains the app, the [OpenRGB](https://codeberg.org/OpenRGB/OpenRGB) and hidapi-hotplug sources, the hybrid-controller patch, build scripts and matching Ubuntu library sources. The desktop installer is self-contained.

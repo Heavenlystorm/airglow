@@ -1,8 +1,8 @@
 # Airglow full install guide for Windows
 
-For Ubuntu, Debian or Fedora, see the [Linux installation guide](LINUX.md).
+For Ubuntu, Debian or Fedora, see [Airglow for Linux](https://airglowrgb.com/linux/) or open `LINUX.md` in the packaged `docs` folder.
 
-For **3.4.1**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.4.1/Airglow-Setup-3.4.1-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
+For **3.5.0**, open the [full Windows installer](https://github.com/Heavenlystorm/airglow/releases/download/v3.5.0/Airglow-Setup-3.5.0-windows-x64.exe) and keep hardware setup selected. The installer contains the app, hardware tools, driver and runtime. It can finish setup without downloading dependencies. The Stable and Beta channels both check for Windows updates only.
 
 Airglow runs on 64-bit Windows 10 (1809 or newer) and Windows 11. You can install
 the app for your account without administrator rights. Sign in with a Windows
@@ -16,7 +16,7 @@ page see [airglowrgb.com/download](https://airglowrgb.com/download/).
 
 | Component | Version | What Airglow uses it for | License |
 | --- | --- | --- | --- |
-| Airglow | 3.4.1 | The app, tray icon, lighting, fan curves and automations | MIT |
+| Airglow | 3.5.0 | The app, tray icon, lighting, fan curves and automations | MIT |
 | LibreHardwareMonitor | 0.9.6 | 200+ sensors, motherboard and cooler fan channels, fan duty write-back over its loopback web server (`127.0.0.1:8085`) | MPL-2.0 |
 | PawnIO | 2.2.0 | Kernel driver that LibreHardwareMonitor and OpenRGB use for low-level hardware access | GPL-2.0-or-later with the PawnIO special exception (official signed `PawnIO_setup.exe` redistributed unmodified) |
 | OpenRGB | 1.1 | GPU, RAM, keyboard and other RGB devices over its loopback SDK server (`127.0.0.1:6742`) | GPL-2.0-or-later (the archive also bundles Qt 6.8.3 under LGPL-3.0 and other components) |
@@ -26,8 +26,9 @@ Direct USB lighting for supported NZXT and ASUS Aura controllers still works ins
 Airglow without any backend. The bundled backends add sensors and fan headers
 (LibreHardwareMonitor) and OpenRGB-supported lighting (OpenRGB).
 
-The backends are **unmodified upstream releases**. Airglow does not patch or recompile
-them, and it only configures LibreHardwareMonitor's own config file. Versions, hashes,
+The Windows backends are **unmodified upstream releases**. Setup configures
+LibreHardwareMonitor and gives its bundled OpenRGB server a private profile.
+If you confirm a supported LED count change, OpenRGB updates that profile. Versions, hashes,
 source links and the full list of bundled components are in
 [THIRD_PARTY_NOTICES.md](https://github.com/Heavenlystorm/airglow/blob/main/THIRD_PARTY_NOTICES.md) and
 [`licenses/`](https://github.com/Heavenlystorm/airglow/tree/main/licenses). Copies of both
@@ -40,11 +41,16 @@ Choose the full installer from the [latest Windows release](https://github.com/H
 | Asset | What it is |
 | --- | --- |
 | `Airglow-Setup-windows-x64.exe` | **Recommended (stable name).** One-click full installer for the latest release: Airglow + LibreHardwareMonitor 0.9.6 + PawnIO 2.2.0 + OpenRGB 1.1 + Microsoft Visual C++ runtime 14.52.37025 (when needed). Identical binary to the versioned installer below, published under a fixed name so `/releases/latest/download/` links stay valid across releases. |
-| `Airglow-Setup-3.4.1-windows-x64.exe` | Full Windows installer for 3.4.1. |
+| `Airglow-Setup-3.5.0-windows-x64.exe` | Full Windows installer for 3.5.0. |
 | `Airglow-Helper-windows-x64.zip` | Helper pack for portable Airglow (about 51 MB). The in-app setup downloads this fixed-name pack for its own release (falling back to the latest release); you can also download it by hand for offline or manual setup. |
 | `Airglow.exe` | Standalone portable executable. |
-| `Airglow-3.4.1-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
+| `Airglow-3.5.0-windows-x64-portable.zip` | Portable archive with `Airglow.exe`, `Preview.cmd`, `airglow.ico`, `README.md`, `LICENSE`, `FULL_INSTALL.md`, `THIRD_PARTY_NOTICES.md` and `licenses/`. |
 | `SHA256SUMS.txt` | SHA-256 checksums for all release assets. |
+
+The full installer, portable archive and helper pack each include an offline
+`docs` folder. Start with `LIGHTING_CHANNELS.md` for wiring
+and `HARDWARE_TESTS.md` for reporting a missing or unreliable device. The
+standalone `Airglow.exe` update leaves your installed documentation in place.
 
 To check a download in PowerShell:
 
@@ -211,6 +217,27 @@ This opens a separate sample profile under `%APPDATA%\Airglow-rs\Preview`. The
 preview disables device output, system setup, global hotkeys and automatic updates.
 Close it and run Airglow normally to connect real devices.
 
+### Set up the lights attached to a controller
+
+1. Choose **Devices → Set up LEDs**. Match the controller and channel to your
+   wiring. The [hardware finder](https://airglowrgb.com/supported-hardware/#finder)
+   can help identify the exact revision.
+2. Select a part or enter a custom count. Choose **In series** for a continuous
+   chain or **Mirrored** for branches that repeat the same colors.
+3. Review any change to the bundled OpenRGB profile separately. Airglow checks
+   that it owns the service and that the output supports the requested count.
+   If you manage your own server, change its zone length there and rescan.
+   If you use the bundled server and Airglow cannot verify it after an
+   app-only update, see [Updating Airglow](#updating-airglow).
+4. Choose **Check lights**. Check the end colors and direction before saving
+   the local layout. Recheck the count after restarting the service. After a
+   timeout, rescan before making another change.
+
+For a missing or unreliable device, **Devices → Hardware report** lets you choose
+the results, review the exact text and copy it. Nothing is uploaded. A blank
+GitHub issue opens only if you choose it. Include the test date and steps if
+you share an observation. Keep your full settings backup private.
+
 ### Restore a backup or undo an import
 
 Open **Settings → Backup and diagnostics**. Choose **Browse…** to select a rig
@@ -273,7 +300,7 @@ choose **Set up automatically**. You can also start in Settings.
 2. If a current helper is bundled with the app (an installed copy) or already unpacked,
    Airglow uses it immediately. Otherwise, Airglow downloads
    `Airglow-Helper-windows-x64.zip` and `SHA256SUMS.txt` from the GitHub release for its
-   own version (`v3.4.1`), falling back to the latest release if that tag is not
+   own version (`v3.5.0`), falling back to the latest release if that tag is not
    available, verifies the zip's SHA-256, and caches the ~51 MB pack in
    `%LOCALAPPDATA%\Airglow\setup-cache\`.
 3. Airglow unpacks downloaded tools to `%LOCALAPPDATA%\Airglow\helper-pack\extracted`.
@@ -631,9 +658,9 @@ and hashes, the tasks, the target account and the helper version.
 ### Updating Airglow
 
 In **Settings → Updates**, choose **Stable** and select **Check for updates**.
-The in-app updater replaces only `Airglow.exe`. This includes the 3.4.1 startup
-fix for the NZXT Control Hub (`1e71:2022`). Keep your existing fan curves.
-If your hardware tools are current, you can leave them running.
+The in-app updater replaces only `Airglow.exe`. Your saved fan curves and
+lighting assignments carry over. Airglow retains the quieter startup introduced
+in 3.4.1 for the NZXT Control Hub (`1e71:2022`).
 
 Run Airglow as your normal desktop user to update in place. If the app folder
 requires administrator permission, quit Airglow and use the full Windows
@@ -643,6 +670,14 @@ If **Settings → Sensors and devices → Full install** shows **Update backend*
 choose it to refresh the managed tools. Airglow uses a current local helper or
 downloads and verifies the helper pack. Running the new installer with hardware
 setup selected also refreshes the managed tools.
+
+An app-only update leaves the previous OpenRGB launcher in place. If you use
+the bundled server and **Set up LEDs** directs you to OpenRGB, Airglow may be
+unable to verify the older launcher. When you can safely restart the hardware
+tools, return managed fans to Auto and choose **Repair full install** under
+**Settings → Sensors and devices** or run the matching full Windows installer
+with hardware setup selected. Then rescan in **Devices**. If you run OpenRGB
+yourself, keep using its own zone editor.
 
 ## Advanced: helper command line
 
@@ -703,4 +738,4 @@ hardware tools may rely on it. You can remove PawnIO separately as described und
 
 ---
 
-**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.4.1](https://github.com/Heavenlystorm/airglow/releases/tag/v3.4.1) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)
+**Website & guides:** [airglowrgb.com](https://airglowrgb.com/) · [Download](https://airglowrgb.com/download/) · [Release notes for 3.5.0](https://github.com/Heavenlystorm/airglow/releases/tag/v3.5.0) · [Supported hardware](https://airglowrgb.com/supported-hardware/) · [Fan control](https://airglowrgb.com/fan-control/)
