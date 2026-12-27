@@ -2,13 +2,14 @@
 # the compressed file contents without entering the wizard or running any payload.
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)]
     [ValidatePattern('^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$')]
     [string]$Version
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $repo = Split-Path -Parent $PSScriptRoot
+. (Join-Path $PSScriptRoot 'packaging.ps1')
+$Version = Resolve-AirglowPackageVersion $repo $Version
 $dist = Join-Path $repo 'dist'
 $installerName = "Airglow-Setup-$Version-windows-x64.exe"
 $installer = Get-Item -LiteralPath (Join-Path $dist $installerName)

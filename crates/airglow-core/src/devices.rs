@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
 
+use crate::catalog;
 use crate::config::{ColorOrder, MIN_FAN_DUTY, ZoneConfig};
 use crate::engine::ZoneFrame;
 
@@ -153,7 +154,12 @@ fn resolve_family_channels_with_dismissed(
     let mut any_family = false;
     for (zi, id) in zone_ids.iter().enumerate() {
         if let Some(rest) = id.strip_prefix(prefix) {
+            // A merged or imported rig can contain the same id in both lists.
+            // Keep the family reserved, but never send a dismissed frame.
             any_family = true;
+            if dismissed_ids.contains(id) {
+                continue;
+            }
             if let Ok(ch1) = rest.parse::<usize>()
                 && ch1 >= 1
                 && ch1 <= limit
@@ -169,6 +175,7 @@ fn resolve_family_channels_with_dismissed(
         for (ch, slot) in map.iter_mut().take(limit).enumerate() {
             if let Some(id) = zone_ids.get(ch)
                 && !is_hardware_namespaced_zone_id(id)
+                && !dismissed_ids.contains(id)
             {
                 *slot = Some(ch);
             }
@@ -432,27 +439,9 @@ impl Family {
     }
 }
 
-const ASUS_AURA_PRODUCTS: &[u16] = &[
-    0x19AF, 0x18F3, 0x1939, 0x1AA6, 0x1BED, 0x1872, 0x18A3, 0x18A5, 0x1867, 0x1876,
-];
-
-// Product ID, direct lighting channels and individually reported fan ports.
-const NZXT_PRODUCTS: &[(u16, u8, u8)] = &[
-    (NZXT_CONTROL_HUB_PID, 5, 5),
-    (0x2006, 2, 3), (0x200D, 2, 3), (0x200F, 2, 3),
-    (0x2009, 2, 3), (0x200E, 2, 3), (0x2010, 2, 3),
-    (0x2001, 4, 0), (0x2002, 2, 0), (0x2020, 6, 3),
-    (0x2011, 0, 3), (0x2019, 0, 3), (0x201F, 0, 3),
-];
-
 /// Static catalog for the Linux installer. Reading it never enumerates the host.
 pub fn native_usb_products() -> impl Iterator<Item = (u16, u16)> {
-    ASUS_AURA_PRODUCTS.iter().map(|&pid| (ASUS_VID, pid))
-        .chain(NZXT_PRODUCTS.iter().map(|&(pid, _, _)| (NZXT_VID, pid)))
-}
-
-fn is_asus_aura_pid(pid: u16) -> bool {
-    ASUS_AURA_PRODUCTS.contains(&pid)
+    catalog::native_profiles().iter().map(|p| (p.vid, p.pid))
 }
 
 /// Returns `true` when a USB HID interface matches an ASUS Aura motherboard controller.
@@ -466,7 +455,7 @@ fn is_asus_aura_hid(
     usage: u16,
     interface_number: i32,
 ) -> bool {
-    if vid != ASUS_VID || !is_asus_aura_pid(pid) {
+    if vid != ASUS_VID || catalog::native(vid, pid).is_none() {
         return false;
     }
     if usage_page == ASUS_AURA_USAGE_PAGE {
@@ -1362,15 +1351,15 @@ impl HidOutputManager {
         for info in api.device_list() {
             let vid = info.vendor_id();
             let pid = info.product_id();
-            let (base_id, default_name, family, priority) = if vid == NZXT_VID
-                && let Some((ch, fans)) = nzxt_spec(pid)
-            {
+            let Some(product) = catalog::native(vid, pid) else {
+                continue;
+            };
+            let (base_id, family, priority) = if vid == NZXT_VID {
                 (
                     format!("nzxt-{pid:04x}"),
-                    "NZXT HUE 2 Controller",
                     Family::Nzxt {
-                        channels: ch,
-                        fan_ports: fans,
+                        channels: product.rgb,
+                        fan_ports: product.pwm,
                     },
                     2u8,
                 )
@@ -1390,12 +1379,7 @@ impl HidOutputManager {
                 } else {
                     1u8
                 };
-                (
-                    format!("asus-{pid:04x}"),
-                    "ASUS Aura USB",
-                    Family::AsusAura,
-                    prio,
-                )
+                (format!("asus-{pid:04x}"), Family::AsusAura, prio)
             } else {
                 continue;
             };
@@ -1406,7 +1390,7 @@ impl HidOutputManager {
                 .product_string()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(default_name)
+                .unwrap_or(product.model)
                 .to_string();
 
             let cand = Candidate {
@@ -1921,13 +1905,23 @@ impl HidOutputManager {
         out
     }
 
+    /// Black out only outputs assigned to us or still carrying our prior frame.
+    /// Opening a hub for fan control does not claim unused lighting headers.
     pub fn blackout(&mut self) {
         let dark_nzxt = [[0u8; 3]; NZXT_MAX_LEDS];
         let dark_aura = [[0u8; 3]; ASUS_AURA_MAX_LEDS];
         for ctrl in &mut self.controllers {
+            let needs_clear = |ch: u8| {
+                let index = usize::from(ch);
+                ctrl.channel_routes[index].is_some()
+                    || ctrl.active_leds_written.get(index).is_some_and(|&len| len > 0)
+            };
             match ctrl.family {
                 Family::Nzxt { channels, .. } => {
                     for ch in 0..channels.min(8) {
+                        if !needs_clear(ch) {
+                            continue;
+                        }
                         for_each_nzxt_stream_packet(&dark_nzxt, ch, ColorOrder::Grb, |pkt| {
                             ctrl.dev.write_complete(pkt).is_ok()
                         });
@@ -1935,6 +1929,9 @@ impl HidOutputManager {
                 }
                 Family::AsusAura => {
                     for ch in 0..3 {
+                        if !needs_clear(ch) {
+                            continue;
+                        }
                         let clear_len = ctrl
                             .max_leds_written
                             .get(ch as usize)
@@ -1968,10 +1965,6 @@ impl Default for HidOutputManager {
     }
 }
 
-fn nzxt_spec(pid: u16) -> Option<(u8, u8)> {
-    NZXT_PRODUCTS.iter().find_map(|&(id, lights, fans)| (id == pid).then_some((lights, fans)))
-}
-
 #[test]
 fn installer_product_catalog_matches_discovery_without_duplicate_or_wildcard_ids() {
     let pairs: std::collections::BTreeSet<_> = native_usb_products().collect();
@@ -1981,7 +1974,7 @@ fn installer_product_catalog_matches_discovery_without_duplicate_or_wildcard_ids
         assert_ne!(pid, 0);
         match vid {
             ASUS_VID => assert!(is_asus_aura_hid(vid, pid, ASUS_AURA_USAGE_PAGE, ASUS_AURA_USAGE, 2)),
-            NZXT_VID => assert!(nzxt_spec(pid).is_some()),
+            NZXT_VID => assert_eq!(catalog::native(vid, pid).unwrap().family, "nzxt"),
             _ => panic!("missing direct driver"),
         }
     }
@@ -2363,6 +2356,53 @@ mod tests {
         assert_eq!(fake(&replacement, 0).count(&[0x60, 2]), 1);
         assert!(replacement.write_fan_duty(31));
         assert_eq!(fake(&replacement, 0).count(&[0x62, 1, 31, 31]), 1);
+    }
+
+    #[test]
+    fn native_blackout_skips_unmapped_headers_and_finishes_a_previous_frame() {
+        for aura in [false, true] {
+            let mut mgr = fake_hubs(1);
+            let prefix = if aura {
+                mgr.controllers[0].family = Family::AsusAura;
+                mgr.last_specs[0].is_nzxt = false;
+                mgr.last_specs[0].is_asus_aura = true;
+                mgr.last_specs[0].rgb_channels = 3;
+                "asus-aura/argb"
+            } else {
+                "nzxt-hub/ch"
+            };
+            let ids = [format!("{prefix}1"), format!("{prefix}2")];
+            let colors = [[11, 12, 13]; 19];
+            mgr.write_zone_slices(|_| Some(&colors), |_| ColorOrder::Rgb, &ids, &ids[..1]);
+            assert_eq!(mgr.controllers[0].active_leds_written[..2], [0, 19]);
+            fake(&mgr, 0).packets.borrow_mut().clear();
+            mgr.blackout();
+            {
+                let packets = fake(&mgr, 0).packets.borrow();
+                assert!(!packets.is_empty());
+                for packet in packets.iter() {
+                    if aura {
+                        assert_eq!(packet[2] & 0x7f, 1, "Only ASUS header 2");
+                        assert!(packet[5..].iter().all(|&b| b == 0));
+                    } else {
+                        assert_eq!(packet[2], 2, "Only NZXT channel 2");
+                        if packet[1] != 0xa0 {
+                            assert!(packet[4..].iter().all(|&b| b == 0));
+                        }
+                    }
+                }
+            }
+            assert!(mgr.controllers[0].active_leds_written.iter().all(|n| *n == 0));
+            fake(&mgr, 0).packets.borrow_mut().clear();
+            mgr.write_zone_slices(|_| Some(&colors), |_| ColorOrder::Rgb, &ids, &ids);
+            mgr.blackout();
+            assert!(fake(&mgr, 0).packets.borrow().is_empty());
+
+            // A rescan can invalidate routes while the previously sent pixels remain lit.
+            mgr.controllers[0].active_leds_written[1] = colors.len();
+            mgr.blackout();
+            assert!(!fake(&mgr, 0).packets.borrow().is_empty());
+        }
     }
 
     #[test]
@@ -2832,9 +2872,9 @@ mod tests {
         assert!(note.to_ascii_lowercase().contains("rgb"));
         assert_eq!(fan_only.rgb_channels(), 0);
         for pid in [0x2011u16, 0x2019, 0x201F] {
-            let (ch, fans) = nzxt_spec(pid).expect("fan-only nzxt pid");
-            assert_eq!(ch, 0, "fan-only NZXT 0x{pid:04x} must have 0 native RGB channels");
-            assert_eq!(fans, 3);
+            let profile = catalog::native(NZXT_VID, pid).expect("fan-only nzxt pid");
+            assert_eq!(profile.rgb, 0, "fan-only NZXT 0x{pid:04x} must have 0 native RGB channels");
+            assert_eq!(profile.pwm, 3);
         }
         assert_eq!(
             Family::Nzxt {
@@ -3020,6 +3060,26 @@ mod tests {
         assert_eq!(mgr.last_fan_duty(), Some(45));
         assert!(mgr.write_fan_duty(45));
         assert_eq!(fake(&mgr, 0).count(&[0x62, 1, 31, 45]), 2);
+    }
+
+    #[test]
+    fn dismissed_native_output_never_receives_its_saved_or_fallback_frame() {
+        for prefix in ["nzxt-hub/ch", "asus-aura/argb", "nzxt-hub:serial/ch"] {
+            let removed = format!("{prefix}1");
+            let second = format!("{prefix}2");
+            let dismissed = [removed.clone(), "old-strip".to_string()];
+            let ids = [second, removed.clone(), "old-strip".into()];
+            let resolved = resolve_family_channels_with_dismissed(&ids, &dismissed, prefix, 3);
+            assert_eq!(resolved[..3], [None, Some(0), None], "{prefix}");
+            let only_removed = ["old-strip".to_string(), removed];
+            assert_eq!(
+                resolve_family_channels_with_dismissed(&only_removed, &dismissed, prefix, 3),
+                [None; 8]
+            );
+        }
+        let legacy = ["old-strip".to_string(), "existing".to_string()];
+        let map = resolve_family_channels_with_dismissed(&legacy, &legacy[..1], "nzxt-hub/ch", 2);
+        assert_eq!(map[..2], [None, Some(1)]);
     }
 
     #[test]

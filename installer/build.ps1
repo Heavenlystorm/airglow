@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.4.1",
+    [string]$Version,
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$IsccPath = "",
     [switch]$NoBuild,
@@ -120,15 +120,18 @@ function Compress-ArchiveWithRetry([string]$SourcePath, [string]$DestinationPath
     }
 }
 
-Write-Host "== Airglow $Version build =="
+. (Join-Path $PSScriptRoot 'packaging.ps1')
 $repoAbs = (Resolve-Path -LiteralPath $RepoRoot).Path
-$workspaceCargo = Get-Content -Raw -LiteralPath (Join-Path $repoAbs "Cargo.toml")
-if ($workspaceCargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
-    throw "Could not read workspace version from Cargo.toml."
+$Version = Resolve-AirglowPackageVersion $repoAbs $Version
+$guides = @(Get-AirglowPublicGuides $repoAbs)
+function Copy-AirglowPublicGuides([string]$Destination) {
+    $folder = Join-Path $Destination 'docs'
+    New-Item -ItemType Directory -Force -Path $folder | Out-Null
+    foreach ($guide in $guides) {
+        Copy-Item -LiteralPath $guide.FullName -Destination $folder
+    }
 }
-if ($Matches[1] -cne $Version) {
-    throw "Version $Version does not match workspace version $($Matches[1]) in Cargo.toml."
-}
+Write-Host "== Airglow $Version build =="
 $numericVersion = Get-NumericVersion $Version
 if (-not $NoBuild) {
     Write-Host "Building release binaries..."
@@ -181,6 +184,7 @@ Copy-Item -LiteralPath (Join-Path $repoAbs "README.md") -Destination (Join-Path 
 Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $stage "LICENSE") -Force
 Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $stage "THIRD_PARTY_NOTICES.md") -Force
 Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $stage "FULL_INSTALL.md") -Force
+Copy-AirglowPublicGuides $stage
 Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $stage "licenses") -Recurse -Force
 
 $helperZip = $null
@@ -206,6 +210,7 @@ if (-not $SkipBackend) {
     Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $helperPackStage "THIRD_PARTY_NOTICES.md") -Force
     Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $helperPackStage "licenses") -Recurse -Force
     Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $helperPackStage "FULL_INSTALL.md") -Force
+    Copy-AirglowPublicGuides $helperPackStage
     foreach ($asset in $payloadAssets) {
         Copy-Item -LiteralPath (Join-Path $payloadDir $asset) -Destination (Join-Path $helperPackStage "payload\$asset") -Force
     }
@@ -229,6 +234,7 @@ Copy-Item -LiteralPath $licenseSource -Destination (Join-Path $portableStage "LI
 Copy-Item -LiteralPath $noticeSource -Destination (Join-Path $portableStage "THIRD_PARTY_NOTICES.md") -Force
 Copy-Item -LiteralPath $licensesSource -Destination (Join-Path $portableStage "licenses") -Recurse -Force
 Copy-Item -LiteralPath $fullInstallDoc -Destination (Join-Path $portableStage "FULL_INSTALL.md") -Force
+Copy-AirglowPublicGuides $portableStage
 $portableZip = Join-Path $dist "Airglow-$Version-windows-x64-portable.zip"
 Compress-ArchiveWithRetry (Join-Path $portableStage "*") $portableZip
 

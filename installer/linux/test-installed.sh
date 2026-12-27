@@ -28,6 +28,16 @@ test -s "$notices/sources.txt"
 test -s "$notices/licenses/OFL-1.1.txt"
 test -s "$notices/THIRD_PARTY_NOTICES.md"
 if [[ $format = deb ]]; then test -s /usr/share/doc/airglow/copyright; fi
+# Minimal desktops may exclude optional docs. When installed, verify that
+# a normal user can read each guide after both first install and repair.
+test -s "$notices/build/public-guides.txt"
+if [[ -f /usr/share/doc/airglow/LINUX.md ]]; then
+    while IFS= read -r guide; do
+        [[ $guide =~ ^[A-Z][A-Z_0-9]*\.md$ ]]
+        test -r "/usr/share/doc/airglow/$guide"
+        test -s "/usr/share/doc/airglow/$guide"
+    done < "$notices/build/public-guides.txt"
+fi
 test -x /opt/airglow/openrgb/openrgb
 test -f /usr/lib/udev/rules.d/70-airglow-usb.rules
 test -f /usr/share/applications/io.github.Heavenlystorm.Airglow.desktop

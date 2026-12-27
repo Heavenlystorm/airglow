@@ -188,11 +188,14 @@ def collect_notices(doc: Path, libraries: dict[str, Path]):
         if common.is_file():
             copy(common, doc / "common-licenses" / common.name)
     write(doc / "sources.txt", "\n".join(sources) + "\n")
-    for filename in ("build-deps.sh", "build-bridge.sh", "prepare-bridge.py", "build.py", "source-bundle.py"):
+    for filename in ("build-deps.sh", "build-bridge.sh", "prepare-bridge.py", "build.py", "source-bundle.py", "guides.py"):
         copy(HERE / filename, doc / "build" / filename)
+    copy(ROOT / "installer/public-guides.txt", doc / "build/public-guides.txt")
 
 
 def stage(tree: Path, executable: Path):
+    from guides import public_guides
+
     if output(executable, "--version").strip() != f"Airglow {VERSION}":
         raise RuntimeError("The Linux executable and workspace versions differ. Rebuild before packaging.")
     opt = tree / "opt/airglow"
@@ -243,7 +246,8 @@ exec /opt/airglow/airglow-ui "$@"
     # time. Keep the same complete license tree on both package formats.
     collect_notices(share / "licenses/airglow", libs)
     copy(ROOT / "LICENSE", share / "doc/airglow/copyright")
-    copy(ROOT / "docs/LINUX.md", share / "doc/airglow/LINUX.md")
+    for guide in public_guides(ROOT):
+        copy(guide, share / "doc/airglow" / guide.name)
 
 
 def set_format(tree: Path, kind: str):

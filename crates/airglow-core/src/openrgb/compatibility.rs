@@ -35,13 +35,13 @@ fn sdk_peer(listener: &TcpListener, version: u32, records: &[Vec<u8>]) -> TcpStr
     peer
 }
 
-fn worker_session(version: u32, records: &[Vec<u8>]) -> (OpenRgbClient, TcpStream) {
+pub(super) fn worker_session(version: u32, records: &[Vec<u8>]) -> (OpenRgbClient, TcpStream) {
     let mut client = OpenRgbClient::new();
     let peer = connect_worker(&mut client, version, records);
     (client, peer)
 }
 
-fn connect_worker(client: &mut OpenRgbClient, version: u32, records: &[Vec<u8>]) -> TcpStream {
+pub(super) fn connect_worker(client: &mut OpenRgbClient, version: u32, records: &[Vec<u8>]) -> TcpStream {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     client.poll_connect("127.0.0.1", listener.local_addr().unwrap().port());
     let peer = sdk_peer(&listener, version, records);
@@ -132,7 +132,7 @@ fn topology_change_repeated_during_refresh_is_bounded_and_never_uses_stale_ids()
     assert!(status.controllers.is_empty());
 }
 
-fn frame(id: String, colors: Vec<[u8; 3]>) -> ZoneFrame {
+pub(super) fn frame(id: String, colors: Vec<[u8; 3]>) -> ZoneFrame {
     ZoneFrame {
         zone_id: id,
         zone_name: "test".into(),
@@ -242,6 +242,14 @@ fn v6_server_negotiates_v5_and_sparse_matrix_keeps_physical_zone_ids() {
     let meta = &client.controller_meta()[0];
     assert_eq!((meta.device_type, meta.led_count), (5, 4));
     assert_eq!(meta.zones[1].led_count, 1);
+    assert_eq!(meta.link.mode, OpenRgbModeStatus::NoDirect);
+    let edge = &meta.zones[1];
+    assert!(edge.effects_only() && !edge.is_resizable());
+    assert_eq!(edge.setup.configured_leds, 64);
+    assert_eq!(edge.setup.segments.len(), 2);
+    assert_eq!(edge.setup.segments[1].name, "Strip");
+    assert_eq!(edge.setup.segments[1].start_led, 32);
+    assert_eq!(edge.setup.segments[1].led_count, 32);
     let keys = &meta.zones[2];
     assert_eq!(
         (
@@ -262,6 +270,7 @@ fn v6_server_negotiates_v5_and_sparse_matrix_keeps_physical_zone_ids() {
     ];
     client.push_routed_plan_with_orders(&plan, &frames, &[ColorOrder::Rgb, ColorOrder::Grb]);
     assert_eq!(read_packet(&mut peer).unwrap(), (0, 1100, vec![]));
+    assert_eq!(client.controller_meta()[0].link.mode, OpenRgbModeStatus::CustomRequested);
     let (device, kind, payload) = read_packet(&mut peer).unwrap();
     assert_eq!((device, kind), (0, 1051));
     assert_eq!(&payload[..10], &[22, 0, 0, 0, 2, 0, 0, 0, 3, 0]);

@@ -1,6 +1,6 @@
 # Third-party notices
 
-Airglow is [MIT licensed](LICENSE). The following inventory covers Airglow 3.4.1.
+Airglow is [MIT licensed](LICENSE). The following inventory covers Airglow 3.5.0.
 License texts are included in [licenses](licenses/). Backends are independent programs.
 Airglow communicates with them through their local HTTP and SDK interfaces.
 
@@ -16,7 +16,7 @@ process and retains its upstream GPL license.
 Runtime libraries come from Ubuntu 22.04. Each installation includes the source
 versions, package copyright notices, upstream license texts and build scripts
 under `/usr/share/licenses/airglow/` in both the DEB and RPM packages. The accompanying
-`Airglow-3.4.1-linux-sources.tar.gz` contains the exact OpenRGB and hidapi
+`Airglow-3.5.0-linux-sources.tar.gz` contains the exact OpenRGB and hidapi
 source trees, the downstream patch, Ubuntu source packages and the Airglow sources.
 The two installers use the same libraries. Windows hardware tools are absent on Linux.
 

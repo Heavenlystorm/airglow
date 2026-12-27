@@ -4,6 +4,7 @@
 import hashlib
 import importlib.util
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,41 @@ from unittest.mock import patch
 spec = importlib.util.spec_from_file_location("release", Path(__file__).with_name("release.py"))
 release = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(release)
+
+
+class GuideTests(unittest.TestCase):
+    def test_guide_sizes_are_checked_on_both_rpm_header_formats(self):
+        bundle = runpy.run_path(str(Path(__file__).parent / "linux/source-bundle.py"))
+        verify = bundle["verify_package_guides"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("docs", "installer", "deb/usr/share/doc/airglow"):
+                (root / name).mkdir(parents=True)
+            (root / "installer/public-guides.txt").write_bytes(b"GUIDE.md\n")
+            deb = root / "deb/usr/share/doc/airglow"
+            (root / "docs/GUIDE.md").write_bytes(b"Hello")
+            (root / "LICENSE").write_bytes(b"MIT")
+            (deb / "GUIDE.md").write_bytes(b"Hello")
+            (deb / "copyright").write_bytes(b"MIT")
+            rpm = root / "example.rpm"
+
+            def listing(long_only, size):
+                # Old RPM headers expose a synthesized LONGFILESIZES tag. New
+                # headers can have no FILESIZES array at all.
+                def output(tool, mode, option, fmt, package):
+                    self.assertEqual((tool, mode, option, package), ("rpm", "-qp", "--qf", rpm))
+                    field = size if not long_only or "%{LONGFILESIZES}" in fmt else "(none)"
+                    return (f"/usr/share/doc/airglow/GUIDE.md\t{field}\n"
+                            "/usr/share/doc/airglow/copyright\t3")
+                return output
+
+            for long_only in (False, True):
+                verify(root, root / "deb", rpm, listing(long_only, 5))
+                with self.assertRaises(ValueError):
+                    verify(root, root / "deb", rpm, listing(long_only, 6))
+            (deb / "GUIDE.md").write_bytes(b"World")
+            with self.assertRaises(ValueError):
+                verify(root, root / "deb", rpm, listing(True, 5))
 
 
 class PackageTests(unittest.TestCase):

@@ -399,6 +399,7 @@ impl AppConfig {
     pub(crate) fn remove_layout_zone(&mut self, index: usize) -> ZoneConfig {
         let fitted = self.fitted_ids(&self.zones);
         let removed = self.zones.remove(index);
+        self.accessories.remove(&removed.id);
         self.zone_mounts.remove(&removed.id);
         self.zone_hints.remove(&removed.id);
         if self.pc_layout.is_some() {
@@ -1144,6 +1145,7 @@ mod tests {
     fn controller(device_type: i32) -> crate::openrgb::OpenRgbControllerMeta {
         use crate::openrgb::{OpenRgbControllerMeta, OpenRgbZoneInfo, OpenRgbZoneType};
         OpenRgbControllerMeta {
+            link: Default::default(),
             index: 0,
             device_type,
             name: "Ω 9".into(),
@@ -1156,6 +1158,7 @@ mod tests {
             location_key: "rear-top-fan".into(),
             led_count: 6,
             zones: vec![OpenRgbZoneInfo {
+                setup: Default::default(),
                 index: 2,
                 name: "Zone".into(),
                 zone_type: OpenRgbZoneType::Matrix,

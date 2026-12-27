@@ -6,6 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../../hardware/build/native.rs"]
+pub mod native;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/openrgb/launcher.rs");
@@ -14,12 +17,19 @@ fn main() {
     println!("cargo:rerun-if-changed=../../airglow.ico");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
+    // Generate for the target, including Linux cross-builds. The permissions
+    // and the bridge's separate six-channel registration remain unchanged.
+    let linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux");
+    let (_, _, detectors) = native::read(linux).expect("native hardware metadata");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    fs::write(out_dir.join("native_detectors.rs"), format!("&{detectors:?}"))
+        .expect("write native OpenRGB detector exclusions");
+
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     build_openrgb_launcher(&out_dir);
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
     let (maj, min, pat) = parse_version_triple(&pkg_version);

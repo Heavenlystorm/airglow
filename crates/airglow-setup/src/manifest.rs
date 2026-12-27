@@ -127,6 +127,14 @@ pub struct BackendManifest {
     pub lhm_url: String,
     #[serde(default = "default_openrgb_endpoint")]
     pub openrgb_endpoint: String,
+    /// Set when installing the launcher that publishes protected child
+    /// receipts. Missing receipts must never downgrade such an installation.
+    #[serde(default)]
+    pub openrgb_session_required: bool,
+    /// Original helper for a retained, pre-receipt launcher. Older manifests
+    /// only recorded the version of the last helper that ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_openrgb_helper_version: Option<String>,
     /// Other copies' autostart entries that setup turned off.
     #[serde(default)]
     pub disabled_autostarts: Vec<DisabledAutostart>,
@@ -148,6 +156,8 @@ impl Default for BackendManifest {
             tasks: InstalledTasks::default(),
             lhm_url: default_lhm_url(),
             openrgb_endpoint: default_openrgb_endpoint(),
+            openrgb_session_required: false,
+            legacy_openrgb_helper_version: None,
             disabled_autostarts: Vec::new(),
         }
     }
@@ -166,6 +176,26 @@ fn default_openrgb_endpoint() -> String {
 }
 
 impl BackendManifest {
+    /// Only these released helpers shipped the private --config launcher
+    /// without a child receipt. Unrecognized or missing metadata fails closed.
+    pub fn legacy_openrgb_launcher(&self) -> bool {
+        self.legacy_openrgb_version().is_some()
+    }
+
+    pub(crate) fn legacy_openrgb_version(&self) -> Option<&str> {
+        let version = self
+            .legacy_openrgb_helper_version
+            .as_deref()
+            .unwrap_or(&self.helper_version);
+        (self.schema == MANIFEST_SCHEMA
+            && !self.openrgb_session_required
+            && !self.helper_version.trim().is_empty()
+            && self.components.openrgb.is_some()
+            && self.tasks.openrgb.as_deref() == Some(crate::OPENRGB_TASK_NAME)
+            && matches!(version, "3.4.0-beta.1" | "3.4.0-beta.2" | "3.4.0" | "3.4.1"))
+        .then_some(version)
+    }
+
     pub fn load(path: &Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -220,6 +250,65 @@ mod tests {
         let loaded = BackendManifest::load(&path).unwrap().unwrap();
         assert_eq!(loaded, m);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receipt_policy_is_explicit_and_backward_compatible_only_for_managed_launchers() {
+        let mut m: BackendManifest = serde_json::from_str(
+            r#"{
+            "schema": 1,
+            "helper_version": "3.4.1",
+            "tasks": {"openrgb": "Airglow OpenRGB"},
+            "components": {"openrgb": {"version":"1.1","path":"OpenRGB.exe"}}
+        }"#,
+        )
+        .unwrap();
+        assert!(m.legacy_openrgb_launcher());
+        m.openrgb_session_required = true;
+        let encoded = serde_json::to_string(&m).unwrap();
+        let restored: BackendManifest = serde_json::from_str(&encoded).unwrap();
+        assert!(!restored.legacy_openrgb_launcher());
+        m.openrgb_session_required = false;
+        for version in ["", "3.3.9", "3.4.1-extra", "3.4.2", "3.4.10"] {
+            m.helper_version = version.into();
+            assert!(!m.legacy_openrgb_launcher());
+        }
+        for version in ["3.4.0-beta.1", "3.4.0-beta.2", "3.4.0", "3.4.1"] {
+            m.helper_version = version.into();
+            assert!(m.legacy_openrgb_launcher());
+        }
+        m.tasks.openrgb = None;
+        assert!(!m.legacy_openrgb_launcher());
+        m.tasks.openrgb = Some("Other".into());
+        assert!(!m.legacy_openrgb_launcher());
+        m.tasks.openrgb = Some(crate::OPENRGB_TASK_NAME.into());
+        m.schema += 1;
+        assert!(!m.legacy_openrgb_launcher());
+        m.schema = MANIFEST_SCHEMA;
+        m.components.openrgb = None;
+        assert!(!m.legacy_openrgb_launcher());
+    }
+
+    #[test]
+    fn receipt_policy_rejects_bad_explicit_provenance_without_falling_back() {
+        let mut m = BackendManifest {
+            helper_version: "3.4.1".into(),
+            ..Default::default()
+        };
+        m.components.openrgb = Some(InstalledComponent::default());
+        m.tasks.openrgb = Some(crate::OPENRGB_TASK_NAME.into());
+        for invalid in ["", "3.4.0-beta.3", "3.4.1 ", "3.4.1.0", "3.5.0"] {
+            m.legacy_openrgb_helper_version = Some(invalid.into());
+            assert!(!m.legacy_openrgb_launcher());
+        }
+        m.legacy_openrgb_helper_version = Some("3.4.0".into());
+        m.helper_version = "3.5.0-beta.1".into();
+        assert_eq!(m.legacy_openrgb_version(), Some("3.4.0"));
+        m.openrgb_session_required = true;
+        assert!(!m.legacy_openrgb_launcher());
+        m.openrgb_session_required = false;
+        m.helper_version.clear();
+        assert!(!m.legacy_openrgb_launcher());
     }
 
     #[test]

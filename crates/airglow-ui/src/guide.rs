@@ -4,6 +4,7 @@
 
 use airglow_core::devices::DiscoveredDevice;
 use airglow_core::engine::EngineSnapshot;
+use airglow_core::lighting_setup::Inventory;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Alignment, Element, Font, Length, Padding};
 
@@ -81,6 +82,41 @@ fn sensor_source(s: &airglow_core::sensors::SensorSnapshot, demo: bool) -> Senso
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChannelSetup {
+    Managed,
+    External,
+}
+
+impl ChannelSetup {
+    fn first(inventory: &Inventory) -> Option<Self> {
+        // Follow the channel editor's first eligible output. A remote
+        // controller can require external editing even on a managed bridge.
+        let channel = crate::channel_ui::preferred(inventory).filter(|ch| ch.needs_setup())?;
+        Some(if channel.adjustable {
+            Self::Managed
+        } else {
+            Self::External
+        })
+    }
+
+    fn instructions(self) -> Step {
+        let destination = Destination::Channels(self);
+        match self {
+            Self::Managed => Step(
+                "Set up the connected lights",
+                "An output has no LED count. If lights are attached, choose the parts or enter a count, then review the wiring before applying.",
+                destination,
+            ),
+            Self::External => Step(
+                "Set the LED count in OpenRGB",
+                "Check which output is empty. If lights are attached, set its length on the computer running OpenRGB, save and select Rescan here.",
+                destination,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Connections {
     usb: Usb,
@@ -93,12 +129,14 @@ struct Connections {
     sdk_enabled: bool,
     sdk_online: bool,
     sdk_devices: u32,
+    setup_output: Option<ChannelSetup>,
 }
 
 impl Connections {
     fn read(app: &AirglowApp) -> Self {
         let s = &app.snapshot;
         let settings = &s.config.settings;
+        let sdk_online = settings.openrgb_enabled && s.openrgb.connected;
         Self {
             usb: usb_summary(&s.hid_devices),
             rgb: views::has_rgb_controller(app),
@@ -108,14 +146,42 @@ impl Connections {
             fan_temp: s.fan_temp.is_some(),
             fan_channels: s.lhm_channels.iter().filter(|c| !c.is_pump).count(),
             sdk_enabled: settings.openrgb_enabled,
-            sdk_online: settings.openrgb_enabled && s.openrgb.connected,
+            sdk_online,
             sdk_devices: s.openrgb.controller_count,
+            setup_output: if sdk_online
+                && !s.openrgb.starting
+                && !app.engine_dead
+                && !crate::launch_flags().preview
+            {
+                ChannelSetup::first(&s.led_setup)
+            } else {
+                None
+            },
         }
     }
 
     fn next_step(&self, goal: SetupGoal) -> Step {
         use Destination::*;
         use SetupGoal::*;
+        if goal == Lighting
+            && let Some(setup) = self.setup_output
+        {
+            if !self.rgb || self.sample || self.zones == 0 {
+                return setup.instructions();
+            }
+            return Step(
+                "Choose your first effect",
+                match setup {
+                    ChannelSetup::Managed => {
+                        "Choose an effect for your connected lights. If another output is wired, set up its LEDs here."
+                    }
+                    ChannelSetup::External => {
+                        "Choose an effect for your connected lights. If another output is wired, set its count in OpenRGB and rescan here."
+                    }
+                },
+                Lights,
+            );
+        }
         match goal {
             Lighting if self.rgb && (self.sample || self.zones == 0) => Step(
                 "Match the preview to your PC",
@@ -228,6 +294,7 @@ enum Destination {
     Preview,
     Lights,
     Devices,
+    Channels(ChannelSetup),
     Setup,
     Fans,
     Overview,
@@ -239,12 +306,22 @@ impl Destination {
             Self::Preview => ("Preview lighting", Message::SelectTab(Tab::Lighting)),
             Self::Lights => ("Open Lighting", Message::SelectTab(Tab::Lighting)),
             Self::Devices => ("Open Devices", Message::SelectTab(Tab::Devices)),
+            Self::Channels(ChannelSetup::Managed) => ("Set up LEDs", Message::ShowChannelSetup),
+            Self::Channels(ChannelSetup::External) => ("View channels", Message::ShowChannelSetup),
             Self::Setup => (
                 "Connection settings",
                 Message::JumpSettingsSection(SettingsSection::SensorsDevices),
             ),
             Self::Fans => ("Open Fans", Message::SelectTab(Tab::Fans)),
             Self::Overview => ("Open Overview", Message::SelectTab(Tab::Overview)),
+        }
+    }
+
+    fn secondary(self, setup: Option<ChannelSetup>) -> Option<Destination> {
+        match self {
+            Self::Preview => Some(Self::Setup),
+            Self::Lights => setup.map(Self::Channels),
+            _ => None,
         }
     }
 }
@@ -323,18 +400,20 @@ fn instructions<'a>(
     font: Font,
     goal: SetupGoal,
     step: Step,
+    setup: Option<ChannelSetup>,
     tight: bool,
 ) -> Element<'a, Message> {
     let Step(heading, detail, destination) = step;
     let (label, msg) = destination.action();
     let mut actions = row![action(t, label, msg, true)].spacing(8);
-    if destination == Destination::Preview {
-        actions = actions.push(action(
-            t,
-            "Check connections",
-            Destination::Setup.action().1,
-            false,
-        ));
+    if let Some(other) = destination.secondary(setup) {
+        let (label, msg) = other.action();
+        let label = if other == Destination::Setup {
+            "Check connections"
+        } else {
+            label
+        };
+        actions = actions.push(action(t, label, msg, false));
     }
     let content = column![
         text("Where do you want to start?")
@@ -840,7 +919,7 @@ pub fn view<'a>(
     );
     let header = row![title, done].spacing(14).align_y(Alignment::Center);
     let step = recommended(app, c, goal);
-    let guide = instructions(t, font, goal, step, tight);
+    let guide = instructions(t, font, goal, step, c.setup_output, tight);
     let rig = preview(app, t, font, c, tight);
     let top: Element<'a, Message> = if narrow {
         column![guide, container(rig).height(260).width(Length::Fill)]
@@ -906,6 +985,8 @@ pub fn view<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use airglow_core::lighting_setup::{Bridge, Change};
+    use airglow_core::openrgb::parse_controller_data;
     use airglow_core::sensors::SensorSnapshot;
 
     fn offline() -> Connections {
@@ -920,6 +1001,7 @@ mod tests {
             sdk_enabled: true,
             sdk_online: false,
             sdk_devices: 0,
+            setup_output: None,
         }
     }
 
@@ -986,6 +1068,82 @@ mod tests {
         assert_eq!(c.next_step(Lighting).2, Destination::Lights);
         c.zones = 0;
         assert_eq!(c.next_step(Lighting).2, Destination::Devices);
+    }
+
+    #[test]
+    fn empty_outputs_point_to_the_editor_that_owns_the_count() {
+        let descriptor =
+            include_bytes!("../../airglow-core/src/openrgb/fixtures/node-pro-v5-0.bin");
+        for (bridge, setup, label) in [
+            (Bridge::Managed, ChannelSetup::Managed, "Set up LEDs"),
+            (Bridge::External, ChannelSetup::External, "View channels"),
+        ] {
+            let mut controller = parse_controller_data(0, descriptor, 5).0;
+            controller.link.session_id = 77;
+            controller.link.server_protocol = 6;
+            let mut inventory = Inventory::build(
+                &Default::default(),
+                &[],
+                &[controller],
+                bridge,
+                Change::Idle,
+                false,
+            );
+            let c = Connections {
+                sdk_online: true,
+                sdk_devices: 1,
+                setup_output: ChannelSetup::first(&inventory),
+                ..offline()
+            };
+            let Step(_, detail, destination) = c.next_step(SetupGoal::Lighting);
+            assert_eq!(destination, Destination::Channels(setup));
+            assert_eq!(destination.action().0, label);
+            assert!(matches!(destination.action().1, Message::ShowChannelSetup));
+            assert_eq!(detail.contains("OpenRGB"), setup == ChannelSetup::External);
+            assert_eq!(destination.secondary(c.setup_output), None);
+
+            for ch in &mut inventory.channels {
+                ch.deliberate_zero = true;
+            }
+            assert_eq!(ChannelSetup::first(&inventory), None);
+            for ch in &mut inventory.channels {
+                ch.deliberate_zero = false;
+                ch.dismissed = true;
+            }
+            assert_eq!(ChannelSetup::first(&inventory), None);
+            for ch in &mut inventory.channels {
+                ch.dismissed = false;
+                ch.blocked = Some("Disconnected".into());
+            }
+            assert_eq!(ChannelSetup::first(&inventory), None);
+        }
+    }
+
+    #[test]
+    fn partial_setup_keeps_lighting_primary_and_the_empty_output_reachable() {
+        for setup in [ChannelSetup::Managed, ChannelSetup::External] {
+            let mut c = Connections {
+                rgb: true,
+                sample: false,
+                sdk_online: true,
+                sdk_devices: 2,
+                setup_output: Some(setup),
+                ..offline()
+            };
+            let Step(_, detail, destination) = c.next_step(SetupGoal::Lighting);
+            assert_eq!(destination, Destination::Lights);
+            assert_eq!(detail.contains("OpenRGB"), setup == ChannelSetup::External);
+            assert_eq!(
+                destination.secondary(c.setup_output),
+                Some(Destination::Channels(setup))
+            );
+            assert_eq!(destination.secondary(None), None);
+            c.zones = 0;
+            assert_eq!(
+                c.next_step(SetupGoal::Lighting).2,
+                Destination::Channels(setup)
+            );
+        }
     }
 
     #[test]

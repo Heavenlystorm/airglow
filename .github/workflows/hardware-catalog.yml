@@ -1,0 +1,56 @@
+name: Hardware catalog
+
+on:
+  pull_request:
+    paths:
+      - "hardware/**"
+      - "tools/hardware/**"
+      - "tools/openrgb-trial/**"
+      - "installer/linux/build-bridge.sh"
+      - "installer/linux/prepare-bridge.py"
+      - "installer/linux/build.py"
+      - "crates/**"
+      - "installer/linux/source-bundle.py"
+      - "installer/public-guides.txt"
+      - "installer/linux/guides.py"
+      - "docs/*.md"
+      - ".github/workflows/hardware-catalog.yml"
+  push:
+    branches: [main]
+    paths:
+      - "hardware/**"
+      - "tools/hardware/**"
+      - "tools/openrgb-trial/**"
+      - "installer/linux/build-bridge.sh"
+      - "installer/linux/prepare-bridge.py"
+      - "installer/linux/build.py"
+      - "crates/**"
+      - "installer/linux/source-bundle.py"
+      - "installer/public-guides.txt"
+      - "installer/linux/guides.py"
+      - "docs/*.md"
+      - ".github/workflows/hardware-catalog.yml"
+
+permissions:
+  contents: read
+
+# The Windows and Linux builds already compile both catalog consumers and
+# exercise the Rust validator. Keep this early archive and report check offline.
+jobs:
+  hardware-data:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      AIRGLOW_NO_HARDWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check hardware inputs in the Linux source archive
+        run: python3 -BI hardware/build/check_sources.py
+      - name: Verify the offline pilot and its generated matrix
+        run: python3 -B -m unittest discover -s tools/hardware -p "test_*.py"
+      - name: Check OpenRGB pins and trial filters offline
+        run: python3 -B -m unittest discover -s tools/openrgb-trial -p "test_*.py"
+      - name: Validate the shareable report fixture without saving it
+        run: python3 -B tools/hardware/report.py validate tools/hardware/fixture.json

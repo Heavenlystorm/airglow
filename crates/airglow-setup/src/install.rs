@@ -187,25 +187,26 @@ enum ExistingTask {
 }
 
 impl ExistingTask {
-    fn inspect(name: &str, backend: &Path, xml_bytes: Option<Vec<u8>>) -> Self {
-        let Some(bytes) = xml_bytes else {
-            return Self::Unverified;
-        };
-        let xml = autostart::decode_task_xml(&bytes);
-        let Some(command) = autostart::single_task_command(&xml) else {
-            // An unreadable or multi-action definition may still reference
-            // this backend. Never remove its files without a clear owner.
-            return Self::Unverified;
-        };
+    fn normalized_command(bytes: &[u8]) -> Option<String> {
+        let xml = autostart::decode_task_xml(bytes);
+        let command = autostart::single_task_command(&xml)?;
         // Older XML exports may quote an executable containing spaces.
         let command = command
             .strip_prefix('"')
             .and_then(|raw| raw.strip_suffix('"'))
             .unwrap_or(&command);
-        if command.trim().is_empty() {
+        (!command.trim().is_empty()).then(|| crate::win::normalize_windows_path(command))
+    }
+
+    fn inspect(name: &str, backend: &Path, xml_bytes: Option<Vec<u8>>) -> Self {
+        let Some(bytes) = xml_bytes else {
             return Self::Unverified;
-        }
-        let command = crate::win::normalize_windows_path(command);
+        };
+        let Some(command) = Self::normalized_command(&bytes) else {
+            // An unreadable or multi-action definition may still reference
+            // this backend. Never remove its files without a clear owner.
+            return Self::Unverified;
+        };
         let matches =
             |path: PathBuf| command == crate::win::normalize_windows_path(&path.to_string_lossy());
         let owned = match name {
@@ -250,6 +251,48 @@ impl ExistingTask {
         }
         Ok(())
     }
+}
+
+/// Carry the old launcher's provenance across a sensors-only repair. Any
+/// replacement or uncertainty leaves the receipt requirement in force.
+fn record_openrgb_launcher(
+    record: &mut BackendManifest,
+    preserved: bool,
+    previous: Option<&BackendManifest>,
+    task_xml: Option<&[u8]>,
+) {
+    record.legacy_openrgb_helper_version = None;
+    record.openrgb_session_required = record.components.openrgb.is_some();
+    if !preserved {
+        return;
+    }
+    let (Some(old), Some(xml)) = (previous, task_xml) else {
+        return;
+    };
+    let Some(version) = old.legacy_openrgb_version() else {
+        return;
+    };
+    let normalize = crate::win::normalize_windows_path;
+    let dir = openrgb_dir(Path::new(&record.backend_dir));
+    let launcher = dir.join(server::LAUNCHER);
+    let exe = dir.join(OPENRGB_EXE);
+    let Some(component) = &record.components.openrgb else {
+        return;
+    };
+    if record.backend_dir.is_empty()
+        || normalize(&record.backend_dir) != normalize(&old.backend_dir)
+        || record.openrgb_endpoint != old.openrgb_endpoint
+        || record.components.openrgb != old.components.openrgb
+        || normalize(&component.path) != normalize(&exe.to_string_lossy())
+        || record.tasks.openrgb != old.tasks.openrgb
+        || ExistingTask::normalized_command(xml) != Some(normalize(&launcher.to_string_lossy()))
+        || !launcher.is_file()
+        || crate::win::has_any_reparse_point(&launcher)
+    {
+        return;
+    }
+    record.legacy_openrgb_helper_version = Some(version.to_owned());
+    record.openrgb_session_required = false;
 }
 
 fn restore_task_xml(name: &str, xml_bytes: &[u8], staging_dir: &Path) -> Result<()> {
@@ -1391,8 +1434,16 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
         tasks: tasks.clone(),
         lhm_url: LHM_URL.to_string(),
         openrgb_endpoint: format!("127.0.0.1:{OPENRGB_PORT}"),
+        openrgb_session_required: true,
+        legacy_openrgb_helper_version: None,
         disabled_autostarts: previous_disabled.clone(),
     };
+    record_openrgb_launcher(
+        &mut manifest,
+        preserved_openrgb.is_some(),
+        old_manifest.as_ref(),
+        rollback.prev_openrgb_task_xml.as_deref(),
+    );
     manifest
         .save(&manifest_path)
         .with_context(|| format!("write {}", manifest_path.display()))?;
@@ -1486,12 +1537,7 @@ pub fn install_backend(opts: &InstallOptions, log: &Log) -> Result<InstallOutcom
                 && !processes_running(&[OPENRGB_EXE, server::LAUNCHER], Some(&opts.backend_dir))
                 && server::port_is_free()
             {
-                let launch = server::command(&opts.backend_dir).and_then(|mut cmd| {
-                    cmd.stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                });
+                let launch = server::start(&opts.backend_dir);
                 if let Err(e) = launch {
                     let note = format!("OpenRGB did not start: {e}");
                     log.warn(&note);
@@ -2360,6 +2406,71 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sensors_only_upgrade_preserves_only_the_unchanged_legacy_launcher() {
+        let root = std::env::temp_dir().join(format!("airglow_launcher_{}", random_hex(8)));
+        let dir = openrgb_dir(&root);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _cleanup = StagingGuard(root.clone());
+        let exe = dir.join(OPENRGB_EXE);
+        let launcher = dir.join(server::LAUNCHER);
+        std::fs::write(&exe, b"fixture").unwrap();
+        std::fs::write(&launcher, b"launcher fixture").unwrap();
+        let xml = crate::tasks::build_task_xml(&openrgb_task(&root, &exe, "tester")).unwrap();
+        let task = normalize_task_xml_utf16le(xml.as_bytes());
+        let old: BackendManifest = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "helper_version": "3.4.1",
+            "backend_dir": root,
+            "tasks": {"openrgb": OPENRGB_TASK_NAME},
+            "components": {"openrgb": {"version": "1.1", "path": exe, "sha256": "abc"}}
+        }))
+        .unwrap();
+        let repair = |prior: &BackendManifest, selected, version: &str, action: Option<&[u8]>| {
+            let retained = resolve_preserved_component(
+                selected,
+                prior.components.openrgb.as_ref(),
+                prior.tasks.openrgb.as_deref(),
+                &exe,
+            );
+            let mut next = BackendManifest {
+                helper_version: version.into(),
+                ..prior.clone()
+            };
+            record_openrgb_launcher(&mut next, retained.is_some(), Some(prior), action);
+            serde_json::from_slice::<BackendManifest>(&serde_json::to_vec(&next).unwrap()).unwrap()
+        };
+        let beta = repair(&old, false, "3.5.0-beta.1", Some(&task));
+        let stable = repair(&beta, false, "3.5.0", Some(&task));
+        assert_eq!(stable.helper_version, "3.5.0");
+        for updated in [&beta, &stable] {
+            assert!(!updated.openrgb_session_required);
+            assert_eq!(updated.legacy_openrgb_version(), Some("3.4.1"));
+        }
+
+        // A full repair installs a new launcher even if the OpenRGB pin is unchanged.
+        let replaced = repair(&stable, true, "3.5.1", Some(&task));
+        let direct = xml.replace(server::LAUNCHER, OPENRGB_EXE);
+        let mut unknown = old.clone();
+        unknown.helper_version = "3.4.10".into();
+        let mut changed = old.clone();
+        changed.components.openrgb.as_mut().unwrap().path = "other.exe".into();
+        for protected in [
+            repair(&replaced, false, "3.5.2", Some(&task)),
+            replaced,
+            repair(&stable, false, "3.5.1", None),
+            repair(&stable, false, "3.5.1", Some(direct.as_bytes())),
+            repair(&unknown, false, "3.5.1", Some(&task)),
+            repair(&changed, false, "3.5.1", Some(&task)),
+        ] {
+            assert!(protected.openrgb_session_required);
+            assert_eq!(protected.legacy_openrgb_helper_version, None);
+            assert!(!protected.legacy_openrgb_launcher());
+        }
+        std::fs::remove_file(launcher).unwrap();
+        assert!(repair(&stable, false, "3.5.1", Some(&task)).openrgb_session_required);
     }
 
     #[test]

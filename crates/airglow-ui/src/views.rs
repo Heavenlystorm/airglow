@@ -1126,7 +1126,7 @@ pub(crate) fn has_rgb_controller(app: &AirglowApp) -> bool {
         .any(|d| d.online && d.rgb_channels > 0)
         || (snap.config.settings.openrgb_enabled
             && snap.openrgb.connected
-            && snap.openrgb.controllers.iter().any(|d| d.led_count > 0))
+            && snap.openrgb_meta.iter().any(|d| !d.link.native_owned && d.led_count > 0))
 }
 
 // A frame can be enabled even when its controller has disconnected. Only claim
@@ -1157,7 +1157,16 @@ fn view_preview_setup_banner<'a>(
         app.snapshot.using_sample_zones,
     )?;
     let p = t.p;
+    let empty = crate::channel_ui::preferred(&app.snapshot.led_setup).filter(|c| c.needs_setup());
     let (headline, detail) = match kind {
+        _ if empty.is_some_and(|c| c.adjustable) => (
+            "Controller detected · Set up LEDs",
+            "Enter the LED count for the parts connected to each lighting output.",
+        ),
+        _ if empty.is_some() => (
+            "Controller detected · OpenRGB needs a channel length",
+            "Set the LED count on your OpenRGB server, then rescan here.",
+        ),
         PreviewSetupBannerKind::NoRgbNoLhm if s.is_cached_fallback => (
             "Lighting preview · Last sensor readings",
             "LibreHardwareMonitor stopped responding. Airglow is reconnecting.",
@@ -1223,13 +1232,17 @@ fn view_preview_setup_banner<'a>(
             .class(theme::btn_secondary_cls(false))
             .on_press(Message::RescanHardware),
         button(
-            text("Setup guide")
+            text(match empty {
+                Some(c) if c.adjustable => "Set up LEDs",
+                Some(_) => "OpenRGB steps",
+                None => "Setup guide",
+            })
                 .size(11.5)
                 .font(theme::ui_semibold(t.design))
         )
         .padding([5, 12])
         .style(theme::btn_primary(t))
-        .on_press(Message::OpenSetupGuide(crate::SetupGoal::Lighting)),
+        .on_press(if empty.is_some() { Message::ShowChannelSetup } else { Message::OpenSetupGuide(crate::SetupGoal::Lighting) }),
     ]
     .spacing(8)
     .align_y(Alignment::Center);

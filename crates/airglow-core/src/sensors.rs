@@ -17,6 +17,7 @@ use crate::config::TempUnit;
 
 #[cfg(any(target_os = "linux", test))]
 mod linux_hwmon;
+pub mod kraken;
 
 mod arc_str_serde {
     use serde::{Deserializer, Serializer};
@@ -950,6 +951,25 @@ fn split_lhm_url(base_url: &str) -> Result<(&str, String), String> {
         None => (without_qf, String::new()),
     };
     Ok((host_port, base_path))
+}
+
+/// Local telemetry may describe hardware on this machine. Never relabel a
+/// remote feed as a local device or perform a DNS query to classify it.
+pub(crate) fn lhm_is_local(url:&str) -> bool {
+    let Ok((authority,_)) = split_lhm_url(url) else { return false; };
+    let Ok((host,port)) = split_lhm_host_port(authority) else { return false; };
+    port != 0 && format!("{host}:{port}").parse::<SocketAddr>().is_ok_and(|addr| addr.ip().is_loopback())
+}
+
+#[cfg(test)]
+#[test]
+fn local_telemetry_rejects_names_credentials_and_external_addresses_without_dns() {
+    for address in ["http://localhost:8085","http://127.0.0.1/test/","http://[::1]:8085"] {
+        assert!(lhm_is_local(address),"{address}");
+    }
+    for address in ["http://remote","http://localhost.external","http://10.0.0.1:8085","http://host@localhost","http://127.0.0.1:0","http://[::2]","bad"] {
+        assert!(!lhm_is_local(address),"{address}");
+    }
 }
 
 /// Use the same host, port and path semantics as both the poller and the

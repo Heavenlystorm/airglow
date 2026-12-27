@@ -721,3 +721,43 @@ fn poller_requires_opt_in_and_does_not_replace_lost_native_data_with_demo_or_cac
     let remote = poller.poll_arc("https://unsupported.invalid", None, false, 4.0);
     assert!(!remote.online && remote.native.is_none() && remote.cpu_temp.is_none());
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn kraken_x3_is_a_read_only_projection_of_the_kernel_owner() {
+    use std::os::unix::fs::symlink;
+    let f = Fixture::new();
+    let mut inputs=Vec::new();
+    for (n,pid) in ["2007","2014","3008"].iter().enumerate() {
+        let path=f.0.join(format!("devices/pci/usb/0003:1E71:{pid}.000{n}"));
+        let chip=f.chip(n as u32,"x53",&[
+            ("temp1_input","24300"),("fan1_input","1605"),("pwm1","111"),("pwm1_enable","2")
+        ]);
+        fs::create_dir_all(&path).unwrap();
+        symlink(path,chip.join("device")).unwrap();
+        inputs.push(chip);
+    }
+    let mut sampler=f.sampler();
+    let result=sampler.sample();
+    let readings=result.kraken_x3("");
+    assert_eq!(readings.len(),2);
+    assert_eq!((readings[0].pid,readings[1].pid),(0x2007,0x2014));
+    for r in &readings {
+        assert_eq!(r.coolant_c,Some(24.3));
+        assert_eq!(r.pump_rpm,Some(1605));
+    }
+    assert!(result.readings.iter().any(|r| r.name=="Pump" && r.hw_kind=="cooler"));
+    assert!(result.lhm_fan_channels.is_empty());
+    assert!(result.liquid_temp.is_none());
+    assert!(result.readings.iter().all(|r|!r.id.contains("pwm")));
+    write(&inputs[0],&[("fan1_fault","1")]);
+    let fault=sampler.sample().kraken_x3("");
+    assert_eq!(fault[0].pump_rpm,None);
+    assert_eq!(fault[1].pump_rpm,Some(1605));
+    fs::remove_file(inputs[0].join("device")).unwrap();
+    let detached=sampler.sample().kraken_x3("");
+    assert_eq!(detached.len(),1);
+    assert_eq!(detached[0].pid,0x2014);
+    assert_eq!(fs::read_to_string(inputs[0].join("pwm1")).unwrap(),"111\n");
+    assert_eq!(fs::read_to_string(inputs[0].join("pwm1_enable")).unwrap(),"2\n");
+}

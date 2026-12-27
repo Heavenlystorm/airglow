@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "tests": [
+    {
+      "id": "windows-nzxt-2022-reference",
+      "kind": "historical",
+      "hardware_id": "1E71:2022",
+      "model": "NZXT Control Hub",
+      "revision": null,
+      "firmware": null,
+      "connection": "usb_hid",
+      "usb_interface": null,
+      "platform": "windows",
+      "os_version": null,
+      "app_version": null,
+      "backend": "native",
+      "backend_version": null,
+      "date": null,
+      "results": {"detection":"works"},
+      "steps": [],
+      "limitations": [
+        "The hardware guide documents a physical Windows test. It does not publish a test date, build or per-feature measurements.",
+        "Five lighting channels, one shared target and per-port RPM describe the driver. Individual outcomes remain unrecorded."
+      ],
+      "source": "https://airglowrgb.com/supported-hardware/#usb"
+    },
+    {
+      "id": "windows-aura-19af-reference",
+      "kind": "historical",
+      "hardware_id": "0B05:19AF",
+      "model": "ASUS Aura USB",
+      "revision": null,
+      "firmware": null,
+      "connection": "usb_hid",
+      "usb_interface": null,
+      "platform": "windows",
+      "os_version": null,
+      "app_version": null,
+      "backend": "native",
+      "backend_version": null,
+      "date": null,
+      "results": {"detection":"works"},
+      "steps": [],
+      "limitations": [
+        "A physical Windows test is documented. The board revision, exact HID interface, channels exercised and test versions were not published.",
+        "The Aura USB driver covers lighting. Motherboard fan headers require separate evidence."
+      ],
+      "source": "https://airglowrgb.com/supported-hardware/#usb"
+    },
+    {
+      "id": "windows-292-gradient-k2-he",
+      "kind": "historical",
+      "hardware_id": null,
+      "model": "Keychron K2 HE",
+      "revision": null,
+      "firmware": null,
+      "connection": "unknown",
+      "usb_interface": null,
+      "platform": "windows",
+      "os_version": null,
+      "app_version": "2.9.2",
+      "backend": "openrgb",
+      "backend_version": null,
+      "date": null,
+      "results": {"detection":"works","live_effects":"works"},
+      "steps": ["Run a speed-14 gradient through OpenRGB for 20 seconds."],
+      "limitations": [
+        "The release notes describe a single setup. The keyboard ID, firmware, connection mode and OpenRGB version are unknown."
+      ],
+      "source": "https://github.com/Heavenlystorm/airglow/blob/v2.9.2/docs/RELEASE_NOTES_v2.9.2.md"
+    },
+    {
+      "id": "windows-292-gradient-rtx-5080",
+      "kind": "historical",
+      "hardware_id": null,
+      "model": "GeForce RTX 5080",
+      "revision": null,
+      "firmware": null,
+      "connection": "pci",
+      "usb_interface": null,
+      "platform": "windows",
+      "os_version": null,
+      "app_version": "2.9.2",
+      "backend": "openrgb",
+      "backend_version": null,
+      "date": null,
+      "results": {"detection":"works","live_effects":"works"},
+      "steps": ["Run a speed-14 gradient through OpenRGB for 20 seconds."],
+      "limitations": [
+        "The benchmark does not identify a PCI subsystem or board edition. It gives no evidence about other boards or GPU fan control."
+      ],
+      "source": "https://github.com/Heavenlystorm/airglow/blob/v2.9.2/docs/RELEASE_NOTES_v2.9.2.md"
+    }
+  ]
+}

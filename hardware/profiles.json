@@ -1,0 +1,60 @@
+{
+  "schema_version": 1,
+  "native_models": [
+    {
+      "model": "ASUS Aura USB",
+      "family": "aura",
+      "protocol_version": 1,
+      "detectors": ["ASUS Aura Addressable", "ASUS Aura Motherboard"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/AsusAuraUSBController/AsusAuraUSBControllerDetect.cpp"
+    },
+    {
+      "model": "NZXT HUE 2",
+      "family": "nzxt",
+      "protocol_version": 1,
+      "detectors": ["NZXT Hue 2"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp#L119"
+    },
+    {
+      "model": "NZXT HUE 2 Ambient",
+      "family": "nzxt",
+      "protocol_version": 1,
+      "detectors": ["NZXT Hue 2 Ambient"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp"
+    },
+    {
+      "model": "NZXT RGB & Fan Controller",
+      "family": "nzxt",
+      "protocol_version": 1,
+      "detectors": ["NZXT RGB & Fan Controller"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp"
+    },
+    {
+      "model": "NZXT Control Hub",
+      "family": "nzxt",
+      "protocol_version": 1,
+      "detectors": ["NZXT RGB & Fan Controller 2024"],
+      "aliases": ["NZXT RGB & Fan Controller 2024", "NZXT Control Hub 2024"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp#L117"
+    },
+    {
+      "model": "NZXT Smart Device V2",
+      "family": "nzxt",
+      "protocol_version": 1,
+      "detectors": ["NZXT Smart Device V2"],
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/NZXTHue2Controller/NZXTHue2ControllerDetect.cpp"
+    }
+  ],
+  "external_controllers": [
+    {
+      "id": "1B1C:0C0B",
+      "model": "Corsair Lighting Node Pro",
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/CorsairLightingNodeController/CorsairLightingNodeControllerDetect.cpp#L45"
+    },
+    {
+      "id": "1B1C:0C1A",
+      "model": "Corsair Lighting Node Core",
+      "source": "https://github.com/CalcProgrammer1/OpenRGB/blob/8e16de27858cf2be6af54a33ce003df74cb9fd3e/Controllers/CorsairLightingNodeController/CorsairLightingNodeControllerDetect.cpp#L44"
+    }
+  ]
+}

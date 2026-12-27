@@ -2206,6 +2206,8 @@ mod tests {
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                // Keep accept nonblocking, then let the loopback client finish its request on Windows.
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
                 let mut request = String::new();
                 use std::io::BufRead;

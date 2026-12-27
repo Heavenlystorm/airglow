@@ -1,0 +1,48 @@
+{
+  "schema": "airglow.hardware-report.v1",
+  "platform": "windows",
+  "os_version": "11.22631",
+  "app_version": "0.0.0",
+  "preview": false,
+  "devices": [
+    {
+      "hardware_id": "1E71:2022",
+      "model": "NZXT Control Hub",
+      "backend": "native",
+      "backend_version": "0.0.0",
+      "accessible": false,
+      "rgb_channels": 5,
+      "fan_ports": 5,
+      "results": {"detection": "works", "rpm": "requested", "fan_control": "failed"}
+    },
+    {
+      "hardware_id": "1B1C:0C0B",
+      "model": "Corsair Lighting Node Pro",
+      "backend": "openrgb",
+      "backend_version": "1.1",
+      "direct_advertised": true,
+      "native_owned": false,
+      "mode": "custom_requested",
+      "sdk_protocol": 5,
+      "zone_count": 1,
+      "empty_zones": 1,
+      "led_count": 0,
+      "results": {"live_effects": "partial", "wake": "works", "reconnect": "failed"},
+      "seconds": {"wake": 3, "reconnect": 60}
+    },
+    {
+      "hardware_id": null,
+      "model": null,
+      "backend": "libre_hardware_monitor",
+      "backend_version": "0.9.6",
+      "results": {"sensors": "works"}
+    },
+    {
+      "hardware_id": "1234:ABCD",
+      "model": null,
+      "backend": "unknown",
+      "backend_version": null,
+      "results": {"detection": "failed"}
+    }
+  ]
+}
