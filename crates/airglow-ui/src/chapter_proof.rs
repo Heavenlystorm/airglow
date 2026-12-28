@@ -492,6 +492,25 @@ fn desktop() {
     assert!(app.snapshot.config.active_workspace().cooling);
     assert!(!app.snapshot.config.settings.demo_mode);
     app.motion.set_pref(MotionPref::Off);
+    // Mirror the Linux tray check on a 1280 × 800 display. Capture the
+    // previous destinations too so a visible but stale window can be rejected.
+    app.window_size = Size::new(1252.0, 744.0);
+    for (name, action) in [
+        ("overview", Message::SelectTab(Tab::Overview)),
+        ("lighting", Message::SelectTab(Tab::Lighting)),
+        ("arrange", Message::OpenPcLayout),
+        ("guide", Message::OpenSetupGuide(SetupGoal::Lighting)),
+    ] {
+        drop(app.update(action));
+        app.toast = None;
+        assert_eq!(app.arrange_mode, name == "arrange");
+        assert_eq!(app.setup_guide.is_some(), name == "guide");
+        let (_, size, rgba) = paint(
+            &app, &mut renderer, Cache::default(), mouse::Cursor::Unavailable, 1.0,
+        );
+        png(&captures.join(format!("tray-{name}.png")), size, &rgba);
+    }
+    drop(app.update(Message::SelectTab(Tab::Overview)));
     let mut capture = |app: &mut AirglowApp, view: &str, tab: Tab| {
         app.tab = tab;
         app.toast = None;

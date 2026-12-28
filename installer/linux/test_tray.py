@@ -124,6 +124,20 @@ def close_window(server, win):
     server.flush()
 
 
+def fill_mask(frame, rgb):
+    """Allow small raster differences while excluding text and tinted surfaces."""
+    red, green, blue = ImageChops.difference(frame, Image.new("RGB", frame.size, rgb)).split()
+    distance = ImageChops.lighter(red, ImageChops.lighter(green, blue))
+    return distance.point(lambda n: 255 if n <= 6 else 0)
+
+
+def button_rows(mask):
+    # Look for several rows of solid button fill, never runs across a row break.
+    pixels = mask.tobytes()
+    return [y for y in range(mask.height)
+            if b"\xff" * 60 in pixels[y * mask.width:(y + 1) * mask.width]]
+
+
 def destination_visible(win, flag):
     """Distinguish navigation from simply revealing the previous dashboard."""
     if not win:
@@ -133,25 +147,29 @@ def destination_visible(win, flag):
         w, h = geometry.width, geometry.height
         # Read only this process's window on the wrapper's 24-bit Xvfb display.
         if flag == "--arrange":
-            x, y, width, height = w - 154, 0, 144, 145
+            x, y, width, height = 0, 0, w, min(h, 162)
         else:
             x, y, width, height = w // 2, 165, w // 2 - 30, min(h, 580) - 165
         image = win.get_image(x, y, width, height, X.ZPixmap, 0xFFFFFFFF)
     except (error.BadWindow, error.BadDrawable, error.BadMatch):
         return False
     frame = Image.frombytes("RGB", (width, height), image.data, "raw", "BGRX")
-    red, green, blue = frame.split()
     if flag == "--arrange":
-        # The editor's blue Done button is narrower than Overview's action.
-        cyan = ImageChops.multiply(
-            ImageChops.darker(green, blue).point(lambda n: 255 if n > 145 else 0),
-            ImageChops.subtract(green, red).point(lambda n: 255 if n > 55 else 0))
-        bounds = cyan.getbbox()
-        return bounds and 55 <= bounds[2] - bounds[0] <= 78 and cyan.histogram()[255] > 825
-    # The guide has a white primary action on its right-hand card. Demand
-    # several long solid rows so ordinary white text cannot satisfy the check.
-    ink = ImageChops.darker(ImageChops.darker(red, green), blue).point(lambda n: 255 if n > 220 else 0)
-    return ink.tobytes().count(b"\xff" * 60) >= 5
+        # A fresh profile uses Chapters. The apricot Done button in the editor
+        # is distinctive in both size and colour, even beside Cancel.
+        # A narrow header wraps Done and Cancel onto a left-aligned row.
+        for left in (w - 154, 145):
+            done = fill_mask(frame.crop((left, 0, left + 144, height)), (255, 190, 148))
+            bounds = done.getbbox()
+            if (bounds and 55 <= bounds[2] - bounds[0] <= 78
+                    and 20 <= bounds[3] - bounds[1] <= 38 and done.histogram()[255] > 825):
+                return True
+        return False
+    # Overview also has white cards. Require the selected Lighting tab and a
+    # separate navy primary action below it on the right-hand guide card.
+    selected = button_rows(fill_mask(frame, (17, 47, 134)))
+    primary = button_rows(fill_mask(frame, (11, 33, 73)))
+    return len(selected) >= 5 and len(primary) >= 5 and selected[0] + 45 < primary[0]
 
 
 def test_tray(app, work, server):
@@ -189,6 +207,7 @@ def test_tray(app, work, server):
         wait("a hidden background launch", lambda: not visible(), stable=1.2)
         item.Activate(0, 0, dbus_interface=ITEM, signature="ii", timeout=5)
         win = wait("activation to open the window", visible, stable=0.6)
+        require(not destination_visible(win, "--arrange"), "Tray activation already looks like Arrange")
         close_window(server, win)
         wait("close to tray", lambda: not visible(), stable=0.5)
         print("Verified hidden startup, tray activation and close to tray")
@@ -198,6 +217,8 @@ def test_tray(app, work, server):
             subprocess.run([app, flag], cwd=work, check=True, timeout=5)
             wait(f"primary window to display {flag}", lambda: destination_visible(visible(), flag),
                  stable=0.35)
+            other = "--setup-guide" if flag == "--arrange" else "--arrange"
+            require(not destination_visible(visible(), other), f"Ambiguous navigation to {flag}")
         close_window(server, visible())
         wait("guide to close to tray", lambda: not visible(), stable=0.5)
         print("Verified Arrange lighting and Setup guide in the existing instance")
