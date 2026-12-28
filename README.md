@@ -3,7 +3,7 @@
   <a href="https://airglowrgb.com/">
     <picture>
       <source media="(prefers-reduced-motion: no-preference)" srcset="docs/assets/airglow.svg" />
-      <img src="docs/assets/airglow.webp" alt="Airglow" width="100%" />
+      <img src="docs/assets/airglow.webp" alt="Airglow 4" width="100%" />
     </picture>
   </a>
 </p>
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="#install-airglow-350"><strong>Download</strong></a> ·
+  <a href="#install-airglow"><strong>Download</strong></a> ·
   <a href="https://airglowrgb.com/supported-hardware/">Hardware</a> ·
   <a href="https://airglowrgb.com/#light">Try the lights</a> ·
   <a href="#screenshots">App tour</a>
@@ -114,7 +114,7 @@ Use [PC layout](docs/screenshots/layout.png) to position a case, keyboard and de
 
 </details>
 
-<p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="Airflow through a PC fan. Try the interactive fan curve." width="100%" /></a></p>
+<p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="A fan curve over blue airflow lines. Try adjusting the curve." width="100%" /></a></p>
 
 ## What's new in 4.0.0
 
@@ -474,7 +474,7 @@ Use `.\target\release\airglow-ui.exe --preview` for an isolated interactive sess
 
 ---
 
-<p><a href="https://airglowrgb.com/supported-hardware/"><img src="docs/assets/connect.webp" width="100%" alt="Two four-pin leads and the Airglow horizon. Look up your hardware." /></a></p>
+<p><a href="https://airglowrgb.com/supported-hardware/"><img src="docs/assets/connect.webp" width="100%" alt="Two four-pin leads and a row of LEDs. Look up your hardware." /></a></p>
 
 ## License
 
