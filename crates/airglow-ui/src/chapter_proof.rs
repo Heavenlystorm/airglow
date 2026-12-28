@@ -423,7 +423,18 @@ fn screens() {
                 app.motion
                     .navigated(0, 1, Instant::now() - Duration::from_millis(86));
             }
-            "curve-hover" => cursor = mouse::Cursor::Available(Point::new(1090.0, 266.0)),
+            "curve-hover" => cursor = mouse::Cursor::Available(Point::new(1112.0, 307.0)),
+            "cooling-small" | "cooling-dark" | "cooling-edit" => {
+                let c = Arc::make_mut(&mut app.snapshot.config);
+                c.settings.design = DesignId::Darkroom;
+                app.edit_tiles_mode = kind == "cooling-edit";
+                if kind == "cooling-small" {
+                    c.resize_overview_tile("temperatures-1", 1, 1);
+                    c.resize_overview_tile("fan-curve-1", 1, 1);
+                }
+                app.sync_backdrop();
+                app.sync_cached_ui_state();
+            }
             "customize" => app.customize_open = true,
             "edit" => app.edit_tiles_mode = true,
             "catalog" => {
@@ -465,6 +476,10 @@ fn screens() {
         let (_, size, rgba) = paint(&app, &mut renderer, cache, cursor, scale);
         png(&path, size, &rgba);
         app.snapshot = backup;
+        if kind.starts_with("cooling-") {
+            app.sync_backdrop();
+            app.sync_cached_ui_state();
+        }
         app.motion.set_pref(original_motion);
         println!("Captured {kind} {wh}");
     }
@@ -632,6 +647,67 @@ fn click(app: &mut AirglowApp, renderer: &mut iced::Renderer, x: f32, y: f32) {
 
 #[test]
 #[ignore = "Run alone in an isolated preview folder"]
+fn cooling_tiles() {
+    use airglow_core::config::OverviewTileKind::{FanCurve, Temperatures};
+    let mut app = test_app();
+    let mut renderer = new_renderer();
+    app.window_size = Size::new(1440.0, 900.0);
+    let original = app.snapshot.config.fan_curves.clone();
+    click(&mut app, &mut renderer, 1350.0, 70.0);
+    assert!(app.edit_tiles_mode);
+    for kind in [FanCurve, Temperatures] {
+        gesture(
+            &mut app,
+            &mut renderer,
+            Point::new(1112.0, 340.0),
+            Point::new(480.0, 340.0),
+        );
+        assert_eq!(app.snapshot.config.active_workspace().tiles[0].kind, kind);
+    }
+    assert_eq!(app.snapshot.config.fan_curves, original);
+    assert_eq!(app.tab, Tab::Overview);
+    // The handle sits at the shortened card's visible corner.
+    gesture(
+        &mut app,
+        &mut renderer,
+        Point::new(817.0, 474.0),
+        Point::new(525.0, 315.0),
+    );
+    let resized = &app.snapshot.config.active_workspace().tiles[0];
+    assert_eq!((resized.span, resized.rows), (1, 1));
+    gesture(
+        &mut app,
+        &mut renderer,
+        Point::new(525.0, 315.0),
+        Point::new(817.0, 474.0),
+    );
+    let restored = &app.snapshot.config.active_workspace().tiles[0];
+    assert_eq!((restored.span, restored.rows), (2, 2));
+    // Both panels occupy the first slot in turn after the preceding removal.
+    for kind in [Temperatures, FanCurve] {
+        click(&mut app, &mut renderer, 798.0, 202.0);
+        assert!(!app.snapshot.config.active_workspace().shows(&kind));
+    }
+    click(&mut app, &mut renderer, 990.0, 75.0);
+    assert!(app.add_tile_open);
+    for (x, kind) in [(592.0, Temperatures), (969.0, FanCurve)] {
+        click(&mut app, &mut renderer, x, 400.0);
+        assert_eq!(
+            app.snapshot
+                .config
+                .active_workspace()
+                .tiles
+                .last()
+                .unwrap()
+                .kind,
+            kind
+        );
+    }
+    app.engine.shutdown();
+}
+
+#[test]
+#[ignore = "Run alone in an isolated preview folder"]
 fn interactions() {
     let mut app = test_app();
     let mut renderer = new_renderer();
@@ -643,21 +719,21 @@ fn interactions() {
     gesture(
         &mut app,
         &mut renderer,
-        Point::new(1090.0, 266.0),
-        Point::new(1082.0, 243.0),
+        Point::new(1112.0, 307.0),
+        Point::new(1104.0, 284.0),
     );
     let changed = app.snapshot.config.fan_curves["balanced"].clone();
     assert_ne!(changed, original);
     assert!(app.snapshot.fan_rpms[0].1 > start);
-    click(&mut app, &mut renderer, 843.0, 379.0);
+    click(&mut app, &mut renderer, 882.0, 438.0);
     assert_eq!(app.snapshot.effective_curve, "silent");
     let quiet = app.snapshot.fan_rpms[0].1;
-    click(&mut app, &mut renderer, 1002.0, 379.0);
+    click(&mut app, &mut renderer, 1038.0, 438.0);
     assert_eq!(app.snapshot.effective_curve, "performance");
     let fast = app.snapshot.fan_rpms[0].1;
     assert!(quiet < start && start < fast);
     println!("Front intake {quiet} / {start} / {fast} RPM");
-    for (index, y) in [282.0, 326.0, 370.0].into_iter().enumerate() {
+    for (index, y) in [291.0, 334.0, 377.0].into_iter().enumerate() {
         click(&mut app, &mut renderer, 426.0, y);
         assert_eq!(app.tab, Tab::Fans);
         assert_eq!(app.cooling.channel, Some(index));
@@ -682,7 +758,7 @@ fn interactions() {
         }
         println!("Verified front, top and rear keyboard targets at {w}x{h}");
     }
-    click(&mut app, &mut renderer, 1353.0, 122.0);
+    click(&mut app, &mut renderer, 1353.0, 136.0);
     assert_eq!(app.tab, Tab::Fans);
     assert_eq!(app.cooling.channel, None);
     let cpu = app.snapshot.sensors.cpu_temp;

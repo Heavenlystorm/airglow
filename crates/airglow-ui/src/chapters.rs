@@ -21,7 +21,8 @@ mod traces;
 pub(crate) use devices::devices;
 mod reveal;
 pub(crate) use art::{figure, mark, wordmark};
-pub(crate) use cooling::{Cooling, channel_trace, heat_test, overview};
+pub(crate) use cooling::{Cooling, channel_trace, fan_curve, heat_test};
+pub(crate) use telemetry::readings;
 pub(crate) use reveal::page;
 
 pub(crate) fn is_wind(p: DesignPalette) -> bool {

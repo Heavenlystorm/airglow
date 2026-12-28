@@ -108,13 +108,19 @@ impl Cooling {
     }
 }
 
-fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element<'_, Message> {
+pub(crate) fn fan_curve(
+    app: &AirglowApp,
+    t: DesignTokens,
+    width: f32,
+    height: f32,
+) -> Element<'_, Message> {
     let s = &app.snapshot;
     let p = t.p;
     let bold = theme::ui_semibold(t.design);
     let narrow = width < 415.0;
     let live = views_system::curve_status(app).marker();
-    let reading = live.filter(|_| width > 413.0).map(|value| {
+    let editing = app.edit_tiles_mode;
+    let reading = live.filter(|_| !narrow).map(|value| {
         row![
             views::solid_bar(rgb(0xd83913), 8.0, 8.0, 4.0),
             text(format!(
@@ -129,7 +135,9 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
         .spacing(6)
         .align_y(Alignment::Center)
     });
-    let control_label = if s.fan_rpms.len() > 3 {
+    let control_label = if width < 255.0 {
+        "Fans".to_owned()
+    } else if s.fan_rpms.len() > 3 {
         format!("{} channels", s.fan_rpms.len())
     } else {
         "Fan controls".to_owned()
@@ -140,7 +148,7 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
             .font(bold),
         reading,
         Space::new().width(Length::Fill),
-        button(
+        (!editing).then(|| button(
             row![
                 text(control_label).size(13).font(bold),
                 icon_canvas(UiIcon::ArrowUpRight, rgb(p.brass_hi), 15.0),
@@ -150,10 +158,33 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
         )
         .padding([5, 6])
         .style(theme::btn_frameless(t))
-        .on_press(Message::SelectTab(Tab::Fans))
+        .on_press(Message::SelectTab(Tab::Fans)))
     ]
     .spacing(10)
     .align_y(Alignment::Center);
+    // Keep pointer gestures on the tile while arranging it. The full editor
+    // also needs enough space for its axes and draggable control points.
+    let compact = height < 215.0 || width < 350.0;
+    let plot = if editing || compact {
+        let points = s.config.fan_curves.get(&s.effective_curve);
+        let curve = crate::canvas_widgets::MiniFanCurveCanvas::from_curve_points(
+            points.map(Vec::as_slice).unwrap_or_default(),
+            live,
+            f32::from(s.fan_duty),
+            app.anim_t,
+            false,
+            p,
+            t.accent_override,
+            false,
+        )
+        .with_temp_unit(s.config.settings.temp_unit);
+        iced::widget::canvas(curve)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    } else {
+        views_system::curve_editor(app, t, live.is_some())
+    };
     let mut presets = row![].spacing(2);
     let choices = views::curve_choices(app);
     for &(id, small, full) in choices {
@@ -161,14 +192,23 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
         presets = presets.push(
             button(
                 text(if narrow { small } else { full })
-                    .size(12.5)
+                    .size(if width < 250.0 { 11.0 } else { 12.5 })
                     .font(if active {
                         bold
                     } else {
                         theme::ui_font(t.design)
                     }),
             )
-            .padding([5, if narrow { 6 } else { 10 }])
+            .padding([
+                5,
+                if width < 250.0 {
+                    3
+                } else if narrow {
+                    6
+                } else {
+                    10
+                },
+            ])
             .class(theme::segmented_pill_cls(active))
             .on_press(Message::SelectFanCurveStatic(id)),
         );
@@ -187,7 +227,7 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
         "Tuning".into()
     } else if s.sensors.is_cached_fallback {
         "Waiting for readings".into()
-    } else if live.is_some() && width > 413.0 {
+    } else if live.is_some() && !narrow {
         source.into()
     } else if live.is_some() {
         format!("{source}   →   {}%", s.fan_duty)
@@ -197,7 +237,9 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
         format!("{source} unavailable")
     };
     let meter = text(target).size(12.5).font(bold).color(rgb(p.brass_hi));
-    let footer: Element<'_, Message> = if width < if choices.len() == 4 { 491.0 } else { 394.0 } {
+    let footer: Element<'_, Message> = if editing {
+        meter.into()
+    } else if width < if choices.len() == 4 { 491.0 } else { 415.0 } {
         column![presets, meter].spacing(5).into()
     } else {
         row![presets, Space::new().width(Length::Fill), meter]
@@ -205,42 +247,11 @@ fn editor(app: &AirglowApp, t: DesignTokens, width: f32, height: f32) -> Element
             .spacing(8)
             .into()
     };
-    column![heading, views_system::curve_editor(app, t, live.is_some()), footer]
+    column![heading, plot, footer]
         .height(height)
         .width(Length::Fill)
-        .spacing(10)
+        .spacing(if compact { 4 } else { 10 })
         .into()
-}
-
-pub(crate) fn overview(app: &AirglowApp, t: DesignTokens, width: f32) -> Element<'_, Message> {
-    let h = app.window_size.height;
-    if width >= 762.0 {
-        let right = (width - 32.0) * 0.53;
-        let height = (h * 0.315).clamp(246.0, 352.0);
-        row![
-            container(super::telemetry::readings(
-                app,
-                t,
-                width - right - 32.0,
-                height
-            ))
-            .width(Length::FillPortion(47)),
-            container(editor(app, t, right, height)).width(Length::FillPortion(53)),
-        ]
-        .spacing(32)
-        .align_y(Alignment::Center)
-        .into()
-    } else {
-        let rows = if app.engine_dead { 0 } else { app.snapshot.fan_rpms.len().min(3) };
-        let stat_h = (h * 0.36).clamp(185.0, 242.0) - (3 - rows.max(1)) as f32 * 24.0;
-        column![
-            super::telemetry::readings(app, t, width, stat_h),
-            editor(app, t, width, (h * 0.36).clamp(228.0, 276.0))
-        ]
-        .spacing(14)
-        .width(Length::Fill)
-        .into()
-    }
 }
 
 /// Test a point on the response without changing any sensor, recorder sample

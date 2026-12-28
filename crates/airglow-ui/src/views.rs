@@ -1789,14 +1789,14 @@ fn view_add_tile_catalog<'a>(
 
     let tab_rail = container(
         row![
-            button(text("Controls (6)").size(11.5).font(font))
+            button(text(format!("Controls ({})", OverviewTileKind::BUILTIN_CONTROLS.len())).size(11.5).font(font))
                 .padding([5, 11])
                 .style(theme::segmented_item_btn(
                     t,
                     app.add_tile_tab == AddTileTab::Controls
                 ))
                 .on_press(Message::SetAddTileTab(AddTileTab::Controls)),
-            button(text("Sensors (12)").size(11.5).font(font))
+            button(text(format!("Sensors ({})", OverviewTileKind::BUILTIN_SENSORS.len())).size(11.5).font(font))
                 .padding([5, 11])
                 .style(theme::segmented_item_btn(
                     t,
@@ -2188,6 +2188,17 @@ fn tile_customize_overlay<'a>(
         .into()
 }
 
+fn tile_padding(app: &AirglowApp, t: DesignTokens) -> Padding {
+    // Trade padding for plot area on short displays.
+    if t.glass && app.window_size.height <= 820.0 {
+        Padding::from([t.pad(10), t.pad(14)])
+    } else if t.glass && compute_bento_row_height(app.window_size.height) >= 200.0 {
+        Padding::from(t.pad(16))
+    } else {
+        Padding::from([t.pad(14), t.pad(16)])
+    }
+}
+
 fn wrap_tile<'a>(
     app: &AirglowApp,
     tile: &OverviewTile,
@@ -2204,16 +2215,8 @@ fn wrap_tile<'a>(
         inner
     };
 
-    // Trade padding for plot area on short displays.
-    let roomy_rows = compute_bento_row_height(app.window_size.height) >= 200.0;
     let card = container(content)
-        .padding(if t.glass && app.window_size.height <= 820.0 {
-            Padding::from([t.pad(10), t.pad(14)])
-        } else if t.glass && roomy_rows {
-            Padding::from(t.pad(16))
-        } else {
-            Padding::from([t.pad(14), t.pad(16)])
-        })
+        .padding(tile_padding(app, t))
         .width(Length::Fill)
         .height(Length::Fill)
         .clip(true);
@@ -2297,6 +2300,19 @@ fn view_overview_tile<'a>(
     match &tile.kind {
         OverviewTileKind::Lighting => render_lighting_tile(app, tile, span, tile_h, i, t, font),
         OverviewTileKind::Profiles => render_profiles_tile(app, tile, span, tile_h, i, t, font),
+        OverviewTileKind::Temperatures | OverviewTileKind::FanCurve => {
+            let pad = tile_padding(app, t);
+            let width = overview_unit_width(app, t) * f32::from(span)
+                + overview_gap(app, t) * f32::from(span - 1)
+                - pad.left - pad.right;
+            let height = tile_h - pad.top - pad.bottom;
+            let inner = if tile.kind == OverviewTileKind::Temperatures {
+                crate::chapters::readings(app, t, width, height)
+            } else {
+                crate::chapters::fan_curve(app, t, width, height)
+            };
+            wrap_tile(app, tile, inner, t, font)
+        }
         OverviewTileKind::Fans => render_fans_tile(app, tile, span, tile_h, i, t, font),
         OverviewTileKind::Hardware => render_hardware_tile(app, tile, span, tile_h, i, t, font),
         OverviewTileKind::DeskDisplay => {
@@ -4916,11 +4932,6 @@ pub fn view_overview<'a>(
         page = page.push(views_palette::view_customize_drawer(app, t, font));
     }
 
-    if !app.edit_tiles_mode && app.snapshot.config.active_workspace().cooling {
-        let width = overview_grid_width(app.window_size.width, crate::shell::rail_mode(app));
-        page = page.push(crate::chapters::overview(app, t, width));
-    }
-
     let ws = app.snapshot.config.active_workspace();
     if ws.tiles.is_empty() {
         page = page.push(
@@ -4953,20 +4964,16 @@ pub fn view_overview<'a>(
     } else {
         let mut children = Vec::with_capacity(ws.tiles.len());
         let mut specs = Vec::with_capacity(ws.tiles.len());
-        let tile_geom = |tile: &OverviewTile| -> (u8, u8, f32) {
+        for tile in &ws.tiles {
             let eff_span = tile.span.clamp(1, cols as u8);
             let eff_rows = if tile.rows == 0 {
                 if tile.tall { 2 } else { 1 }
             } else {
                 tile.rows.clamp(1, 3)
             };
-            let tile_h = eff_rows as f32 * row_h + (eff_rows.saturating_sub(1) as f32) * grid_gap;
-            (eff_span, eff_rows, tile_h)
-        };
-
-        for tile in &ws.tiles {
-            let (eff_span, eff_rows, _) = tile_geom(tile);
-            specs.push(BentoSpec::new(tile.id.as_str(), eff_span, eff_rows));
+            let mut spec = BentoSpec::new(tile.id.as_str(), eff_span, eff_rows);
+            spec.compact_height = tile.kind == OverviewTileKind::Temperatures;
+            specs.push(spec);
         }
 
         // Tiles enter, draw their charts and count up in reading order.
@@ -4975,20 +4982,13 @@ pub fn view_overview<'a>(
         let entrance_settled = tile_count == 0
             || (app.motion.stagger(tile_count) >= 0.999
                 && app.motion.reveal(tile_count) >= 0.999);
-        let entrance: Vec<f32> = if entrance_settled {
-            for (idx, tile) in ws.tiles.iter().enumerate() {
-                let (eff_span, _, tile_h) = tile_geom(tile);
-                children.push(view_overview_tile(app, tile, eff_span, tile_h, idx, t, font));
-            }
-            Vec::new()
-        } else {
-            let ranks = reading_ranks(&specs, cols);
-            for (tile, &rank) in ws.tiles.iter().zip(&ranks) {
-                let (eff_span, _, tile_h) = tile_geom(tile);
-                children.push(view_overview_tile(app, tile, eff_span, tile_h, rank, t, font));
-            }
-            ranks.iter().map(|&r| app.motion.stagger(r + 1)).collect()
-        };
+        let ranks = (!entrance_settled).then(|| reading_ranks(&specs, cols));
+        for (i, (tile, spec)) in ws.tiles.iter().zip(&specs).enumerate() {
+            let rank = ranks.as_ref().map_or(i, |order| order[i]);
+            let tile_h = spec.height(row_h, grid_gap);
+            children.push(view_overview_tile(app, tile, spec.span, tile_h, rank, t, font));
+        }
+        let entrance = ranks.into_iter().flatten().map(|r| app.motion.stagger(r + 1)).collect();
 
         // Hover and resize frames trace the tile's own corner: borderless tiles use the panel
         // radius, the editing frame and the other designs keep 16.

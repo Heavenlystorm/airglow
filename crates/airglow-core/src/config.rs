@@ -1376,6 +1376,8 @@ impl TileStyle {
 pub enum OverviewTileKind {
     Lighting,
     Profiles,
+    Temperatures,
+    FanCurve,
     Fans,
     Hardware,
     DeskDisplay,
@@ -1404,6 +1406,8 @@ impl OverviewTileKind {
         Self::Lighting,
         Self::Profiles,
         Self::Fans,
+        Self::Temperatures,
+        Self::FanCurve,
         Self::Hardware,
         Self::DeskDisplay,
         Self::Lookbook,
@@ -1445,6 +1449,8 @@ impl OverviewTileKind {
             Self::Lighting => "Living rig",
             Self::Profiles => "Profiles",
             Self::Fans => "Case fans",
+            Self::Temperatures => "Temperatures & fans",
+            Self::FanCurve => "Fan curve",
             Self::Hardware => "Hardware status",
             Self::DeskDisplay => "Desk display",
             Self::Lookbook => "Lookbook",
@@ -1478,6 +1484,8 @@ impl OverviewTileKind {
             Self::Lighting => "Live rig stage with quick brightness, power, and expand controls.",
             Self::Profiles => "One-click lighting and cooling profiles with live trial preview.",
             Self::Fans => "Live cooling curve selector, fan RPM telemetry, and duty readout.",
+            Self::Temperatures => "CPU and GPU temperatures, recent peaks and fan speeds.",
+            Self::FanCurve => "Edit the cooling curve, follow the target and switch presets.",
             Self::Hardware => "USB controllers, OpenRGB and hardware sensor status.",
             Self::DeskDisplay => "Ambient desk clock, focus timer, and compact mini-mode launcher.",
             Self::Lookbook => "Curated lighting harmonies and favorite effects at a glance.",
@@ -1501,6 +1509,8 @@ impl OverviewTileKind {
         match self {
             Self::Lighting
             | Self::Profiles
+            | Self::Temperatures
+            | Self::FanCurve
             | Self::Fans
             | Self::Hardware
             | Self::DeskDisplay
@@ -1514,6 +1524,8 @@ impl OverviewTileKind {
         match self {
             Self::Lighting
             | Self::Profiles
+            | Self::Temperatures
+            | Self::FanCurve
             | Self::PowerDraw
             | Self::DeskDisplay
             | Self::Lookbook
@@ -1536,7 +1548,7 @@ impl OverviewTileKind {
 
     pub fn default_rows(&self) -> u8 {
         match self {
-            Self::Lighting => 2,
+            Self::Lighting | Self::Temperatures | Self::FanCurve => 2,
             _ => 1,
         }
     }
@@ -1550,6 +1562,8 @@ impl OverviewTileKind {
             self,
             Self::Lighting
                 | Self::Profiles
+                | Self::Temperatures
+                | Self::FanCurve
                 | Self::Fans
                 | Self::Hardware
                 | Self::DeskDisplay
@@ -1562,6 +1576,8 @@ impl OverviewTileKind {
             Self::Lighting => "lighting",
             Self::Profiles => "profiles",
             Self::Fans => "fans",
+            Self::Temperatures => "temperatures",
+            Self::FanCurve => "fan-curve",
             Self::Hardware => "hardware",
             Self::DeskDisplay => "desk-display",
             Self::Lookbook => "lookbook",
@@ -1686,22 +1702,66 @@ impl OverviewTile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WorkspaceSerde")]
 pub struct OverviewWorkspace {
     pub id: String,
     pub name: String,
-    /// Keep the thermal instruments when a Cooling workspace is renamed.
-    #[serde(default)]
+    /// Remember the reset template independently of the current tiles.
+    #[serde(rename = "cooling_template")]
     pub cooling: bool,
-    #[serde(default)]
     pub tiles: Vec<OverviewTile>,
 }
 
+#[derive(Deserialize)]
+struct WorkspaceSerde {
+    id: String,
+    name: String,
+    #[serde(default)]
+    cooling: bool,
+    #[serde(default)]
+    cooling_template: Option<bool>,
+    #[serde(default)]
+    tiles: Vec<OverviewTile>,
+}
+
+impl From<WorkspaceSerde> for OverviewWorkspace {
+    fn from(raw: WorkspaceSerde) -> Self {
+        let mut ws = Self {
+            id: raw.id,
+            name: raw.name,
+            cooling: raw.cooling_template.unwrap_or(raw.cooling),
+            tiles: raw.tiles,
+        };
+        // 4.0 drew these above the grid. Only migrate the old flag, so removing
+        // either tile (or clearing the workspace) survives a save and reload.
+        if raw.cooling && raw.cooling_template.is_none() {
+            ws.prepend_cooling_tiles();
+        }
+        ws
+    }
+}
+
 impl OverviewWorkspace {
-    /// The built-in Cooling instruments already show these sensor values.
+    fn prepend_cooling_tiles(&mut self) {
+        let slots = MAX_WORKSPACE_TILES.saturating_sub(self.tiles.len());
+        self.tiles.splice(
+            0..0,
+            [
+                OverviewTile::new("temperatures-1", OverviewTileKind::Temperatures),
+                OverviewTile::new("fan-curve-1", OverviewTileKind::FanCurve),
+            ]
+            .into_iter()
+            .take(slots),
+        );
+    }
+
     pub fn shows(&self, kind: &OverviewTileKind) -> bool {
         use OverviewTileKind as Kind;
-        (self.cooling && matches!(kind, Kind::CpuTemp | Kind::GpuTemp | Kind::Fans))
-            || self.tiles.iter().any(|tile| &tile.kind == kind)
+        self.tiles.iter().any(|tile| {
+            &tile.kind == kind
+                || (tile.kind == Kind::Temperatures
+                    && matches!(kind, Kind::CpuTemp | Kind::GpuTemp | Kind::Fans))
+        })
     }
 
     pub fn can_add_tile(&self) -> bool {
@@ -1830,6 +1890,7 @@ impl OverviewWorkspace {
             Kind::DriveTemp => 6,
             _ => 7,
         });
+        ws.prepend_cooling_tiles();
         ws
     }
 
@@ -4917,7 +4978,7 @@ mod tests {
         let mut json = serde_json::to_value(&old).unwrap();
         json.as_object_mut().unwrap().remove("chapters_initialized");
         for w in json["overview_workspaces"].as_array_mut().unwrap() {
-            w.as_object_mut().unwrap().remove("cooling");
+            w.as_object_mut().unwrap().remove("cooling_template");
         }
         let mut cfg: AppConfig = serde_json::from_value(json).unwrap();
         cfg.introduce_chapters();
@@ -4933,6 +4994,58 @@ mod tests {
         saved.introduce_chapters();
         old.chapters_initialized = true;
         assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(old).unwrap());
+    }
+
+    #[test]
+    fn legacy_cooling_panels_become_independent_saved_tiles() {
+        use OverviewTileKind as Kind;
+        let mut cfg = AppConfig::default();
+        cfg.introduce_chapters();
+        let ws = cfg.active_workspace_mut();
+        ws.name = "My rig".into();
+        ws.tiles.drain(..2);
+        ws.tiles.reverse();
+        let previous = ws.tiles.clone();
+        let mut saved = serde_json::to_value(&cfg).unwrap();
+        let old = saved["overview_workspaces"][0].as_object_mut().unwrap();
+        old.remove("cooling_template");
+        old.insert("cooling".into(), true.into());
+        let mut cfg: AppConfig = serde_json::from_value(saved).unwrap();
+        cfg.normalize();
+        let ws = cfg.active_workspace();
+        assert_eq!(ws.name, "My rig");
+        assert_eq!(ws.tiles[0].kind, Kind::Temperatures);
+        assert_eq!(ws.tiles[1].kind, Kind::FanCurve);
+        assert_eq!(ws.tiles[2..], previous);
+        assert!(ws.shows(&Kind::CpuTemp) && ws.shows(&Kind::Fans));
+        assert!(cfg.reorder_overview_tile_to("fan-curve-1", 3));
+        assert!(cfg.resize_overview_tile("fan-curve-1", 3, 2));
+        assert!(cfg.remove_overview_tile("temperatures-1"));
+        let reload = |cfg: &AppConfig| {
+            serde_json::from_slice::<AppConfig>(&serde_json::to_vec(cfg).unwrap())
+                .unwrap()
+                .normalized()
+        };
+        let mut loaded = reload(&cfg);
+        assert_eq!(loaded.active_workspace(), cfg.active_workspace());
+        assert!(!loaded.active_workspace().shows(&Kind::CpuTemp));
+        assert!(!loaded.active_workspace().shows(&Kind::Fans));
+        assert!(loaded.remove_overview_tile("fan-curve-1"));
+        let mut loaded = reload(&loaded);
+        assert_eq!(loaded.active_workspace().tiles, previous);
+        loaded.reset_active_workspace();
+        assert_eq!(
+            loaded.active_workspace().tiles,
+            OverviewWorkspace::cooling_workspace().tiles
+        );
+        loaded.create_workspace("New", None).unwrap();
+        for kind in [Kind::FanCurve, Kind::Temperatures] {
+            assert!(Kind::BUILTIN_CONTROLS.contains(&kind));
+            let id = loaded.add_overview_tile(kind).unwrap();
+            let tile = loaded.active_workspace().tiles.last().unwrap();
+            assert_eq!((tile.span, tile.rows), (2, 2));
+            assert!(loaded.remove_overview_tile(&id));
+        }
     }
 
     #[test]

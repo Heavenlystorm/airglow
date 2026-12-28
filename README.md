@@ -25,9 +25,9 @@
 | System | Latest stable download |
 | --- | --- |
 | [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) |
-| [Ubuntu, Debian or Fedora x86-64](docs/LINUX.md) | [Linux packages · .deb and .rpm](https://airglowrgb.com/#linux-build) |
+| [Ubuntu, Debian or Fedora x86-64](docs/LINUX.md) | [Linux packages · .deb and .rpm](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v4.0.1) |
 
-**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v4.0.0.md) and [Linux](docs/RELEASE_NOTES_linux-v4.0.0.md) release notes for hardware requirements.
+**The packages are unsigned.** Check your download against the checksums in the [Windows](docs/RELEASE_NOTES_v4.0.1.md) or [Linux](docs/RELEASE_NOTES_linux-v4.0.1.md) release notes.
 
 **Updating?** Open **Settings → Updates** and choose **Check for updates**. **Stable** is the default. Choose **Beta** to include prereleases, even after installing a beta manually. Windows replaces the app. Linux offers the package type you installed.
 
@@ -116,9 +116,13 @@ Use [PC layout](docs/screenshots/layout.png) to position a case, keyboard and de
 
 <p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="A fan curve over blue airflow lines. Try adjusting the curve." width="100%" /></a></p>
 
-## What's new in 4.0.0
+## What's new in 4.0.1
 
-- **Cooling** puts the curve editor beside CPU and GPU readings, with recent peaks and up to three fan speeds. Open **Fans** to see all channels.
+- **Cooling** now starts with two independent tiles. Choose **Customize** to move, resize or remove **Temperatures & fans** and **Fan curve**. Use **Add tile → Controls** to bring either one back or add it to another workspace.
+- **Temperatures & fans** uses 15% less height at the default size. The tile below moves up to use the space. The full curve editor stays available under **Fans**, even when the curve tile is small or hidden.
+
+### In 4.0.0
+
 - **Chapters** is the new default design. The seven pages have distinct palettes, illustrations and transitions. Preview includes a sample PC with the First Light gradient.
 - **Devices** includes the 3.6 [USB profiles](docs/USB_EXPANSION.md) for controller identification, lighting checks, RPM and battery readings. Options depend on the exact hardware. Physical verification is pending.
 

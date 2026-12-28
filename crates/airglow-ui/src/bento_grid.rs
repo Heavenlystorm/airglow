@@ -34,6 +34,7 @@ pub struct BentoSpec<'a> {
     pub id: Cow<'a, str>,
     pub span: u8,
     pub rows: u8,
+    pub compact_height: bool,
 }
 
 impl<'a> BentoSpec<'a> {
@@ -42,7 +43,23 @@ impl<'a> BentoSpec<'a> {
             id: id.into(),
             span: span.max(1),
             rows: rows.clamp(1, 3),
+            compact_height: false,
         }
+    }
+
+    fn height_scale(&self) -> f32 {
+        if self.compact_height { 0.85 } else { 1.0 }
+    }
+
+    pub fn height(&self, row_height: f32, gap: f32) -> f32 {
+        let rows = f32::from(self.rows);
+        let full = rows * row_height + (rows - 1.0) * gap;
+        // Keep the dashboard's one-row minimum on short displays.
+        (full * self.height_scale()).max(full.min(132.0))
+    }
+
+    fn resize_cursor(&self, top: f32, cursor: Point) -> Point {
+        Point::new(cursor.x, top + (cursor.y - top) / self.height_scale())
     }
 }
 
@@ -211,7 +228,25 @@ pub fn pack_bento_2d(
         }
     }
 
-    let total_height = if max_row_end == 0 {
+    let total_height = if specs.iter().any(|spec| spec.compact_height) {
+        // Dense packing may fill earlier holes out of order. Propagate the
+        // space saved down each column, stopping at a taller neighbour when
+        // a tile spans both columns. Keep the original slot order for drag.
+        let mut order: Vec<_> = (0..placements.len()).collect();
+        order.sort_unstable_by_key(|&i| placements[i].row);
+        let mut next_y = vec![0.0_f32; cols];
+        let mut bottom = 0.0_f32;
+        for i in order {
+            let tile = &mut placements[i];
+            let columns = &mut next_y[tile.col..tile.col + tile.span];
+            tile.rect.y = columns.iter().copied().fold(0.0, f32::max);
+            tile.rect.height = specs[i].height(row_height, gap);
+            let edge = tile.rect.y + tile.rect.height;
+            columns.fill(edge + gap);
+            bottom = bottom.max(edge);
+        }
+        bottom
+    } else if max_row_end == 0 {
         0.0
     } else {
         max_row_end as f32 * row_height + (max_row_end.saturating_sub(1) as f32) * gap
@@ -363,12 +398,12 @@ struct BentoPackKey {
 }
 
 fn specs_layout_hash(specs: &[BentoSpec<'_>]) -> u64 {
-    // Fast FNV-1a hash over tile layout dimensions `(span, rows)` only.
+    // Include height even when two equally sized tiles swap places.
     let mut h: u64 = 0xcbf29ce484222325;
     for s in specs {
         h ^= s.span as u64;
         h = h.wrapping_mul(0x100000001b3);
-        h ^= s.rows as u64;
+        h ^= u64::from(s.rows) | (u64::from(s.compact_height) << 8);
         h = h.wrapping_mul(0x100000001b3);
     }
     h
@@ -826,7 +861,7 @@ impl<'a, Message> Widget<Message, Theme, Renderer> for BentoGrid<'a, Message> {
                                         .max(32.0);
                                     let (nw, nh) = compute_resized_dims(
                                         Point::new(tile_bounds.x, tile_bounds.y),
-                                        pos,
+                                        self.specs[idx].resize_cursor(tile_bounds.y, pos),
                                         cell_w,
                                         self.row_height,
                                         self.gap,
@@ -1396,6 +1431,54 @@ fn resolve_idle_mouse_interaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorter_tile_reclaims_space_without_changing_its_neighbour() {
+        let mut specs = [
+            BentoSpec::new("temperatures", 2, 2),
+            BentoSpec::new("curve", 2, 2),
+            BentoSpec::new("lighting", 2, 2),
+            BentoSpec::new("power", 2, 1),
+            BentoSpec::new("wide", 4, 1),
+        ];
+        let regular = specs_layout_hash(&specs);
+        specs[0].compact_height = true;
+        let compact = specs_layout_hash(&specs);
+        assert_ne!(compact, regular);
+        let packed = pack_bento_2d(&specs, 4, 1638.0, 203.0, 14.0);
+        let tiles = &packed.placements;
+        assert_eq!(tiles[0].rect.height, 357.0);
+        assert_eq!(tiles[1].rect.height, 420.0);
+        assert_eq!(tiles[0].rect.width, tiles[1].rect.width);
+        assert_eq!(tiles[2].rect.y, 371.0);
+        assert_eq!(tiles[3].rect.y, 434.0);
+        assert_eq!(tiles[4].rect.y, 805.0);
+        assert_eq!(packed.total_height, 1008.0);
+        specs.swap(0, 1);
+        assert_ne!(specs_layout_hash(&specs), compact);
+        let stacked = pack_bento_2d(&specs[..2], 1, 320.0, 203.0, 14.0);
+        assert_eq!(stacked.total_height, 791.0);
+    }
+
+    #[test]
+    fn compact_resize_uses_the_visible_corner_for_all_three_rows() {
+        for rows in 1..=3 {
+            let mut spec = BentoSpec::new("temperatures", 2, rows);
+            spec.compact_height = true;
+            let point = Point::new(614.0, 100.0 + spec.height(180.0, 14.0) - 8.0);
+            assert_eq!(
+                compute_resized_dims(
+                    Point::new(0.0, 100.0),
+                    spec.resize_cursor(100.0, point),
+                    300.0,
+                    180.0,
+                    14.0,
+                    4,
+                ),
+                (2, rows)
+            );
+        }
+    }
 
     #[test]
     fn dense_2d_packing_places_four_1x1_beside_2x2_hero() {

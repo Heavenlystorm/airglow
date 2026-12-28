@@ -252,6 +252,29 @@ fn temperature<'a>(
         .min(height * 0.51)
         .clamp(28.0, 79.0);
     let ink = rgb(views::thermal_temp_color(temp, t, t.p.ink));
+    let plot = iced::widget::canvas(TemperatureHistory {
+        samples: history,
+        current: temp,
+        unit: u,
+        tint,
+        low: range.0,
+        high: range.1,
+    })
+    .width(Length::Fill)
+    .height(Length::Fill);
+    if height < 85.0 {
+        let value = temp.map_or_else(|| "—".into(), |v| u.format_temp(v));
+        return column![
+            text(format!("{label}  {value}"))
+                .size(if area < 100.0 { 12 } else { 15 })
+                .font(theme::ui_semibold(t.design))
+                .color(ink),
+            plot
+        ]
+        .height(height)
+        .width(Length::Fill)
+        .into();
+    }
     let measure = row![
         text(value)
             .size(size)
@@ -276,7 +299,7 @@ fn temperature<'a>(
         .filter(|v| v.is_finite())
         .reduce(f32::max);
     let sub = peak
-        .filter(|_| temp.is_some() && area >= 153.0 && history.len() > 1)
+        .filter(|_| temp.is_some() && area >= 153.0 && history.len() > 1 && !app.edit_tiles_mode)
         .map(|p| {
             text(format!("Peak {}", u.format_temp(p)))
                 .size(12.0)
@@ -293,16 +316,6 @@ fn temperature<'a>(
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    let plot = iced::widget::canvas(TemperatureHistory {
-        samples: history,
-        current: temp,
-        unit: u,
-        tint,
-        low: range.0,
-        high: range.1,
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
     column![head, measure, plot]
         .height(height)
         .width(Length::Fill)
@@ -310,7 +323,7 @@ fn temperature<'a>(
         .into()
 }
 
-pub(super) fn readings(
+pub(crate) fn readings(
     app: &AirglowApp,
     t: DesignTokens,
     width: f32,
@@ -325,8 +338,14 @@ pub(super) fn readings(
         .max()
         .unwrap_or(0)
         .max(2000);
-    let small = width < 390.0;
-    let h = if n < 3 || app.engine_dead {
+    let editing = app.edit_tiles_mode;
+    let top = if editing && width < 345.0 { 22.0 } else { 0.0 };
+    let height = height - top;
+    let small = width < 390.0 || height < 205.0;
+    let temps_only = editing && height < 110.0;
+    let h = if temps_only {
+        height
+    } else if n < 3 || app.engine_dead {
         (height - 49.0 * n.clamp(1, 2) as f32).max(height * 0.50)
     } else if height < 230.0 {
         height * 0.48
@@ -357,21 +376,36 @@ pub(super) fn readings(
     .spacing(gap)
     .height(h)
     .width(Length::Fill);
-    let mut block = column![temps, Space::new().height(7)]
+    let mut block = column![Space::new().height(top), temps]
         .width(Length::Fill)
-        .height(height);
+        .height(height + top);
+    if temps_only {
+        return block.into();
+    }
+    block = block.push(Space::new().height(7));
     if n == 0 || app.engine_dead {
         return block
             .push(
-                button(text("No fan readings  ·  Open fan controls").size(13))
-                    .style(theme::btn_frameless(t))
-                    .padding(8)
-                    .on_press(Message::SelectTab(Tab::Fans)),
+                button(
+                    text(if width < 265.0 {
+                        "No fan readings"
+                    } else {
+                        "No fan readings  ·  Open fan controls"
+                    })
+                    .size(13),
+                )
+                .style(theme::btn_frameless(t))
+                .padding(8)
+                .on_press_maybe((!editing).then_some(Message::SelectTab(Tab::Fans))),
             )
             .into();
     }
     let line_h = ((height - h - 8.0) / n as f32 - 1.0).min(58.0);
-    let label_w = if small { 104.0 } else { 129.0 };
+    let label_w = if small {
+        (width * 0.36).min(104.0)
+    } else {
+        129.0
+    };
     let number_w = if small { 81.0 } else { 107.0 };
     for (index, (name, rpm)) in s.fan_rpms.iter().take(n).enumerate() {
         let scale = iced::widget::canvas(SpeedScale {
@@ -383,7 +417,13 @@ pub(super) fn readings(
         .height(if small { 10.0 } else { 15.0 });
         let value = row![
             text(rpm.to_string())
-                .size(if small { 18 } else { 24 })
+                .size(if line_h < 21.0 {
+                    13
+                } else if small {
+                    18
+                } else {
+                    24
+                })
                 .font(theme::numeral_regular(t.design))
                 .color(rgb(t.p.ink)),
             text("RPM")
@@ -394,18 +434,27 @@ pub(super) fn readings(
         .spacing(5)
         .align_y(Alignment::Center);
         let line = row![
-            text(views::truncate_str(name, if small { 15 } else { 19 }))
-                .width(label_w)
-                .size(if small { 12.0 } else { 13.0 })
-                .font(theme::ui_semibold(t.design))
-                .color(rgb(t.p.ink))
-                .wrapping(iced::widget::text::Wrapping::None),
+            text(views::truncate_str(
+                name,
+                if small { (label_w / 7.0) as usize } else { 19 }
+            ))
+            .width(label_w)
+            .size(if small { 12.0 } else { 13.0 })
+            .font(theme::ui_semibold(t.design))
+            .color(rgb(t.p.ink))
+            .wrapping(iced::widget::text::Wrapping::None),
             scale,
             container(value).align_right(number_w)
         ]
         .spacing(6)
         .align_y(Alignment::Center);
-        let control = button(container(line).center_y(line_h).width(Length::Fill))
+        let line = container(line).center_y(line_h).width(Length::Fill);
+        block = block.push(views::rule_line(rgb(t.line_soft), true));
+        if editing {
+            block = block.push(line);
+            continue;
+        }
+        let control = button(line)
             .width(Length::Fill)
             .padding([0, 2])
             .style(move |_, status| button::Style {
@@ -415,9 +464,11 @@ pub(super) fn readings(
                 ..Default::default()
             })
             .on_press(Message::OpenFanChannel(index));
-        block = block
-            .push(views::rule_line(rgb(t.line_soft), true))
-            .push(super::channel::focusable(control, index, rgb(t.data_primary)));
+        block = block.push(super::channel::focusable(
+            control,
+            index,
+            rgb(t.data_primary),
+        ));
     }
     block.into()
 }
