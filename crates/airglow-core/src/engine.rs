@@ -6344,6 +6344,8 @@ fn run_engine_inner(
                     if !trimmed.is_empty() {
                         let id = slugify(trimmed, &format!("look-{tick_count}"));
                         let look = SavedLook {
+                            chapters_dark: config.settings.design == DesignId::Chapters
+                                && config.appearance.chapters_dark,
                             id: id.clone(),
                             name: trimmed.to_string(),
                             design: config.settings.design,
@@ -6370,6 +6372,9 @@ fn run_engine_inner(
                         config.settings.design = look.design;
                         config.appearance.accent_override = look.accent_override;
                         config.appearance.rig_style = look.rig_style;
+                        if look.design == DesignId::Chapters {
+                            config.appearance.chapters_dark = look.chapters_dark;
+                        }
                         config.appearance.firefly_particles = look.firefly_particles;
                         last_notice = Some(format!("Applied look \"{}\"", look.name));
                         push_activity(

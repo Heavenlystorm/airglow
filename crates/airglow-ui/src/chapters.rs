@@ -25,8 +25,12 @@ pub(crate) use cooling::{Cooling, channel_trace, fan_curve, heat_test};
 pub(crate) use telemetry::readings;
 pub(crate) use reveal::page;
 
+pub(crate) fn wind_colors(dark: bool) -> (u32, u32) {
+    (DesignId::Chapters.palette_for(dark).brass, if dark { 0xff9f74 } else { 0xb23513 })
+}
+
 pub(crate) fn is_wind(p: DesignPalette) -> bool {
-    p.is_light && p.ground == DesignId::Chapters.palette().ground
+    p.ground == DesignId::Chapters.palette_for(!p.is_light).ground
 }
 
 /// Show the effect of display settings using the same rig and zones as Lighting.
@@ -36,7 +40,7 @@ pub(crate) fn setup_preview(app: &AirglowApp) -> Element<'_, Message> {
     let s = &app.snapshot;
     let a = &s.config.appearance;
     let scene = &s.effective_scene;
-    let night = tokens(Tab::Lighting, a.accent_override, a.compact_density);
+    let night = tokens(Tab::Lighting, a.accent_override, a.compact_density, a.chapters_dark);
     let stage = iced::widget::canvas(CaseStageCanvas {
         pc_layout: s.config.pc_layout,
         frames: app.stage_frames(),
@@ -70,7 +74,12 @@ pub(crate) fn setup_preview(app: &AirglowApp) -> Element<'_, Message> {
     })
 }
 
-pub(crate) fn tokens(tab: Tab, accent: Option<[u8; 3]>, compact: bool) -> DesignTokens {
+pub(crate) fn tokens(
+    tab: Tab,
+    accent: Option<[u8; 3]>,
+    compact: bool,
+    dark: bool,
+) -> DesignTokens {
     let mut t = DesignTokens::for_appearance(DesignId::Chapters, None, compact);
     let wind = t.p;
     let night = DesignPalette {
@@ -92,7 +101,10 @@ pub(crate) fn tokens(tab: Tab, accent: Option<[u8; 3]>, compact: bool) -> Design
     };
 
     let (p, secondary) = match tab {
-        Tab::Overview | Tab::Fans => (wind, 0xb23513),
+        Tab::Overview | Tab::Fans => (
+            DesignId::Chapters.palette_for(dark),
+            wind_colors(dark).1,
+        ),
         Tab::Lighting => (night, 0xb0cbff),
         Tab::Studio => (
             DesignPalette {
@@ -110,6 +122,22 @@ pub(crate) fn tokens(tab: Tab, accent: Option<[u8; 3]>, compact: bool) -> Design
             },
             0xffb694,
         ),
+        Tab::Automations if dark => (
+            DesignPalette {
+                ground: 0x0b1916,
+                panel: 0x142a24,
+                raised: 0x243f37,
+                well: 0x0f211d,
+                line: 0x436358,
+                ink: 0xe7f8e9,
+                ink_2: 0xc3e1d0,
+                ink_3: 0xa2c5b6,
+                brass: 0x7adfba,
+                brass_hi: 0xa2ebca,
+                ..night
+            },
+            0xffa479,
+        ),
         Tab::Automations => (
             DesignPalette {
                 ground: 0xe2efdf,
@@ -125,6 +153,22 @@ pub(crate) fn tokens(tab: Tab, accent: Option<[u8; 3]>, compact: bool) -> Design
                 ..wind
             },
             0xa53b16,
+        ),
+        Tab::Devices if dark => (
+            DesignPalette {
+                ground: 0x101524,
+                panel: 0x1b2339,
+                raised: 0x2d3955,
+                well: 0x141b2d,
+                line: 0x4a5876,
+                ink: 0xfff3d9,
+                ink_2: 0xd5dff5,
+                ink_3: 0xaebedc,
+                brass: 0x95b6ff,
+                brass_hi: 0xb8cfff,
+                ..night
+            },
+            0xff9e72,
         ),
         Tab::Devices => (
             DesignPalette {
@@ -142,6 +186,22 @@ pub(crate) fn tokens(tab: Tab, accent: Option<[u8; 3]>, compact: bool) -> Design
                 ..wind
             },
             0xa52a0e,
+        ),
+        Tab::Settings if dark => (
+            DesignPalette {
+                ground: 0x191513,
+                panel: 0x28221e,
+                raised: 0x40362f,
+                well: 0x201b18,
+                line: 0x615348,
+                ink: 0xfff4e6,
+                ink_2: 0xe8d7c6,
+                ink_3: 0xc7b5a5,
+                brass: 0xff926f,
+                brass_hi: 0xffb192,
+                ..night
+            },
+            0xa4c5ff,
         ),
         Tab::Settings => (
             DesignPalette {
@@ -248,8 +308,8 @@ mod tests {
         let hex = |color: iced::Color| {
             theme::rgb_arr_to_hex([color.r, color.g, color.b].map(|v| (v * 255.0).round() as u8))
         };
-        for tab in Tab::ALL {
-            let t = tokens(tab, None, false);
+        for (tab, dark) in Tab::ALL.into_iter().flat_map(|tab| [(tab, false), (tab, true)]) {
+            let t = tokens(tab, None, false, dark);
             for state in [Status::Active, Status::Hovered, Status::Pressed] {
                 let style = theme::btn_danger(t)(&iced::Theme::Light, state);
                 let Some(iced::Background::Color(bg)) = style.background else {
@@ -265,14 +325,22 @@ mod tests {
 
     #[test]
     fn text_remains_readable_in_each_world() {
-        for tab in Tab::ALL {
+        for (tab, dark) in Tab::ALL.into_iter().flat_map(|tab| [(tab, false), (tab, true)]) {
             for accent in [
                 None,
                 Some([253, 243, 216]),
                 Some([1, 5, 21]),
                 Some([241, 69, 39]),
             ] {
-                let t = tokens(tab, accent, false);
+                let t = tokens(tab, accent, false, dark);
+                if dark {
+                    assert!(!t.p.is_light);
+                    for bg in [t.p.panel, t.p.ground, t.p.raised, t.p.well] {
+                        for fg in [t.p.ink_3, t.data_primary, t.data_secondary, t.p.hot, t.p.warm, t.p.ok] {
+                            assert!(contrast(fg, bg) >= 4.5, "{tab:?} {fg:06x} on {bg:06x}");
+                        }
+                    }
+                }
                 for bg in [t.p.panel, t.p.ground, t.p.raised, t.p.well] {
                     for fg in [t.p.ink, t.p.ink_2, t.p.brass_hi] {
                         assert!(contrast(fg, bg) >= 4.5, "{tab:?} {fg:06x} on {bg:06x}");

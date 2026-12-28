@@ -15,6 +15,38 @@ fn eventually(app: &mut AirglowApp, what: &str, ok: impl Fn(&AirglowApp) -> bool
 
 #[test]
 #[ignore = "Requires a fresh preview directory and no hardware access"]
+fn chapters_dark_mode() {
+    let mut app = test_app();
+    let mut renderer = new_renderer();
+    app.window_size = Size::new(1440.0, 900.0);
+    drop(app.update(Message::SelectTab(Tab::Settings)));
+    app.settings_section = SettingsSection::Appearance;
+    assert!(app.tokens().p.is_light);
+    click(&mut app, &mut renderer, 1375.0, 89.0);
+    assert!(!app.tokens().p.is_light);
+    drop(app.update(Message::LookNameDraftChanged("Night".into())));
+    drop(app.update(Message::SaveLook));
+    eventually(&mut app, "saved dark look", |a| {
+        a.snapshot.config.saved_looks.iter().any(|l| l.name == "Night" && l.chapters_dark)
+    });
+    let id = app.snapshot.config.saved_looks.iter().find(|l| l.name == "Night").unwrap().id.clone();
+    drop(app.update(Message::ToggleChaptersDark));
+    eventually(&mut app, "original paper palette", |a| a.tokens().p.is_light);
+    drop(app.update(Message::ApplyLook(id)));
+    eventually(&mut app, "restored dark look", |a| !a.tokens().p.is_light);
+    for tab in Tab::ALL {
+        drop(app.update(Message::SelectTab(tab)));
+        assert!(!app.tokens().p.is_light, "{tab:?}");
+    }
+    drop(app.update(Message::SetDesign(DesignId::Aurora)));
+    assert_eq!(app.tokens().p.ground, DesignId::Aurora.palette().ground);
+    drop(app.update(Message::SetDesign(DesignId::Chapters)));
+    assert!(!app.tokens().p.is_light);
+    app.engine.shutdown();
+}
+
+#[test]
+#[ignore = "Requires a fresh preview directory and no hardware access"]
 fn journey() {
     let mut app = test_app();
     let mut r = new_renderer();

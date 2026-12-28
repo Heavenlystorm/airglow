@@ -122,7 +122,7 @@ pub(crate) fn fan_curve(
     let editing = app.edit_tiles_mode;
     let reading = live.filter(|_| !narrow).map(|value| {
         row![
-            views::solid_bar(rgb(0xd83913), 8.0, 8.0, 4.0),
+            views::solid_bar(rgb(if t.p.is_light { 0xd83913 } else { t.data_secondary }), 8.0, 8.0, 4.0),
             text(format!(
                 "{}   →   {}% target",
                 s.config.settings.temp_unit.format_temp(value),
@@ -332,7 +332,7 @@ pub(crate) fn channel_trace<'a>(
     let slim = app.window_size.width < 512.0;
     let large = app.window_size.height >= 821.0 && app.window_size.width >= 1180.0;
     let selected = app.cooling.channel == Some(index);
-    let ink = if selected { 0x103994 } else { t.p.ink };
+    let ink = if selected { t.data_primary } else { t.p.ink };
     let title = text(name.to_owned())
         .size(if large { 16 } else { 13 })
         .font(theme::ui_semibold(t.design))
@@ -359,7 +359,7 @@ pub(crate) fn channel_trace<'a>(
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    let chart = iced::widget::canvas(app.cooling.history.chart(index, t.data_primary))
+    let chart = iced::widget::canvas(app.cooling.history.chart(index, t.data_primary, t.data_secondary))
         .width(Length::Fill)
         .height(if large {
             ((app.window_size.height - 528.0) * 0.20).clamp(74.0, 148.0)
@@ -393,9 +393,9 @@ pub(crate) fn channel_trace<'a>(
         channel
             .id(super::channel::SELECTED)
             .style(move |_| container::Style {
-                background: Some(theme::rgba(0x134ac4, 0.09).into()),
+                background: Some(theme::rgba(t.data_primary, 0.09).into()),
                 border: iced::Border::default()
-                    .color(rgb(0x1745a2))
+                    .color(rgb(t.data_primary))
                     .width(1.5)
                     .rounded(5),
                 ..Default::default()

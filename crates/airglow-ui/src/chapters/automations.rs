@@ -16,6 +16,7 @@ use iced::{
 use std::borrow::Cow;
 
 struct Score {
+    dark: bool,
     idea: StarterIdea,
     // These are illustrative trigger diagrams, not a sensor history.
     ramp: [f32; 41],
@@ -37,7 +38,7 @@ impl Score {
                 ) / 100.0;
             }
         }
-        Self { idea, ramp }
+        Self { idea, ramp, dark: c.appearance.chapters_dark }
     }
 }
 impl canvas::Program<Message> for Score {
@@ -57,8 +58,11 @@ impl canvas::Program<Message> for Score {
             return Vec::new();
         }
         let line = |x1, y1, x2, y2| Path::line(Point::new(x1, y1), Point::new(x2, y2));
-        let ink = 0x095947;
-        let metal = 0xc13e1d;
+        let (ink, metal) = if self.dark {
+            (0x7adfba, 0xffa479)
+        } else {
+            (0x095947, 0xc13e1d)
+        };
         let stroke = |c, width| Stroke::default().with_width(width).with_color(rgb(c));
         match self.idea {
             StarterIdea::SunsetDim => {
@@ -81,12 +85,12 @@ impl canvas::Program<Message> for Score {
             }
             StarterIdea::GamingBoost => {
                 // A stack of RGB ribbons opening out from a single trigger.
-                for (i, color) in [
-                    0xa62e14, 0xe9541e, 0xe88e0c, 0x0c8063, 0x04655f, 0x2545a6, 0x473388,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                let ribbons = if self.dark {
+                    [0xff806f, 0xffa479, 0xffd26e, 0x7adfba, 0x57c9d2, 0x84baff, 0xc1acff]
+                } else {
+                    [0xa62e14, 0xe9541e, 0xe88e0c, 0x0c8063, 0x04655f, 0x2545a6, 0x473388]
+                };
+                for (i, color) in ribbons.into_iter().enumerate() {
                     let spread = i as f32 / 6.0 - 0.5;
                     let start = 0.5 * h + 2.0 + spread * h * 0.26;
                     let end = 0.5 * h + 2.0 + spread * (h - 5.0);

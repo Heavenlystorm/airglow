@@ -7256,7 +7256,7 @@ fn view_settings_appearance<'a>(
         let label = text(format!("{} · {}", settings.design.label(), active_accent_name))
             .size(11)
             .font(theme::ui_semibold(t.design));
-        container(if t.chapters() { label.color(theme::rgb(0x86270d)) } else { label })
+        container(if t.chapters() && p.is_light { label.color(theme::rgb(0x86270d)) } else { label })
         .padding([4, 10])
         .class(theme::chip_cls(Some(p.brass_hi)))
         .into()
@@ -7299,7 +7299,18 @@ fn view_settings_appearance<'a>(
         );
     }
 
-    let hero_banner: Element<'a, Message> = if !t.is_firefly() {
+    let hero_banner: Element<'a, Message> = if t.chapters() {
+        let mode = row![
+            text("Dark mode").size(13).font(theme::ui_semibold(t.design)),
+            pill_toggle(t, appr.chapters_dark, Message::ToggleChaptersDark),
+        ].spacing(10).align_y(Alignment::Center);
+        let banner: Element<'a, Message> = if app.window_size.width < 720.0 {
+            column![banner_row, mode].spacing(8).into()
+        } else {
+            banner_row.push(mode).into()
+        };
+        container(banner).padding([2, 4]).width(Length::Fill).into()
+    } else if !t.is_firefly() {
         container(banner_row).padding([2, 4]).width(Length::Fill).into()
     } else {
         let dusk_bg: Element<'a, Message> = if let Some(dusk) = &app.dusk_art {
@@ -7386,7 +7397,7 @@ fn view_settings_appearance<'a>(
             let selected = appr.accent_override == value;
             let dot = match value {
                 Some(c) => color_dot(c, 10.0),
-                None => status_dot(settings.design.palette().brass, 9.5),
+                None => status_dot(settings.design.palette_for(appr.chapters_dark).brass, 9.5),
             };
             line = line.push(button(row![dot, text(name).size(11.5)
                 .font(if selected { theme::ui_semibold(t.design) } else { font })]
@@ -7403,7 +7414,7 @@ fn view_settings_appearance<'a>(
 
     let custom_hex_preview = airglow_core::config::parse_hex_rgb(&app.accent_hex_draft)
         .or(appr.accent_override)
-        .unwrap_or_else(|| theme::hex_to_rgb_arr(settings.design.palette().brass));
+        .unwrap_or_else(|| theme::hex_to_rgb_arr(settings.design.palette_for(appr.chapters_dark).brass));
 
     let accent_card = container(
         column![
@@ -7457,10 +7468,11 @@ fn view_settings_appearance<'a>(
         for look in chunk {
             let is_active = settings.design == look.design
                 && appr.accent_override == look.accent_override
-                && appr.rig_style == look.rig_style;
+                && appr.rig_style == look.rig_style
+                && (!t.chapters() || appr.chapters_dark == look.chapters_dark);
             let dot_rgb = look
                 .accent_override
-                .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass));
+                .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette_for(look.chapters_dark).brass));
             let is_builtin = matches!(
                 look.id.as_str(),
                 "firefly-pink" | "firefly-classic" | "midnight-blueprint" | "kiln-ember"
@@ -7970,6 +7982,7 @@ fn view_settings_appearance<'a>(
             // (Nightlight's live accent belongs to Nightlight alone).
             let preview = iced::widget::canvas(DesignPreviewCanvas {
                 design: d,
+                chapters_dark: d == DesignId::Chapters && appr.chapters_dark,
                 accent_override: appr.accent_override,
                 selected,
                 anim_t: app.anim_t,

@@ -34,7 +34,13 @@ jobs:
       - name: Test the app, layout editor and ambient inputs and build installers
         run: |
           set -eo pipefail
-          docker run --name airglow-build --env CI=true --tmpfs /sys:ro airglow-builder
+          # Seed just the two pinned bridge sources from our verified archive.
+          # The builder checks their Git revisions again before compiling.
+          curl -fsSL --retry 3 'https://github.com/Heavenlystorm/airglow/releases/download/linux-v4.0.0/Airglow-4.0.0-linux-sources.tar.gz' -o "$RUNNER_TEMP/bridge.tar.gz"
+          chmod a+r "$RUNNER_TEMP/bridge.tar.gz"
+          docker run --name airglow-build --env CI=true --tmpfs /sys:ro \
+            -v "$RUNNER_TEMP/bridge.tar.gz:/tmp/bridge.tar.gz:ro" \
+            airglow-builder bash -ec 'python3 -BI installer/linux/restore-bridge.py /tmp/bridge.tar.gz && bash installer/linux/ci-build.sh'
           mkdir -p dist/linux
           docker cp airglow-build:/home/builder/app/dist/linux/. dist/linux
       - name: Recover verification images

@@ -686,6 +686,7 @@ pub enum Message {
     ToggleAmbientBloom,
     ToggleFireflyParticles,
     ToggleOverviewStageAnimation,
+    ToggleChaptersDark,
     ToggleCompactDensity,
     ToggleOverviewTile(String),
     ToggleHeaderPin(String),
@@ -1751,7 +1752,7 @@ impl AirglowApp {
                 .config
                 .appearance
                 .accent_override
-                .unwrap_or_else(|| theme::hex_to_rgb_arr(snapshot.config.settings.design.palette().brass)),
+                .unwrap_or_else(|| theme::hex_to_rgb_arr(snapshot_design_palette_brass(&snapshot))),
         );
         let compact_window = launch.compact_window;
         let (clock_key, clock_hhmm, clock_date) = local_clock_strings_with_key();
@@ -2068,7 +2069,7 @@ impl AirglowApp {
                 .appearance
                 .accent_override
                 .unwrap_or_else(|| {
-                    theme::hex_to_rgb_arr(snapshot.config.settings.design.palette().brass)
+                    theme::hex_to_rgb_arr(snapshot_design_palette_brass(&snapshot))
                 }),
         );
         let (clock_key, clock_hhmm, clock_date) = local_clock_strings_with_key();
@@ -2669,7 +2670,7 @@ impl AirglowApp {
         );
         if key.0 == DesignId::Chapters {
             let page = if self.theater_rig || self.compact_window { Tab::Lighting } else { self.tab };
-            chapters::tokens(page, key.1, key.2)
+            chapters::tokens(page, key.1, key.2, self.snapshot.config.appearance.chapters_dark)
         } else if key == self.cached_tokens_key {
             self.cached_tokens
         } else {
@@ -3144,6 +3145,7 @@ impl AirglowApp {
         let previous_channel = self.snapshot.config.update_channel;
         let prev_design = self.snapshot.config.settings.design;
         let prev_accent = self.snapshot.config.appearance.accent_override;
+        let prev_dark = self.snapshot.config.appearance.chapters_dark;
         let prev_lighting_color = self.lighting_primary();
         let prev_studio_color = self.selected_layer.and_then(|lid| {
             self.snapshot
@@ -3213,6 +3215,7 @@ impl AirglowApp {
         }
         if self.snapshot.config.settings.design != prev_design
             || self.snapshot.config.appearance.accent_override != prev_accent
+            || self.snapshot.config.appearance.chapters_dark != prev_dark
         {
             self.sync_window_titlebar();
         }
@@ -3274,7 +3277,7 @@ impl AirglowApp {
             let was_animating = self.live_accent.animating();
             self.live_accent.retarget(
                 self.snapshot.effective_scene.as_ref(),
-                self.snapshot.config.settings.design.palette().brass,
+                snapshot_design_palette_brass(&self.snapshot),
                 self.snapshot.config.settings.design != prev_design,
             );
             if self.live_accent.animating() && !was_animating {
@@ -3345,6 +3348,7 @@ impl AirglowApp {
             }
             if self.snapshot.config.settings.design != prev_design
                 || self.snapshot.config.appearance.accent_override != prev_accent
+                || self.snapshot.config.appearance.chapters_dark != prev_dark
             {
                 self.accent_hex_draft = format_hex_rgb(
                     self.snapshot
@@ -3353,7 +3357,7 @@ impl AirglowApp {
                         .accent_override
                         .unwrap_or_else(|| {
                             theme::hex_to_rgb_arr(
-                                self.snapshot.config.settings.design.palette().brass,
+                                snapshot_design_palette_brass(&self.snapshot),
                             )
                         }),
                 );
@@ -4862,7 +4866,7 @@ impl AirglowApp {
                 appr.accent_override = opt;
                 let sent = self.send_appearance(appr);
                 self.accent_hex_draft = format_hex_rgb(opt.unwrap_or_else(|| {
-                    theme::hex_to_rgb_arr(self.snapshot.config.settings.design.palette().brass)
+                    theme::hex_to_rgb_arr(snapshot_design_palette_brass(&self.snapshot))
                 }));
                 if sent {
                     let label = match opt {
@@ -4967,6 +4971,21 @@ impl AirglowApp {
                 }
                 Task::none()
             }
+            Message::ToggleChaptersDark => {
+                let mut appr = self.snapshot.config.appearance.clone();
+                appr.chapters_dark = !appr.chapters_dark;
+                let old_default = snapshot_design_palette_brass(&self.snapshot);
+                self.send_appearance(appr);
+                if parse_hex_rgb(&self.accent_hex_draft) == Some(theme::hex_to_rgb_arr(old_default))
+                    && self.snapshot.config.appearance.accent_override.is_none()
+                {
+                    self.accent_hex_draft = format_hex_rgb(theme::hex_to_rgb_arr(
+                        snapshot_design_palette_brass(&self.snapshot),
+                    ));
+                }
+                self.sync_window_titlebar();
+                Task::none()
+            }
             Message::ToggleCompactDensity => {
                 let mut appr = self.snapshot.config.appearance.clone();
                 appr.compact_density = !appr.compact_density;
@@ -5023,17 +5042,21 @@ impl AirglowApp {
                     && let Some(look) = look
                 {
                     let cfg = Arc::make_mut(&mut self.snapshot.config);
+                    let palette = look.design.palette_for(look.chapters_dark);
                     cfg.settings.design = look.design;
                     cfg.appearance.accent_override = look.accent_override;
                     cfg.appearance.rig_style = look.rig_style;
+                    if look.design == DesignId::Chapters {
+                        cfg.appearance.chapters_dark = look.chapters_dark;
+                    }
                     self.accent_hex_draft = format_hex_rgb(
                         look.accent_override
-                            .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass)),
+                            .unwrap_or_else(|| theme::hex_to_rgb_arr(palette.brass)),
                     );
                     if self.uses_live_accent() {
                         self.live_accent.retarget(
                             self.snapshot.effective_scene.as_ref(),
-                            look.design.palette().brass,
+                            palette.brass,
                             true,
                         );
                     }
@@ -5041,7 +5064,7 @@ impl AirglowApp {
                     let accent = look
                         .accent_override
                         .map(theme::rgb_arr_to_hex)
-                        .unwrap_or_else(|| look.design.palette().brass_hi);
+                        .unwrap_or_else(|| palette.brass_hi);
                     self.show_toast(format!("Applied look \"{}\"", look.name), accent);
                 }
                 Task::none()
@@ -6734,7 +6757,7 @@ impl AirglowApp {
                         .config
                         .appearance
                         .accent_override
-                        .unwrap_or_else(|| theme::hex_to_rgb_arr(design.palette().brass)),
+                        .unwrap_or_else(|| theme::hex_to_rgb_arr(snapshot_design_palette_brass(&self.snapshot))),
                 );
                 if self.uses_live_accent() {
                     self.live_accent.retarget(
@@ -6747,7 +6770,7 @@ impl AirglowApp {
                 if self.send_engine(EngineCommand::SetDesign(design)) {
                     self.show_toast(
                         format!("Theme: {}", design.label()),
-                        design.palette().brass_hi,
+                        self.current_accent_hex(),
                     );
                 }
                 Task::none()
@@ -7902,7 +7925,7 @@ pub fn follows_live_accent(design: DesignId) -> bool {
 }
 
 fn snapshot_design_palette_brass(snapshot: &EngineSnapshot) -> u32 {
-    snapshot.config.settings.design.palette().brass
+    snapshot.config.settings.design.palette_for(snapshot.config.appearance.chapters_dark).brass
 }
 
 fn parse_tab_name(raw: &str) -> Option<Tab> {

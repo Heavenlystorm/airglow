@@ -234,6 +234,7 @@ pub struct EffectThumbState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DesignPreviewKey {
+    chapters_dark: bool,
     w_half: i32,
     h_half: i32,
     design: DesignId,
@@ -3045,7 +3046,7 @@ fn draw_plain_series_head(
 /// Shared by the plot and its legend, including overridden accents.
 pub(crate) fn power_graph_colors(p: DesignPalette, accent: Option<[u8; 3]>) -> (u32, u32) {
     if crate::chapters::is_wind(p) {
-        (0x1644ae, 0xb23513)
+        crate::chapters::wind_colors(!p.is_light)
     } else if is_aurora_palette(p) {
         (crate::theme::AURORA_MINT, crate::theme::AURORA_LILAC)
     } else if is_firefly_palette(p) {
@@ -6902,6 +6903,7 @@ fn draw_aurora_preview(
 /// `canvas::Cache` so unselected cards perform zero per-frame tessellation and honoring
 /// `accent_override`!
 pub struct DesignPreviewCanvas {
+    pub chapters_dark: bool,
     pub design: DesignId,
     pub accent_override: Option<[u8; 3]>,
     pub selected: bool,
@@ -6919,7 +6921,7 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
-        let p = self.design.palette();
+        let p = self.design.palette_for(self.chapters_dark);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let w = bounds.width.max(40.0);
         let h = bounds.height.max(40.0);
@@ -6932,6 +6934,7 @@ impl<Message> canvas::Program<Message> for DesignPreviewCanvas {
         let w_half = (w * 2.0).round() as i32;
         let h_half = (h * 2.0).round() as i32;
         let key = DesignPreviewKey {
+            chapters_dark: self.chapters_dark,
             w_half,
             h_half,
             design: self.design,

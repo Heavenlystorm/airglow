@@ -49,11 +49,12 @@ impl History {
         }
     }
 
-    pub(super) fn chart(&self, index: usize, ink: u32) -> Trace<'_> {
+    pub(super) fn chart(&self, index: usize, ink: u32, highlight: u32) -> Trace<'_> {
         Trace {
             history: self,
             index,
             ink,
+            highlight,
         }
     }
 }
@@ -62,6 +63,7 @@ pub(super) struct Trace<'a> {
     history: &'a History,
     index: usize,
     ink: u32,
+    highlight: u32,
 }
 
 impl canvas::Program<Message> for Trace<'_> {
@@ -165,7 +167,7 @@ impl canvas::Program<Message> for Trace<'_> {
             f.fill(&Path::circle(pt, 3.0), rgb(ink));
         }
         let (caption, tint) = if let Some((pt, rpm, ago)) = nearest {
-            let tint = 0xb33413;
+            let tint = self.highlight;
             f.stroke(
                 &Path::line(Point::new(pt.x, 2.0), Point::new(pt.x, h + 6.0)),
                 Stroke::default().with_color(rgb(tint)),

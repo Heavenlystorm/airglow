@@ -139,6 +139,31 @@ impl DesignId {
         }
     }
 
+    /// The design picker and the default accent use the Overview palette.
+    pub fn palette_for(self, chapters_dark: bool) -> DesignPalette {
+        let base = self.palette();
+        if self != Self::Chapters || !chapters_dark {
+            return base;
+        }
+        DesignPalette {
+            is_light: false,
+            ground: 0x0b1522,
+            panel: 0x142436,
+            raised: 0x243b53,
+            well: 0x0e1c2b,
+            line: 0x405a73,
+            ink: 0xe7f4ff,
+            ink_2: 0xbfd9f1,
+            ink_3: 0x9ebad3,
+            brass: 0x80beff,
+            brass_hi: 0xa2d3ff,
+            hot: 0xff9187,
+            warm: 0xffc47a,
+            ok: 0x79e4c4,
+            ..base
+        }
+    }
+
     pub fn palette(self) -> DesignPalette {
         match self {
             Self::Chapters => DesignPalette {
@@ -1077,6 +1102,8 @@ pub const UI_SCALE_PRESETS: &[(u16, &str)] = &[
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppearanceConfig {
     #[serde(default)]
+    pub chapters_dark: bool,
+    #[serde(default)]
     pub accent_override: Option<[u8; 3]>,
     #[serde(default)]
     pub rig_style: RigStyle,
@@ -1114,6 +1141,7 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
+            chapters_dark: false,
             accent_override: None,
             rig_style: RigStyle::Living,
             airflow_lines: true,
@@ -1196,6 +1224,8 @@ impl AppearanceConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedLook {
+    #[serde(default)]
+    pub chapters_dark: bool,
     pub id: String,
     pub name: String,
     pub design: DesignId,
@@ -1210,6 +1240,7 @@ pub struct SavedLook {
 pub fn default_saved_looks() -> Vec<SavedLook> {
     vec![
         SavedLook {
+            chapters_dark: false,
             id: "firefly-pink".to_string(),
             name: "Firefly Pink".to_string(),
             design: DesignId::Firefly,
@@ -1218,6 +1249,7 @@ pub fn default_saved_looks() -> Vec<SavedLook> {
             firefly_particles: true,
         },
         SavedLook {
+            chapters_dark: false,
             id: "firefly-classic".to_string(),
             name: "Firefly Classic".to_string(),
             design: DesignId::Firefly,
@@ -1226,6 +1258,7 @@ pub fn default_saved_looks() -> Vec<SavedLook> {
             firefly_particles: true,
         },
         SavedLook {
+            chapters_dark: false,
             id: "midnight-blueprint".to_string(),
             name: "Midnight Blueprint".to_string(),
             design: DesignId::Midnight,
@@ -1234,6 +1267,7 @@ pub fn default_saved_looks() -> Vec<SavedLook> {
             firefly_particles: false,
         },
         SavedLook {
+            chapters_dark: false,
             id: "kiln-ember".to_string(),
             name: "Kiln Ember".to_string(),
             design: DesignId::Kiln,
@@ -5222,6 +5256,7 @@ mod tests {
         assert!(loaded.appearance.spinning_fans);
         assert!(loaded.appearance.ambient_bloom);
         assert!(loaded.appearance.firefly_particles);
+        assert!(!loaded.appearance.chapters_dark);
         assert!(!loaded.appearance.compact_density);
         assert_eq!(loaded.appearance.header_pins, vec!["cpu_temp", "gpu_temp"]);
         assert_eq!(loaded.saved_looks.len(), 4);

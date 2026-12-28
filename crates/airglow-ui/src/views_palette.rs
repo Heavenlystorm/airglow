@@ -1960,7 +1960,7 @@ pub fn filtered_palette_items(app: &AirglowApp) -> Vec<PaletteItem> {
         let _ = write!(sub_buf, "{} · {} rig", look.design.label(), look.rig_style.label());
         let swatch = look
             .accent_override
-            .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette().brass));
+            .unwrap_or_else(|| theme::hex_to_rgb_arr(look.design.palette_for(look.chapters_dark).brass));
         try_push_palette(
             &mut out,
             &pq,
@@ -3083,6 +3083,7 @@ pub fn view_customize_drawer<'a>(
     };
     let fill_width = app.snapshot.config.fullscreen_fill_width;
     let toggles_row = row![
+        t.chapters().then(|| toggle(appr.chapters_dark, Message::ToggleChaptersDark, "Dark mode")),
         toggle(appr.airflow_lines, Message::ToggleAirflowLines, "Airflow"),
         toggle(
             appr.spinning_fans,

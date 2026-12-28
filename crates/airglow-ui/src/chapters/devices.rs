@@ -12,6 +12,7 @@ use iced::{
 use std::f32::consts::TAU;
 
 struct Patchbay<'a> {
+    palette: super::DesignPalette,
     zones: &'a [ZoneConfig],
 }
 
@@ -119,14 +120,17 @@ impl canvas::Program<Message> for Patchbay<'_> {
             Size::new(42.0, h - 2.0 * header),
             iced::border::Radius::from(4.0),
         );
-        let ink = rgb(0x102e75);
+        let p = self.palette;
+        let ink = rgb(if p.is_light { p.ink } else { p.raised });
         frame.fill(&panel, ink);
         for (i, z) in self.zones.iter().enumerate() {
             let y = (i as f32 + 0.5) * pitch;
             let port = header + y * (h - 2.0 * header) / h;
             let active = hover == Some(i);
             let hue = if !z.enabled {
-                0x746e5a
+                if p.is_light { 0x746e5a } else { p.ink_3 }
+            } else if !p.is_light {
+                [0xff9e72, 0x95b6ff, p.ink, p.warm][i % 4]
             } else {
                 [0xc63315, 0x163f9f, 0x27221c, 0x8e4403][i % 4]
             };
@@ -166,7 +170,7 @@ impl canvas::Program<Message> for Patchbay<'_> {
                 });
             }
             let node = |f: &mut Frame, at: Point| {
-                f.fill(&Path::circle(at, 2.1), rgb(0xfffae9));
+                f.fill(&Path::circle(at, 2.1), rgb(p.panel));
                 f.stroke(
                     &Path::circle(at, 2.1),
                     Stroke::default().with_width(1.2).with_color(tone),
@@ -296,7 +300,7 @@ pub(crate) fn devices<'a>(
     let height = (app.window_size.height * 0.21)
         .clamp(128.0, 196.0)
         .max(zones.len() as f32 * 28.0);
-    let graphic = iced::widget::canvas(Patchbay { zones })
+    let graphic = iced::widget::canvas(Patchbay { zones, palette: p })
         .width(Length::Fill)
         .height(height);
     if small {

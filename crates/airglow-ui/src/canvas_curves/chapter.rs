@@ -213,5 +213,6 @@ pub(super) fn target(frame: &mut Frame, pos: Point, plot: Rectangle, p: DesignPa
         y += 7.0;
     }
     frame.fill(&Path::circle(pos, 7.2), rgb(p.panel));
-    frame.fill(&Path::circle(pos, 5.5), rgb(0xd83913));
+    let marker = if p.is_light { 0xd83913 } else { crate::chapters::wind_colors(true).1 };
+    frame.fill(&Path::circle(pos, 5.5), rgb(marker));
 }

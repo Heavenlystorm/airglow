@@ -214,6 +214,17 @@ fn screens() {
     std::fs::create_dir_all(&root).unwrap();
     let mut app = test_app();
     let mut renderer = new_renderer();
+    if std::env::var_os("CHAPTER_DARK").is_some() && !app.snapshot.config.appearance.chapters_dark {
+        drop(app.update(Message::ToggleChaptersDark));
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(30));
+            app.apply_engine_snapshot();
+            if app.snapshot.config.appearance.chapters_dark {
+                break;
+            }
+        }
+        assert!(app.snapshot.config.appearance.chapters_dark);
+    }
     let cases = std::env::var("CHAPTER_CASES").unwrap_or_else(|_| "overview:1440x900".into());
     let public = std::env::var_os("CHAPTER_GALLERY").is_some();
     let scale = std::env::var("CHAPTER_SCALE")

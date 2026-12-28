@@ -29,7 +29,7 @@ pub(crate) fn page<'a>(
         progress,
         reverse: app.motion.nav_from > app.motion.nav_to,
         paper: if progress < 1.0 {
-            super::tokens(src, None, false).p.ground
+            super::tokens(src, None, false, app.snapshot.config.appearance.chapters_dark).p.ground
         } else {
             t.p.ground
         },

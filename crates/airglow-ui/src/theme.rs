@@ -3778,7 +3778,13 @@ fn eval_toggle_knob(t: DesignTokens, on: bool, _theme: &Theme) -> container::Sty
         let radius = if p.square_corners { 0.0 } else { 999.0 };
         if t.borderless {
             return container::Style {
-                background: Some(Background::Color(if on { rgb(0xfffaf6) } else { rgb(p.ink_3) })),
+                background: Some(Background::Color(rgb(if !on {
+                    p.ink_3
+                } else if t.chapters() {
+                    t.primary_ink
+                } else {
+                    0xfffaf6
+                }))),
                 border: nl_border(radius),
                 shadow: Shadow::default(),
                 snap: true,

@@ -167,7 +167,7 @@ impl canvas::Program<Message> for TemperatureHistory<'_> {
                     position: Point::new(x + 26.0, 9.0),
                     align_x: iced::alignment::Horizontal::Center.into(),
                     align_y: iced::alignment::Vertical::Center,
-                    color: rgb(0xffffff),
+                    color: rgb(theme::readable_ink_for_rgb(theme::hex_to_rgb_arr(tint), false)),
                     font: theme::mono_font(),
                     size: iced::Pixels(11.0),
                     ..Default::default()
