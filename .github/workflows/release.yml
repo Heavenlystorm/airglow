@@ -11,6 +11,11 @@ on:
         description: "Existing Windows tag to publish using the tagged release plan"
         required: true
         type: string
+      linux_run:
+        description: "Recovery only. Successful Linux desktop push run on main at the exact tagged commit"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -70,9 +75,13 @@ jobs:
   linux:
     needs: resolve
     if: needs.resolve.outputs.linux == 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/linux.yml
     with:
       ref: ${{ needs.resolve.outputs.sha }}
+      linux_run: ${{ inputs.linux_run || '' }}
 
   publish:
     needs: [resolve, windows, linux]

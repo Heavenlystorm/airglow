@@ -10,10 +10,15 @@ on:
       ref:
         type: string
         required: true
+      linux_run:
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   packages:
@@ -31,14 +36,34 @@ jobs:
         run: |
           set -eo pipefail
           git archive --format=tar HEAD | docker build -f installer/linux/Containerfile -t airglow-builder -
+      # Recover only a completed main build of the tagged sources. The
+      # verification tool follows the dispatch ref, like the workflow itself.
+      - name: Check out the recovery tool without changing the app checkout
+        if: inputs.linux_run != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: .release-tools
+          persist-credentials: false
+          sparse-checkout: installer
+      - name: Verify the previous run and restore its Linux packages
+        if: inputs.linux_run != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LINUX_RUN: ${{ inputs.linux_run }}
+          RELEASE_SHA: ${{ inputs.ref }}
+        run: |
+          python3 -BI .release-tools/installer/test_restore_linux.py
+          python3 -BI .release-tools/installer/restore_linux.py
       - name: Test the app, layout editor and ambient inputs and build installers
+        if: inputs.linux_run == ''
         run: |
           set -eo pipefail
           docker run --name airglow-build --env CI=true --tmpfs /sys:ro airglow-builder
           mkdir -p dist/linux
           docker cp airglow-build:/home/builder/app/dist/linux/. dist/linux
       - name: Recover verification images
-        if: always()
+        if: always() && inputs.linux_run == ''
         run: |
           mkdir -p target/layout-smoke
           docker cp airglow-build:/home/builder/app/target/layout-smoke/. target/layout-smoke || true
@@ -48,7 +73,7 @@ jobs:
       - name: Exercise offline install, repair, X11, Wayland and removal
         run: bash installer/linux/ci-smoke.sh
       - name: Save desktop checks
-        if: always()
+        if: always() && inputs.linux_run == ''
         uses: actions/upload-artifact@v4
         with:
           name: linux-desktop-checks
