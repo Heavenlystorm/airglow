@@ -9,10 +9,19 @@ openrgb=8e16de27858cf2be6af54a33ce003df74cb9fd3e
 hidapi=238df449ecc0a56a70a3c8f4ebf46bb46857af27
 
 checkout() {
-    local project=$1 tag=$2 rev=$3 dir="$work/$4"
+    local project=$1 tag=$2 rev=$3 dir="$work/$4" attempt
     if [[ ! -d "$dir/.git" ]]; then
-        git -c advice.detachedHead=false clone --depth=1 --branch "$tag" \
-            "https://codeberg.org/OpenRGB/$project.git" "$dir"
+        # A temporary upstream error can otherwise discard an entire build.
+        # Never clear or reuse a partial checkout to retry a failed clone.
+        for attempt in 1 2 3; do
+            if git -c advice.detachedHead=false clone --depth=1 --branch "$tag" \
+                "https://codeberg.org/OpenRGB/$project.git" "$dir"; then
+                break
+            fi
+            if [[ -e "$dir" || -L "$dir" || $attempt = 3 ]]; then return 1; fi
+            echo "Retrying $project download after attempt $attempt" >&2
+            sleep "$((attempt * 5))"
+        done
     fi
     if [[ $(git -C "$dir" rev-parse HEAD) != "$rev" ]] ||
         ! git -C "$dir" diff --quiet HEAD -- ||

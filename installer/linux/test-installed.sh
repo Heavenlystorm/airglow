@@ -52,8 +52,12 @@ for p in 2011 2019 201f 2022; do grep -qx "1e71:$p" usb-ids; done
 native=$(airglow --print-native-usb-ids)
 test -n "$native"
 while read -r pair; do grep -Fxq "$pair" usb-ids; done <<< "$native"
-cmp <(airglow --print-hidraw-ids | LC_ALL=C sort) hidraw-only-ids
-cmp <(airglow --print-usb-review) usb-review.json
+# Minimal Fedora has sha256sum but no diffutils. Read both sides from
+# stdin to compare every byte (including trailing newlines) across distros.
+hidraw_hash=$(airglow --print-hidraw-ids | LC_ALL=C sort | sha256sum)
+test "$hidraw_hash" = "$(sha256sum < hidraw-only-ids)"
+review_hash=$(airglow --print-usb-review | sha256sum)
+test "$review_hash" = "$(sha256sum < usb-review.json)"
 for file in optional-usb/70-airglow-*.rules; do
     test -f "$file"
     pair=${file#optional-usb/70-airglow-}
