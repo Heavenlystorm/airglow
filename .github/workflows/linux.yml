@@ -31,10 +31,26 @@ jobs:
         run: |
           set -eo pipefail
           git archive --format=tar HEAD | docker build -f installer/linux/Containerfile -t airglow-builder -
+      - name: Get the recovery helper separately from the tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: recovery-tools
+          persist-credentials: false
+          sparse-checkout: tools/restore-bridge.py
+          sparse-checkout-cone-mode: false
+      - name: Fetch the public source bundle for the unchanged bridge revisions
+        run: |
+          test "$(git rev-parse HEAD)" = 577696fbbd45a1613711bb334d666b8091ea9047
+          curl -fsSL --retry 3 'https://github.com/Heavenlystorm/airglow/releases/download/linux-v4.0.0/Airglow-4.0.0-linux-sources.tar.gz' -o "$RUNNER_TEMP/bridge.tar.gz"
+          chmod a+r "$RUNNER_TEMP/bridge.tar.gz" recovery-tools/tools/restore-bridge.py
       - name: Test the app, layout editor and ambient inputs and build installers
         run: |
           set -eo pipefail
-          docker run --name airglow-build --env CI=true --tmpfs /sys:ro airglow-builder
+          docker run --name airglow-build --env CI=true --tmpfs /sys:ro \
+            -v "$RUNNER_TEMP/bridge.tar.gz:/tmp/bridge.tar.gz:ro" \
+            -v "$PWD/recovery-tools/tools/restore-bridge.py:/tmp/restore-bridge.py:ro" \
+            airglow-builder bash -ec 'python3 -BI /tmp/restore-bridge.py /tmp/bridge.tar.gz && bash installer/linux/ci-build.sh'
           mkdir -p dist/linux
           docker cp airglow-build:/home/builder/app/dist/linux/. dist/linux
       - name: Recover verification images
