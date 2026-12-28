@@ -20,17 +20,14 @@
   <a href="#screenshots">App tour</a>
 </p>
 
-## Install Airglow 3.5.0
+## Install Airglow
 
-Each installer includes the hardware tools. On Windows, keep **Hardware setup** selected to let Airglow manage them.
-
-| System | Download |
+| System | Latest stable download |
 | --- | --- |
-| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/download/v3.5.0/Airglow-Setup-3.5.0-windows-x64.exe) |
-| [Ubuntu or Debian x86-64](docs/LINUX.md) | [Debian .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.deb) |
-| [Fedora x86-64](docs/LINUX.md) | [Fedora .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.rpm) |
+| [Windows 10 or 11 x64](docs/FULL_INSTALL.md) | [Windows .exe](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) |
+| [Ubuntu, Debian or Fedora x86-64](docs/LINUX.md) | [Linux packages · .deb and .rpm](https://airglowrgb.com/#linux-build) |
 
-**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v3.5.0.md) and [Linux](docs/RELEASE_NOTES_linux-v3.5.0.md) release notes for hardware requirements.
+**The packages are unsigned.** [Verify the checksum](https://airglowrgb.com/download/#verify) for your download. See the [Windows](docs/RELEASE_NOTES_v4.0.0.md) and [Linux](docs/RELEASE_NOTES_linux-v4.0.0.md) release notes for hardware requirements.
 
 **Updating?** Open **Settings → Updates** and choose **Check for updates**. **Stable** is the default. Choose **Beta** to include prereleases, even after installing a beta manually. Windows replaces the app. Linux offers the package type you installed.
 
@@ -40,7 +37,13 @@ Each installer includes the hardware tools. On Windows, keep **Hardware setup** 
 
 ## Screenshots
 
-These screenshots show a sample rig with simulated readings. To try the design, open **Settings → Appearance**, choose **Aurora** and set **Rig style** to **Living**. Airglow keeps your current design when you upgrade.
+**Chapters** gives each page its own colours and artwork. These are Airglow 4.0 Preview screenshots with simulated readings and hardware output off.
+
+### Cooling
+
+<a href="docs/screenshots/overview.png"><img src="docs/screenshots/overview.png" alt="Cooling with CPU and GPU temperature histories, three fan speeds and an editable fan curve" width="100%" /></a>
+
+Compare temperatures and RPM with the active curve. Select a fan speed to open its recent history. In Preview, use **Fans → Test the curve** to see how your settings respond to heat.
 
 ### Lighting
 
@@ -50,12 +53,12 @@ Pick a zone above the preview or apply an effect to the whole rig. You can mix c
 
 ### Fans
 
-<a href="docs/screenshots/fans.png"><img src="docs/screenshots/fans.png" alt="Fan curve editor with simulated readings, fan and pump channels, auto-tune and recording controls" width="100%" /></a>
+<a href="docs/screenshots/fans.png"><img src="docs/screenshots/fans.png" alt="Fan curve editor with simulated readings, fan and pump channels, a temperature slider and recording controls" width="100%" /></a>
 
 Drag a point to change the curve, double-click to add a point or right-click to remove one. Choose the CPU, GPU, coolant or the hotter of CPU and GPU as the temperature source. The thermal recorder exports temperatures and fan speeds to CSV.
 
 <details>
-<summary><strong>See Studio, Devices, Automations, Appearance and Compact mode</strong></summary>
+<summary><strong>See Studio, Devices, Automations, Appearance, Compact and Theater</strong></summary>
 
 <table>
   <tr>
@@ -79,7 +82,7 @@ Drag a point to change the curve, double-click to add a point or right-click to 
     <td width="50%" valign="top">
       <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="Appearance settings with saved looks, accent colours and rig animation controls" width="100%" /></a>
       <h3>Appearance</h3>
-      <p>Choose from 15 designs. Aurora follows the colour of your lights, or you can pick a fixed accent. Save looks, change the interface scale, reduce motion or cap rendering at 15, 30 or 60 FPS.</p>
+      <p>Choose from 16 designs. Chapters changes colour as you move between pages. Aurora follows your lights. Save looks, change the interface scale, reduce motion or cap rendering at 15, 30 or 60 FPS.</p>
     </td>
   </tr>
 </table>
@@ -97,21 +100,40 @@ Drag a point to change the curve, double-click to add a point or right-click to 
   </tr>
 </table>
 
+### Theater
+
+<a href="docs/screenshots/theater.png"><img src="docs/screenshots/theater.png" alt="The sample PC in Theater with the First Light gradient, readings and brightness control" width="100%" /></a>
+
+Press **Shift + F11** to give your lights the whole window. Temperatures, brightness and fan presets stay within reach.
+
+### Full desk
+
+<a href="docs/screenshots/full-rig.png"><img src="docs/screenshots/full-rig.png" alt="Theater with a sample PC, keyboard, mouse, monitor and desk lighting in a three-colour gradient" width="100%" /></a>
+
+Use [PC layout](docs/screenshots/layout.png) to position a case, keyboard and desk lights on one canvas. This sample setup uses the **Desk · PC on left** preset.
 
 </details>
 
 <p><a href="https://airglowrgb.com/#wind"><img src="docs/assets/airflow.webp" alt="Airflow through a PC fan. Try the interactive fan curve." width="100%" /></a></p>
 
-## What's new in 3.5.0
+## What's new in 4.0.0
+
+- **Cooling** puts the curve editor beside CPU and GPU readings, with recent peaks and up to three fan speeds. Open **Fans** to see all channels.
+- **Chapters** is the new default design. The seven pages have distinct palettes, illustrations and transitions. Preview includes a sample PC with the First Light gradient.
+- **Devices** includes the 3.6 [USB profiles](docs/USB_EXPANSION.md) for controller identification, lighting checks, RPM and battery readings. Options depend on the exact hardware. Physical verification is pending.
+
+Upgrading from Aurora adds Cooling alongside your current layouts if a workspace slot is free. Reopen any saved layout under **Overview → Workspaces**. Other selected designs stay in place. To return to the previous look, choose **Settings → Appearance → Aurora**.
+
+<details>
+<summary><strong>Previous releases and changes</strong></summary>
+
+### 3.5.0
 
 **Set up the lights connected to your controller.** In **Devices → Set up LEDs**, pick one of 81 fan and strip profiles or enter a custom count. Preview series and mirrored wiring, then run a six-second light check. Use **Airglow Preview → Devices → Try LED setup** to explore on a sample PC.
 
 Airglow can change LED counts on [five controller models](docs/LIGHTING_CHANNELS.md) when it manages the lighting service and can verify the profile. Physical checks are still pending. If an active output is missing from the layout, the whole controller can keep its last color until you restore that output.
 
 Check Kraken X3 sensor readings in **Devices**. To share a result or request a device, choose **Hardware report** and review the exact text before copying it.
-
-<details>
-<summary><strong>Previous releases and changes</strong></summary>
 
 ### 3.4.1
 
@@ -147,7 +169,7 @@ A timely first temperature reading lets Airglow start directly on your saved fan
 
 ### 3.2.0
 
-**Aurora has a new Overview.** A ribbon above your workspace follows the colours of your lights. The rig preview has continuous LED rings, and you can see each profile’s effect before switching. Choose **Aurora** in **Settings → Appearance** and set **Rig style** to **Living** to get the look in the [gallery](#screenshots).
+**Aurora has a new Overview.** A ribbon above your workspace follows the colours of your lights. The rig preview has continuous LED rings, and you can see each profile’s effect before switching. Choose **Aurora** in **Settings → Appearance** and set **Rig style** to **Living**.
 
 - Compare CPU and GPU readings in mint and lilac. Choose **1 min**, **5 min** or **10 min** on the power tile to change the charts and their displayed ranges together.
 - The default layout fits at 1280 × 720. Your active profile stays in the quick picks even with a long list of profiles.
@@ -201,7 +223,7 @@ The original Windows measurements below are estimates for one setup. Hardware, e
 | Windows installer | 59 MB |
 | Standalone executable | 24 MB |
 
-[Latest Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) · [Linux packages](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.5.0) · [Release history](https://github.com/Heavenlystorm/airglow/releases)
+[Latest Windows installer](https://github.com/Heavenlystorm/airglow/releases/latest/download/Airglow-Setup-windows-x64.exe) · [Linux packages](https://airglowrgb.com/#linux-build) · [Release history](https://github.com/Heavenlystorm/airglow/releases)
 
 </details>
 
@@ -256,13 +278,14 @@ Look up your model or USB ID in the [hardware finder](https://airglowrgb.com/sup
 </details>
 
 <details>
-<summary><strong>All 15 designs</strong></summary>
+<summary><strong>All 16 designs</strong></summary>
 
 <br />
 
 | Design | Look |
 | --- | --- |
-| **Aurora** (default) | Smoked panels, a ribbon in the colours of your lights and mint and lilac charts |
+| **Chapters** (default) | A different palette for each page, with a Cooling workspace, animated transitions and illustrated navigation |
+| **Aurora** | Smoked panels, a ribbon in the colours of your lights and mint and lilac charts |
 | **Nightlight** | Ink-violet, lit by the colour of your rig |
 | **Firefly** | Dusk plum, glowing lantern moth, apricot and mint |
 | **Graphite** | Charcoal workshop, warm ivory and brass |
@@ -293,9 +316,9 @@ Choose a [Windows download](https://airglowrgb.com/download/) and verify its SHA
 
 ### Your first session
 
-<img src="docs/screenshots/setup-guide.png" alt="Airglow setup guide with a sample PC, a choice of lighting, fans or sensors and connection checks" width="100%" />
+<img src="docs/screenshots/setup-guide.png" alt="Airglow Preview guide with a sample PC and a choice of lighting, fans or sensors" width="100%" />
 
-<sub>Airglow 3.3.0 on a PC with no controllers connected. Use Ctrl + K to open the setup guide again.</sub>
+<sub>Airglow 4.0 Preview. Choose Guide from Cooling or use Ctrl + K to open the setup guide.</sub>
 
 - **Try it alongside your installed app.** Choose **Airglow Preview** in the Start menu, open `Preview.cmd` from the extracted portable ZIP or run `.\Airglow.exe --preview`. Changes stay in `%APPDATA%\Airglow-rs\Preview`. The preview starts with simulated temperatures and power. It disables hardware output, the local API, setup, updates and global hotkeys. Close the window to quit.
 - **Install only what you need.** On **Ready to Install**, keep hardware setup selected for the managed services. Clear it to keep using your existing tools. On a fresh install you can also choose whether to start Airglow in the tray at sign-in and create a desktop shortcut. Upgrades keep your sign-in preference.
@@ -341,7 +364,7 @@ crates/
 ├── airglow-core/   # Headless hardware, sensor, lighting, fan & automation engine
 │   └── src/
 │       ├── lib.rs          # Core crate exports & shared types
-│       ├── config.rs       # 15 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
+│       ├── config.rs       # 16 design palettes, AppearanceConfig, Saved Looks, atomic JSON storage
 │       ├── devices.rs      # Native USB HID (NZXT HUE 2 / ASUS Aura) packet builders & scanner
 │       ├── openrgb.rs      # OpenRGB SDK TCP client & zone/matrix mapping
 │       ├── geometry.rs     # 1.6 × 1.0 PC case zone layouts (Fans, Strip, Matrix)
@@ -377,11 +400,12 @@ crates/
 │       ├── win.rs          # UAC, process control, version metadata & loopback readiness probes
 │       └── zip_extract.rs  # Payload archive extraction
 └── airglow-ui/     # Native Iced 0.14 GPU desktop shell & system tray
-    ├── assets/             # Firefly artworks and the Geist / Geist Mono fonts (OFL, assets/fonts)
+    ├── assets/             # Chapters and Firefly artwork, Geist / Geist Mono fonts (OFL, assets/fonts)
     └── src/
         ├── main.rs             # Iced daemon lifecycle, HiDPI scaling, shortcuts, DWM sync & tray bridge
         ├── brand.rs            # Procedural brand mark & dynamic live-tinted tray icon generator
-        ├── theme.rs            # All 15 design token maps, Aurora glass and Nightlight flat surfaces, widget styles
+        ├── chapters/           # Cooling dashboard, fan history, device diagram and page transitions
+        ├── theme.rs            # All 16 design token maps, Aurora glass and Nightlight flat surfaces, widget styles
         ├── motion.rs           # Motion engine: page and overlay entrances, count-ups, chart reveals, flare
         ├── aurora_sky.rs       # Aurora's living backdrop (drift, breathing, lighting-change bloom)
         ├── shell.rs            # Grouped navigation sidebar / icon rail, profile switcher & readouts
@@ -389,7 +413,7 @@ crates/
         ├── bento_grid.rs       # Custom 60 FPS 2D Bento widget with drag-and-drop & corner resize
         ├── canvas_stage.rs     # Living PC rig stage, spinning fans, airflow ribbons & X-Ray tooltips
         ├── canvas_curves.rs    # Interactive draggable fan curves & cooling graphs
-        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 20 effect artworks & 15 design previews
+        ├── canvas_widgets.rs   # Live telemetry curves, gauges, 20 effect artworks & 16 design previews
         ├── canvas_colorwheel.rs# Cached GPU HSV Color Wheel with ambient jewel halo
         ├── canvas_ambient.rs   # Firefly bokeh particles, WindowBackdropCanvas & 24-band EQ visualizer
         ├── views.rs            # Overview Bento dashboard, Tile Catalog & Workspace switcher
@@ -406,7 +430,7 @@ crates/
 
 ## USB controller work in this source tree
 
-[USB controls and readings](docs/USB_EXPANSION.md) lists the experimental lighting, monitoring and identification profiles in Devices. It also explains the optional Linux access rules for Keychron and Logitech. Hardware checks are still pending. The 3.5.0 downloads above predate this work.
+[USB controls and readings](docs/USB_EXPANSION.md) lists the experimental lighting, monitoring and identification profiles in Devices. It also explains the optional Linux access rules for Keychron and Logitech. Hardware checks are still pending. Review the limits for your exact device before trying any changes.
 
 ## Building from source (Windows)
 

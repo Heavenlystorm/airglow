@@ -1,19 +1,23 @@
 # Airglow for Linux
 
-Airglow 3.5.0 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
+Airglow 4.0.0 includes a native Linux desktop app. Pick **one installer** for your system. Once you have the file, installation and the first launch work offline.
 
 | Your desktop | File to open |
 | --- | --- |
-| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.deb) |
-| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v3.5.0/Airglow-Setup-3.5.0-linux-x86_64.rpm) |
+| Ubuntu 22.04 or newer, Debian 12 or newer, or a compatible desktop | [Download .deb](https://github.com/Heavenlystorm/airglow/releases/download/linux-v4.0.0/Airglow-Setup-4.0.0-linux-x86_64.deb) |
+| Fedora or a compatible RPM desktop | [Download .rpm](https://github.com/Heavenlystorm/airglow/releases/download/linux-v4.0.0/Airglow-Setup-4.0.0-linux-x86_64.rpm) |
 
-Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Compare the SHA-256 of your download with `SHA256SUMS` on the [Linux 3.5.0 release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v3.5.0). Do not bypass a signature requirement on a managed PC.
+Airglow targets x86-64 desktops with glibc 2.35 or later. Package tests use Ubuntu 22.04, Debian 12 and Fedora 44. Other distributions with the same package format can differ. These packages are unsigned. Compare the SHA-256 of your download with `SHA256SUMS` on the [Linux 4.0.0 release page](https://github.com/Heavenlystorm/airglow/releases/tag/linux-v4.0.0). Do not bypass a signature requirement on a managed PC.
 
 1. Open the file with your desktop's software installer. Choose **Install** and approve the system prompt. If it opens as an archive, use **Open With** to select your software installer.
 2. Launch **Airglow** from the applications menu as your normal desktop user. The installer includes the runtime libraries, OpenRGB bridge and USB access rules. The app reads available sensors from Linux. The optional USB profiles below can require a matching kernel driver, a running user service or a separate permission step.
 3. Choose **Lighting**, **Fans** or **Sensors**. **Devices** shows what was detected. Use **Ctrl + K → Setup guide** to return at any time.
 
 To explore first, launch **Airglow Preview**. It has a separate profile with a sample PC and simulated readings. It never writes to devices, starts a bridge or changes your real setup.
+
+## Find your dashboard after an upgrade
+
+**Chapters** is the default in 4.0. Airglow adds a **Cooling** workspace on the first launch with the old default design, Aurora, if a slot is available. Use **Overview → Workspaces** to reopen a saved layout. Other selected designs stay active. Choose **Settings → Appearance → Aurora** to return to the previous look. To add Cooling manually, create a workspace using the **Cooling** template.
 
 ## Match the drawing to your PC
 

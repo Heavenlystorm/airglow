@@ -215,6 +215,18 @@ fn screens() {
     let mut app = test_app();
     let mut renderer = new_renderer();
     let cases = std::env::var("CHAPTER_CASES").unwrap_or_else(|_| "overview:1440x900".into());
+    let public = std::env::var_os("CHAPTER_GALLERY").is_some();
+    let scale = std::env::var("CHAPTER_SCALE")
+        .ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(1.0);
+    assert!((1.0..=3.0).contains(&scale));
+    if public && cases.contains("fans:") {
+        // Fill a real 30-second history in Preview before photographing it.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(31) {
+            std::thread::sleep(Duration::from_millis(100));
+            app.apply_engine_snapshot();
+        }
+    }
     for item in cases.split(',') {
         let (kind, wh) = item.split_once(':').unwrap();
         let (w, h) = wh.split_once('x').unwrap();
@@ -256,6 +268,18 @@ fn screens() {
         }
         app.selected_zone = None;
         app.cooling.test_at(&mut app.snapshot, None);
+        if kind == "desk" {
+            use airglow_core::geometry::{LayoutEdit, PcPreset};
+            assert!(app.send_engine(EngineCommand::EditLayout(LayoutEdit::Apply(PcPreset::DeskLeft))));
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(30));
+                app.apply_engine_snapshot();
+                if app.snapshot.config.pc_layout.is_some_and(|p| p.preset == PcPreset::DeskLeft) {
+                    break;
+                }
+            }
+            assert!(app.snapshot.config.pc_layout.is_some_and(|p| p.preset == PcPreset::DeskLeft));
+        }
         if app.tab == Tab::Studio {
             for _ in 0..60 {
                 std::thread::sleep(Duration::from_millis(20));
@@ -267,12 +291,20 @@ fn screens() {
             assert!(!app.snapshot.studio_preview_frames.is_empty());
         }
         let backup = app.snapshot.clone();
+        if public {
+            // The Preview rig simulates temperatures, but the system monitor
+            // can still report the host processor model and memory capacity.
+            let sensors = Arc::make_mut(&mut app.snapshot.sensors);
+            sensors.cpu_name = "Processor".into();
+            sensors.ram_used_gb = None;
+            sensors.ram_total_gb = None;
+        }
         let original_motion = app.snapshot.config.appearance.motion;
         app.motion.set_pref(MotionPref::Off);
         app.toast = None;
         match kind {
             "compact" => app.compact_window = true,
-            "theater" => app.theater_rig = true,
+            "theater" | "desk" => app.theater_rig = true,
             "guide" => app.setup_guide = Some(SetupGoal::Lighting),
             "palette" => app.palette_open = true,
             "shortcuts" => app.show_shortcuts = true,
@@ -430,7 +462,7 @@ fn screens() {
             }
             _ => Cache::default(),
         };
-        let (_, size, rgba) = paint(&app, &mut renderer, cache, cursor, 1.0);
+        let (_, size, rgba) = paint(&app, &mut renderer, cache, cursor, scale);
         png(&path, size, &rgba);
         app.snapshot = backup;
         app.motion.set_pref(original_motion);
