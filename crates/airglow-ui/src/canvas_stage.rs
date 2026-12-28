@@ -48,6 +48,7 @@ use iced::widget::canvas::{
 };
 
 use crate::theme::{rgb, rgba};
+mod studio;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StageMessage {
@@ -3216,8 +3217,14 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         }
 
         let eff_spinning_fans = self.blades_in_motion();
+        let contact = studio::suits(self, &topo);
 
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
+            if contact {
+                return studio::cabinet(frame, self, &topo, bounds,
+                    Rectangle { x: ch_x, y: ch_y, width: ch_w, height: ch_h },
+                    s_fac, !eff_spinning_fans);
+            }
             let architectural = self.rig_style == RigStyle::Architectural;
             let minimal = self.rig_style == RigStyle::Minimal;
 
@@ -4273,7 +4280,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
         let amb_lum =
             (self.ambient_rgb[0] as f32 + self.ambient_rgb[1] as f32 + self.ambient_rgb[2] as f32)
                 / (3.0 * 255.0);
-        if self.lights_on && self.ambient_bloom && amb_lum > 0.03 {
+        if !contact && self.lights_on && self.ambient_bloom && amb_lum > 0.03 {
 
             // Sample actual left-wing & right-wing active zone colors using cached world_center_x
             let mut left_spill = amb;
@@ -4388,7 +4395,7 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
 
         // 2. Dynamic Living Internals: PCB trace pulses & AIO coolant glints
         // (AIO LCD pump screen & GPU temp badge are drawn AFTER airflow ribbons & LEDs for clean Z-order!)
-        if self.rig_style == RigStyle::Living && has_case {
+        if !contact && self.rig_style == RigStyle::Living && has_case {
             let pulse_a = if firefly {
                 Color::from_rgb8(165, 222, 206) // mint
             } else {
@@ -4451,6 +4458,10 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                 ),
             ];
             for ((pts, path), (tint, spd, seed)) in curves.iter().zip(specs) {
+                if contact {
+                    studio::stream(frame, path, pts, tint, self.anim_t*spd + seed);
+                    continue;
+                }
                 draw_airflow_ribbon_cached(
                     frame,
                     pts,
@@ -4572,7 +4583,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
             let lit = self.lights_on && zone.enabled;
 
             // Diffused light first (cached tubes along strips, cached arcs around fan rings)
-            if lit {
+            let point_lights = contact && !is_matrix && tz.screen_pts.len() <= 160;
+            if lit && !point_lights {
                 match zone.layout {
                     ZoneLayout::Fans { .. } => draw_fan_ring_light_cached(
                         frame,
@@ -4627,6 +4639,8 @@ impl<'a> canvas::Program<StageMessage> for CaseStageCanvas<'a> {
                     });
                     frame.fill(&off_path, off_col);
                 }
+            } else if point_lights {
+                studio::emit(frame,tz,&zone.colors,self.ambient_bloom);
             } else if is_matrix && count > 0 {
                 // Uniform-color matrix fast path (e.g. Solid/Breathing/Cycle on 84-key K2 HE):
                 // 4 batched Paths total instead of 420+ individual paths!

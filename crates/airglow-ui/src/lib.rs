@@ -9,6 +9,9 @@ pub mod canvas_curves;
 pub mod canvas_stage;
 pub mod canvas_widgets;
 mod dev_snapshot;
+#[cfg(test)]
+mod chapter_proof;
+mod chapters;
 mod guide;
 mod review;
 mod sensor_browser;
@@ -755,6 +758,8 @@ pub enum Message {
     // Fans, LHM channels & cooling recorder
     SelectFanCurve(String),
     SelectFanCurveStatic(&'static str),
+    TestFanTemperature(Option<u8>),
+    OpenFanChannel(usize),
     StartFanTune,
     CancelFanTune,
     FanTuneStartLoadNow,
@@ -1086,6 +1091,7 @@ pub struct AirglowApp {
     // Adaptive GPU animation clock, cached backdrop & lazy Firefly artworks
     pub boot_instant: Instant,
     pub anim_t: f32,
+    cooling: chapters::Cooling,
     pub backdrop_art: image::Handle,
     backdrop_key: (DesignId, Option<[u8; 3]>),
     pub moth_art: Option<image::Handle>,
@@ -1270,7 +1276,7 @@ pub fn run() -> iced::Result {
         .font(include_bytes!("../assets/fonts/Geist-SemiBold.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/Geist-Bold.ttf").as_slice())
         .font(include_bytes!("../assets/fonts/GeistMono-Regular.ttf").as_slice())
-        .default_font(theme::ui_font(DesignId::Aurora))
+        .default_font(theme::ui_font(DesignId::default()))
         .antialiasing(true)
         .title(AirglowApp::title)
         .theme(AirglowApp::theme)
@@ -1892,6 +1898,7 @@ impl AirglowApp {
             ui_live_preview_sent: true,
             boot_instant: Instant::now(),
             anim_t: 0.0,
+            cooling: chapters::Cooling::default(),
             backdrop_art,
             backdrop_key,
             moth_art,
@@ -2162,6 +2169,7 @@ impl AirglowApp {
             ui_live_preview_sent: true,
             boot_instant: Instant::now(),
             anim_t: 0.0,
+            cooling: chapters::Cooling::default(),
             backdrop_art,
             backdrop_key,
             moth_art,
@@ -2296,10 +2304,7 @@ impl AirglowApp {
     }
 
     pub fn theme(&self, _window: window::Id) -> Option<Theme> {
-        Some(theme::iced_theme_with_accent(
-            self.snapshot.config.settings.design,
-            self.effective_accent(),
-        ))
+        Some(theme::iced_theme_for(self.tokens()))
     }
 
     fn has_fans_tile(&self) -> bool {
@@ -2402,11 +2407,23 @@ impl AirglowApp {
         })
     }
 
+    fn stage_motion(&self) -> bool {
+        self.snapshot.config.settings.design != DesignId::Chapters || self.motion.ambient()
+    }
+
+    fn appearance_preview_visible(&self) -> bool {
+        self.snapshot.config.settings.design == DesignId::Chapters
+            && self.tab == Tab::Settings
+            && self.settings_section == SettingsSection::Appearance
+            && self.window_size.width >= 1010.0
+    }
+
     fn is_live_preview_active(&self) -> bool {
         self.window_active_for_animation()
             && (self.theater_rig
                 || self.compact_window
                 || matches!(self.tab, Tab::Lighting | Tab::Studio)
+                || (self.appearance_preview_visible() && self.stage_motion())
                 || (self.tab == Tab::Overview
                     && self.snapshot.config.appearance.overview_stage_animated
                     && (self.setup_guide.is_some()
@@ -2539,14 +2556,14 @@ impl AirglowApp {
         } else if self.is_live_preview_active() {
             Some(cap_ms)
         } else if self.tab == Tab::Overview {
-            (appr.spinning_fans
+            (self.stage_motion() && appr.spinning_fans
                 && self.snapshot.fan_duty > 0
                 && self.has_fans_tile()
                 && views::case_fan_summary(&self.snapshot.fan_rpms, &self.snapshot.lhm_channels)
                     .spinning())
             .then_some(200)
-        } else if self.tab == Tab::Fans {
-            appr.spinning_fans.then_some(cap_ms.max(42))
+        } else if self.tab == Tab::Fans && design != DesignId::Chapters {
+            (self.stage_motion() && appr.spinning_fans).then_some(cap_ms.max(42))
         } else if self.tab == Tab::Settings && self.settings_section == SettingsSection::Appearance
         {
             (design == DesignId::Firefly && appr.firefly_particles).then_some(cap_ms)
@@ -2650,7 +2667,10 @@ impl AirglowApp {
             self.effective_accent(),
             self.snapshot.config.appearance.compact_density,
         );
-        if key == self.cached_tokens_key {
+        if key.0 == DesignId::Chapters {
+            let page = if self.theater_rig || self.compact_window { Tab::Lighting } else { self.tab };
+            chapters::tokens(page, key.1, key.2)
+        } else if key == self.cached_tokens_key {
             self.cached_tokens
         } else {
             DesignTokens::for_appearance(key.0, key.1, key.2)
@@ -2668,11 +2688,15 @@ impl AirglowApp {
     }
 
     fn sync_window_titlebar(&mut self) {
-        let t = DesignTokens::for_appearance(
-            self.snapshot.config.settings.design,
-            self.snapshot.config.appearance.accent_override,
-            self.snapshot.config.appearance.compact_density,
-        );
+        let t = if self.snapshot.config.settings.design == DesignId::Chapters {
+            self.tokens()
+        } else {
+            DesignTokens::for_appearance(
+                self.snapshot.config.settings.design,
+                self.snapshot.config.appearance.accent_override,
+                self.snapshot.config.appearance.compact_density,
+            )
+        };
         let caption = if t.is_firefly() {
             [0x1f, 0x19, 0x2c]
         } else {
@@ -3141,6 +3165,7 @@ impl AirglowApp {
         let prev_scale = self.applied_scale.max(0.5);
         self.snapshot = self.engine.rx.borrow_and_update().clone();
         usb_ui::refresh(self);
+        self.cooling.project(&mut self.snapshot);
         if let Some(state) = self.channel_setup.as_mut() {
             state.refresh(&self.snapshot);
         }
@@ -3492,7 +3517,16 @@ impl AirglowApp {
                 self.text_input_click_guard = false;
             }
         }
+        let previous_view = (self.tab, self.compact_window, self.theater_rig);
         let task = self.update_inner(message, prev_text_input_focused);
+        if self.snapshot.config.settings.design == DesignId::Chapters
+            && previous_view != (self.tab, self.compact_window, self.theater_rig)
+        {
+            self.sync_window_titlebar();
+        }
+        if self.cooling.testing() && (self.tab != Tab::Fans || self.compact_window || self.theater_rig) {
+            self.cooling.test_at(&mut self.snapshot, None);
+        }
         self.sync_ui_live_preview();
         self.sync_backdrop();
         self.sync_firefly_assets();
@@ -4302,13 +4336,7 @@ impl AirglowApp {
             }
             Message::AddOverviewTile(kind) => {
                 if self.tab == Tab::Devices
-                    && self
-                        .snapshot
-                        .config
-                        .active_workspace()
-                        .tiles
-                        .iter()
-                        .any(|tile| tile.kind == kind)
+                    && self.snapshot.config.active_workspace().shows(&kind)
                 {
                     self.show_toast(
                         "Already pinned to this workspace",
@@ -4452,6 +4480,7 @@ impl AirglowApp {
                         Some("gaming") => "Gaming".to_string(),
                         Some("quiet-studio") => "Quiet Studio".to_string(),
                         Some("thermal-lab") => "Thermal Lab".to_string(),
+                        Some("chapters-cooling") => "Cooling".to_string(),
                         _ => format!(
                             "Workspace {}",
                             self.snapshot.config.overview_workspaces.len() + 1
@@ -4564,7 +4593,19 @@ impl AirglowApp {
                 }
                 Task::none()
             }
+            Message::OpenFanChannel(index) => {
+                let nav = self.update(Message::SelectTab(Tab::Fans));
+                if self.tab != Tab::Fans || !self.tokens().chapters()
+                    || index >= self.snapshot.fan_rpms.len().min(3)
+                {
+                    return nav;
+                }
+                self.cooling.channel = Some(index);
+                let reveal = iced::advanced::widget::operate(chapters::channel::Reveal::default());
+                Task::batch([nav, reveal.discard()])
+            }
             Message::SelectTab(tab) => {
+                self.cooling.channel = None;
                 self.tab = tab;
                 if tab == Tab::Lighting {
                     self.lighting_hex_draft = format_hex_rgb(self.lighting_primary());
@@ -5806,6 +5847,7 @@ impl AirglowApp {
                 if !auto_fan_active {
                     self.snapshot.effective_curve = name.clone();
                 }
+                self.cooling.project(&mut self.snapshot);
                 if self.send_engine(EngineCommand::SelectFanCurve(name.clone())) {
                     if auto_fan_active && self.snapshot.effective_curve != name {
                         self.show_toast(
@@ -5824,11 +5866,18 @@ impl AirglowApp {
             Message::SelectFanCurveStatic(name) => {
                 self.update_inner(Message::SelectFanCurve(name.to_string()), prev_text_input_focused)
             }
+            Message::TestFanTemperature(value) => {
+                if self.tab == Tab::Fans {
+                    self.cooling.test_at(&mut self.snapshot, value);
+                }
+                Task::none()
+            }
             Message::CurveEdited(points) => {
                 let name = self.snapshot.effective_curve.clone();
                 Arc::make_mut(&mut self.snapshot.config)
                     .fan_curves
                     .insert(name.clone(), points.clone());
+                self.cooling.project(&mut self.snapshot);
                 self.send_engine(EngineCommand::UpdateFanCurve { name, points });
                 Task::none()
             }
@@ -6869,7 +6918,15 @@ impl AirglowApp {
         let p = t.p;
         let font = theme::ui_font(design);
 
-        let backdrop: Element<'_, Message> = if design == DesignId::Aurora {
+        let backdrop: Element<'_, Message> = if t.chapters() {
+            container(iced::widget::Space::new())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(iced::Background::Color(theme::rgb(p.ground))),
+                    ..Default::default()
+                }).into()
+        } else if design == DesignId::Aurora {
             iced::widget::canvas(aurora_sky::AuroraSky {
                 handle: self.backdrop_art.clone(),
                 t: self.motion.seconds(),
@@ -6894,6 +6951,7 @@ impl AirglowApp {
         let motes_overlay: Option<Element<'_, Message>> =
             if appr.firefly_particles
                 && !p.is_light
+                && !t.chapters()
                 && design != DesignId::Contrast
                 && design != DesignId::Aurora
             {
@@ -6971,7 +7029,10 @@ impl AirglowApp {
         let mut banner_col = column![].spacing(t.sp(8));
         let mut has_banners = false;
 
-        if launch_flags().preview {
+        if launch_flags().preview && t.chapters() {
+            has_banners = true;
+            banner_col = banner_col.push(chapters::preview_line(self, t));
+        } else if launch_flags().preview {
             has_banners = true;
             banner_col = banner_col.push(
                 container(
@@ -7157,7 +7218,9 @@ impl AirglowApp {
         };
 
         let page_p = self.motion.page();
-        let (lift, veil_color) = if page_p < 0.999 {
+        let (lift, veil_color) = if t.chapters() {
+            (0.0, None)
+        } else if page_p < 0.999 {
             let ground = theme::rgb(p.ground);
             (
                 (1.0 - page_p) * 18.0,
@@ -7176,6 +7239,11 @@ impl AirglowApp {
             lift,
             veil_color,
         });
+        let main_stage = if t.chapters() {
+            chapters::page(self, t, main_stage)
+        } else {
+            main_stage
+        };
 
         let rail = shell::rail_mode(self);
         let nav: Element<'_, Message> = if rail {
@@ -7637,7 +7705,9 @@ impl iced::advanced::widget::Operation<bool> for CheckAnyTextInputFocusedOp {
         _bounds: iced::Rectangle,
         state: &mut dyn iced::advanced::widget::operation::Focusable,
     ) {
-        if state.is_focused() && id != Some(views::pill_toggle_focus_id()) {
+        if state.is_focused() && id != Some(views::pill_toggle_focus_id())
+            && !id.is_some_and(chapters::channel::is_row)
+        {
             self.focused = true;
         }
     }
@@ -7919,7 +7989,7 @@ struct LaunchFlags {
 
 impl LaunchFlags {
     fn show_guide(&self, fresh: bool) -> bool {
-        (fresh || self.setup_guide || self.preview)
+        (self.setup_guide || (fresh && !self.preview))
             && !self.tab_explicit
             && !self.background
             && !self.minimized
@@ -8395,7 +8465,10 @@ mod tests {
             let flags = parse_launch_flags_from([prefix.into(), "--preview".into()]);
             assert!(flags.preview);
         }
-        assert!(parse_launch_flags_from(["--preview".into()]).show_guide(false));
+        let preview = parse_launch_flags_from(["--preview".into()]);
+        assert!(!preview.show_guide(true));
+        assert!(!preview.show_guide(false));
+        assert!(parse_launch_flags_from(["--preview".into(), "--setup-guide".into()]).show_guide(true));
         for action in [
             Message::RunFullSetup,
             Message::UninstallBackend,

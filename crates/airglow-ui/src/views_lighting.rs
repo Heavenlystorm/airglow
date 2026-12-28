@@ -1925,6 +1925,8 @@ pub fn view_lighting<'a>(
         } else {
             (content_w * 0.56).clamp(224.0, 425.0)
         }
+    } else if t.chapters() {
+        (window_h * 0.33 + (window_h - 1000.0).max(0.0) * 0.34).clamp(176.0, 740.0)
     } else {
         (window_h * 0.265).clamp(156.0, 295.0)
     };
@@ -1937,7 +1939,7 @@ pub fn view_lighting<'a>(
             accent_override: t.accent_override,
             rig_style: appr.rig_style,
             airflow_lines: appr.airflow_lines,
-            spinning_fans: appr.spinning_fans,
+            spinning_fans: appr.spinning_fans && app.stage_motion(),
             ambient_bloom: appr.ambient_bloom,
             lights_on: eff.on,
             show_labels: app.arrange_mode,
@@ -1945,7 +1947,7 @@ pub fn view_lighting<'a>(
             selected_zone: app.selected_zone.as_deref(),
             active_effect: eff.effect,
             temp_unit: unit,
-            anim_t: app.anim_t,
+            anim_t: if app.stage_motion() { app.anim_t } else { 0.0 },
             fan_duty: app.snapshot.fan_duty,
             cpu_temp: app.snapshot.sensors.cpu_temp,
             gpu_temp: app.snapshot.sensors.gpu_temp,
@@ -2537,7 +2539,7 @@ pub fn view_lighting<'a>(
             };
             // Narrow glass tiles: the delete cross moves onto the effect line so the profile
             // name keeps the full width (a nested button takes the click before the tile).
-            let delete_inline = t.glass && can_delete && profile_tile_w < 170.0;
+            let delete_inline = (t.glass || t.chapters()) && can_delete && profile_tile_w < 170.0;
             let label_chars = ((profile_tile_w - 59.0) / 7.0).clamp(7.0, 20.0) as usize;
             let name_text = text(truncate_str(&preset.name, label_chars))
                 .size(12.5)
@@ -2600,7 +2602,7 @@ pub fn view_lighting<'a>(
                 .style(theme::btn_frameless(t))
                 .on_press(Message::ApplyPreset(preset.id.clone()));
 
-            let card_body: Element<'_, Message> = if can_delete {
+            let card_body: Element<'_, Message> = if can_delete && !delete_inline {
                 row![
                     select_btn,
                     button(icon_canvas(UiIcon::Close, theme::rgb(p.ink_3), 10.5))

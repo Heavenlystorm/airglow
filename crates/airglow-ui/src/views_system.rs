@@ -599,14 +599,56 @@ fn fan_curve_reading(
     }
 }
 
-pub fn view_fans<'a>(
-    app: &'a AirglowApp,
+/// The overview and full editor deliberately use the same event path, curve
+/// limits, proposed calibration overlay and drag behavior.
+pub(crate) fn curve_editor(
+    app: &AirglowApp,
     t: DesignTokens,
-    font: iced::Font,
-) -> Element<'a, Message> {
-    let p = t.p;
+    show_marker: bool,
+) -> Element<'_, Message> {
+    let s = &app.snapshot;
+    let settings = &s.config.settings;
+    let points = s.config.fan_curves.get(&s.effective_curve)
+        .map(Vec::as_slice).unwrap_or_default();
+    let curve_canvas = iced::widget::canvas(FanCurveCanvas {
+        points,
+        current_temp: s.fan_temp.filter(|v| show_marker && v.is_finite()),
+        current_duty: s.fan_duty,
+        min_fan_duty: settings.fan_min_duty.min(MIN_FAN_DUTY),
+        temp_unit: settings.temp_unit,
+        palette: t.p,
+        accent_override: t.accent_override,
+        hysteresis_c: settings.fan_hysteresis_c,
+        anim_t: if t.chapters() && !app.motion.ambient() { 0.0 } else { app.anim_t },
+        ghost_points: s.fan_tune.result.as_ref()
+            .filter(|r| r.curve.as_slice() != points)
+            .map(|r| r.curve.as_slice()),
+    }).width(Length::Fill).height(Length::Fill);
+    Element::from(curve_canvas).map(|m| match m {
+        CurveMessage::PointsChanged(pts) => Message::CurveEdited(pts),
+    })
+}
+
+pub(crate) struct CurveStatus<'a> {
+    source: FanSource,
+    fan_temp: Option<f32>,
+    usb_rpms: &'a [(String, u16)],
+    has_hub: bool,
+    drives_curve: bool,
+    sample: bool,
+    suspended: bool,
+}
+
+impl CurveStatus<'_> {
+    pub(crate) fn marker(&self) -> Option<f32> {
+        self.fan_temp.filter(|_| {
+            !self.suspended && (self.sample || (self.source.is_live() && self.drives_curve))
+        })
+    }
+}
+
+pub(crate) fn curve_status(app: &AirglowApp) -> CurveStatus<'_> {
     let s = &app.snapshot.sensors;
-    let unit = app.snapshot.config.settings.temp_unit;
     let settings = &app.snapshot.config.settings;
     let fan_temp = app.snapshot.fan_temp.filter(|value| value.is_finite());
     let source = if app.engine_dead {
@@ -630,6 +672,26 @@ pub fn view_fans<'a>(
             .lhm_channels
             .iter()
             .any(|ch| ch.mode == FanChannelMode::Curve);
+    let sample = app.tokens().chapters() && crate::launch_flags().preview
+        && app.snapshot.fan_rpm_source == FanRpmSource::Demo
+        && source == FanSource::Demo && fan_temp.is_some();
+    let suspended = app.snapshot.fan_tune.stage.is_running()
+        || app.snapshot.safety_override_reason.is_some();
+    CurveStatus { source, fan_temp, usb_rpms, has_hub, drives_curve, sample, suspended }
+}
+
+pub fn view_fans<'a>(
+    app: &'a AirglowApp,
+    t: DesignTokens,
+    font: iced::Font,
+) -> Element<'a, Message> {
+    let p = t.p;
+    let s = &app.snapshot.sensors;
+    let settings = &app.snapshot.config.settings;
+    let unit = settings.temp_unit;
+    let status = curve_status(app);
+    let show_marker = status.marker().is_some();
+    let CurveStatus { source, fan_temp, usb_rpms, has_hub, drives_curve, sample, .. } = status;
     let tune_status = tune_readiness(
         source,
         fan_temp,
@@ -639,7 +701,6 @@ pub fn view_fans<'a>(
     );
     let is_demo_fans = app.snapshot.fan_rpm_source == FanRpmSource::Demo;
     let tuning = app.snapshot.fan_tune.stage.is_running();
-    let show_marker = source.is_live() && drives_curve && !tuning;
     let mono = theme::mono_font();
     let hyst = app.snapshot.config.settings.fan_hysteresis_c;
     let min_fan_duty = app.snapshot.config.settings.fan_min_duty.min(MIN_FAN_DUTY);
@@ -649,65 +710,36 @@ pub fn view_fans<'a>(
     let fan_override_active = !app.snapshot.config.automations_paused
         && (app.snapshot.automation_status.fan_winner.is_some()
             || active_name != selected_default_curve);
-    let points = app
-        .snapshot
-        .config
-        .fan_curves
-        .get(active_name)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-
     // Segmented Curve Preset Bar (`Silent | Balanced | Performance`)
+    let narrow_fans = t.chapters() && app.window_size.width < 670.0;
+    let short_fan_labels = narrow_fans || t.chapters() && (960.0..1260.0).contains(&app.window_size.width);
     let mut curve_tabs = row![].spacing(3);
     let curve_list = crate::views::curve_choices(app);
     let curve_count = curve_list.len();
-    for &(id, _, label) in curve_list {
+    for &(id, short, label) in curve_list {
         let active = active_name == id;
         curve_tabs = curve_tabs.push(
             button(
-                text(label).size(12.5).font(if active {
+                text(if short_fan_labels { short } else { label }).size(12.5).font(if active {
                     theme::ui_semibold(t.design)
                 } else {
                     font
                 }),
             )
-            .padding([6, 15])
+            .padding([6, if short_fan_labels { 7 } else { 15 }])
             .class(theme::segmented_pill_cls(active))
             .on_press(Message::SelectFanCurveStatic(id)),
         );
     }
 
-    let curve_canvas = iced::widget::canvas(FanCurveCanvas {
-        points,
-        current_temp: fan_temp.filter(|_| show_marker),
-        current_duty: app.snapshot.fan_duty,
-        min_fan_duty,
-        temp_unit: unit,
-        palette: p,
-        accent_override: t.accent_override,
-        hysteresis_c: hyst,
-        anim_t: app.anim_t,
-        // A finished auto-tune proposal, until it is saved & active on screen.
-        ghost_points: app
-            .snapshot
-            .fan_tune
-            .result
-            .as_ref()
-            .filter(|r| r.curve.as_slice() != points)
-            .map(|r| r.curve.as_slice()),
-    })
-    .width(Length::Fill)
-    .height(Length::Fill);
-    let mapped_canvas = Element::from(curve_canvas).map(|m| match m {
-        CurveMessage::PointsChanged(pts) => Message::CurveEdited(pts),
-    });
+    let mapped_canvas = curve_editor(app, t, show_marker);
 
     // Temp Source segmented pills
     let mut src_pills = row![].spacing(3);
     for src in TempSource::ALL {
         let active = app.snapshot.config.settings.temp_source == src;
         // Glass uses the short names Settings and the rule composer already use.
-        let short = match (src, t.glass) {
+        let short = match (src, t.glass || t.chapters()) {
             (TempSource::Max, false) => "Hotter (CPU/GPU)",
             (TempSource::Cpu, false) => "CPU Package",
             (TempSource::Gpu, false) => "GPU Core",
@@ -732,10 +764,16 @@ pub fn view_fans<'a>(
 
     let reading = if tuning {
         "Auto-tune in progress".to_owned()
+    } else if app.snapshot.safety_override_reason.is_some() {
+        "Safety override".to_owned()
+    } else if let Some(val) = fan_temp.filter(|_| sample) {
+        let mode = if app.cooling.testing() { "Test" } else { "Sample" };
+        format!("{mode} {} → {}%", unit.format_temp(val), app.snapshot.fan_duty)
     } else {
         fan_curve_reading(source, fan_temp, drives_curve, app.snapshot.fan_duty, unit)
     };
     let following = match tune_status {
+        _ if sample => "Drag a point to change speed. Double-click to add one. Right-click to remove it.",
         _ if source == FanSource::Partial => missing_temperature_hint(s),
         _ if source == FanSource::Native && fan_temp.is_none() => "Choose a source with a temperature reading below.",
         TuneReadiness::NeedTemperature => "Choose a sensor with a live temperature below.",
@@ -744,7 +782,7 @@ pub fn view_fans<'a>(
 
     // Four presets (with Tuned) no longer fit beside the title in a narrow window: they move
     // to their own line under the hint there instead of running off the card.
-    let tabs_inline = curve_count <= 3 || app.window_size.width >= 1280.0;
+    let tabs_inline = !narrow_fans && (curve_count <= 3 || app.window_size.width >= 1280.0);
     let tabs_el = container(curve_tabs)
         .padding(3)
         .style(theme::segmented_track_style(t));
@@ -758,7 +796,15 @@ pub fn view_fans<'a>(
         ..Default::default()
     };
 
-    let hero_head: Element<'a, Message> = if t.glass {
+    let hero_head: Element<'a, Message> = if narrow_fans {
+        column![
+            row![text("Fans").font(theme::ui_semibold(t.design)).size(20),
+                text(reading).size(12.5).color(theme::rgb(p.ink_2))].spacing(8)
+                .align_y(Alignment::Center).wrap(),
+            text(following).size(12).color(theme::rgb(p.ink_2)),
+            below_tabs,
+        ].spacing(6).into()
+    } else if t.glass {
         // Title, live reading and presets share one line; the hint gets the full width below
         // so it stays at one or two lines even in a narrow window.
         column![
@@ -871,7 +917,11 @@ pub fn view_fans<'a>(
         .into()
     });
 
-    let curve_card_h = (app.window_size.height - 280.0).clamp(310.0, 540.0);
+    let curve_card_h = if narrow_fans { if fan_override_active { 516.0 } else { 425.0 } }
+        else if t.chapters() && app.window_size.height>900.0 {
+            (app.window_size.height-360.0).clamp(540.0,1120.0)
+        }
+        else { (app.window_size.height - 280.0).clamp(310.0, 540.0) };
     let curve_hero_card = container(
         column![
             hero_head,
@@ -899,7 +949,13 @@ pub fn view_fans<'a>(
                     matches!(active_name.as_str(), "silent" | "balanced" | "performance")
                         .then(|| Message::ResetFanCurve(active_name.clone())),
                 );
-                let footer: Element<'a, Message> = if t.glass {
+                let footer: Element<'a, Message> = if narrow_fans {
+                    column![
+                        row![text("Sensor source").size(12.5),Space::new().width(Length::Fill),reset_btn]
+                            .align_y(Alignment::Center),
+                        src_pills.wrap().vertical_spacing(4),
+                    ].spacing(5).into()
+                } else if t.glass {
                     // The source picker wraps under its label in a narrow window, so the
                     // reset button always stays on screen.
                     row![
@@ -987,7 +1043,7 @@ pub fn view_fans<'a>(
                 row![
                     icon_canvas(
                         if rec_on { UiIcon::Stop } else { UiIcon::Record },
-                        theme::rgb(if rec_on { p.hot } else { t.primary_ink }),
+                        if rec_on { theme::danger_ink(t) } else { theme::rgb(t.primary_ink) },
                         12.5,
                     ),
                     text(if rec_on {
@@ -1106,8 +1162,14 @@ pub fn view_fans<'a>(
         .width(Length::Fill)
         .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
-    let stacked_fans = app.window_size.width < 960.0;
-    let tune_card = fan_tune_card(app, t, font, source, tune_status);
+    let stacked_fans = app.window_size.width < 960.0
+        || (t.chapters() && app.window_size.height < 590.0);
+    let tune_card = if sample && crate::launch_flags().preview && !tuning
+        && app.snapshot.fan_tune.result.is_none() {
+        crate::chapters::heat_test(app,t)
+    } else {
+        fan_tune_card(app, t, font, source, tune_status)
+    };
 
 
     // -----------------------------------------------------------------------
@@ -1134,8 +1196,8 @@ pub fn view_fans<'a>(
         if let Some(value) = val {
             content = content.push(
                 text(value)
-                    .size(if t.glass { 27 } else { 23 })
-                    .font(if t.glass {
+                    .size(if t.chapters() && app.window_size.width >= 1230.0 { 32 } else if t.glass { 27 } else { 23 })
+                    .font(if t.glass || t.chapters() {
                         theme::numeral_light(t.design)
                     } else {
                         theme::ui_bold(t.design)
@@ -1183,7 +1245,9 @@ pub fn view_fans<'a>(
         let missing = s.thermal_status();
         let watts = |w: f32| format!("{w:.0} W");
         let extra = |w: Option<f32>, partial: bool| {
-            if source == FanSource::Demo {
+            if t.chapters() && source == FanSource::Demo {
+                None
+            } else if source == FanSource::Demo {
                 Some("Demo".to_owned())
             } else if partial {
                 Some("Partial".to_owned())
@@ -1311,6 +1375,12 @@ pub fn view_fans<'a>(
 
     // Tactile Fan Channel Cards (`Curve | Steady | Auto`)
     let mut channels_list = column![].spacing(list_gap(t, 9));
+    if t.chapters() && !is_demo_fans && !app.engine_dead
+        && let Some(idx) = app.cooling.channel
+        && let Some((name, rpm)) = app.snapshot.fan_rpms.get(idx)
+    {
+        channels_list = channels_list.push(crate::chapters::channel_trace(app, t, name, *rpm, idx));
+    }
     if !app.snapshot.lhm_channels.is_empty() {
         let (fan_count, controlled) = bulk_fan_counts(&app.snapshot.lhm_channels);
         if fan_count > 0 && controlled == 0 && source == FanSource::Live && fan_temp.is_some() {
@@ -1602,6 +1672,13 @@ pub fn view_fans<'a>(
             usb_rpms
         };
         for (idx, (label, rpm)) in speeds.iter().enumerate() {
+            if t.chapters() && is_demo_fans {
+                if idx > 0 {
+                    channels_list = channels_list.push(crate::views::rule_line(theme::rgb(t.line_soft),true));
+                }
+                channels_list = channels_list.push(crate::chapters::channel_trace(app,t,label,*rpm,idx));
+                continue;
+            }
             let is_pump = ascii_contains_ignore_case(label, "pump")
                 || ascii_contains_ignore_case(label, "aio");
             let badge_accent = if is_pump {
@@ -1920,6 +1997,7 @@ pub fn view_fans<'a>(
                 .width(Length::Fill),
             t,
         )
+        .id(crate::chapters::channel::LIST)
         .height(Length::Fill)
         .into()
     };
@@ -2273,6 +2351,7 @@ pub fn view_fans<'a>(
                 .width(Length::Fill),
             t,
         )
+        .id(crate::chapters::channel::LIST)
         .height(Length::Fill)
         .into()
     } else {
@@ -2303,7 +2382,7 @@ pub fn view_fans<'a>(
     };
 
     container(fans_body)
-        .padding([18, 26])
+        .padding(if narrow_fans { [10,12] } else { [18, 26] })
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -2431,7 +2510,7 @@ fn fan_tune_card<'a>(
         _ if app.engine_dead => (Some("Restart Airglow to reconnect to your hardware."), None),
         _ if crate::launch_flags().preview => (
             Some(
-                "Drag a point to change the curve. Auto-tune tests physical fans, so it’s available when you open Airglow normally.",
+                "Drag a point to change the curve. Auto-tune needs physical fans in the installed app.",
             ),
             None,
         ),
@@ -3011,6 +3090,8 @@ pub fn view_automations<'a>(
             .align_y(Alignment::Center),
             text(if at_limit {
                 "Rule limit reached. Delete a rule to add another."
+            } else if t.chapters() {
+                "The first match wins for lights and fans separately."
             } else {
                 "Rules run in priority order. The first matching rule for lighting and for cooling takes control."
             })
@@ -3031,8 +3112,7 @@ pub fn view_automations<'a>(
                 .height(Length::Fixed(44.0)),
         );
     }
-    let header_bar = auto_hdr.push(
-        button(
+    let pause_rules = button(
             row![
                 icon_canvas(
                     UiIcon::Power,
@@ -3058,10 +3138,14 @@ pub fn view_automations<'a>(
                 theme::btn_secondary(t, false)(th, st)
             }
         })
-        .on_press(Message::SetAutomationsPaused(!paused)),
-    );
+        .on_press(Message::SetAutomationsPaused(!paused));
+    let header_bar: Element<'a, Message> = if t.chapters() && app.window_size.width < 565.0 {
+        column![auto_hdr,pause_rules].spacing(8).into()
+    } else {
+        auto_hdr.push(pause_rules).into()
+    };
 
-    // Top Row: 4 Rich Visual Smart Recipe Cards
+    // Starter rules share the same actions as the composer.
     let recipe_card = |icon: UiIcon,
                        badge: &'static str,
                        tint: u32,
@@ -3070,6 +3154,10 @@ pub fn view_automations<'a>(
                        desc: &'static str,
                        idea: StarterIdea| {
         let availability = app.snapshot.config.can_add_automation(&idea.action());
+        if t.chapters() {
+            return container(crate::chapters::recipe(app,t,idea,title,flow,availability))
+                .width(Length::Fill);
+        }
         let flow_el: Element<'a, Message> = if t.glass {
             text(flow)
                 .size(12)
@@ -3189,10 +3277,11 @@ pub fn view_automations<'a>(
         "Adds cooling headroom under sustained heavy loads.",
         StarterIdea::ThermalBoost,
     );
-    let stacked_auto = app.window_size.width < 960.0;
+    let stacked_auto = app.window_size.width < 960.0
+        || (t.chapters() && app.window_size.height < 630.0);
     let recipes_row: Element<'a, Message> = if app.window_size.width < 580.0 {
         column![r1, r2, r3, r4].spacing(t.sp(10)).into()
-    } else if stacked_auto {
+    } else if app.window_size.width < 960.0 {
         column![
             row![r1, r2].spacing(t.sp(12)),
             row![r3, r4].spacing(t.sp(12)),
@@ -3316,6 +3405,31 @@ pub fn view_automations<'a>(
             .padding([5, 9])
             .class(theme::chip_cls(if in_control { Some(p.brass_hi) } else { None },
             ));
+
+            if t.chapters() {
+                let heading = column![
+                    text(trig_text).size(13.5).font(theme::ui_semibold(t.design)),
+                    text(format!("→ {act_text}")).size(12).color(theme::rgb(p.ink_2)),
+                ].width(Length::Fill).spacing(4);
+                let command = |icon, msg| button(icon_canvas(icon, theme::rgb(p.ink_2), 12.0))
+                    .padding([6,8]).class(theme::btn_secondary_cls(false)).on_press(msg);
+                let actions = row![
+                    text(pill_lbl).size(11.5).color(theme::rgb(pill_col)),
+                    pill_toggle(t, rule.enabled, Message::ToggleAutomation(rule.id.clone())),
+                    command(UiIcon::ArrowUp,Message::MoveAutomation(rule.id.clone(),true)),
+                    command(UiIcon::ArrowDown,Message::MoveAutomation(rule.id.clone(),false)),
+                    command(UiIcon::Close,Message::DeleteAutomation(rule.id.clone())),
+                ].spacing(7).align_y(Alignment::Center);
+                let rule_body: Element<'a, Message> = if app.window_size.width < 630.0 {
+                    column![row![rank_badge,heading].spacing(8),actions].spacing(9).into()
+                } else {
+                    row![rank_badge,heading,actions].spacing(10).align_y(Alignment::Center).into()
+                };
+                rules_list = rules_list.push(container(rule_body)
+                    .padding(t.pad(12)).width(Length::Fill)
+                    .class(theme::active_card_box_cls(in_control)));
+                continue;
+            }
 
             rules_list = rules_list.push(
                 container(
@@ -5030,7 +5144,7 @@ pub fn view_devices<'a>(
             } else {
                 Cow::Owned(format!("{enabled_zones} of {total_zones} zones"))
             },
-            zone_detail,
+            zone_detail.clone(),
             p.brass_hi,
         ),
         summary_card(
@@ -5849,6 +5963,47 @@ pub fn view_devices<'a>(
         .width(Length::FillPortion(5))
         .height(Length::Fill);
 
+    let top_summary: Element<'a, Message> = if t.chapters() {
+        let live = (!preview).then(|| {
+            let metric = |name: &'static str, count: usize, state: String, detail: String| {
+                let mut line = row![
+                    text(name).font(theme::ui_semibold(t.design)).size(13).width(78),
+                    text(count.to_string()).size(20).font(theme::numeral_regular(t.design)).width(56),
+                    text(state).size(12.5).font(font).color(theme::rgb(p.ink_2)).width(Length::Fill),
+                ].spacing(5).align_y(Alignment::Center);
+                if body_width >= 1100.0 || (480.0..760.0).contains(&body_width) {
+                    line = line.push(text(detail).size(12).font(font).color(theme::rgb(p.ink_2)));
+                }
+                line
+            };
+            let sdk_count = if orgb.connected && app.snapshot.config.settings.openrgb_enabled {
+                orgb.controller_count as usize
+            } else {
+                0
+            };
+            column![
+                metric("USB", usb_online, usb_label.into(), usb_detail.into()),
+                crate::views::rule_line(theme::rgb(t.line_soft), true),
+                metric("OpenRGB", sdk_count, sdk_label.into(), sdk_detail.into()),
+                crate::views::rule_line(theme::rgb(t.line_soft), true),
+                metric("LEDs", total_leds, zone_detail.to_string(), format!("{enabled_zones} of {total_zones} zones")),
+                crate::views::rule_line(theme::rgb(t.line_soft), true),
+                metric("Sensors", sensor_count, sensor_label.into(), sensor_detail.into()),
+            ].spacing(5).width(Length::Fill).into()
+        });
+        crate::chapters::devices(app, t, sensor_count, body_width, live)
+    } else {
+        top_summary.into()
+    };
+    if t.chapters() && (body_width < 850.0 || app.window_size.height < 548.0) {
+        let stack = column![
+            top_summary,
+            container(left_controllers_card).width(Length::Fill).height(642.0),
+            right_col.width(Length::Fill).height(695.0),
+        ].spacing(13).width(Length::Fill);
+        return theme::styled_scrollable(container(stack).padding([8,14])
+            .width(Length::Fill),t).height(Length::Fill).into();
+    }
     let main_split = row![left_controllers_card, right_col]
         .spacing(t.sp(16))
         .width(Length::Fill)
@@ -6884,6 +7039,7 @@ fn view_full_install_card<'a>(
 /// The isolated preview keeps its own profile. Show working alternatives in
 /// sections where the normal controls would change the installed app or PC.
 fn preview_settings<'a>(
+    app: &'a AirglowApp,
     section: SettingsSection,
     t: DesignTokens,
     font: iced::Font,
@@ -6892,26 +7048,65 @@ fn preview_settings<'a>(
         SettingsSection::SensorsDevices => (
             UiIcon::Devices,
             "Explore the sample rig",
-            "Airglow skips USB, OpenRGB and sensor connections in preview. Open Airglow normally to detect your devices.",
+            "USB, OpenRGB and external sensors are off in Preview. Open Airglow without --preview to detect devices.",
             "View sample rig",
             Message::SelectTab(crate::Tab::Devices),
         ),
         SettingsSection::BackupDiagnostics => (
             UiIcon::Check,
-            "Save your preview",
-            "Export the layouts, profiles, zones, rules and fan curves you tried here to your preview folder. Open Airglow normally to restore a backup.",
+            "Back up your preview",
+            "Save your layouts, profiles, zones, rules and fan curves in the preview folder.",
             "Export preview backup",
             Message::ExportRigBundle,
         ),
         SettingsSection::Updates => (
             UiIcon::Sparkle,
             concat!("Airglow ", env!("CARGO_PKG_VERSION"), " preview"),
-            "The preview runs separately from your installed copy. Open Airglow normally to check for and install updates.",
+            "Open Airglow without --preview to check for updates.",
             "Explore Airglow",
             Message::OpenSetupGuide(crate::SetupGoal::Lighting),
         ),
         _ => return None,
     };
+    if t.chapters() {
+        let c=&app.snapshot.config;
+        let (plate,detail_line)=match section {
+            SettingsSection::Updates => (crate::Tab::Overview, None),
+            SettingsSection::BackupDiagnostics => (crate::Tab::Lighting,
+                Some(format!("{} profiles   /   {} workspaces   /   {} rules",
+                    c.presets.len(),c.overview_workspaces.len(),c.automations.len()))),
+            _ => (crate::Tab::Devices,
+                Some(format!("{} active zones   /   {} LEDs",
+                    c.zones.iter().filter(|z|z.enabled).count(),
+                    c.zones.iter().filter(|z|z.enabled).map(|z|z.layout.total_leds()).sum::<usize>())))
+        };
+        let wide=app.window_size.width >= 900.0;
+        let display=column![
+            text(title).size(if wide {36} else {22}).font(theme::display_semibold(t.design)),
+        ]
+        .extend(detail_line.map(|counts| text(counts).size(13)
+            .font(theme::ui_semibold(t.design)).color(theme::rgb(t.p.ink_2)).into()))
+        .push(
+            text(detail).size(14).font(font).color(theme::rgb(t.p.ink_2)),
+        )
+        .push(
+            button(text(action).size(13).font(theme::ui_semibold(t.design)))
+                .padding([10,16]).style(theme::btn_primary(t)).on_press(msg),
+        ).spacing(14);
+        let image=crate::chapters::figure(plate,if wide {310.0} else {180.0});
+        let spread:Element<'a,Message>=if wide {
+            row![container(display).max_width(500).width(Length::FillPortion(3)),
+                container(image).width(Length::FillPortion(2))]
+                .spacing(28).align_y(Alignment::Center).into()
+        } else {
+            column![display,image].spacing(16).into()
+        };
+        return Some(column![
+            text(section.label()).size(23).font(theme::display_semibold(t.design)),
+            container(spread).width(Length::Fill).padding(if wide {34} else {18})
+                .style(theme::panel_style(t))
+        ].spacing(18).into());
+    }
     Some(
         column![
             settings_heading(t, section.label(), "Preview mode"),
@@ -6982,7 +7177,7 @@ pub fn view_settings<'a>(
     };
 
     let content = if crate::launch_flags().preview
-        && let Some(view) = preview_settings(app.settings_section, t, font)
+        && let Some(view) = preview_settings(app, app.settings_section, t, font)
     {
         view
     } else {
@@ -7005,7 +7200,7 @@ pub fn view_settings<'a>(
                     bottom: 0.0,
                     left: 0.0,
                 })
-                .max_width(1480.0)
+                .max_width(if t.chapters(){1960.0}else{1480.0})
                 .width(Length::Fill),
             t,
         )
@@ -7058,15 +7253,10 @@ fn view_settings_appearance<'a>(
         .color(theme::rgb(p.ink_3))
         .into()
     } else {
-        container(
-            text(format!(
-                "{} · {}",
-                settings.design.label(),
-                active_accent_name
-            ))
+        let label = text(format!("{} · {}", settings.design.label(), active_accent_name))
             .size(11)
-            .font(theme::ui_semibold(t.design)),
-        )
+            .font(theme::ui_semibold(t.design));
+        container(if t.chapters() { label.color(theme::rgb(0x86270d)) } else { label })
         .padding([4, 10])
         .class(theme::chip_cls(Some(p.brass_hi)))
         .into()
@@ -7177,83 +7367,38 @@ fn view_settings_appearance<'a>(
     .into()
     };
 
-    // 2-Column Bento Row: Live Accent Override (left) | Saved Studio Looks (right)
+    let available = app.window_size.width - if crate::shell::rail_mode(app) {
+        crate::shell::RAIL_W
+    } else { crate::shell::SIDEBAR_W };
+    let stacked = t.chapters() && available < 944.0;
+    let slim = t.chapters() && available < 510.0;
+    let columns = if slim { 2 } else if t.chapters() { 3 } else { 4 };
+    let default_label = if crate::follows_live_accent(settings.design) {
+        "Match my lights"
+    } else { "Default" };
+    let options = std::iter::once((default_label, None))
+        .chain(ACCENT_SWATCHES.iter().map(|&(name, rgb)| (name, Some(rgb))))
+        .collect::<Vec<_>>();
     let mut accent_rows = column![].spacing(7);
-    let mut row_a = row![
-        button(
-            row![
-                status_dot(settings.design.palette().brass, 9.5),
-                text(if crate::follows_live_accent(settings.design) {
-                    "Match my lights"
-                } else {
-                    "Default"
-                })
-                .size(11.5)
-                .font(font),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .width(Length::Fill)
-        .class(theme::card_button_cls(appr.accent_override.is_none()))
-        .on_press(Message::SetAccentOverride(None)),
-    ]
-    .spacing(7);
-
-    for (idx, (name, rgb)) in ACCENT_SWATCHES.iter().enumerate() {
-        let selected = appr.accent_override == Some(*rgb);
-        let btn = button(
-            row![
-                color_dot(*rgb, 10.0),
-                text(*name)
-                    .size(11.5)
-                    .font(if selected {
-                        theme::ui_semibold(t.design)
-                    } else {
-                        font
-                    }),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 10])
-        .width(Length::Fill)
-        .class(theme::card_button_cls(selected))
-        .on_press(Message::SetAccentOverride(Some(*rgb)));
-
-        if idx < 3 {
-            row_a = row_a.push(btn);
-        }
-    }
-    accent_rows = accent_rows.push(row_a);
-
-    if ACCENT_SWATCHES.len() > 3 {
-        let mut row_b = row![].spacing(7);
-        for (name, rgb) in ACCENT_SWATCHES.iter().skip(3) {
-            let selected = appr.accent_override == Some(*rgb);
-            row_b = row_b.push(
-                button(
-                    row![
-                        color_dot(*rgb, 10.0),
-                        text(*name)
-                            .size(11.5)
-                            .font(if selected {
-                                theme::ui_semibold(t.design)
-                            } else {
-                                font
-                            }),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([6, 10])
-                .width(Length::Fill)
+    for chunk in options.chunks(columns) {
+        let mut line = row![].spacing(7);
+        for &(name, value) in chunk {
+            let selected = appr.accent_override == value;
+            let dot = match value {
+                Some(c) => color_dot(c, 10.0),
+                None => status_dot(settings.design.palette().brass, 9.5),
+            };
+            line = line.push(button(row![dot, text(name).size(11.5)
+                .font(if selected { theme::ui_semibold(t.design) } else { font })]
+                .spacing(6).align_y(Alignment::Center))
+                .padding([6,10]).width(Length::Fill)
                 .class(theme::card_button_cls(selected))
-                .on_press(Message::SetAccentOverride(Some(*rgb))),
-            );
+                .on_press(Message::SetAccentOverride(value)));
         }
-        accent_rows = accent_rows.push(row_b);
+        for _ in chunk.len()..columns {
+            line = line.push(Space::new().width(Length::Fill));
+        }
+        accent_rows = accent_rows.push(line);
     }
 
     let custom_hex_preview = airglow_core::config::parse_hex_rgb(&app.accent_hex_draft)
@@ -7273,7 +7418,7 @@ fn view_settings_appearance<'a>(
             .align_y(Alignment::Center),
             accent_rows,
             row![
-                text(if t.glass { "Custom colour" } else { "Custom #HEX:" })
+                text(if slim { "Hex" } else if t.glass { "Custom colour" } else { "Custom #HEX:" })
                     .size(12)
                     .font(font)
                     .color(theme::rgb(if t.glass { p.ink_3 } else { p.ink_2 })),
@@ -7307,7 +7452,7 @@ fn view_settings_appearance<'a>(
 
     let mut looks_rows: Vec<Element<'a, Message>> =
         Vec::with_capacity(app.snapshot.config.saved_looks.len().div_ceil(2));
-    for chunk in app.snapshot.config.saved_looks.chunks(2) {
+    for chunk in app.snapshot.config.saved_looks.chunks(if slim { 1 } else { 2 }) {
         let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(2);
         for look in chunk {
             let is_active = settings.design == look.design
@@ -7371,42 +7516,48 @@ fn view_settings_appearance<'a>(
                 );
             }
         }
-        if chunk.len() == 1 {
+        if !slim && chunk.len() == 1 {
             r_items.push(Space::new().width(Length::Fill).into());
         }
         looks_rows.push(Row::with_children(r_items).spacing(7).into());
     }
     let looks_grid = Column::with_children(looks_rows).spacing(7);
 
+    let look_title = row![
+        icon_canvas(UiIcon::Customize, theme::rgb(head_icon(t, p.brass_hi)), 14.5),
+        text("Saved looks")
+            .size(title_px(t))
+            .font(theme::ui_semibold(t.design))
+            .color(theme::rgb(t.p.ink)),
+        Space::new().width(Length::Fill),
+        watch_text_input(
+            text_input("Name this look…", &app.look_name_draft)
+                .size(if t.glass { 12.5 } else { 12.0 })
+                .padding(if t.glass { [6, 10] } else { [5, 5] })
+                .style(theme::text_input_style(t))
+                .on_input(Message::LookNameDraftChanged)
+                .on_submit(Message::SaveLook)
+                .width(Length::Fixed(156.0)),
+        ),
+        button(
+            text(if t.glass { "Save" } else { "+ Save" })
+                .size(11.5)
+                .font(theme::ui_semibold(t.design)),
+        )
+        .padding([6, 12])
+        .style(theme::btn_primary(t))
+        .on_press(Message::SaveLook),
+    ]
+    .spacing(if t.glass { 8 } else { 7 })
+    .align_y(Alignment::Center);
+    let look_title: Element<'a, Message> = if slim {
+        look_title.wrap().vertical_spacing(6).into()
+    } else {
+        look_title.into()
+    };
     let looks_card = container(
         column![
-            row![
-                icon_canvas(UiIcon::Customize, theme::rgb(head_icon(t, p.brass_hi)), 14.5),
-                text("Saved looks")
-                    .size(title_px(t))
-                    .font(theme::ui_semibold(t.design))
-                    .color(theme::rgb(t.p.ink)),
-                Space::new().width(Length::Fill),
-                watch_text_input(
-                    text_input("Name this look…", &app.look_name_draft)
-                        .size(if t.glass { 12.5 } else { 12.0 })
-                        .padding(if t.glass { [6, 10] } else { [5, 5] })
-                        .style(theme::text_input_style(t))
-                        .on_input(Message::LookNameDraftChanged)
-                        .on_submit(Message::SaveLook)
-                        .width(Length::Fixed(156.0)),
-                ),
-                button(
-                    text(if t.glass { "Save" } else { "+ Save" })
-                        .size(11.5)
-                        .font(theme::ui_semibold(t.design)),
-                )
-                .padding([6, 12])
-                .style(theme::btn_primary(t))
-                .on_press(Message::SaveLook),
-            ]
-            .spacing(if t.glass { 8 } else { 7 })
-            .align_y(Alignment::Center),
+            look_title,
             looks_grid,
         ]
         .spacing(if t.glass { 12 } else { 10 }),
@@ -7415,7 +7566,11 @@ fn view_settings_appearance<'a>(
     .width(Length::Fill)
     .class(theme::rich_instrument_card_cls(card_tint(t, p.brass), false));
 
-    let top_bento_row = row![accent_card, looks_card].spacing(t.sp(if t.glass { 16 } else { 14 }));
+    let top_bento_row: Element<'a, Message> = if stacked {
+        column![accent_card,looks_card].spacing(t.sp(12)).into()
+    } else {
+        row![accent_card, looks_card].spacing(t.sp(if t.glass { 16 } else { 14 })).into()
+    };
 
     // Rig Visuals, GPU Power Mode, Viewport & UI Scale (`Auto (HiDPI) | 100% | 115% | 125% | 140%`)
     let mut scale_btns: Vec<Element<'a, Message>> = Vec::with_capacity(UI_SCALE_PRESETS.len());
@@ -7482,7 +7637,50 @@ fn view_settings_appearance<'a>(
     }
     let motion_seg = Row::with_children(motion_btns).spacing(3);
 
-    let perf_body: Element<'a, Message> = if t.glass {
+    let perf_body: Element<'a, Message> = if t.chapters() {
+        let bold = theme::ui_semibold(t.design);
+        let group = |name: &'static str, choices: Row<'a, Message>| -> Element<'a, Message> {
+            let label = text(name).font(bold).size(12.5).color(theme::rgb(p.ink_2));
+            let options = container(choices.wrap().vertical_spacing(4)).padding(3)
+                .style(theme::segmented_track_style(t));
+            if available < 590.0 {
+                column![label,options].spacing(4).into()
+            } else {
+                row![label.width(110.0),options].spacing(6).align_y(Alignment::Center).into()
+            }
+        };
+        let toggle = |label: &'static str, on: bool, action: Message| {
+            row![pill_toggle(t,on,action),text(label).size(12.5)].spacing(6).align_y(Alignment::Center)
+        };
+        let controls = column![
+            row![text("Rig and display").font(bold).size(16),
+                text("Zoom   Ctrl +   Ctrl −   Ctrl 0").font(font).size(12).color(theme::rgb(p.ink_3))]
+                .spacing(22).align_y(Alignment::Center).wrap().vertical_spacing(4),
+            group("Interface scale",scale_seg),
+            group("Motion",motion_seg),
+            group("Frame rate",fps_seg),
+            group("Rig style",rig_seg),
+        ].spacing(12).width(Length::FillPortion(3));
+        let mut rig_row = row![controls].spacing(18).align_y(Alignment::Center);
+        if app.appearance_preview_visible() {
+            rig_row = rig_row.push(crate::chapters::setup_preview(app));
+        }
+        column![
+            rig_row,
+            crate::views::rule_line(theme::rgb(t.line_soft),true),
+            row![
+                toggle("Airflow ribbons",appr.airflow_lines,Message::ToggleAirflowLines),
+                toggle("Spinning fans",appr.spinning_fans,Message::ToggleSpinningFans),
+                toggle("LED bloom",appr.ambient_bloom,Message::ToggleAmbientBloom),
+                toggle("Atmospheric motes",appr.firefly_particles,Message::ToggleFireflyParticles),
+                toggle("Animate lighting on Overview",appr.overview_stage_animated,
+                    Message::ToggleOverviewStageAnimation),
+                toggle("Compact density",appr.compact_density,Message::ToggleCompactDensity),
+                toggle("Fill ultrawide displays",app.snapshot.config.fullscreen_fill_width,
+                    Message::SetFullscreenFillWidth(!app.snapshot.config.fullscreen_fill_width)),
+            ].spacing(18).align_y(Alignment::Center).wrap().vertical_spacing(10)
+        ].spacing(12).into()
+    } else if t.glass {
         // Glass: a settings list. Label and hint on the left, the control on the right.
         let setting = |title: &'static str, hint: &'static str, control: Element<'a, Message>| {
             row![
@@ -7760,10 +7958,11 @@ fn view_settings_appearance<'a>(
         false,
     ));
 
-    // 13-Design Visual Gallery
+    // Keep every preview and its selection button usable on narrow windows.
+    let preview_cols = if slim { 1 } else if stacked { 2 } else { 3 };
     let mut grid_rows: Vec<Element<'a, Message>> =
         Vec::with_capacity(DesignId::ALL.len().div_ceil(3));
-    for chunk in DesignId::ALL.chunks(3) {
+    for chunk in DesignId::ALL.chunks(preview_cols) {
         let mut r_items: Vec<Element<'a, Message>> = Vec::with_capacity(3);
         for &d in chunk {
             let selected = settings.design == d;
@@ -7835,7 +8034,7 @@ fn view_settings_appearance<'a>(
                 .into(),
             );
         }
-        for _ in chunk.len()..3 {
+        for _ in chunk.len()..preview_cols {
             r_items.push(Space::new().width(Length::Fill).into());
         }
         grid_rows.push(Row::with_children(r_items).spacing(12).into());
@@ -8758,7 +8957,23 @@ fn view_settings_general<'a>(
         None => "Connect a power sensor to see an estimate.".to_string(),
     };
 
-    let units_body: Element<'a, Message> = if t.glass {
+    let units_body: Element<'a, Message> = if t.chapters() && app.window_size.width < 625.0 {
+        column![
+            text("Temperature").size(14).font(theme::ui_semibold(t.design)),
+            temp_seg,
+            text("Electricity price per kWh").size(14).font(theme::ui_semibold(t.design)),
+            row![text("€").size(14),
+                watch_text_input(text_input("0.3797", &app.tariff_draft)
+                    .font(mono).size(input_px(t))
+                    .style(theme::text_input_style(t))
+                    .on_input(Message::SetTariffDraft)
+                    .width(Length::Fixed(110.0))),
+            ].spacing(8).align_y(Alignment::Center),
+            text(estimate).size(12).color(theme::rgb(p.ink_2)),
+            text("Overview history").size(14).font(theme::ui_semibold(t.design)),
+            container(pulse_seg.wrap()).padding(3).style(theme::segmented_track_style(t)),
+        ].spacing(10).into()
+    } else if t.glass {
         column![
             card_header(t, UiIcon::Sliders, t.data_primary, "Units, energy price and history"),
             column![
@@ -8962,9 +9177,16 @@ fn view_settings_general<'a>(
     .style(theme::panel_style(t));
 
     let gap = t.sp(if t.glass { 16 } else { 14 });
+    let settings_pair: Element<'a,Message> = if t.chapters() && app.window_size.width < 1090.0 {
+        column![units_card,windows_card].spacing(gap).into()
+    } else {
+        row![units_card,windows_card].spacing(gap).into()
+    };
     let mut page = column![
-        settings_heading(t, "General", "Units, energy price, startup and the tray."),
-        row![units_card, windows_card].spacing(gap),
+        settings_heading(t, "General", if crate::launch_flags().preview {
+            "Units, energy price and sample readings."
+        } else { "Units, energy price, startup and the tray." }),
+        settings_pair,
         workspaces_summary,
     ]
     .spacing(gap);
@@ -9352,13 +9574,18 @@ fn view_settings_lighting_cooling<'a>(
         ));
 
     let gap = t.sp(if t.glass { 16 } else { 14 });
+    let panels: Element<'a,Message> = if t.chapters() && app.window_size.width < 1185.0 {
+        column![lighting_card, cooling_card].spacing(gap).into()
+    } else {
+        row![lighting_card, cooling_card].spacing(gap).into()
+    };
     column![
         settings_heading(
             t,
             "Lighting and cooling",
             "Set sleep behavior, temperature sources and fan response.",
         ),
-        row![lighting_card, cooling_card].spacing(gap),
+        panels,
     ]
     .spacing(gap)
     .into()
@@ -10082,7 +10309,7 @@ fn view_settings_backup<'a>(
                     .on_press(Message::ImportPythonSettings)),
                 button(
                     row![
-                        icon_canvas(UiIcon::Reset, theme::rgb(p.hot), 13.0),
+                        icon_canvas(UiIcon::Reset, theme::danger_ink(t), 13.0),
                         text("Reset workspace")
                             .size(12)
                             .font(theme::ui_semibold(t.design)),

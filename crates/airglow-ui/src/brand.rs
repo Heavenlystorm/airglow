@@ -17,10 +17,17 @@ pub fn app_icon_rgba(size: u32) -> Vec<u8> {
     render_mark(size, Some([18, 20, 24]), [236, 235, 230], [110, 240, 160])
 }
 
-/// Returns a cached 64×64 Iced window icon so tray restores never re-rasterize or re-validate it.
+/// Cache the horizon mark for the desktop window and task switcher.
 pub fn cached_app_window_icon() -> Option<iced::window::Icon> {
     APP_WINDOW_ICON
-        .get_or_init(|| iced::window::icon::from_rgba(app_icon_rgba(64), 64, 64).ok())
+        .get_or_init(|| {
+            let png = ::image::load_from_memory_with_format(
+                include_bytes!("../assets/chapters/icon.png"),
+                ::image::ImageFormat::Png,
+            ).ok()?.to_rgba8();
+            let (w, h) = png.dimensions();
+            iced::window::icon::from_rgba(png.into_raw(), w, h).ok()
+        })
         .clone()
 }
 

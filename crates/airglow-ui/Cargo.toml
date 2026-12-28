@@ -27,3 +27,6 @@ tokio = { workspace = true, features = ["signal"] }
 [[bench]]
 name = "ui_perf"
 harness = false
+
+[dev-dependencies]
+iced_runtime = "0.14"

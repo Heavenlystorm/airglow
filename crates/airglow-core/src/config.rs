@@ -58,8 +58,9 @@ impl TempUnit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DesignId {
-    #[default]
     Aurora,
+    #[default]
+    Chapters,
     Nightlight,
     Firefly,
     Graphite,
@@ -77,7 +78,8 @@ pub enum DesignId {
 }
 
 impl DesignId {
-    pub const ALL: [DesignId; 15] = [
+    pub const ALL: [DesignId; 16] = [
+        DesignId::Chapters,
         DesignId::Aurora,
         DesignId::Nightlight,
         DesignId::Firefly,
@@ -98,6 +100,7 @@ impl DesignId {
     pub fn label(self) -> &'static str {
         match self {
             Self::Aurora => "Aurora",
+            Self::Chapters => "Chapters",
             Self::Nightlight => "Nightlight",
             Self::Firefly => "Firefly",
             Self::Graphite => "Graphite",
@@ -118,6 +121,7 @@ impl DesignId {
     pub fn tagline(self) -> &'static str {
         match self {
             Self::Aurora => "Frosted glass over the glow of your rig",
+            Self::Chapters => "Airglow in paper, light and air",
             Self::Nightlight => "Ink-violet calm, lit by the colour of your rig",
             Self::Firefly => "Dusk plum, glowing lantern moth, apricot and mint",
             Self::Graphite => "Charcoal workshop, warm ivory and brass",
@@ -137,6 +141,26 @@ impl DesignId {
 
     pub fn palette(self) -> DesignPalette {
         match self {
+            Self::Chapters => DesignPalette {
+                is_light: true,
+                square_corners: false,
+                monospaced: false,
+                ground: 0xd9edfb,
+                panel: 0xf9fcfe,
+                raised: 0xc5dff2,
+                well: 0xe5eff8,
+                line: 0xadc4d9,
+                ink: 0x0b2149,
+                ink_2: 0x2d4d70,
+                ink_3: 0x44617d,
+                brass: 0x1644ae,
+                brass_hi: 0x112f86,
+                hot: 0xb72613,
+                warm: 0x8e4403,
+                ok: 0x036358,
+                radius_panel: 9.0,
+                radius_ctl: 5.0,
+            },
             Self::Aurora => DesignPalette {
                 is_light: false,
                 square_corners: false,
@@ -1258,7 +1282,7 @@ fn default_global_hotkeys() -> bool {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            design: DesignId::Aurora,
+            design: DesignId::default(),
             // Linux reads hwmon directly unless the user supplies a remote sensor endpoint.
             lhm_url: if cfg!(target_os = "linux") {
                 String::new()
@@ -1665,11 +1689,21 @@ impl OverviewTile {
 pub struct OverviewWorkspace {
     pub id: String,
     pub name: String,
+    /// Keep the thermal instruments when a Cooling workspace is renamed.
+    #[serde(default)]
+    pub cooling: bool,
     #[serde(default)]
     pub tiles: Vec<OverviewTile>,
 }
 
 impl OverviewWorkspace {
+    /// The built-in Cooling instruments already show these sensor values.
+    pub fn shows(&self, kind: &OverviewTileKind) -> bool {
+        use OverviewTileKind as Kind;
+        (self.cooling && matches!(kind, Kind::CpuTemp | Kind::GpuTemp | Kind::Fans))
+            || self.tiles.iter().any(|tile| &tile.kind == kind)
+    }
+
     pub fn can_add_tile(&self) -> bool {
         self.tiles.len() < PINNED_TILE_LIMIT
     }
@@ -1682,6 +1716,7 @@ impl OverviewWorkspace {
         Self {
             id: "default".to_string(),
             name: "My workspace".to_string(),
+            cooling: false,
             tiles: vec![
                 OverviewTile::with_dims(
                     "lighting-1",
@@ -1776,10 +1811,33 @@ impl OverviewWorkspace {
         Self::starter_templates_slice().to_vec()
     }
 
+    fn cooling_workspace() -> Self {
+        use OverviewTileKind as Kind;
+        let mut ws = Self::default_workspace();
+        ws.id = "chapters-cooling".into();
+        ws.name = "Cooling".into();
+        ws.cooling = true;
+        ws.tiles.retain(|tile| {
+            !matches!(tile.kind, Kind::CpuTemp | Kind::GpuTemp | Kind::Fans | Kind::NetDown)
+        });
+        ws.tiles.sort_by_key(|tile| match tile.kind {
+            Kind::Lighting => 0,
+            Kind::PowerDraw => 1,
+            Kind::CpuLoad => 2,
+            Kind::GpuLoad => 3,
+            Kind::Profiles => 4,
+            Kind::RamUsage => 5,
+            Kind::DriveTemp => 6,
+            _ => 7,
+        });
+        ws
+    }
+
     fn build_starter_templates() -> Vec<Self> {
         vec![
             Self {
                 id: "gaming".to_string(),
+                cooling: false,
                 name: "Gaming".to_string(),
                 tiles: vec![
                     OverviewTile::with_layout(
@@ -1849,6 +1907,7 @@ impl OverviewWorkspace {
             },
             Self {
                 id: "quiet-studio".to_string(),
+                cooling: false,
                 name: "Quiet Studio".to_string(),
                 tiles: vec![
                     OverviewTile::with_layout(
@@ -1911,6 +1970,7 @@ impl OverviewWorkspace {
             },
             Self {
                 id: "thermal-lab".to_string(),
+                cooling: false,
                 name: "Thermal Lab".to_string(),
                 tiles: vec![
                     OverviewTile::with_layout(
@@ -2006,6 +2066,7 @@ impl OverviewWorkspace {
                     ),
                 ],
             },
+            Self::cooling_workspace(),
         ]
     }
 }
@@ -2095,6 +2156,9 @@ impl WindowState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
     pub settings: AppSettings,
+    /// Persist the one-time 4.0 welcome with the next normal settings save.
+    #[serde(default)]
+    pub chapters_initialized: bool,
     #[serde(default)]
     pub appearance: AppearanceConfig,
     #[serde(default = "default_saved_looks")]
@@ -2180,6 +2244,53 @@ pub fn normalize_dismissed_zone_ids(ids: &mut Vec<String>) {
 }
 
 impl AppConfig {
+    /// Upgrade the old default appearance without replacing a user's workspace.
+    /// Leave other looks, hardware assignments, scenes and curves untouched.
+    pub(crate) fn introduce_chapters(&mut self) {
+        if self.chapters_initialized {
+            return;
+        }
+        self.chapters_initialized = true;
+        if !matches!(self.settings.design, DesignId::Aurora | DesignId::Chapters) {
+            return;
+        }
+        self.settings.design = DesignId::Chapters;
+        if !self.can_create_workspace() || self.overview_workspaces.iter().any(|w| w.cooling) {
+            return;
+        }
+        let mut ws = OverviewWorkspace::cooling_workspace();
+        let mut suffix = 2;
+        while self.overview_workspaces.iter().any(|old| {
+            old.id.eq_ignore_ascii_case(&ws.id) || old.name.eq_ignore_ascii_case(&ws.name)
+        }) {
+            ws.id = format!("chapters-cooling-{suffix}");
+            ws.name = format!("Cooling {suffix}");
+            suffix += 1;
+        }
+        self.active_workspace_id = ws.id.clone();
+        self.overview_workspaces.insert(0, ws);
+    }
+
+    /// An editable example for an empty --preview directory only.
+    pub(crate) fn seed_preview_scene(&mut self) {
+        self.scene.params.colors = vec![[255, 67, 25], [255, 217, 153]];
+        self.scene.params.speed = 22;
+        self.scene.params.angle = 24;
+        let id = String::from("first-light");
+        self.presets.insert(0, Preset {
+            id: id.clone(),
+            name: "First Light".into(),
+            description: "Vermilion to candlelight".into(),
+            effect: self.scene.effect,
+            params: self.scene.params.clone(),
+            brightness: self.scene.brightness,
+            fan_curve: self.active_curve.clone(),
+            studio_stack: None,
+            zone_overrides: BTreeMap::new(),
+        });
+        self.active_preset = Some(id);
+    }
+
     /// Studio and automation commands can arrive from an older UI snapshot.
     /// Validate again before changing any persisted selection or collection.
     pub fn can_add_automation(&self, action: &Action) -> Result<(), &'static str> {
@@ -2705,6 +2816,10 @@ impl AppConfig {
     }
 
     pub fn reset_active_workspace(&mut self) {
+        if self.active_workspace().cooling {
+            self.active_workspace_mut().tiles = OverviewWorkspace::cooling_workspace().tiles;
+            return;
+        }
         let active_id = self.active_workspace().id.as_str();
         let template_tiles = OverviewWorkspace::starter_templates_slice()
             .iter()
@@ -2771,6 +2886,7 @@ impl AppConfig {
         self.overview_workspaces.push(OverviewWorkspace {
             id: id.clone(),
             name: final_name,
+            cooling: matched_template.is_some_and(|t| t.cooling),
             tiles,
         });
         self.active_workspace_id = id.clone();
@@ -2921,6 +3037,7 @@ impl Default for AppConfig {
 
         Self {
             settings: AppSettings::default(),
+            chapters_initialized: false,
             appearance: AppearanceConfig::default(),
             saved_looks: default_saved_looks(),
             scene: SceneConfig::default(),
@@ -3994,6 +4111,7 @@ impl Drop for ConfigWriter {
 pub fn parse_design_id(s: &str) -> DesignId {
     match s.trim().to_ascii_lowercase().as_str() {
         "aurora" => DesignId::Aurora,
+        "chapters" => DesignId::Chapters,
         "nightlight" => DesignId::Nightlight,
         "firefly" => DesignId::Firefly,
         "graphite" => DesignId::Graphite,
@@ -4677,6 +4795,7 @@ pub fn apply_migrated_data_with_warnings(cfg: &mut AppConfig, data: &MigratedDat
         } else {
             cfg.overview_workspaces.push(OverviewWorkspace {
                 id: target_slug.clone(),
+                cooling: false,
                 name: ws_raw.to_string(),
                 tiles: OverviewWorkspace::default_workspace().tiles,
             });
@@ -4786,18 +4905,75 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_fifteen_designs_have_distinct_names_and_valid_color_order() {
-        assert_eq!(DesignId::ALL.len(), 15);
-        assert_eq!(DesignId::default(), DesignId::Aurora);
-        assert_eq!(DesignId::ALL[0], DesignId::Aurora);
+    fn chapters_upgrade_keeps_the_entire_36_rig_and_is_idempotent() {
+        let mut old = AppConfig::default();
+        old.settings.design = DesignId::Aurora;
+        old.settings.temp_unit = TempUnit::F;
+        old.active_curve = "silent".into();
+        old.create_workspace("Cooling", Some("gaming")).unwrap();
+        old.active_workspace_mut().id = "chapters-cooling".into();
+        old.active_workspace_id = "chapters-cooling".into();
+        old.active_workspace_mut().tiles.reverse();
+        let mut json = serde_json::to_value(&old).unwrap();
+        json.as_object_mut().unwrap().remove("chapters_initialized");
+        for w in json["overview_workspaces"].as_array_mut().unwrap() {
+            w.as_object_mut().unwrap().remove("cooling");
+        }
+        let mut cfg: AppConfig = serde_json::from_value(json).unwrap();
+        cfg.introduce_chapters();
+        assert_eq!(cfg.settings.design, DesignId::Chapters);
+        assert_eq!(cfg.active_workspace().name, "Cooling 2");
+        assert!(cfg.active_workspace().cooling);
+        assert_eq!(&cfg.overview_workspaces[1..], old.overview_workspaces.as_slice());
+        let new_id = cfg.active_workspace_id.clone();
+        assert!(cfg.switch_workspace("chapters-cooling"));
+        assert!(cfg.delete_workspace(&new_id));
+        cfg.settings.design = DesignId::Aurora;
+        let mut saved: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        saved.introduce_chapters();
+        old.chapters_initialized = true;
+        assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(old).unwrap());
+    }
+
+    #[test]
+    fn chapters_respects_alternative_looks_capacity_and_workspace_reset() {
+        let mut cfg = AppConfig::default();
+        cfg.settings.design = DesignId::Contrast;
+        cfg.introduce_chapters();
+        assert_eq!(cfg.settings.design, DesignId::Contrast);
+        assert_eq!(cfg.overview_workspaces.len(), 1);
+        let id = cfg.create_workspace("Thermals", Some("chapters-cooling")).unwrap();
+        assert!(cfg.active_workspace().cooling);
+        cfg.rename_workspace(&id, "Studio");
+        cfg.active_workspace_mut().tiles.clear();
+        cfg.reset_active_workspace();
+        assert_eq!(cfg.active_workspace().tiles, OverviewWorkspace::cooling_workspace().tiles);
+        assert_eq!(cfg.active_workspace().name, "Studio");
+        let mut full = AppConfig::default();
+        while full.can_create_workspace() {
+            full.create_workspace("Layout", None).unwrap();
+        }
+        let workspaces = full.overview_workspaces.clone();
+        let active = full.active_workspace_id.clone();
+        full.introduce_chapters();
+        assert_eq!(full.overview_workspaces, workspaces);
+        assert_eq!(full.active_workspace_id, active);
+    }
+
+    #[test]
+    fn all_designs_have_distinct_names_and_valid_color_order() {
+        assert_eq!(DesignId::ALL.len(), 16);
+        assert_eq!(parse_design_id("chapters"), DesignId::Chapters);
+        assert_eq!(DesignId::default(), DesignId::Chapters);
+        assert_eq!(DesignId::ALL[0], DesignId::Chapters);
         assert_eq!(parse_design_id("aurora"), DesignId::Aurora);
         assert_eq!(parse_design_id("nightlight"), DesignId::Nightlight);
         assert_eq!(parse_design_id("firefly"), DesignId::Firefly);
-        assert_eq!(AppSettings::default().design, DesignId::Aurora);
+        assert_eq!(AppSettings::default().design, DesignId::Chapters);
         let mut labels: Vec<&str> = DesignId::ALL.iter().map(|d| d.label()).collect();
         labels.sort_unstable();
         labels.dedup();
-        assert_eq!(labels.len(), 15);
+        assert_eq!(labels.len(), DesignId::ALL.len());
         assert_eq!(ColorOrder::Grb.reorder([10, 20, 30]), [20, 10, 30]);
         assert_eq!(TempUnit::C.format_temp(50.0), "50°C");
         assert_eq!(TempUnit::F.format_temp(50.0), "122°F");
@@ -5158,6 +5334,7 @@ mod tests {
         let mut legacy_cfg = AppConfig {
             overview_workspaces: vec![OverviewWorkspace {
                 id: "my-workspace".to_string(),
+                cooling: false,
                 name: "My workspace".to_string(),
                 tiles: vec![
                     OverviewTile::with_layout(
@@ -5290,7 +5467,7 @@ mod tests {
         // Starter templates exist
         let templates = OverviewWorkspace::starter_templates();
         let names: Vec<&str> = templates.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["Gaming", "Quiet Studio", "Thermal Lab"]);
+        assert_eq!(names, vec!["Gaming", "Quiet Studio", "Thermal Lab", "Cooling"]);
 
         // Create workspace from template
         let gaming_id = cfg
@@ -6429,6 +6606,7 @@ mod tests {
         cfg.overview_workspaces = (0..20)
             .map(|i| OverviewWorkspace {
                 id: format!("ws-{i}"),
+                cooling: false,
                 name: format!("WS {i}"),
                 tiles: (0..90)
                     .map(|t| OverviewTile::new(format!("t-{t}"), OverviewTileKind::CpuTemp))

@@ -3044,7 +3044,9 @@ fn draw_plain_series_head(
 
 /// Shared by the plot and its legend, including overridden accents.
 pub(crate) fn power_graph_colors(p: DesignPalette, accent: Option<[u8; 3]>) -> (u32, u32) {
-    if is_aurora_palette(p) {
+    if crate::chapters::is_wind(p) {
+        (0x1644ae, 0xb23513)
+    } else if is_aurora_palette(p) {
         (crate::theme::AURORA_MINT, crate::theme::AURORA_LILAC)
     } else if is_firefly_palette(p) {
         let gpu = accent.map_or(0xd1b9f0, |c| {

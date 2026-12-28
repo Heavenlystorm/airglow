@@ -30,7 +30,7 @@ pub fn has_sensor(workspace: &OverviewWorkspace, id: &str) -> bool {
 impl PinTarget {
     pub fn pinned(&self, workspace: &OverviewWorkspace) -> bool {
         match self {
-            Self::Builtin(kind) => workspace.tiles.iter().any(|tile| tile.kind == *kind),
+            Self::Builtin(kind) => workspace.shows(kind),
             Self::Sensor(id) => has_sensor(workspace, id),
         }
     }

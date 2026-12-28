@@ -48,6 +48,38 @@ fn keyboard_quit_preserves_the_tray_preference() {
 }
 
 #[test]
+fn upgrade_preserves_the_previous_workspace_and_an_explicit_return_to_aurora() {
+    isolated("upgrade_preserves_the_previous_workspace_and_an_explicit_return_to_aurora", false, || {
+        use airglow_core::config::DesignId;
+        let store = ConfigStore::new(default_data_dir());
+        let mut cfg = AppConfig { auto_check_updates: false, ..Default::default() };
+        cfg.settings.design = DesignId::Aurora;
+        cfg.settings.global_hotkeys_enabled = false;
+        cfg.settings.ipc_enabled = false;
+        cfg.settings.lhm_url.clear();
+        cfg.settings.openrgb_enabled = false;
+        cfg.scene.brightness = 46;
+        let id = cfg.create_workspace("Editing", Some("quiet-studio")).unwrap();
+        store.save(&cfg).unwrap();
+        let mut app = AirglowApp::new_headless(EngineHandle::start());
+        assert_eq!(app.snapshot.config.settings.design, DesignId::Chapters);
+        assert!(app.snapshot.config.active_workspace().cooling);
+        assert_eq!(app.snapshot.config.scene.brightness, 46);
+        assert_eq!(app.snapshot.config.fan_curves, cfg.fan_curves);
+        assert!(!app.snapshot.config.settings.demo_mode);
+        dispatch(&mut app, Message::SwitchWorkspace(id.clone()));
+        dispatch(&mut app, Message::SetDesign(DesignId::Aurora));
+        app.engine.shutdown();
+        let mut reopened = AirglowApp::new_headless(EngineHandle::start());
+        let after = &reopened.snapshot.config;
+        assert_eq!(after.settings.design, DesignId::Aurora);
+        assert_eq!(after.active_workspace(), cfg.active_workspace());
+        assert_eq!(after.overview_workspaces.len(), cfg.overview_workspaces.len() + 1);
+        reopened.engine.shutdown();
+    });
+}
+
+#[test]
 fn review_saved_changes_and_recover_an_import() {
     isolated(
         "review_saved_changes_and_recover_an_import",
@@ -209,6 +241,8 @@ fn exercise_preview() {
 fn exercise_recovery() {
     let store = ConfigStore::new(default_data_dir());
     let mut cfg = AppConfig {
+        // Recovery restores a workspace chosen after the first upgrade.
+        chapters_initialized: true,
         auto_check_updates: false,
         ..Default::default()
     };
@@ -343,6 +377,7 @@ fn exercise_ui() {
     assert_eq!(app.setup_guide, None);
 
     dispatch(&mut app, Message::SelectTab(Tab::Devices));
+    assert!(app.snapshot.config.active_workspace().cooling);
     let pins = app.snapshot.config.active_workspace().tiles.len();
     dispatch(
         &mut app,

@@ -1653,6 +1653,9 @@ impl EngineHandle {
             store.load_or_migrate_with_report().0
         };
         let mut config = outcome.config;
+        if !outcome.loaded_from_corrupt {
+            config.introduce_chapters();
+        }
         if preview {
             config.auto_check_updates = false;
             config.settings.start_with_windows = false;
@@ -1662,6 +1665,7 @@ impl EngineHandle {
             config.settings.lhm_url.clear();
             if fresh_preview {
                 config.settings.demo_mode = true;
+                config.seed_preview_scene();
             }
         }
         let loaded_from_corrupt = outcome.loaded_from_corrupt;
@@ -2423,7 +2427,9 @@ fn format_hub_port_rpms(port_rpms: &[(u8, u16)]) -> Vec<(String, u16)> {
     out
 }
 
-fn update_display_fan_rpms(
+/// Populate the tachometer readout. Pure presentation logic shared with the
+/// interactive preview. Does not read or write any hardware.
+pub fn update_display_fan_rpms(
     out: &mut Vec<(String, u16)>,
     usb: &[(String, u16)],
     sensors: &SensorSnapshot,

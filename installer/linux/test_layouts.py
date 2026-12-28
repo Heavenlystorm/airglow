@@ -180,14 +180,16 @@ class Editor:
         return ImageGrab.grab(bbox=box, xdisplay=os.environ["DISPLAY"]).convert("RGB")
 
     def header(self):
-        # The default theme's blue Done button anchors both responsive headers.
+        # Chapters uses apricot for Done. Retain the Aurora blue anchor too.
         frame = self.capture()
         # A stacked header wraps Done and Cancel to a second, left-aligned row.
         for left in [frame.width - 146, 145]:
             crop = frame.crop((left, 66, left + 130, 162))
             pixels = crop.get_flattened_data() if hasattr(crop, "get_flattened_data") else crop.getdata()
             dots = [(i % crop.width, i // crop.width)
-                    for i, (r, g, b) in enumerate(pixels) if b > 185 and g > 145 and g - r > 55]
+                    for i, (r, g, b) in enumerate(pixels)
+                    if (r > 230 and 160 < g < 212 and 120 < b < 170)
+                    or (b > 185 and g > 145 and g - r > 55)]
             if len(dots) > 825:
                 return (left + sum(x for x, _ in dots) // len(dots),
                         66 + sum(y for _, y in dots) // len(dots))
@@ -302,6 +304,10 @@ class Editor:
             base = self.saved("first save", lambda c: c.get("pc_layout", {}).get("preset") == "mid_tower")
             self.finish()
         base.pop("window_state", None)
+        # The mask below isolates blue LEDs from the case and labels. Keep the
+        # fixture independent of the current preview preset and its animation.
+        base["active_preset"] = None
+        base["scene"]["params"].update(colors=[[45, 70, 255], [95, 98, 255]], speed=0)
         for preset in presets:
             zones = fixtures(preset)
             plan = dict(preset=preset, peripherals=preset in EXTERNAL, automatic=False)

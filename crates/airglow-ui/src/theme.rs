@@ -1,4 +1,4 @@
-//! Maps all 13 Airglow interface designs (with Firefly as the flagship dusk-plum + moth + pink/apricot/mint look)
+//! Maps the Airglow interface designs
 //! into Iced themes, typography helpers, and tactile milled-hardware surface & control styles.
 
 #![allow(dead_code)]
@@ -54,6 +54,26 @@ impl DesignTokens {
     ) -> Self {
         let p = design.palette();
         let mut tokens = match design {
+            DesignId::Chapters => Self {
+                design,
+                p,
+                accent_override: None,
+                compact_density,
+                line_soft: 0xc3d6e5,
+                data_primary: 0x164bb3,
+                data_secondary: 0xb4361b,
+                pink_rose: 0x9a2857,
+                appbar_left: p.ground,
+                appbar_mid: p.ground,
+                appbar_right: p.ground,
+                appbar_border: 0xd3e0ee,
+                primary_ink: 0xffffff,
+                flat_surface: true,
+                pill_tabs: false,
+                pill_controls: false,
+                borderless: true,
+                glass: false,
+            },
             DesignId::Aurora => Self {
                 design,
                 p,
@@ -297,6 +317,10 @@ impl DesignTokens {
         self.design == DesignId::Firefly
     }
 
+    pub fn chapters(self) -> bool {
+        self.design == DesignId::Chapters
+    }
+
     pub fn ctl_radius(self) -> f32 {
         if self.p.square_corners {
             0.0
@@ -432,7 +456,7 @@ pub fn panel_radius_for(t: DesignTokens) -> f32 {
 
 /// Standard grounded SDF shadow for elevated cards and Bento tiles.
 pub fn card_shadow(t: DesignTokens, hero: bool) -> Shadow {
-    if t.design == DesignId::Contrast {
+    if t.design == DesignId::Contrast || t.chapters() {
         return Shadow::default();
     }
     if t.p.is_light {
@@ -471,7 +495,7 @@ pub fn shadow_wrap<'a, Message: 'a>(
     radius: f32,
     shadow: Shadow,
 ) -> container::Container<'a, Message> {
-    if t.glass {
+    if t.glass || t.chapters() {
         // An opaque shadow shell would kill the translucency; glass floats without it.
         return container(content);
     }
@@ -735,7 +759,12 @@ pub fn mono_font() -> Font {
 }
 
 pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>) -> Theme {
-    type ThemeCacheKey = (DesignId, Option<[u8; 3]>);
+    iced_theme_for(DesignTokens::for_appearance(design, accent_override, false))
+}
+
+pub fn iced_theme_for(t: DesignTokens) -> Theme {
+    let design = t.design;
+    type ThemeCacheKey = (DesignId, Option<[u8; 3]>, u32);
     type ThemeCacheEntry = (ThemeCacheKey, Theme);
     struct ThemeCache {
         slots: [Option<ThemeCacheEntry>; 4],
@@ -749,7 +778,7 @@ pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>
             })
         };
     }
-    let key = (design, accent_override);
+    let key = (design, t.accent_override, t.p.ground);
     CACHE.with(|cell| {
         {
             let cache = cell.borrow();
@@ -759,7 +788,6 @@ pub fn iced_theme_with_accent(design: DesignId, accent_override: Option<[u8; 3]>
                 }
             }
         }
-        let t = DesignTokens::for_appearance(design, accent_override, false);
         let p = t.p;
         let ground_hex = if design == DesignId::Firefly {
             0x161222
@@ -2717,6 +2745,22 @@ fn eval_segmented_pill(
     let p = tokens.p;
     let is_hovered = matches!(status, button::Status::Hovered);
     let is_pressed = matches!(status, button::Status::Pressed);
+    if tokens.chapters() {
+        let (bg, fg) = if active {
+            (rgb(if is_pressed { p.ink } else { p.brass_hi }), rgb(if p.is_light { 0xfffdf7 } else { 0x100f16 }))
+        } else if is_hovered || is_pressed {
+            (rgb(mix_hex(p.raised, p.ink, 0.10)), rgb(p.ink))
+        } else {
+            (Color::TRANSPARENT, rgb(p.ink_2))
+        };
+        return button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: nl_border(5.0),
+            shadow: Shadow::default(),
+            snap: true,
+        };
+    }
     if tokens.glass {
         let (bg, txt) = if active {
             (glass_fill(if is_hovered { 0.19 } else { 0.15 }), rgb(p.ink))
@@ -3301,6 +3345,16 @@ pub fn secondary_button_style(
     btn_secondary(tokens, active)
 }
 
+/// Text and drawn icons share an ink that stays legible on the deepest
+/// pressed tint. Other designs keep the original hot color for icons.
+pub(crate) fn danger_ink(t: DesignTokens) -> Color {
+    if t.chapters() {
+        rgb(if t.p.is_light { 0x641405 } else { 0xfff3e1 })
+    } else {
+        rgb(t.p.hot)
+    }
+}
+
 /// Tactile ruby-anodized destructive action button.
 pub fn btn_danger(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button::Style {
     set_active_tokens(t);
@@ -3337,7 +3391,11 @@ pub fn btn_danger(t: DesignTokens) -> impl Fn(&Theme, button::Status) -> button:
             };
             return button::Style {
                 background: Some(Background::Color(opaque_over(rgb(p.raised), hot, amt))),
-                text_color: mix_color(hot, Color::WHITE, 0.25),
+                text_color: if t.chapters() {
+                    danger_ink(t)
+                } else {
+                    mix_color(hot, Color::WHITE, 0.25)
+                },
                 border: nl_border(t.ctl_radius()),
                 shadow: Shadow::default(),
                 snap: true,
@@ -3867,8 +3925,8 @@ pub fn slider_style(t: DesignTokens) -> impl Fn(&Theme, slider::Status) -> slide
                         radius: if active { 8.0 } else { 7.0 },
                     },
                     background: Background::Color(rgb(0xfffaf6)),
-                    border_width: if active { 3.0 } else { 0.0 },
-                    border_color: rgb(p.brass),
+                    border_width: if active { 3.0 } else if t.chapters() { 1.8 } else { 0.0 },
+                    border_color: rgb(if t.chapters() { p.brass_hi } else { p.brass }),
                 },
             };
         }

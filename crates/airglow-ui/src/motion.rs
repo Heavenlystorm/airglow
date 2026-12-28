@@ -611,11 +611,15 @@ impl Motion {
     /// Page entrance progress, eased (0 → 1).
     #[inline]
     pub fn page(&self) -> f32 {
+        ease_out(self.page_time())
+    }
+
+    pub(crate) fn page_time(&self) -> f32 {
         let s = self.scale();
         if s == 0.0 || self.page_settled.get() {
             return 1.0;
         }
-        ease_out((self.page_elapsed() / (PAGE_SECS * s)).clamp(0.0, 1.0))
+        (self.page_elapsed() / (PAGE_SECS * s)).clamp(0.0, 1.0)
     }
 
     /// Staggered entrance for the `index`-th item on the page (tiles, rows), eased.

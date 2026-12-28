@@ -1024,6 +1024,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     let ov_blend = if accent_override.is_some() { 0.45 } else { 0.0 };
 
     let (g_top, g_mid, g_bot) = match design {
+        DesignId::Chapters => return [0xd9, 0xed, 0xfb, 0xff].repeat(w * h),
         DesignId::Aurora => unreachable!(),
         DesignId::Nightlight => (hex_to_linear(0x13101b), hex_to_linear(0x0e0c14), hex_to_linear(0x0a090f)),
         DesignId::Firefly => (hex_to_linear(0x1e1730), hex_to_linear(0x161123), hex_to_linear(0x100c1a)),
@@ -1042,6 +1043,7 @@ pub(crate) fn build_backdrop_rgba(design: DesignId, accent_override: Option<[u8;
     };
 
     let (tr_out, tr_in, tr_a, bl_out, bl_in, bl_a, zen_col, zen_a) = match design {
+        DesignId::Chapters => unreachable!(),
         DesignId::Aurora => unreachable!(),
         // Nightlight keeps the ground almost still: the live accent lives in the UI, not the sky.
         DesignId::Nightlight => (
@@ -2800,7 +2802,7 @@ mod tests {
 
     #[test]
     fn build_backdrop_handle_sizes_and_contrast_black() {
-        assert_eq!(DesignId::ALL.len(), 15);
+        assert_eq!(DesignId::ALL.len(), 16);
         for &design in &DesignId::ALL {
             let rgba = build_backdrop_rgba(design, None);
             assert_eq!(rgba.len(), (BACKDROP_W * BACKDROP_H * 4) as usize);

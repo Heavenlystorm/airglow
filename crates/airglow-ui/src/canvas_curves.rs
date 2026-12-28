@@ -17,6 +17,7 @@ use iced::widget::canvas::{
 };
 
 use crate::theme::{glass_fill, glass_shade, rgb, rgba};
+mod chapter;
 
 /// Geist Medium for glass captions (zone headers, floor note).
 fn glass_label_font() -> Font {
@@ -696,6 +697,7 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         let p = self.palette;
         let firefly = is_firefly_palette(p);
         let glass = is_aurora_palette(p);
+        let wind = crate::chapters::is_wind(p);
         let (accent, accent_hi) = resolve_accent(p, self.accent_override);
         let plot = plot_rect(bounds);
         // Captions: Geist on glass, the design's data face elsewhere.
@@ -722,6 +724,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
         }
 
         let static_geom = state.static_cache.draw(renderer, bounds.size(), |frame| {
+            if wind {
+                return chapter::grid(frame, plot, p, self.temp_unit, eff_floor);
+            }
             // 1. Recessed instrument scope backdrop + Firefly top-right warm dusk wash
             if glass {
                 // Smoky translucent recess: the aurora behind the card still glows through.
@@ -1261,114 +1266,117 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                         );
                     }
 
-                    let mut curve_min_y = plot_b;
-                    for pt in &curve_pts {
-                        curve_min_y = curve_min_y.min(pt.y);
-                    }
-
-                    let area = Path::new(|b| {
-                        b.move_to(Point::new(curve_pts[0].x, plot_b));
-                        for &pt in &curve_pts {
-                            b.line_to(pt);
-                        }
-                        b.line_to(Point::new(curve_pts[curve_pts.len() - 1].x, plot_b));
-                        b.close();
-                    });
-                    let cool_tint = if firefly && self.accent_override.is_none() {
-                        rgb(p.ok)
+                    if wind {
+                        chapter::trace(frame, plot, &curve_pts, p);
                     } else {
-                        accent
-                    };
-                    let area_grad = gradient::Linear::new(
-                        Point::new(plot.x, curve_min_y.min(plot_b - 6.0)),
-                        Point::new(plot.x, plot_b),
-                    )
-                    .add_stop(0.0, Color { a: if glass { 0.30 } else { 0.34 }, ..accent })
-                    .add_stop(0.42, Color { a: if glass { 0.13 } else { 0.18 }, ..cool_tint })
-                    .add_stop(0.80, Color { a: if glass { 0.03 } else { 0.06 }, ..cool_tint })
-                    .add_stop(1.0, Color { a: 0.0, ..cool_tint });
-                    frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
-
-                    // Subtle horizontal regime warmth kiss over the curve area
-                    let kiss = if glass { 0.6 } else { 1.0 };
-                    let area_horiz = gradient::Linear::new(
-                        Point::new(plot.x, plot.y),
-                        Point::new(plot_r, plot.y),
-                    )
-                    .add_stop(0.0, Color { a: 0.05 * kiss, ..rgb(p.ok) })
-                    .add_stop(0.55, Color { a: 0.04 * kiss, ..accent })
-                    .add_stop(0.82, Color { a: 0.08 * kiss, ..rgb(p.warm) })
-                    .add_stop(1.0, Color { a: 0.12 * kiss, ..rgb(p.hot) });
-                    frame.fill(&area, Fill::from(Gradient::Linear(area_horiz)));
-
-                    let curve_path = Path::new(|b| {
-                        b.move_to(curve_pts[0]);
-                        for &pt in &curve_pts[1..] {
-                            b.line_to(pt);
+                        let mut curve_min_y = plot_b;
+                        for pt in &curve_pts {
+                            curve_min_y = curve_min_y.min(pt.y);
                         }
-                    });
-                    let stroke_grad = gradient::Linear::new(
-                        Point::new(plot.x, plot.y),
-                        Point::new(plot_r, plot.y),
-                    )
-                    .add_stop(0.0, cool_tint)
-                    .add_stop(0.42, accent)
-                    .add_stop(0.72, accent_hi)
-                    .add_stop(0.88, rgb(p.warm))
-                    .add_stop(1.0, rgb(p.hot));
 
-                    if !glass {
+                        let area = Path::new(|b| {
+                            b.move_to(Point::new(curve_pts[0].x, plot_b));
+                            for &pt in &curve_pts {
+                                b.line_to(pt);
+                            }
+                            b.line_to(Point::new(curve_pts[curve_pts.len() - 1].x, plot_b));
+                            b.close();
+                        });
+                        let cool_tint = if firefly && self.accent_override.is_none() {
+                            rgb(p.ok)
+                        } else {
+                            accent
+                        };
+                        let area_grad = gradient::Linear::new(
+                            Point::new(plot.x, curve_min_y.min(plot_b - 6.0)),
+                            Point::new(plot.x, plot_b),
+                        )
+                        .add_stop(0.0, Color { a: if glass { 0.30 } else { 0.34 }, ..accent })
+                        .add_stop(0.42, Color { a: if glass { 0.13 } else { 0.18 }, ..cool_tint })
+                        .add_stop(0.80, Color { a: if glass { 0.03 } else { 0.06 }, ..cool_tint })
+                        .add_stop(1.0, Color { a: 0.0, ..cool_tint });
+                        frame.fill(&area, Fill::from(Gradient::Linear(area_grad)));
+
+                        // Subtle horizontal regime warmth kiss over the curve area
+                        let kiss = if glass { 0.6 } else { 1.0 };
+                        let area_horiz = gradient::Linear::new(
+                            Point::new(plot.x, plot.y),
+                            Point::new(plot_r, plot.y),
+                        )
+                        .add_stop(0.0, Color { a: 0.05 * kiss, ..rgb(p.ok) })
+                        .add_stop(0.55, Color { a: 0.04 * kiss, ..accent })
+                        .add_stop(0.82, Color { a: 0.08 * kiss, ..rgb(p.warm) })
+                        .add_stop(1.0, Color { a: 0.12 * kiss, ..rgb(p.hot) });
+                        frame.fill(&area, Fill::from(Gradient::Linear(area_horiz)));
+
+                        let curve_path = Path::new(|b| {
+                            b.move_to(curve_pts[0]);
+                            for &pt in &curve_pts[1..] {
+                                b.line_to(pt);
+                            }
+                        });
+                        let stroke_grad = gradient::Linear::new(
+                            Point::new(plot.x, plot.y),
+                            Point::new(plot_r, plot.y),
+                        )
+                        .add_stop(0.0, cool_tint)
+                        .add_stop(0.42, accent)
+                        .add_stop(0.72, accent_hi)
+                        .add_stop(0.88, rgb(p.warm))
+                        .add_stop(1.0, rgb(p.hot));
+
+                        if !glass {
+                            frame.stroke(
+                                &curve_path,
+                                Stroke {
+                                    style: canvas::Style::Solid(Color { a: 0.11, ..accent }),
+                                    width: 11.5,
+                                    line_cap: LineCap::Round,
+                                    line_join: LineJoin::Round,
+                                    ..Stroke::default()
+                                },
+                            );
+                        }
                         frame.stroke(
                             &curve_path,
                             Stroke {
-                                style: canvas::Style::Solid(Color { a: 0.11, ..accent }),
-                                width: 11.5,
+                                style: canvas::Style::Solid(Color {
+                                    a: if glass { 0.16 } else { 0.24 },
+                                    ..accent
+                                }),
+                                width: if glass { 6.5 } else { 5.5 },
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Stroke::default()
+                            },
+                        );
+                        frame.stroke(
+                            &curve_path,
+                            Stroke {
+                                style: canvas::Style::Gradient(Gradient::Linear(stroke_grad)),
+                                width: if glass { 2.2 } else { 2.8 },
+                                line_cap: LineCap::Round,
+                                line_join: LineJoin::Round,
+                                ..Stroke::default()
+                            },
+                        );
+                        frame.stroke(
+                            &curve_path,
+                            Stroke {
+                                style: canvas::Style::Solid(Color::from_rgba(
+                                    1.0,
+                                    1.0,
+                                    1.0,
+                                    if glass { 0.42 } else { 0.34 },
+                                )),
+                                width: if glass { 0.8 } else { 0.95 },
                                 line_cap: LineCap::Round,
                                 line_join: LineJoin::Round,
                                 ..Stroke::default()
                             },
                         );
                     }
-                    frame.stroke(
-                        &curve_path,
-                        Stroke {
-                            style: canvas::Style::Solid(Color {
-                                a: if glass { 0.16 } else { 0.24 },
-                                ..accent
-                            }),
-                            width: if glass { 6.5 } else { 5.5 },
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                    );
-                    frame.stroke(
-                        &curve_path,
-                        Stroke {
-                            style: canvas::Style::Gradient(Gradient::Linear(stroke_grad)),
-                            width: if glass { 2.2 } else { 2.8 },
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                    );
-                    frame.stroke(
-                        &curve_path,
-                        Stroke {
-                            style: canvas::Style::Solid(Color::from_rgba(
-                                1.0,
-                                1.0,
-                                1.0,
-                                if glass { 0.42 } else { 0.34 },
-                            )),
-                            width: if glass { 0.8 } else { 0.95 },
-                            line_cap: LineCap::Round,
-                            line_join: LineJoin::Round,
-                            ..Stroke::default()
-                        },
-                    );
                 }
-
                 // 8. Luminous tactile milled-hardware control handles + live drag readout pill
                 for (i, pt) in self.points.iter().enumerate() {
                     let eff_pt_duty = pt.duty.max(eff_floor);
@@ -1376,95 +1384,98 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                     let selected = selected_idx == Some(i);
                     let active = state.dragging_idx == Some(i) || selected;
                     let hovered = hovered_handle_idx == Some(i);
-                    if selected {
-                        frame.stroke(
-                            &Path::circle(sp, 12.2),
-                            Stroke::default()
-                                .with_color(Color { a: 0.85, ..accent_hi })
-                                .with_width(1.6),
-                        );
-                    }
-                    let r = if active {
-                        9.2
-                    } else if hovered {
-                        8.0
+                    if wind {
+                        chapter::handle(frame, sp, active, hovered, p);
                     } else {
-                        6.8
-                    };
-
-                    fill_radial_glow(
-                        frame,
-                        sp,
-                        if active || hovered { r + 9.0 } else { r + 4.5 },
-                        if active { accent_hi } else { accent },
-                        if active {
-                            0.48
+                        if selected {
+                            frame.stroke(
+                                &Path::circle(sp, 12.2),
+                                Stroke::default()
+                                    .with_color(Color { a: 0.85, ..accent_hi })
+                                    .with_width(1.6),
+                            );
+                        }
+                        let r = if active {
+                            9.2
                         } else if hovered {
-                            0.34
+                            8.0
                         } else {
-                            0.18
-                        },
-                        4,
-                    );
+                            6.8
+                        };
 
-                    if glass {
-                        let r = r - 0.6;
-                        frame.fill(
-                            &Path::circle(Point::new(sp.x, sp.y + 1.4), r + 0.4),
-                            Color::from_rgba(0.0, 0.0, 0.02, 0.30),
-                        );
-                        let disc_g = gradient::Linear::new(
-                            Point::new(sp.x, sp.y - r),
-                            Point::new(sp.x, sp.y + r),
-                        )
-                        .add_stop(
-                            0.0,
-                            mix_color(accent_hi, Color::WHITE, if active { 0.30 } else { 0.14 }),
-                        )
-                        .add_stop(1.0, accent);
-                        frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(disc_g)));
-                        frame.stroke(
-                            &Path::circle(sp, r),
-                            Stroke::default()
-                                .with_color(glass_fill(if active || hovered { 0.95 } else { 0.78 }))
-                                .with_width(1.5),
-                        );
-                        frame.fill(
-                            &Path::circle(sp, r * 0.30),
-                            glass_fill(if active || hovered { 1.0 } else { 0.88 }),
-                        );
-                    } else {
-                        frame.fill(
-                            &Path::circle(Point::new(sp.x, sp.y + 1.8), r + 0.6),
-                            Color::from_rgba(0.0, 0.0, 0.0, 0.42),
-                        );
-                        let knob_g = gradient::Linear::new(
-                            Point::new(sp.x, sp.y - r),
-                            Point::new(sp.x, sp.y + r),
-                        )
-                        .add_stop(
-                            0.0,
-                            mix_color(accent_hi, Color::WHITE, if active { 0.42 } else { 0.22 }),
-                        )
-                        .add_stop(1.0, accent);
-                        frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(knob_g)));
-                        frame.stroke(
-                            &Path::circle(sp, r),
-                            Stroke::default()
-                                .with_color(mix_color(accent_hi, Color::WHITE, 0.35))
-                                .with_width(0.95),
-                        );
-                        frame.fill(&Path::circle(sp, r * 0.56), rgb(p.ground));
-                        frame.fill(
-                            &Path::circle(sp, r * 0.28),
-                            if active || hovered {
-                                Color::WHITE
+                        fill_radial_glow(
+                            frame,
+                            sp,
+                            if active || hovered { r + 9.0 } else { r + 4.5 },
+                            if active { accent_hi } else { accent },
+                            if active {
+                                0.48
+                            } else if hovered {
+                                0.34
                             } else {
-                                accent_hi
+                                0.18
                             },
+                            4,
                         );
-                    }
 
+                        if glass {
+                            let r = r - 0.6;
+                            frame.fill(
+                                &Path::circle(Point::new(sp.x, sp.y + 1.4), r + 0.4),
+                                Color::from_rgba(0.0, 0.0, 0.02, 0.30),
+                            );
+                            let disc_g = gradient::Linear::new(
+                                Point::new(sp.x, sp.y - r),
+                                Point::new(sp.x, sp.y + r),
+                            )
+                            .add_stop(
+                                0.0,
+                                mix_color(accent_hi, Color::WHITE, if active { 0.30 } else { 0.14 }),
+                            )
+                            .add_stop(1.0, accent);
+                            frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(disc_g)));
+                            frame.stroke(
+                                &Path::circle(sp, r),
+                                Stroke::default()
+                                    .with_color(glass_fill(if active || hovered { 0.95 } else { 0.78 }))
+                                    .with_width(1.5),
+                            );
+                            frame.fill(
+                                &Path::circle(sp, r * 0.30),
+                                glass_fill(if active || hovered { 1.0 } else { 0.88 }),
+                            );
+                        } else {
+                            frame.fill(
+                                &Path::circle(Point::new(sp.x, sp.y + 1.8), r + 0.6),
+                                Color::from_rgba(0.0, 0.0, 0.0, 0.42),
+                            );
+                            let knob_g = gradient::Linear::new(
+                                Point::new(sp.x, sp.y - r),
+                                Point::new(sp.x, sp.y + r),
+                            )
+                            .add_stop(
+                                0.0,
+                                mix_color(accent_hi, Color::WHITE, if active { 0.42 } else { 0.22 }),
+                            )
+                            .add_stop(1.0, accent);
+                            frame.fill(&Path::circle(sp, r), Fill::from(Gradient::Linear(knob_g)));
+                            frame.stroke(
+                                &Path::circle(sp, r),
+                                Stroke::default()
+                                    .with_color(mix_color(accent_hi, Color::WHITE, 0.35))
+                                    .with_width(0.95),
+                            );
+                            frame.fill(&Path::circle(sp, r * 0.56), rgb(p.ground));
+                            frame.fill(
+                                &Path::circle(sp, r * 0.28),
+                                if active || hovered {
+                                    Color::WHITE
+                                } else {
+                                    accent_hi
+                                },
+                            );
+                        }
+                    }
                     if active {
                         let drag_lbl = format!(
                             "{} → {}%",
@@ -1540,6 +1551,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
                 return;
             };
             let now_pt = to_screen(plot, temp, self.current_duty as f32);
+            if wind {
+                return chapter::target(frame, now_pt, plot, p);
+            }
             let now_col = if temp >= 85.0 {
                 rgb(p.hot)
             } else if temp >= 70.0 {
@@ -1738,6 +1752,9 @@ impl<'a> canvas::Program<CurveMessage> for FanCurveCanvas<'a> {
             layers.push(hover_geom);
         }
 
+        if wind {
+            return layers;
+        }
         // Layer 5 (TINY DYNAMIC FRAME): ONLY the 1 pulsing live ring (+ 30%-duty curve shimmer).
         let cycle = (self.anim_t * 0.15).fract();
         let draw_shimmer = !self.points.is_empty() && cycle < 0.30 && plot.width > 80.0;

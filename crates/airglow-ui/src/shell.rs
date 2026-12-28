@@ -355,6 +355,22 @@ fn hint<'a>(
 
 fn nav_row_eval(active: bool, th: &Theme, status: button::Status) -> button::Style {
     let t = theme::active_tokens();
+    if t.chapters() {
+        let p = t.p;
+        let (bg, fg) = if active {
+            (theme::rgb(p.ink), theme::rgb(p.panel))
+        } else if matches!(status, button::Status::Hovered | button::Status::Pressed) {
+            (theme::rgb(p.raised), theme::rgb(p.ink))
+        } else {
+            (Color::TRANSPARENT, theme::rgb(p.ink_2))
+        };
+        return button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: fg,
+            border: flat(5.0),
+            ..Default::default()
+        };
+    }
     if !t.glass {
         return theme::sidebar_item_style(t, active)(th, status);
     }
@@ -1147,7 +1163,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
     let upd = update_available(app);
     // After a tab change the plate and its bar travel on a layer under the rows; meanwhile
     // the rows hold back their own plate and cross-fade their ink.
-    let travel = tab_travel(app);
+    let travel = if t.chapters() { None } else { tab_travel(app) };
     for (gi, (group, tabs)) in GROUPS.iter().enumerate() {
         nav_items.push(
             container(text(*group).size(11.5).font(semibold).color(theme::rgb(p.ink_3)))
@@ -1166,7 +1182,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
             let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
             let icon_col = mix(
                 theme::rgb(p.ink_3),
-                theme::rgb(if glass { p.ink } else { accent_ink(t) }),
+                theme::rgb(if t.chapters() { p.panel } else if glass { p.ink } else { accent_ink(t) }),
                 lit,
             );
             // Geist Regular at 13-14 px renders thin on Windows (no hinting in the text
@@ -1179,7 +1195,7 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
                 med
             };
             let bar_h = if glass { 14.0 } else { 16.0 };
-            let nav_bar: Element<'a, Message> = if plate {
+            let nav_bar: Element<'a, Message> = if plate && !t.chapters() {
                 container(Space::new())
                     .width(Length::Fixed(3.0))
                     .height(Length::Fixed(bar_h))
@@ -1253,31 +1269,65 @@ pub fn view_sidebar<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Ele
         .into()
     };
 
-    let body = column![
+    let header: Element<'a, Message> = if t.chapters() {
+        let fold = button(icon_canvas(UiIcon::PanelLeft, theme::rgb(0xfff3df), 17.0))
+            .padding(8)
+            .style(|_, status| button::Style {
+                background: matches!(status, button::Status::Pressed | button::Status::Hovered)
+                    .then(|| Background::Color(theme::rgba(0x491511, 0.3))),
+                border: flat(5.0),
+                ..Default::default()
+            }).on_press(Message::ToggleSidebar);
+        container(row![
+            iced::widget::image(crate::chapters::wordmark())
+                .width(139.0).height(48.0).content_fit(iced::ContentFit::Contain),
+            Space::new().width(Length::Fill),
+            hint(fold, "Fold sidebar (Ctrl+B)", t, font),
+        ].align_y(Alignment::Center))
+            .padding([0, 10]).center_y(56.0).width(Length::Fill)
+            .style(|_| container::Style {
+                background: Some(Background::Color(theme::rgb(0xe83e25))),
+                ..Default::default()
+            }).into()
+    } else {
         container(brand).padding(Padding {
             top: 14.0,
             right: 4.0,
             bottom: 14.0,
             left: 8.0,
-        }),
+        }).into()
+    };
+    let art_space = app.window_size.height - if app.tab == Tab::Settings && !settings_strip(app) {
+        905.0
+    } else { 696.0 };
+    let figure = (t.chapters() && art_space >= 84.0)
+        .then(|| crate::chapters::figure(app.tab, art_space.min(165.0)));
+    let body = column![
         profile_btn,
         Space::new().height(8),
         search_btn,
         theme::styled_scrollable(underlay(nav, sidebar_indicator(t, travel)), t)
             .height(Length::Fill),
+        figure,
         Space::new().height(if glass { 10 } else { 0 }),
         footer,
     ]
     .spacing(0)
     .height(Length::Fill);
 
-    container(body)
+    let body = container(body)
         .padding(Padding {
-            top: 0.0,
+            top: if t.chapters() { 8.0 } else { 0.0 },
             right: 10.0,
             bottom: if glass { 10.0 } else { 12.0 },
             left: 10.0,
-        })
+        }).height(Length::Fill);
+    let header: Element<'a, Message> = if t.chapters() {
+        header
+    } else {
+        container(header).padding([0, 10]).into()
+    };
+    container(column![header, body].height(Length::Fill))
         .width(Length::Fixed(SIDEBAR_W))
         .height(Length::Fill)
         .style(theme::sidebar_style(t))
@@ -1413,8 +1463,13 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
     } else {
         "Unfold sidebar (Ctrl+B)"
     };
+    let cap: Element<'_, Message> = if t.chapters() {
+        iced::widget::image(crate::chapters::mark()).width(30).height(30).into()
+    } else {
+        brand_mark(t, 20.0)
+    };
     let mark = hint(
-        button(brand_mark(t, 20.0))
+        button(cap)
             .padding(0)
             .style(theme::btn_frameless(t))
             .on_press(Message::ToggleSidebar),
@@ -1461,7 +1516,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
         .width(Length::Fill)
         .align_x(Alignment::Center);
     // Same travelling plate as the full sidebar, on a layer under the buttons.
-    let travel = tab_travel(app);
+    let travel = if t.chapters() { None } else { tab_travel(app) };
     for (gi, (_, tabs)) in GROUPS.iter().enumerate() {
         if gi > 0 {
             nav = nav.push(
@@ -1480,7 +1535,7 @@ pub fn view_rail<'a>(app: &'a AirglowApp, t: DesignTokens, font: Font) -> Elemen
             let lit = travel.map_or(if active { 1.0 } else { 0.0 }, |tr| tr.lit(tab));
             let icon_col = mix(
                 theme::rgb(if glass { p.ink_3 } else { p.ink_2 }),
-                theme::rgb(accent_ink(t)),
+                theme::rgb(if t.chapters() { p.panel } else { accent_ink(t) }),
                 lit,
             );
             let mut glyph: Element<'a, Message> =

@@ -1265,8 +1265,8 @@ fn view_preview_setup_banner<'a>(
 
 fn sleep_pill_label(remaining_s: Option<u32>) -> String {
     match remaining_s {
-        Some(rem) => format!("☾ {:02}:{:02}", rem / 60, rem % 60),
-        None => "☾ Sleep".to_string(),
+        Some(rem) => format!("Sleep {:02}:{:02}", rem / 60, rem % 60),
+        None => "Sleep".to_string(),
     }
 }
 
@@ -1591,7 +1591,26 @@ fn view_overview_masthead<'a>(
     ]
     .spacing(if t.glass { 4 } else { 2 });
 
-    let left_cluster: Element<'a, Message> = if !narrow
+    let left_cluster: Element<'a, Message> = if t.chapters()
+        && !app.edit_tiles_mode && crate::launch_flags().preview
+        && s.is_simulated() && !app.engine_dead
+    {
+        let title = text(truncate_str(ws_name, if narrow { 14 } else { 23 }))
+            .size(if narrow { 27 } else { 35 })
+            .font(theme::display_semibold(t.design)).color(theme::rgb(p.ink));
+        let switch = button(row![
+            text(manage_lbl).size(12.5).font(ui_medium(t)),
+            icon_canvas(if ws_expanded { UiIcon::ChevronUp } else { UiIcon::ChevronDown },
+                theme::rgb(p.ink_2), 13.0),
+        ].spacing(4).align_y(Alignment::Center))
+            .padding([5, 6]).style(theme::btn_frameless(t))
+            .on_press(Message::ToggleWorkspacesBar);
+        let guide = button(text("Guide").size(12.5).font(ui_medium(t)))
+            .padding([5, 6]).style(theme::btn_frameless(t))
+            .on_press(Message::OpenSetupGuide(crate::SetupGoal::Lighting));
+        row![title, switch, guide].spacing(if narrow { 7 } else { 14 })
+            .align_y(Alignment::Center).wrap().into()
+    } else if !narrow
         && t.is_firefly()
         && let Some(moth) = &app.moth_art
     {
@@ -2158,7 +2177,7 @@ fn tile_customize_overlay<'a>(
     }
 
     pills = pills.push(
-        button(icon_canvas(UiIcon::Close, theme::rgb(t.p.hot), 10.5))
+        button(icon_canvas(UiIcon::Close, theme::danger_ink(t), 10.5))
             .padding([4, 6])
             .style(theme::btn_danger(t))
             .on_press(Message::RemoveOverviewTile(id)),
@@ -2310,7 +2329,7 @@ pub(crate) fn overview_stage(app: &AirglowApp, t: DesignTokens) -> Element<'_, M
             accent_override: t.accent_override,
             rig_style: appr.rig_style,
             airflow_lines: appr.airflow_lines,
-            spinning_fans: appr.spinning_fans,
+            spinning_fans: appr.spinning_fans && app.stage_motion(),
             ambient_bloom: appr.ambient_bloom,
             lights_on: eff.on,
             show_labels: false,
@@ -2318,7 +2337,7 @@ pub(crate) fn overview_stage(app: &AirglowApp, t: DesignTokens) -> Element<'_, M
             selected_zone: None,
             active_effect: eff.effect,
             temp_unit: unit,
-            anim_t: if appr.overview_stage_animated {
+            anim_t: if appr.overview_stage_animated && app.stage_motion() {
                 app.anim_t
             } else {
                 0.0
@@ -2642,6 +2661,7 @@ fn render_profiles_tile<'a>(
     let p = t.p;
     let max_cards: usize = match span {
         0..=1 => 2,
+        2 if t.chapters() && app.window_size.width >= 1320.0 => 6,
         2 => 5,
         _ => 6,
     };
@@ -4061,7 +4081,7 @@ fn extract_sensor_data<'a>(
                 samples: &app.snapshot.gpu_temp_history,
                 min_v: 25.0,
                 max_v: 95.0,
-                accent: if t.glass || t.is_firefly() {
+                accent: if t.glass || t.is_firefly() || t.chapters() {
                     t.data_secondary
                 } else {
                     t.data_primary
@@ -4139,7 +4159,7 @@ fn extract_sensor_data<'a>(
                 samples: &app.snapshot.cpu_load_history,
                 min_v: 0.0,
                 max_v: 100.0,
-                accent: if t.glass || t.is_firefly() {
+                accent: if t.glass || t.is_firefly() || t.chapters() {
                     t.data_primary
                 } else {
                     p.brass_hi
@@ -4164,7 +4184,7 @@ fn extract_sensor_data<'a>(
                 samples: &app.snapshot.gpu_load_history,
                 min_v: 0.0,
                 max_v: 100.0,
-                accent: if t.glass || t.is_firefly() {
+                accent: if t.glass || t.is_firefly() || t.chapters() {
                     t.data_secondary
                 } else {
                     p.brass_hi
@@ -4896,6 +4916,11 @@ pub fn view_overview<'a>(
         page = page.push(views_palette::view_customize_drawer(app, t, font));
     }
 
+    if !app.edit_tiles_mode && app.snapshot.config.active_workspace().cooling {
+        let width = overview_grid_width(app.window_size.width, crate::shell::rail_mode(app));
+        page = page.push(crate::chapters::overview(app, t, width));
+    }
+
     let ws = app.snapshot.config.active_workspace();
     if ws.tiles.is_empty() {
         page = page.push(
@@ -5185,7 +5210,7 @@ pub fn view_theater_rig<'a>(
                 text(if app.is_fullscreen {
                     "Exit F11"
                 } else {
-                    "⛶ Fullscreen"
+                    "Fullscreen"
                 })
                 .size(11.5)
                 .font(font),
@@ -5194,7 +5219,7 @@ pub fn view_theater_rig<'a>(
             .class(theme::btn_secondary_cls(app.is_fullscreen))
             .on_press(Message::ToggleFullscreen),
             button(
-                text("✕ Exit theater")
+                text("Exit theater")
                     .size(11.5)
                     .font(theme::ui_semibold(t.design)),
             )
@@ -5205,7 +5230,7 @@ pub fn view_theater_rig<'a>(
     };
 
     // Keep the preview indicator and exit controls in view on a short laptop.
-    let narrow = app.window_size.width < 1110.0;
+    let narrow = app.window_size.width < if t.chapters() { 1240.0 } else { 1110.0 };
     let readings = row![
         hud_pill("CPU", cpu_str, cpu_hud),
         hud_pill("GPU", gpu_str, gpu_hud),
@@ -5224,7 +5249,7 @@ pub fn view_theater_rig<'a>(
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            container(readings).center_x(Length::Fill),
+            container(readings.wrap().vertical_spacing(4)).center_x(Length::Fill),
         ]
         .spacing(6)
         .into()
@@ -5250,7 +5275,7 @@ pub fn view_theater_rig<'a>(
         accent_override: t.accent_override,
         rig_style: appr.rig_style,
         airflow_lines: appr.airflow_lines,
-        spinning_fans: appr.spinning_fans,
+        spinning_fans: appr.spinning_fans && app.stage_motion(),
         ambient_bloom: appr.ambient_bloom,
         lights_on: eff.on,
         show_labels: false,
@@ -5258,7 +5283,7 @@ pub fn view_theater_rig<'a>(
         selected_zone: None,
         active_effect: eff.effect,
         temp_unit: unit,
-        anim_t: app.anim_t,
+        anim_t: if app.stage_motion() { app.anim_t } else { 0.0 },
         fan_duty: app.snapshot.fan_duty,
         cpu_temp: s.cpu_temp,
         gpu_temp: s.gpu_temp,
@@ -5278,7 +5303,7 @@ pub fn view_theater_rig<'a>(
 
     // Bottom floating dock: Brightness + Power + Profiles + Fan curves
     let mut profile_row = row![].spacing(6).align_y(Alignment::Center);
-    for preset in app.snapshot.config.presets.iter().take(5) {
+    for preset in app.snapshot.config.presets.iter().take(if t.chapters() { 6 } else { 5 }) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
         let dot_col = scene_dot_color(preset.effect, &preset.params);
         profile_row = profile_row.push(
@@ -5341,7 +5366,12 @@ pub fn view_theater_rig<'a>(
     let curves = container(curve_seg)
         .padding(2)
         .style(theme::segmented_rail_style(t));
-    let controls: Element<'a, Message> = if narrow {
+    let controls: Element<'a, Message> = if t.chapters() && app.window_size.width < 525.0 {
+        column![brightness.width(Length::Fill),
+            container(curves).center_x(Length::Fill),
+            container(profile_row.wrap().vertical_spacing(4)).center_x(Length::Fill),
+        ].spacing(5).into()
+    } else if narrow {
         column![
             row![brightness.width(Length::Fill), curves]
                 .spacing(12)
@@ -5367,6 +5397,12 @@ pub fn view_theater_rig<'a>(
         .width(Length::Fill)
         .style(theme::panel_style(t));
 
+    if t.chapters() && app.window_size.height < 550.0 {
+        let theater = column![top_hud,stage_frame.height(230.0),bottom_dock]
+            .spacing(10).width(Length::Fill);
+        return theme::styled_scrollable(container(theater).padding([10,14])
+            .width(Length::Fill),t).height(Length::Fill).into();
+    }
     container(
         column![top_hud, stage_frame, bottom_dock]
             .spacing(14)
@@ -5461,7 +5497,12 @@ pub fn view_compact_companion<'a>(
     .on_press(Message::TogglePower);
 
     let mut compact_hdr_row = row![].spacing(7).align_y(Alignment::Center);
-    if t.is_firefly()
+    if t.chapters() {
+        compact_hdr_row = compact_hdr_row.push(
+            image(crate::chapters::wordmark()).width(72.0).height(28.0)
+                .content_fit(ContentFit::Contain),
+        );
+    } else if t.is_firefly()
         && let Some(moth) = &app.moth_art
     {
         compact_hdr_row = compact_hdr_row.push(
@@ -5496,6 +5537,7 @@ pub fn view_compact_companion<'a>(
             text(detail).size(11).font(font).color(theme::rgb(p.ink_2)),
         ]
         .into(),
+        None if t.chapters() => Space::new().into(),
         None => text("Airglow")
             .size(16)
             .font(theme::display_semibold(t.design))
@@ -5514,7 +5556,9 @@ pub fn view_compact_companion<'a>(
     .width(Length::Fill)
     .height(Length::Fill);
 
-    let top_header: Element<'a, Message> = if t.is_firefly() {
+    let top_header: Element<'a, Message> = if t.chapters() {
+        container(header_fg).width(Length::Fill).height(50.0).into()
+    } else if t.is_firefly() {
         let mut header_layers: Vec<Element<'a, Message>> = Vec::with_capacity(4);
         if let Some(dusk) = &app.dusk_art {
             header_layers.push(
@@ -5585,7 +5629,7 @@ pub fn view_compact_companion<'a>(
         accent_override: t.accent_override,
         rig_style: appr.rig_style,
         airflow_lines: appr.airflow_lines,
-        spinning_fans: appr.spinning_fans,
+        spinning_fans: appr.spinning_fans && app.stage_motion(),
         ambient_bloom: appr.ambient_bloom,
         lights_on: eff.on,
         show_labels: false,
@@ -5593,7 +5637,7 @@ pub fn view_compact_companion<'a>(
         selected_zone: None,
         active_effect: eff.effect,
         temp_unit: unit,
-        anim_t: app.anim_t,
+        anim_t: if app.stage_motion() { app.anim_t } else { 0.0 },
         fan_duty: app.snapshot.fan_duty,
         cpu_temp: s.cpu_temp,
         gpu_temp: s.gpu_temp,
@@ -5602,7 +5646,7 @@ pub fn view_compact_companion<'a>(
         animate_lighting: true,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(148.0));
+    .height(Length::Fixed(if t.chapters() { (app.window_size.height-250.0).clamp(110.0,590.0) } else {148.0}));
     let stage_el = Element::from(stage).map(Message::Stage);
 
     let active_effect_title: &str = if eff.effect == EffectId::Studio {
@@ -5656,10 +5700,10 @@ pub fn view_compact_companion<'a>(
 
     // 5 one-click Profile chips (tight horizontal padding so "Meteor watch" fits cleanly)
     let mut profile_chips = row![].spacing(5);
-    for preset in app.snapshot.config.presets.iter().take(5) {
+    for preset in app.snapshot.config.presets.iter().take(if t.chapters() { 6 } else { 5 }) {
         let active = app.snapshot.config.active_preset.as_deref() == Some(&preset.id);
         let dot_col = scene_dot_color(preset.effect, &preset.params);
-        let short_name = truncate_str(&preset.name, 13);
+        let short_name = truncate_str(&preset.name, if t.chapters() { 11 } else { 13 });
         profile_chips = profile_chips.push(
             button(
                 column![
@@ -5761,17 +5805,7 @@ pub fn view_compact_companion<'a>(
                 .font(font)
                 .color(theme::rgb(p.ink_3)),
             Space::new().width(Length::Fill),
-            button(
-                row![
-                    text("⌘")
-                        .size(10.5)
-                        .font(theme::ui_semibold(t.design))
-                        .color(theme::rgb(if t.glass { p.ink_3 } else { p.brass_hi })),
-                    text("Ctrl+K").size(10).font(mono),
-                ]
-                .spacing(4)
-                .align_y(Alignment::Center),
-            )
+            button(text("Ctrl+K").size(10).font(mono))
             .padding([3, 8])
             .class(theme::shortcut_badge_cls(app.palette_open))
             .on_press(Message::ToggleCommandPalette),
@@ -5935,6 +5969,7 @@ pub fn view_studio<'a>(
             crate::shell::SIDEBAR_W
         };
     let compact_bar = content_w < 980.0;
+    let stacked_studio = t.chapters() && content_w < 960.0;
     // Add-layer chips per row, so "+ Breathing" never breaks across two lines.
     let chip_cols: usize = if win_w >= 1580.0 {
         4
@@ -6002,104 +6037,108 @@ pub fn view_studio<'a>(
             .class(theme::btn_ghost_cls(false))
     };
 
-    let top_bar = theme::shadow_wrap(
-        container(
+    let bar_items = row![
+        row![
+            icon_canvas(UiIcon::Studio, theme::rgb(chrome_icon), 17.5),
+            text(truncate_str(scene_title, if compact_bar { 18 } else { 28 }))
+                .size(if roomy_bar { 20 } else { 18 })
+                .font(theme::display_semibold(t.design))
+                .color(theme::rgb(p.ink)),
+        ]
+        .spacing(if roomy_bar { 10 } else { 9 })
+        .align_y(Alignment::Center),
+        Space::new().width(if roomy_bar { 8 } else { 6 }),
+        undo_btn,
+        redo_btn,
+        if compact_bar {
+            button(
+                container(icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0))
+                    .center_x(Length::Fixed(16.0))
+                    .center_y(Length::Fixed(16.0)),
+            )
+            .padding([6, 9])
+            .class(theme::btn_secondary_cls(false))
+            .on_press(Message::StudioSurpriseMe)
+        } else {
+            button(
+                row![
+                    icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0),
+                    text("Surprise me").size(12).font(medium_or_semibold),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
+            .class(theme::btn_secondary_cls(false))
+            .on_press(Message::StudioSurpriseMe)
+        },
+        Space::new().width(Length::Fill),
+        row![
+            pill_toggle(
+                t,
+                app.snapshot.studio_test_beat,
+                Message::ToggleStudioTestBeat(!app.snapshot.studio_test_beat),
+            ),
+            text("Test beat")
+                .size(12)
+                .font(font)
+                .color(theme::rgb(p.ink_2)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center),
+        button(
+            text(if app.snapshot.studio_paused {
+                "Play"
+            } else {
+                "Pause"
+            })
+            .size(12)
+            .font(medium_or_semibold),
+        )
+        .padding([6, 13])
+        .class(theme::btn_ghost_cls(app.snapshot.studio_paused))
+        .on_press(Message::ToggleStudioPaused),
+        container(speed_mult_row)
+            .padding(2)
+            .style(theme::segmented_track_style(t)),
+        button(
             row![
-                row![
-                    icon_canvas(UiIcon::Studio, theme::rgb(chrome_icon), 17.5),
-                    text(scene_title)
-                        .size(if roomy_bar { 20 } else { 18 })
-                        .font(theme::display_semibold(t.design))
-                        .color(theme::rgb(p.ink)),
-                ]
-                .spacing(if roomy_bar { 10 } else { 9 })
-                .align_y(Alignment::Center),
-                Space::new().width(if roomy_bar { 8 } else { 6 }),
-                undo_btn,
-                redo_btn,
-                if compact_bar {
-                    button(
-                        container(icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0))
-                            .center_x(Length::Fixed(16.0))
-                            .center_y(Length::Fixed(16.0)),
-                    )
-                    .padding([6, 9])
-                    .class(theme::btn_secondary_cls(false))
-                    .on_press(Message::StudioSurpriseMe)
-                } else {
-                    button(
-                        row![
-                            icon_canvas(UiIcon::Sparkle, theme::rgb(chrome_icon), 13.0),
-                            text("Surprise me").size(12).font(medium_or_semibold),
-                        ]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
-                    )
-                    .padding([6, 12])
-                    .class(theme::btn_secondary_cls(false))
-                    .on_press(Message::StudioSurpriseMe)
-                },
-                Space::new().width(Length::Fill),
-                row![
-                    pill_toggle(
-                        t,
-                        app.snapshot.studio_test_beat,
-                        Message::ToggleStudioTestBeat(!app.snapshot.studio_test_beat),
-                    ),
-                    text("Test beat")
-                        .size(12)
-                        .font(font)
-                        .color(theme::rgb(p.ink_2)),
-                ]
-                .spacing(7)
-                .align_y(Alignment::Center),
-                button(
-                    text(if app.snapshot.studio_paused {
-                        "Play"
+                icon_canvas(
+                    if selected {
+                        UiIcon::Check
                     } else {
-                        "Pause"
-                    })
-                    .size(12)
-                    .font(medium_or_semibold),
-                )
-                .padding([6, 13])
-                .class(theme::btn_ghost_cls(app.snapshot.studio_paused))
-                .on_press(Message::ToggleStudioPaused),
-                container(speed_mult_row)
-                    .padding(2)
-                    .style(theme::segmented_track_style(t)),
-                button(
-                    row![
-                        icon_canvas(
-                            if selected {
-                                UiIcon::Check
-                            } else {
-                                UiIcon::Lighting
-                            },
-                            theme::rgb(t.primary_ink),
-                            13.5,
-                        ),
-                        text(if selected {
-                            "Studio selected"
-                        } else if connected && powered {
-                            "Apply Studio"
-                        } else {
-                            "Select Studio"
-                        })
-                        .size(12)
-                        .font(medium_or_semibold)
-                        .wrapping(iced::widget::text::Wrapping::None),
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding([7, 15])
-                .style(theme::btn_primary(t))
-                .on_press_maybe((!selected).then_some(Message::SelectEffect(EffectId::Studio))),
+                        UiIcon::Lighting
+                    },
+                    theme::rgb(t.primary_ink),
+                    13.5,
+                ),
+                text(if selected {
+                    "Studio selected"
+                } else if connected && powered {
+                    "Apply Studio"
+                } else {
+                    "Select Studio"
+                })
+                .size(12)
+                .font(medium_or_semibold)
+                .wrapping(iced::widget::text::Wrapping::None),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
+        .padding([7, 15])
+        .style(theme::btn_primary(t))
+        .on_press_maybe((!selected).then_some(Message::SelectEffect(EffectId::Studio))),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    let bar_items: Element<'a, Message> = if stacked_studio {
+        bar_items.wrap().vertical_spacing(8).into()
+    } else {
+        bar_items.into()
+    };
+    let top_bar = theme::shadow_wrap(
+        container(bar_items)
         .padding(if t.glass { [12, 16] } else { [10, 16] })
         .width(Length::Fill)
         .class(theme::rich_instrument_card_cls(panel_tint(p.brass), false)),
@@ -6594,7 +6633,7 @@ pub fn view_studio<'a>(
         accent_override: t.accent_override,
         rig_style: appr.rig_style,
         airflow_lines: appr.airflow_lines,
-        spinning_fans: appr.spinning_fans,
+        spinning_fans: appr.spinning_fans && app.stage_motion(),
         ambient_bloom: appr.ambient_bloom,
         lights_on: true,
         show_labels: false,
@@ -6602,7 +6641,7 @@ pub fn view_studio<'a>(
         selected_zone: None,
         active_effect: EffectId::Studio,
         temp_unit: unit,
-        anim_t: app.anim_t,
+        anim_t: if app.stage_motion() { app.anim_t } else { 0.0 },
         fan_duty: app.snapshot.fan_duty,
         cpu_temp: app.snapshot.sensors.cpu_temp,
         gpu_temp: app.snapshot.sensors.gpu_temp,
@@ -7056,6 +7095,23 @@ pub fn view_studio<'a>(
     )
     .width(Length::FillPortion(4))
     .height(Length::Fill);
+
+    if stacked_studio {
+        let left = left_panel.width(Length::Fill).height(575.0);
+        let right = right_panel.width(Length::Fill).height(675.0);
+        let edit: Element<'a, Message> = if content_w >= 640.0 {
+            row![left.height(670.0),right.height(670.0)].spacing(12).into()
+        } else {
+            column![left,right].spacing(12).into()
+        };
+        let studio = column![
+            top_bar,
+            center_panel.width(Length::Fill).height(if content_w < 540.0 { 534.0 } else { 620.0 }),
+            edit
+        ].spacing(12).width(Length::Fill);
+        return theme::styled_scrollable(container(studio).padding([10,14])
+            .width(Length::Fill),t).height(Length::Fill).into();
+    }
 
     container(
         column![
