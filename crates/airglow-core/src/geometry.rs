@@ -555,7 +555,7 @@ pub fn is_sample_case_zones(zones: &[ZoneConfig]) -> bool {
             .all(|z| SAMPLE_ZONE_IDS.contains(&z.id.as_str()))
 }
 
-/// Synthesizes real hardware-bound `ZoneConfig` entries (`nzxt-hub/ch*`, `asus-aura/argb*`, and
+/// Synthesizes hardware-bound zones (`nzxt-hub/ch*`, `asus-aura/argb*`, `asus-…/mainboard`, and
 /// `openrgb:<slug>:<loc>/z<N>`) from discovered native HID and OpenRGB controllers, automatically
 /// skipping OpenRGB controllers that duplicate an active native USB HID controller.
 pub fn synthesize_hardware_zones(
@@ -600,23 +600,16 @@ pub(crate) fn discover_hardware_zones(
         } else {
             format!(" #{index}")
         };
-        for ch in 1..=spec.rgb_channels.min(8) {
-            // A header cannot tell us the case position, number of fans or
-            // splitter wiring. Preserve the legacy initial frame lengths for
-            // existing hardware, without inventing fan rings or mounts.
-            let name = if spec.is_nzxt {
-                format!("NZXT{suffix} Channel {ch}")
-            } else {
-                format!("ASUS Aura{suffix} ARGB {ch}")
-            };
+        let family = if spec.is_nzxt { "NZXT" } else { "ASUS Aura" };
+        for output in spec.lighting_outputs(&prefix) {
             let layout = ZoneLayout::Strip {
-                leds: if spec.is_nzxt { [36,24,16].get(ch as usize - 1).copied().unwrap_or(20) } else { 24 },
+                leds: output.initial_leds,
                 x: DEFAULT_CANVAS_X, y: DEFAULT_CANVAS_Y, angle: 0.0,
                 length: DEFAULT_ZONE_LENGTH, reverse: false,
             };
             zones.push(ZoneConfig {
-                id: format!("{prefix}{ch}"),
-                name,
+                id: output.id,
+                name: format!("{family}{suffix} {}", output.label),
                 enabled: true,
                 color_order: ColorOrder::Rgb,
                 layout,
@@ -800,10 +793,16 @@ fn merge_zones_impl(
     if discovered.is_empty() {
         return existing.to_vec();
     }
+    // Onboard lights are opt-in. Their device-qualified IDs are independent
+    // of legacy ARGB names, so an upgrade could mistake one for a new board.
+    let skip = |z: &ZoneConfig| {
+        dismissed.contains(&z.id)
+            || (auto_new_controllers_only && crate::devices::is_aura_onboard_zone(&z.id))
+    };
     if is_sample_case_zones(existing) {
         let filtered: Vec<ZoneConfig> = discovered
             .iter()
-            .filter(|z| !dismissed.iter().any(|d| d == &z.id))
+            .filter(|z| !skip(z))
             .take(MAX_CONFIG_ZONES)
             .cloned()
             .collect();
@@ -826,7 +825,7 @@ fn merge_zones_impl(
         if merged.len() >= MAX_CONFIG_ZONES {
             break;
         }
-        if dismissed.iter().any(|d| d == &z.id) {
+        if skip(z) {
             continue;
         }
         if merged.iter().any(|cur| cur.id == z.id) {
@@ -874,7 +873,7 @@ pub fn merge_discovered_zones(
 
 /// Automatic background hardware zone merge:
 /// - When `is_sample_case_zones(existing)` is true, replaces placeholder sample zones with all
-///   non-dismissed discovered zones.
+///   non-dismissed discovered zones except optional onboard LEDs.
 /// - When `existing` already has custom or migrated zones, only appends zones belonging to
 ///   brand-new controllers (controller prefix not already present in `existing` and OpenRGB slug
 ///   not already covered) whose IDs are not in `dismissed_ids` — never re-adding intentionally
@@ -1101,6 +1100,7 @@ mod tests {
             online: true,
             is_nzxt: true,
             is_asus_aura: false,
+            aura_onboard_leds: 0,
         };
         let specs = [controller("b"), controller("a")];
         let fresh = synthesize_hardware_zones(&specs, &[]);
@@ -1158,6 +1158,7 @@ mod tests {
                 online: true,
                 is_nzxt: true,
                 is_asus_aura: false,
+                aura_onboard_leds: 0,
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
@@ -1170,6 +1171,7 @@ mod tests {
                 online: true,
                 is_nzxt: false,
                 is_asus_aura: true,
+                aura_onboard_leds: 0,
             },
         ];
 
@@ -1393,6 +1395,7 @@ mod tests {
                 online: true,
                 is_nzxt: true,
                 is_asus_aura: false,
+                aura_onboard_leds: 0,
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
@@ -1405,6 +1408,7 @@ mod tests {
                 online: true,
                 is_nzxt: false,
                 is_asus_aura: true,
+                aura_onboard_leds: 0,
             },
         ];
 

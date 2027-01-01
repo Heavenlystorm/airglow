@@ -162,8 +162,15 @@ def check_device(device, app_version, native, scenarios):
         )
         if key in native:
             spec = native[key]
+            # The catalog describes header capacity. A live motherboard
+            # configuration reply can expose one additional fixed output.
+            onboard = device["accessible"] and key in {
+                "0B05:18F3", "0B05:1939", "0B05:19AF", "0B05:1AA6", "0B05:1BED",
+            }
             require(
-                (device["rgb_channels"], device["fan_ports"]) == (spec["rgb"], spec["pwm"]),
+                device["fan_ports"] == spec["pwm"]
+                and (device["rgb_channels"] == spec["rgb"]
+                     or (onboard and device["rgb_channels"] == spec["rgb"] + 1)),
                 "Native capability counts disagree with the catalog.",
             )
     elif backend == "openrgb":

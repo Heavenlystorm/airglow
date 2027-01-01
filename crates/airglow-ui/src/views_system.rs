@@ -6029,8 +6029,9 @@ fn zone_setup_editor<'a>(
 ) -> Element<'a, Message> {
     let (cx, cy) = z.layout.center();
     let cur_leds = z.layout.total_leds().max(1);
-    let managed = app.snapshot.config.accessories.contains_key(&z.id);
     let setup = crate::channel_ui::for_layout(&app.snapshot.led_setup, &z.id);
+    let fixed = airglow_core::devices::is_aura_onboard_zone(&z.id);
+    let managed = fixed || app.snapshot.config.accessories.contains_key(&z.id);
 
     let to_fans = {
         let mut c = z.clone();
@@ -6101,14 +6102,20 @@ fn zone_setup_editor<'a>(
     .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut shape_row = if managed {
+    let mut shape_row = if fixed {
+        row![text("Onboard LEDs · Fixed layout").size(12).font(font)]
+            .spacing(8).align_y(Alignment::Center)
+    } else if managed {
         row![text(format!("Saved layout · {cur_leds} positions")).size(12).font(font)]
             .spacing(8).align_y(Alignment::Center)
     } else { shape_row };
     if let Some(ch) = setup {
-        shape_row = shape_row.push(button(text("Edit LEDs").size(11.5).font(font))
+        let action = if fixed { "Check LEDs" } else { "Edit LEDs" };
+        shape_row = shape_row.push(button(text(action).size(11.5).font(font))
             .padding([5,10]).class(quiet_btn_cls(false))
             .on_press(Message::ChannelSetup(crate::channel_ui::Action::OpenAt(ch.target.clone()))));
+    } else if fixed {
+        shape_row = shape_row.push(text("Reconnect to check lights.").size(11.5).font(font));
     } else if managed {
         shape_row = shape_row.push(text("Reconnect to edit LED counts.").size(11.5).font(font));
     }

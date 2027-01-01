@@ -351,6 +351,9 @@ pub(crate) fn apply(
         Action::Save {
             layout, confirmed, ..
         } => {
+            if channel.fixed_native() {
+                return Err("The motherboard sets its own LED layout.".into());
+            }
             if !confirmed {
                 return Err("Confirm that the layout matches your connected parts.".into());
             }
@@ -496,6 +499,10 @@ pub struct Channel {
 }
 
 impl Channel {
+    pub fn fixed_native(&self) -> bool {
+        matches!(self.target.binding, Binding::Native { .. }) && self.configured.is_some()
+    }
+
     pub fn paused(&self) -> bool {
         matches!(
             self.coverage,
@@ -551,6 +558,11 @@ impl Channel {
             return Err(why.clone());
         }
         let count = layout.positions()?;
+        if self.fixed_native()
+            && (layout.ring || layout.units != 1 || layout.profile.is_some() || layout.mirrored)
+        {
+            return Err("Onboard lights use the motherboard's fixed layout.".into());
+        }
         if let Some(current) = self.configured
             && current != count
             && (!allow_resize || !self.adjustable)
@@ -699,26 +711,26 @@ impl Inventory {
             .zip(devices::native_zone_prefixes(hid, &ids, dismissed))
         {
             let Some(prefix) = prefix else { continue };
-            for output in 1..=spec.rgb_channels.min(8) {
-                let id = format!("{prefix}{output}");
+            for output in spec.lighting_outputs(&prefix) {
+                let id = output.id;
                 let removed = dismissed.contains(&id);
-                let kind = if spec.is_nzxt { "Channel" } else { "ARGB" };
-                let limit = if spec.is_nzxt {
-                    devices::NZXT_MAX_LEDS
+                let configured = output.fixed.then_some(output.initial_leds);
+                let note = if output.fixed {
+                    "These lights are built into the motherboard. Several LEDs may share one color."
                 } else {
-                    devices::ASUS_AURA_MAX_LEDS
+                    "Set the number of addressable LEDs for Airglow. Fan speed is controlled separately."
                 };
                 channels.push(Channel {
                     target: Target { id, binding: Binding::Native { device_id: spec.id.clone() } },
                     route_alias: None,
                     controller: spec.name.clone(),
-                    output: format!("{kind} {output}"),
+                    output: output.label,
                     usb: Some((spec.vid,spec.pid)),
-                    configured: None,
+                    configured,
                     network: None,
                     coverage: Coverage::Independent,
-                    limit,
-                    min: 1,
+                    limit: output.limit,
+                    min: configured.unwrap_or(1),
                     adjustable: false,
                     external_editor: false,
                     mode: "Native USB".into(),
@@ -726,7 +738,7 @@ impl Inventory {
                     blocked: None,
                     dismissed: removed,
                     deliberate_zero: false,
-                    backend_note: "Set the number of addressable LEDs for Airglow. Fan speed is controlled separately.".into(),
+                    backend_note: note.into(),
                 });
             }
         }

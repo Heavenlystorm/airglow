@@ -9338,6 +9338,7 @@ mod tests {
             online,
             is_nzxt: true,
             is_asus_aura: false,
+            aura_onboard_leds: 0,
         };
         let native = [
             spec(1, 2, 0, true),
@@ -11192,6 +11193,7 @@ mod tests {
                 online: true,
                 is_nzxt: true,
                 is_asus_aura: false,
+                aura_onboard_leds: 0,
             },
             HidControllerSpec {
                 id: "asus-19af".to_string(),
@@ -11204,6 +11206,7 @@ mod tests {
                 online: true,
                 is_nzxt: false,
                 is_asus_aura: true,
+                aura_onboard_leds: 0,
             },
         ];
         let orgb_meta = vec![
@@ -11461,6 +11464,7 @@ mod tests {
             online: true,
             is_nzxt: false,
             is_asus_aura: true,
+            aura_onboard_leds: 0,
         }];
         let orgb_meta = vec![OpenRgbControllerMeta {
             link: Default::default(),
@@ -11613,6 +11617,7 @@ mod tests {
             online: true,
             is_nzxt: true,
             is_asus_aura: false,
+            aura_onboard_leds: 0,
         }];
         assert!(
             apply_discovered_hardware_zones(

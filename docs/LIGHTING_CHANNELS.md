@@ -4,6 +4,14 @@ Open **Devices → Set up LEDs**. On a sample PC, choose **Try LED setup** to us
 
 Identical controllers have a number in the current list. It can change after reconnection. Match the physical output again before confirming. You can also open **LEDs**, **Set up** or **Steps** on a specific controller. **Geometry** keeps position, angle and direction available after saving a component. Use **Edit LEDs** for the part or count.
 
+### ASUS Aura onboard lights
+
+On supported motherboards, **Devices → Set up LEDs → Onboard LEDs** controls the lights built into the board. Select **Add to layout → Add output** to include them in your scene. Your three ARGB header assignments stay in place. A background scan leaves the new zone out until you add it. **Rediscover zones** can also bring back other omitted outputs.
+
+Turn lighting on and choose **Check lights · 6 s**. For one color position, look for a change from green to blue on the motherboard. Several physical LEDs can share that color. Check that the ARGB headers keep their own colors. **Leave this output unused** removes just the onboard zone and its overrides.
+
+If the option is missing, choose **Rescan**. Airglow keeps the existing headers available when the controller cannot confirm an onboard layout. Increasing an ARGB strip length cannot reach these lights. For a [hardware report](HARDWARE_TESTS.md), include the exact board model, the Aura USB product ID and what you observed on the board and headers separately.
+
 ### Trace the cables
 
 The controller sends colors. A fan's speed cable might go to the motherboard or another hub. A successful lighting check says nothing about fan control. Check the exact connector type, voltage, power limits and LED count in the controller and part manuals before proceeding.

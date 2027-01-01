@@ -29,6 +29,8 @@
 
 **The packages are unsigned.** Check your download against the checksums in the [Windows](docs/RELEASE_NOTES_v4.0.2.md) or [Linux](docs/RELEASE_NOTES_linux-v4.0.2.md) release notes.
 
+**Testing ASUS motherboard lighting?** The [4.0.3 beta 1 for Windows](docs/RELEASE_NOTES_v4.0.3-beta.1.md) adds an optional **Onboard LEDs** output alongside the three ARGB headers.
+
 **Updating?** Open **Settings → Updates** and choose **Check for updates**. **Stable** is the default. Choose **Beta** to include prereleases, even after installing a beta manually. Windows replaces the app. Linux offers the package type you installed.
 
 **Try it first.** Open **Airglow Preview** to arrange lights across 17 layouts without changing your hardware.

@@ -405,6 +405,52 @@ async fn editor_wiring_review_and_navigation_are_isolated() {
     render(&mut app, "checked");
     press(&mut app, Action::Units("2".into()));
     assert!(!draft(&app).test_seen);
+
+    // Reuse a synthetic channel without opening a device. A fixed native
+    // count comes from the motherboard, even with an older saved layout.
+    let mut board = Inventory::build(
+        &app.snapshot.config, &[], &[], Bridge::Offline, Change::Idle, true,
+    );
+    let mut ch = board.channels.pop().unwrap();
+    ch.target.id = "asus-19af-12345678/mainboard".into();
+    ch.target.binding = Binding::Native { device_id: "asus-19af-12345678".into() };
+    ch.output = "Onboard LEDs".into();
+    ch.usb = Some((0x0b05, 0x19af));
+    ch.mode = "Native USB".into();
+    ch.controller = "ASUS Aura USB".into();
+    ch.limit = 255;
+    let mut zones = Vec::new();
+    for i in 1..=3 {
+        let mut header = ch.clone();
+        header.target.id = format!("asus-aura/argb{i}");
+        header.output = format!("ARGB {i}");
+        let mut zone = app.snapshot.config.zones[0].clone();
+        zone.id.clone_from(&header.target.id);
+        zones.push(zone);
+        board.channels.push(header);
+    }
+    Arc::make_mut(&mut app.snapshot.config).zones = zones;
+    ch.configured = Some(1);
+    ch.limit = 1;
+    ch.backend_note = "These lights are built into the motherboard. Several LEDs may share one color.".into();
+    let target = ch.target.clone();
+    board.channels.push(ch);
+    app.snapshot.led_setup = Arc::new(board);
+    press(&mut app, Action::Select(target.clone()));
+    assert_eq!(draft(&app).layout().unwrap().positions(), Ok(1));
+    assert!(draft(&app).command(&app.snapshot.led_setup, Operation::Resize).is_err());
+    assert!(draft(&app).command(&app.snapshot.led_setup, Operation::Save).is_err());
+    render(&mut app, "onboard-available");
+    press(&mut app, Action::Review(Operation::Include));
+    assert!(draft(&app).review.is_some());
+    render(&mut app, "onboard-confirm");
+    press(&mut app, Action::Cancel);
+    let mut onboard = app.snapshot.config.zones[0].clone();
+    onboard.id.clone_from(&target.id);
+    Arc::make_mut(&mut app.snapshot.config).zones.push(onboard);
+    press(&mut app, Action::Select(target));
+    assert_eq!(draft(&app).layout().unwrap().positions(), Ok(1));
+    render(&mut app, "onboard");
     drop(app.update(Message::SelectTab(Tab::Overview)));
     assert!(app.channel_setup.is_none());
     app.engine.shutdown();

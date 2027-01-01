@@ -144,6 +144,10 @@ fn channel_list<'a>(
             .map(|n| {
                 if ch.network.is_some() {
                     format!("   ·   {n} color slots")
+                } else if ch.fixed_native() && n == 1 {
+                    "   ·   1 position".into()
+                } else if ch.fixed_native() {
+                    format!("   ·   {n} positions")
                 } else {
                     format!("   ·   {n} LEDs")
                 }
@@ -309,6 +313,7 @@ fn wiring_note(layout: Option<&AccessoryLayout>, draft: &Draft) -> &'static str 
 
 fn caption(layout: &AccessoryLayout, count: usize) -> String {
     match (layout.units, layout.mirrored) {
+        (1, _) if count == 1 => "1 LED position".into(),
         (1, _) => format!("{count} LED positions"),
         (n, true) => format!("{count} positions repeated on {n} parts"),
         (n, false) => format!("{} × {n} = {count} LED positions", layout.leds),
@@ -353,6 +358,8 @@ fn confirmation<'a>(
             "Leave this output unused?".into(),
             if ch.coverage != Coverage::Independent && ch.configured.is_some_and(|n| n > 0) {
                 "This controller updates all active outputs together. Leaving one out pauses the whole controller. Airglow removes this zone and its local overrides. The OpenRGB count stays the same."
+            } else if ch.fixed_native() {
+                "Airglow will remove the onboard zone and its overrides. Your ARGB headers will keep their settings. You can restore the zone here."
             } else {
                 "Airglow will remove this zone and its local overrides, then skip it on future scans. The OpenRGB count stays the same. You can restore the output here."
             },
@@ -557,6 +564,8 @@ fn edit<'a>(
     }
     let limit = match (ch.configured, ch.network) {
         (_, Some(info)) => format!("{}   ·   {} color slots", info.layout, info.positions),
+        (Some(1), _) if ch.fixed_native() => "1 fixed color position".into(),
+        (Some(n), _) if ch.fixed_native() => format!("{n} fixed color positions"),
         (Some(n), _) if ch.adjustable => format!(
             "OpenRGB reports {n} LEDs   ·   Up to {} available",
             ch.limit
@@ -632,79 +641,81 @@ fn edit<'a>(
             t.p.ink_2,
         ));
     }
-    let part = d.profile.and_then(catalog::component);
-    let model = part.map_or(if d.ring { "Custom fan" } else { "Custom strip" }, |p| {
-        p.model
-    });
-    body = body.push(
-        row![
-            container(label(model, 16.0, bold, t.p.ink)).width(Length::Fill),
-            choice(t, "Choose part", Action::PickPart, false),
-        ]
-        .align_y(Alignment::Center)
-        .spacing(10),
-    );
-    let mut quantity = row![field("Parts", &d.units, t, font, Action::Units)]
-        .spacing(16)
-        .align_y(Alignment::Center);
-    if let Some(part) = part {
-        quantity = quantity.push(label(
-            format!(
-                "{} positions per {}",
-                part.leds,
-                if part.shape == Shape::Ring {
-                    "fan"
-                } else {
-                    "strip"
-                }
-            ),
-            14.0,
-            bold,
-            t.p.ink,
-        ));
-        if part.aliases.contains(&"CL-F083-PL20SW-A") {
-            body = body.push(label(
-                "The Riing Trio 20 has 60 positions. OpenRGB 1.1’s Riing Trio driver allows 54 per output. Check your controller before choosing a layout.",
+    let layout = d.layout();
+    if !ch.fixed_native() {
+        let part = d.profile.and_then(catalog::component);
+        let model = part.map_or(if d.ring { "Custom fan" } else { "Custom strip" }, |p| {
+            p.model
+        });
+        body = body.push(
+            row![
+                container(label(model, 16.0, bold, t.p.ink)).width(Length::Fill),
+                choice(t, "Choose part", Action::PickPart, false),
+            ]
+            .align_y(Alignment::Center)
+            .spacing(10),
+        );
+        let mut quantity = row![field("Parts", &d.units, t, font, Action::Units)]
+            .spacing(16)
+            .align_y(Alignment::Center);
+        if let Some(part) = part {
+            quantity = quantity.push(label(
+                format!(
+                    "{} positions per {}",
+                    part.leds,
+                    if part.shape == Shape::Ring {
+                        "fan"
+                    } else {
+                        "strip"
+                    }
+                ),
+                14.0,
+                bold,
+                t.p.ink,
+            ));
+            if part.aliases.contains(&"CL-F083-PL20SW-A") {
+                body = body.push(label(
+                    "The Riing Trio 20 has 60 positions. OpenRGB 1.1’s Riing Trio driver allows 54 per output. Check your controller before choosing a layout.",
+                    13.0,
+                    font,
+                    t.p.warm,
+                ));
+            }
+            if let Some(controller) = part.controller
+                && let Some((vid, pid)) = ch.usb
+                && controller != format!("{vid:04X}:{pid:04X}")
+            {
+                body=body.push(label(format!("This profile lists controller {controller}. Confirm that the connector and controller match your setup."),13.0,font,t.p.warm));
+            }
+        } else {
+            quantity = quantity.push(field("LEDs per part", &d.leds, t, font, Action::Leds));
+        }
+        body = body
+            .push(quantity)
+            .push(
+                row![
+                    choice(
+                        t,
+                        "In series",
+                        Action::Mirror(false),
+                        d.mirrored == Some(false)
+                    ),
+                    choice(
+                        t,
+                        "Mirrored",
+                        Action::Mirror(true),
+                        d.mirrored == Some(true)
+                    ),
+                ]
+                .spacing(8),
+            )
+            .push(label(
+                wiring_note(layout.as_ref().ok(), d),
                 13.0,
                 font,
-                t.p.warm,
+                t.p.ink_2,
             ));
-        }
-        if let Some(controller) = part.controller
-            && let Some((vid, pid)) = ch.usb
-            && controller != format!("{vid:04X}:{pid:04X}")
-        {
-            body=body.push(label(format!("This profile lists controller {controller}. Confirm that the connector and controller match your setup."),13.0,font,t.p.warm));
-        }
-    } else {
-        quantity = quantity.push(field("LEDs per part", &d.leds, t, font, Action::Leds));
     }
-    let layout = d.layout();
-    body = body
-        .push(quantity)
-        .push(
-            row![
-                choice(
-                    t,
-                    "In series",
-                    Action::Mirror(false),
-                    d.mirrored == Some(false)
-                ),
-                choice(
-                    t,
-                    "Mirrored",
-                    Action::Mirror(true),
-                    d.mirrored == Some(true)
-                ),
-            ]
-            .spacing(8),
-        )
-        .push(label(
-            wiring_note(layout.as_ref().ok(), d),
-            13.0,
-            font,
-            t.p.ink_2,
-        ));
     let is_checking = snap.checking_leds.as_deref() == Some(&ch.target.id);
     let mut actions = row![].spacing(8).align_y(Alignment::Center);
     match layout {
@@ -748,7 +759,11 @@ fn edit<'a>(
                     }
                 };
                 body = body.push(label(question, 14.0, bold, t.p.ink)).push(label(
-                    "If not, check the output and wiring, adjust the layout and test again.",
+                    if ch.fixed_native() {
+                        "If the board stayed dark, rescan and check that motherboard lighting is enabled."
+                    } else {
+                        "If not, check the output and wiring, adjust the layout and test again."
+                    },
                     13.0,
                     font,
                     t.p.ink_2,
@@ -791,14 +806,12 @@ fn edit<'a>(
                                 false,
                             ));
                         }
-                        if saved != Some(&layout) {
-                            actions = actions.push(primary(
-                                t,
-                                "Review layout",
-                                Action::Review(Operation::Save),
-                            ));
-                        } else {
-                            actions = actions.push(label("Layout saved", 13.0, bold, t.p.ok));
+                        if !ch.fixed_native() {
+                            actions = if saved != Some(&layout) {
+                                actions.push(primary(t, "Review layout", Action::Review(Operation::Save)))
+                            } else {
+                                actions.push(label("Layout saved", 13.0, bold, t.p.ok))
+                            };
                         }
                     }
                 }

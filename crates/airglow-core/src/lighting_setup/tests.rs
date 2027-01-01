@@ -25,7 +25,129 @@ fn native() -> [HidControllerSpec; 1] {
         online: true,
         is_nzxt: true,
         is_asus_aura: false,
+        aura_onboard_leds: 0,
     }]
+}
+
+#[test]
+fn aura_onboard_is_opt_in_and_keeps_saved_headers_and_sdk_ownership() {
+    let mut cfg = independent();
+    let mut hid = [HidControllerSpec {
+        id: "asus-19af-12345678".into(),
+        path_alias: Some("asus-19af-12345678-abcdef12".into()),
+        name: "ASUS Aura USB".into(),
+        vid: devices::ASUS_VID,
+        pid: devices::ASUS_AURA_19AF_PID,
+        rgb_channels: 3,
+        fan_ports: 0,
+        online: true,
+        is_nzxt: false,
+        is_asus_aura: true,
+        aura_onboard_leds: 0,
+    }];
+    // Three 4.0.2 headers, including a disabled channel and a custom name.
+    cfg.zones = geometry::synthesize_hardware_zones(&hid, &[]);
+    cfg.zones[1].enabled = false;
+    cfg.zones[2].name = "Radiator".into();
+    cfg.zones.swap(0, 2);
+    let previous = cfg.zones.clone();
+    hid[0].rgb_channels = 4;
+    hid[0].aura_onboard_leds = 1;
+    let mut duplicate = node(true);
+    duplicate.usb_vid_pid = Some((hid[0].vid, hid[0].pid));
+    let sdk = [duplicate];
+    let scan =
+        |cfg: &AppConfig| Inventory::build(cfg, &hid, &sdk, Bridge::Managed, Change::Idle, false);
+    let merge = |cfg: &AppConfig, explicit| {
+        geometry::merge_hardware_zones(&cfg.zones, &hid, &sdk, &cfg.dismissed_zone_ids, explicit)
+    };
+    assert_eq!(merge(&cfg, false), previous);
+    let all = geometry::synthesize_hardware_zones(&hid, &sdk);
+    assert_eq!(all.len(), 4);
+    assert_eq!(
+        geometry::merge_discovered_zones_auto(&[], &all, Vec::<String>::new()).len(),
+        3
+    );
+    let inv = scan(&cfg);
+    assert_eq!(
+        inv.channels[..3]
+            .iter()
+            .map(|c| c.output.as_str())
+            .collect::<Vec<_>>(),
+        ["ARGB 1", "ARGB 2", "ARGB 3"]
+    );
+    assert!(
+        inv.channels[..3]
+            .iter()
+            .all(|c| c.configured.is_none() && c.limit == 255)
+    );
+    assert_eq!(inv.channels.len(), 4 + sdk[0].zones.len());
+    assert!(inv.channels[4..].iter().all(|c| c.blocked.is_some()));
+    let board = &inv.channels[3];
+    assert_eq!(board.output, "Onboard LEDs");
+    assert_eq!((board.min, board.limit, board.configured), (1, 1, Some(1)));
+    assert!(board.fixed_native() && !board.adjustable);
+    let target = board.target.clone();
+    assert_eq!(target.id, "asus-19af-12345678-abcdef12/mainboard");
+    let now = Instant::now();
+    apply(
+        Action::Include(target.clone()),
+        &mut cfg,
+        &inv,
+        &hid,
+        &sdk,
+        now,
+    )
+    .unwrap();
+    assert_eq!(cfg.zones.len(), 4);
+    assert_eq!(cfg.zones[..3], previous);
+    assert_eq!(cfg.zones[3].id, target.id);
+    assert_eq!(cfg.zones[3].layout.total_leds(), 1);
+    assert_eq!(merge(&cfg, true), cfg.zones);
+    let mut layout = AccessoryLayout::from_zone(&cfg.zones[3]).unwrap();
+    assert_eq!(board.validate(&layout, false), Ok(1));
+    let save = Action::Save {
+        target: target.clone(),
+        layout: layout.clone(),
+        confirmed: true,
+    };
+    assert!(apply(save, &mut cfg, &inv, &hid, &sdk, now).is_err());
+    assert!(cfg.accessories.is_empty());
+    cfg.scene.on = true;
+    cfg.scene.brightness = 32;
+    let check = Action::Check {
+        target: target.clone(),
+        layout: layout.clone(),
+    };
+    assert!(matches!(
+        apply(check, &mut cfg, &inv, &hid, &sdk, now),
+        Ok(Effect::Check(_))
+    ));
+    layout.leds = 2;
+    assert!(board.validate(&layout, true).is_err());
+    let remove = Action::SetUnused {
+        target: target.clone(),
+        unused: true,
+    };
+    apply(remove, &mut cfg, &inv, &hid, &sdk, now).unwrap();
+    let mut loaded: AppConfig = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+    loaded.normalize();
+    let removed = scan(&loaded);
+    assert!(removed.resolve(&target).unwrap().dismissed);
+    assert_eq!(merge(&loaded, false), previous);
+    let restore = Action::SetUnused {
+        target: target.clone(),
+        unused: false,
+    };
+    apply(restore, &mut loaded, &removed, &hid, &sdk, now).unwrap();
+    assert_eq!(merge(&loaded, false), previous);
+    let restored = merge(&loaded, true);
+    assert_eq!(restored.len(), 4);
+    assert_eq!(restored[3].id, target.id);
+    hid[0].aura_onboard_leds = 0;
+    hid[0].rgb_channels = 3;
+    let missing = Inventory::build(&loaded, &hid, &sdk, Bridge::Managed, Change::Idle, false);
+    assert!(missing.resolve(&target).is_err());
 }
 
 fn inventory(config: &AppConfig, meta: &OpenRgbControllerMeta, bridge: Bridge) -> Inventory {

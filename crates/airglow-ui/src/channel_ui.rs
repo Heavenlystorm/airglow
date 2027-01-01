@@ -76,7 +76,10 @@ impl Draft {
     fn new(snapshot: &EngineSnapshot, ch: &Channel) -> Self {
         let config = &snapshot.config;
         let id = ch.layout_id();
-        let zone = config.zones.iter().find(|zone| &zone.id == id);
+        // A fixed native output gets its count from the controller, even
+        // when an imported layout describes a different number of LEDs.
+        let zone = config.zones.iter().find(|zone| &zone.id == id)
+            .filter(|_| !ch.fixed_native());
         let saved = config
             .accessories
             .get(id)
@@ -203,6 +206,9 @@ impl Draft {
             });
         }
         if op == Operation::Save {
+            if ch.fixed_native() {
+                return Err("The motherboard sets its own LED layout.".into());
+            }
             let layout = self.layout()?;
             ch.validate(&layout, false)?;
             return Ok(Command::Save {

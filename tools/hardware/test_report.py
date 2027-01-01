@@ -73,6 +73,21 @@ def command(*args):
 
 
 class Validation(unittest.TestCase):
+    def test_onboard_zone_only_adds_one_output_on_online_aura_motherboards(self):
+        report = sample()
+        unit = dict(report["devices"][0], model="ASUS Aura USB", accessible=True,
+                    rgb_channels=4, fan_ports=0, results={"detection": "works"})
+        report["devices"] = [unit]
+        for key in ("0B05:18F3", "0B05:1939", "0B05:19AF", "0B05:1AA6", "0B05:1BED"):
+            unit["hardware_id"] = key
+            self.assertEqual(validate(report, MODELS), report)
+        for changes in ({"accessible": False}, {"hardware_id": "0B05:1867"},
+                        {"rgb_channels": 5}, {"fan_ports": 1}):
+            with self.assertRaises(Invalid):
+                validate({**report, "devices": [{**unit, **changes}]}, MODELS)
+        unit.update(rgb_channels=3, accessible=False)
+        self.assertEqual(validate(report, MODELS), report)
+
     def test_exact_x3_rows_never_carry_readings_or_controls(self):
         for backend in ("hwmon", "libre_hardware_monitor"):
             for key in ("1E71:2007", "1E71:2014"):

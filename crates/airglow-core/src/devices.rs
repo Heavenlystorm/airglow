@@ -7,6 +7,8 @@ use crate::catalog;
 use crate::config::{ColorOrder, MIN_FAN_DUTY, ZoneConfig};
 use crate::engine::ZoneFrame;
 
+mod aura;
+
 pub const NZXT_VID: u16 = 0x1E71;
 pub const NZXT_CONTROL_HUB_PID: u16 = 0x2022;
 pub const ASUS_VID: u16 = 0x0B05;
@@ -54,6 +56,12 @@ pub(crate) fn is_hardware_namespaced_zone_id(id: &str) -> bool {
         || id.starts_with("asus-aura/")
         || native_instance_zone(id, "nzxt-", "ch")
         || native_instance_zone(id, "asus-", "argb")
+        || is_aura_onboard_zone(id)
+}
+
+/// Fixed motherboard layouts remain fixed while the controller is offline.
+pub fn is_aura_onboard_zone(id: &str) -> bool {
+    id.ends_with("/mainboard") && native_instance_zone(id, "asus-", "mainboard")
 }
 
 fn native_instance_zone(id: &str, family: &str, channel: &str) -> bool {
@@ -415,6 +423,52 @@ pub struct HidControllerSpec {
     pub online: bool,
     pub is_nzxt: bool,
     pub is_asus_aura: bool,
+    /// Only known after a successful configuration request on an active handle.
+    pub(crate) aura_onboard_leds: u8,
+}
+
+pub(crate) struct NativeOutput {
+    pub id: String,
+    pub label: String,
+    pub initial_leds: usize,
+    pub limit: usize,
+    pub fixed: bool,
+}
+
+impl HidControllerSpec {
+    /// A new output has no legacy positional binding. Always use the same
+    /// physical identity even if a second board with the same serial appears.
+    fn onboard_zone(&self) -> Option<(String, usize)> {
+        (self.online && self.is_asus_aura && self.aura_onboard_leds > 0).then(|| {
+            let id = self.path_alias.as_ref().unwrap_or(&self.id);
+            (format!("{id}/mainboard"), usize::from(self.aura_onboard_leds))
+        })
+    }
+
+    /// Setup and automatic layout discovery must agree about identity,
+    /// channel names, initial estimates and the one fixed-length output.
+    pub(crate) fn lighting_outputs<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> impl Iterator<Item = NativeOutput> + 'a {
+        let count = self.rgb_channels.min(if self.is_asus_aura { aura::HEADERS } else { 8 });
+        let numbered = (1..=count).map(move |ch| {
+            let (label, initial_leds, limit) = if self.is_nzxt {
+                let leds = [36, 24, 16].get(usize::from(ch - 1)).copied().unwrap_or(20);
+                (format!("Channel {ch}"), leds, NZXT_MAX_LEDS)
+            } else {
+                (format!("ARGB {ch}"), 24, ASUS_AURA_MAX_LEDS)
+            };
+            NativeOutput { id: format!("{prefix}{ch}"), label, initial_leds, limit, fixed: false }
+        });
+        numbered.chain(self.onboard_zone().map(|(id, leds)| NativeOutput {
+            id,
+            label: "Onboard LEDs".into(),
+            initial_leds: leds,
+            limit: leds,
+            fixed: true,
+        }))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,7 +488,7 @@ impl Family {
     fn rgb_channels(self) -> u8 {
         match self {
             Self::Nzxt { channels, .. } => channels,
-            Self::AsusAura => 3,
+            Self::AsusAura => aura::HEADERS,
         }
     }
 }
@@ -661,8 +715,12 @@ impl ReportDevice {
     }
 
     fn read_now(&self, buf: &mut [u8]) -> Result<usize, String> {
+        self.read_timeout(buf, 0)
+    }
+
+    fn read_timeout(&self, buf: &mut [u8], timeout_ms: i32) -> Result<usize, String> {
         match self {
-            Self::Hid(dev) => dev.read_timeout(buf, 0).map_err(|e| e.to_string()),
+            Self::Hid(dev) => dev.read_timeout(buf, timeout_ms).map_err(|e| e.to_string()),
             #[cfg(test)]
             Self::Fake(dev) => dev.read_now(buf),
         }
@@ -681,6 +739,8 @@ struct OpenHidController {
     name: String,
     family: Family,
     dev: ReportDevice,
+    aura_onboard_leds: Option<u8>,
+    aura_onboard_failures: u8,
     last_sent: Vec<LastSentChannel>,
     max_leds_written: Vec<usize>,
     active_leds_written: Vec<usize>,
@@ -924,6 +984,25 @@ fn configured_control_hub_ports(report: &[u8]) -> Option<u8> {
 }
 
 impl OpenHidController {
+    fn detect_onboard(&mut self, spec: &mut HidControllerSpec, mode: ScanMode, single_board: bool) {
+        if mode == ScanMode::Probe
+            || self.family != Family::AsusAura
+            || !aura::motherboard_pid(self.pid)
+        {
+            return;
+        }
+        if self.aura_onboard_leds.is_none() || mode == ScanMode::Resume {
+            let next = aura::query(&self.dev, single_board);
+            if next != self.aura_onboard_leds {
+                self.last_sent[aura::BOARD_SLOT] = (Vec::new(), None, None);
+                self.active_leds_written[aura::BOARD_SLOT] = 0;
+                self.aura_onboard_leds = next;
+            }
+        }
+        spec.aura_onboard_leds = self.aura_onboard_leds.unwrap_or(0);
+        spec.rgb_channels = aura::HEADERS + u8::from(spec.aura_onboard_leds > 0);
+    }
+
     fn after_open(&mut self, mut mode: ScanMode, history: Option<HubHistory>) {
         let mut attached = true;
         if let Some(hub) = history {
@@ -1034,6 +1113,7 @@ impl OpenHidController {
 
     fn has_error(&self) -> bool {
         self.rgb_error.is_some() || self.fan.error.is_some()
+            || self.aura_onboard_failures >= 2
             || self.consecutive_read_failures >= 2 || self.retry_telemetry
             || self.fan_feedback.expired(Instant::now())
     }
@@ -1046,6 +1126,7 @@ impl OpenHidController {
         self.fan.refresh = true;
         self.rgb_error = None;
         self.consecutive_write_failures = 0;
+        self.aura_onboard_failures = 0;
         if initialize {
             self.fan_feedback.invalidate();
             for slot in &mut self.last_sent {
@@ -1482,7 +1563,7 @@ impl HidOutputManager {
                     channels,
                     fan_ports,
                 } => (channels, fan_ports, true, false),
-                Family::AsusAura => (3, 0, false, true),
+                Family::AsusAura => (aura::HEADERS, 0, false, true),
             };
 
             let physical_id = path_qualified_id(&identity.0, &identity.2);
@@ -1514,12 +1595,13 @@ impl HidOutputManager {
                     online: true,
                     is_nzxt,
                     is_asus_aura,
+                    aura_onboard_leds: 0,
                 });
                 self.controllers.push(ctrl);
                 continue;
             }
 
-            let channel_slots = rgb_channels as usize;
+            let channel_slots = usize::from(rgb_channels) + usize::from(is_asus_aura);
             let default_clear_leds = if is_asus_aura { 120 } else { NZXT_MAX_LEDS };
 
             // A new handle for a continuously attached hub keeps its last
@@ -1551,6 +1633,7 @@ impl HidOutputManager {
                         online: true,
                         is_nzxt,
                         is_asus_aura,
+                        aura_onboard_leds: 0,
                     });
                     let ctrl = OpenHidController {
                         id,
@@ -1562,6 +1645,8 @@ impl HidOutputManager {
                         name: cand.label,
                         family: cand.family,
                         dev,
+                        aura_onboard_leds: None,
+                        aura_onboard_failures: 0,
                         last_sent: vec![(Vec::new(), None, None); channel_slots],
                         max_leds_written: vec![default_clear_leds; channel_slots],
                         active_leds_written: vec![0; channel_slots],
@@ -1600,6 +1685,7 @@ impl HidOutputManager {
                         online: false,
                         is_nzxt,
                         is_asus_aura,
+                        aura_onboard_leds: 0,
                     });
                 }
             }
@@ -1607,7 +1693,17 @@ impl HidOutputManager {
 
         drop(guard);
         debug_assert_eq!(self.controllers.len(), initialization.len());
-        for (controller, action) in self.controllers.iter_mut().zip(initialization) {
+        let single_board = specs.iter()
+            .filter(|s| s.is_asus_aura && aura::motherboard_pid(s.pid))
+            .count() == 1;
+        // Offline candidates have inventory entries but no open handle.
+        let online = specs.iter_mut().zip(&mut discovered).filter(|(s, _)| s.online);
+        for ((controller, action), (spec, device)) in
+            self.controllers.iter_mut().zip(initialization).zip(online)
+        {
+            debug_assert_eq!(controller.id, spec.id);
+            controller.detect_onboard(spec, mode, single_board);
+            device.rgb_channels = spec.rgb_channels;
             match action {
                 None => controller.after_scan(mode, false),
                 Some(history) => controller.after_open(mode, history),
@@ -1642,17 +1738,17 @@ impl HidOutputManager {
         if self.last_zone_ids != zone_ids || self.last_dismissed_ids != dismissed_ids {
             let prefixes = native_zone_prefixes(&self.last_specs, zone_ids, dismissed_ids);
             for ctrl in &mut self.controllers {
-                let prefix = self.last_specs.iter().position(|s| s.id == ctrl.id)
-                    .and_then(|idx| prefixes[idx].as_deref());
-                ctrl.channel_routes = match prefix {
-                    Some(prefix) => resolve_family_channels_with_dismissed(
-                        zone_ids,
-                        dismissed_ids,
-                        prefix,
-                        ctrl.family.rgb_channels() as usize,
-                    ),
-                    None => [None; 8],
-                };
+                ctrl.channel_routes.fill(None);
+                let Some(i) = self.last_specs.iter().position(|s| s.id == ctrl.id) else { continue };
+                let Some(prefix) = prefixes[i].as_deref() else { continue };
+                ctrl.channel_routes = resolve_family_channels_with_dismissed(
+                    zone_ids, dismissed_ids, prefix, ctrl.family.rgb_channels() as usize,
+                );
+                if let Some((id, _)) = self.last_specs[i].onboard_zone()
+                    && !dismissed_ids.contains(&id)
+                {
+                    ctrl.channel_routes[aura::BOARD_SLOT] = zone_ids.iter().position(|z| z == &id);
+                }
             }
             zone_ids.clone_into(&mut self.last_zone_ids);
             dismissed_ids.clone_into(&mut self.last_dismissed_ids);
@@ -1737,17 +1833,20 @@ impl HidOutputManager {
                     }
                 }
                 Family::AsusAura => {
-                    let map = ctrl.channel_routes;
-                    for (idx, mapped) in map.iter().enumerate().take(3) {
+                    for (idx, direct, limit) in aura::outputs(ctrl.aura_onboard_leds.unwrap_or(0)) {
+                        let onboard = idx == aura::BOARD_SLOT;
+                        if onboard && ctrl.aura_onboard_failures >= 2 {
+                            continue;
+                        }
                         let prev_active = ctrl.active_leds_written.get(idx).copied().unwrap_or(0);
-                        let mapped_zi = *mapped;
+                        let mapped_zi = ctrl.channel_routes[idx];
                         let raw_colors = mapped_zi.and_then(&get_colors);
                         let order = mapped_zi.map(&get_order).unwrap_or(ColorOrder::Rgb);
                         let Some((wire_colors, next_active)) =
                             prepare_channel_colors_with_tail_clear(
                                 raw_colors,
                                 prev_active,
-                                ASUS_AURA_MAX_LEDS,
+                                limit,
                                 &mut aura_pad,
                             )
                         else {
@@ -1767,9 +1866,8 @@ impl HidOutputManager {
                         {
                             continue;
                         }
-                        attempted += 1;
                         let mut write_err: Option<String> = None;
-                        for_each_aura_direct_packet(idx as u8, wire_colors, order, |pkt| {
+                        for_each_aura_direct_packet(direct, wire_colors, order, |pkt| {
                             if let Err(e) = ctrl.dev.write_complete(pkt) {
                                 write_err = Some(e);
                                 false
@@ -1777,16 +1875,27 @@ impl HidOutputManager {
                                 true
                             }
                         });
-                        if let Some(err) = write_err {
-                            failed += 1;
-                            last_err = Some(err);
-                            continue;
+                        // Static headers often skip a frame. Keep an optional
+                        // board failure out of their disconnect counter.
+                        if onboard {
+                            if write_err.is_some() {
+                                ctrl.aura_onboard_failures += 1;
+                                continue;
+                            }
+                            ctrl.aura_onboard_failures = 0;
+                        } else {
+                            attempted += 1;
+                            if let Some(err) = write_err {
+                                failed += 1;
+                                last_err = Some(err);
+                                continue;
+                            }
                         }
                         if let Some(act_w) = ctrl.active_leds_written.get_mut(idx) {
                             *act_w = next_active;
                         }
                         if let Some(max_w) = ctrl.max_leds_written.get_mut(idx) {
-                            *max_w = (*max_w).max(wire_colors.len().min(ASUS_AURA_MAX_LEDS));
+                            *max_w = (*max_w).max(wire_colors.len().min(limit));
                         }
                         if let Some((prev, prev_order, ts)) = ctrl.last_sent.get_mut(idx) {
                             prev.clear();
@@ -1973,18 +2082,17 @@ impl HidOutputManager {
                     }
                 }
                 Family::AsusAura => {
-                    for ch in 0..3 {
-                        if !needs_clear(ch) {
+                    for (idx, direct, limit) in aura::outputs(ctrl.aura_onboard_leds.unwrap_or(0)) {
+                        if !needs_clear(idx as u8) {
                             continue;
                         }
-                        let clear_len = ctrl
-                            .max_leds_written
-                            .get(ch as usize)
-                            .copied()
-                            .unwrap_or(120)
-                            .clamp(40, ASUS_AURA_MAX_LEDS);
+                        let clear_len = if idx == aura::BOARD_SLOT {
+                            limit
+                        } else {
+                            ctrl.max_leds_written[idx].clamp(40, limit)
+                        };
                         for_each_aura_direct_packet(
-                            ch,
+                            direct,
                             &dark_aura[..clear_len],
                             ColorOrder::Rgb,
                             |pkt| {
@@ -2096,6 +2204,7 @@ mod tests {
                 id: id.clone(), path_alias: None, name: "Hub".into(),
                 vid: NZXT_VID, pid: NZXT_CONTROL_HUB_PID, rgb_channels: 5, fan_ports: 5,
                 online: true, is_nzxt: true, is_asus_aura: false,
+                aura_onboard_leds: 0,
             });
             mgr.controllers.push(OpenHidController {
                 id, path: format!("usb-{index}"), channel_routes: [None; 8],
@@ -2103,6 +2212,8 @@ mod tests {
                 vid: NZXT_VID, pid: NZXT_CONTROL_HUB_PID, name: "Hub".into(),
                 family: Family::Nzxt { channels: 5, fan_ports: 5 },
                 dev: ReportDevice::Fake(FakeDevice::default()),
+                aura_onboard_leds: None,
+                aura_onboard_failures: 0,
                 last_sent: vec![(Vec::new(), None, None); 5],
                 max_leds_written: vec![NZXT_MAX_LEDS; 5], active_leds_written: vec![0; 5],
                 fan_feedback: NzxtFanFeedback::default(),
@@ -2114,6 +2225,8 @@ mod tests {
         }
         mgr
     }
+
+    mod aura_onboard;
 
     // Control Hub 1e71:2022. Two PWM fans, two vacant ports and one DC fan.
     fn running_control_hub_report() -> Vec<u8> {
@@ -2769,6 +2882,7 @@ mod tests {
                     online: true,
                     is_nzxt: true,
                     is_asus_aura: false,
+                    aura_onboard_leds: 0,
                 })
                 .collect::<Vec<_>>()
         };
@@ -2832,6 +2946,7 @@ mod tests {
             online: true,
             is_nzxt: true,
             is_asus_aura: false,
+            aura_onboard_leds: 0,
         };
         let first = hub("nzxt-2022-aaa");
         let second = hub("nzxt-2022-bbb");
